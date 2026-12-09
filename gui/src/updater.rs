@@ -11,7 +11,10 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/r
 
 fn is_gui_exe_asset(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    low == "cloudrig-gui.exe" || (low.starts_with("cloudrig-gui-") && low.ends_with(".exe"))
+    low == "cloudrig-slint-gui.exe"
+        || (low.starts_with("cloudrig-slint-gui-") && low.ends_with(".exe"))
+        || low == "cloudrig-gui.exe"
+        || (low.starts_with("cloudrig-gui-") && low.ends_with(".exe"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,7 +54,7 @@ fn curl_bin() -> &'static str {
     }
 }
 
-/// Removes any leftover `cloudrig-gui*.exe.old` left behind after an in-app self-update.
+/// Removes any leftover `*.exe.old` left behind after an in-app self-update.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = PathBuf::from(format!("{}.old", exe.display()));

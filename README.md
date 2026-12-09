@@ -8,7 +8,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ## Key Features
 
-- **Single-File Native Windows Slint App:** `cloudrig-gui.exe` bundles `cloudrig.exe` internally and renders a hardware-accelerated dark slate UI powered by **Slint 1.19** (`fluent-dark`) with sidebar navigation, live KPI tiles, status pills, and smooth hover/press transitions.
+- **Single-File Native Windows Slint App:** `cloudrig-slint-gui.exe` bundles `cloudrig.exe` internally and renders a hardware-accelerated dark slate UI powered by **Slint 1.19** (`fluent-dark`) with sidebar navigation, live KPI tiles, status pills, and smooth hover/press transitions.
 - **Fast Concurrent Cloud Discovery:** Queries live GCP zones/accelerators/machine types/billing SKUs/VMs/disks/snapshots and live AWS regional GPU offerings + Spot prices in parallel, with cached GCP OAuth2 tokens and real-time **USD / MYR (RM)** exchange rate conversion.
 - **3-Layer Cost Protection (Zero Surprise Bills):**
   - **Layer 1 (Client):** Auto-stops your cloud VM immediately when you close Moonlight (`GAME_AUTO_STOP_ON_EXIT=1`), with context-aware cancellation.
@@ -28,8 +28,8 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ## Quick Start
 
-1. Download the latest **`cloudrig-gui-vX.Y.Z.exe`** from [GitHub Releases](https://github.com/skyzea1/cloudrig-slint/releases).
-2. Launch `cloudrig-gui.exe` and open **Config → Setup Wizard**:
+1. Download the latest **`cloudrig-slint-gui-vX.Y.Z.exe`** from [GitHub Releases](https://github.com/skyzea1/cloudrig-slint/releases).
+2. Launch `cloudrig-slint-gui-vX.Y.Z.exe` and open **Config → Setup Wizard**:
    - **Step 1:** Click **Install (winget)** for **Moonlight** and **Tailscale** (if not already installed).
    - **Step 2:** Select your **GCP Service Account JSON** key (with Compute Admin role) or run **`aws configure`**.
    - **Step 3:** Paste a reusable **Tailscale Auth Key** and click **Save & Sync Cloud**.
@@ -48,7 +48,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ---
 
-## CLI Usage (`cloudrig.exe`)
+## CLI Usage (`cloudrig.exe` / `cloudrig-slint-cli-vX.Y.Z.exe`)
 
 All GUI actions wrap the Go CLI backend, which you can also run directly from Windows Terminal:
 
@@ -129,7 +129,7 @@ Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 # 2. Build the single-file Rust Slint GUI (embeds cloudrig.exe)
 Set-Location gui
 cargo build --release
-Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-gui.exe -Force
+Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 ```
 
 ---
