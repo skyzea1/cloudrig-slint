@@ -137,16 +137,14 @@ impl AppController {
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
-            ctrl.push_ui_log(
-                ui,
-                if ctrl.backend_ok { "ui" } else { "error" },
-                format!(
-                    "CloudRig {} started (provider={}, backend={})",
-                    APP_VERSION,
-                    ctrl.provider.short_label(),
-                    if ctrl.backend_ok { "ready" } else { "missing" }
-                ),
+            let startup_level = if ctrl.backend_ok { "ui" } else { "error" };
+            let startup_msg = format!(
+                "CloudRig {} started (provider={}, backend={})",
+                APP_VERSION,
+                ctrl.provider.short_label(),
+                if ctrl.backend_ok { "ready" } else { "missing" }
             );
+            ctrl.push_ui_log(ui, startup_level, startup_msg);
         }
 
         Self::bind_callbacks(ui, &controller);
