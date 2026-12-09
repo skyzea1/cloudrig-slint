@@ -164,9 +164,56 @@ func summarizeDepFailure(name, raw string, err error) string {
 	return fmt.Sprintf("%s failed health check: %v", name, err)
 }
 
+func resolveToolBinary(name, bin string) string {
+	if runtime.GOOS == "windows" && name == "aws" {
+		// Always prefer the official native AWS CLI v2 binary over broken Python pip shims in PATH
+		for _, candidate := range []string{
+			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
+		} {
+			if candidate != "" {
+				if _, err := os.Stat(candidate); err == nil {
+					return candidate
+				}
+			}
+		}
+	}
+	if p, err := exec.LookPath(bin); err == nil {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		var fallbacks []string
+		switch name {
+		case "gcloud":
+			fallbacks = []string{
+				filepath.Join(os.Getenv("LocalAppData"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+				filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+				filepath.Join(os.Getenv("ProgramFiles"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+			}
+		case "tailscale":
+			fallbacks = []string{
+				filepath.Join(os.Getenv("ProgramFiles"), "Tailscale", "tailscale.exe"),
+				filepath.Join(os.Getenv("ProgramFiles(x86)"), "Tailscale", "tailscale.exe"),
+			}
+		case "ssh":
+			fallbacks = []string{
+				filepath.Join(os.Getenv("SystemRoot"), "System32", "OpenSSH", "ssh.exe"),
+			}
+		}
+		for _, candidate := range fallbacks {
+			if candidate != "" {
+				if _, err := os.Stat(candidate); err == nil {
+					return candidate
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func probeCLI(parent context.Context, name, bin string, versionArgs []string, req string) DepStatus {
-	p, err := exec.LookPath(bin)
-	if err != nil {
+	p := resolveToolBinary(name, bin)
+	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
 	if len(versionArgs) > 0 {
