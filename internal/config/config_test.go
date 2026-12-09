@@ -56,3 +56,52 @@ func TestValidateAndSave(t *testing.T) {
 		t.Fatalf("expected default GAME_AUTO_STOP_ON_EXIT=1, got %q", got)
 	}
 }
+
+func TestSetBatchAndRepeatedSave(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	env := Load(tmp)
+
+	// First batch write (creates .env)
+	err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "cloudrig-test-1"},
+		{"VM_OS_MODE", "windows"},
+		{"GAME_RES", "2560x1440"},
+		{"GAME_FPS", "120"},
+		{"GAME_BITRATE_KBPS", "30000"},
+	})
+	if err != nil {
+		t.Fatalf("first SetBatch failed: %v", err)
+	}
+
+	// Second batch write (overwrites existing .env — exercises Windows rename/chmod path)
+	err = env.SetBatch([][2]string{
+		{"GCP_PROJECT", "cloudrig-test-2"},
+		{"GAME_VIDEO_CODEC", "AV1"},
+		{"GITHUB_TOKEN", "github_pat_example123"},
+	})
+	if err != nil {
+		t.Fatalf("second SetBatch overwrite failed: %v", err)
+	}
+
+	// Reject batch atomically if any key is invalid
+	if err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "should-not-persist"},
+		{"GAME_IDLE_MIN", "1"},
+	}); err == nil {
+		t.Fatalf("expected SetBatch with invalid GAME_IDLE_MIN to fail")
+	}
+
+	reloaded := Load(tmp)
+	if got := reloaded.Get("GCP_PROJECT"); got != "cloudrig-test-2" {
+		t.Fatalf("GCP_PROJECT = %q, want cloudrig-test-2", got)
+	}
+	if got := reloaded.Get("VM_OS_MODE"); got != "windows" {
+		t.Fatalf("VM_OS_MODE = %q, want windows", got)
+	}
+	if got := reloaded.Get("GAME_VIDEO_CODEC"); got != "AV1" {
+		t.Fatalf("GAME_VIDEO_CODEC = %q, want AV1", got)
+	}
+	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
+		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
+	}
+}

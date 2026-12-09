@@ -120,10 +120,16 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		}
 		for _, d := range deps {
 			mark := "MISSING"
-			if d.Installed {
+			note := d.Required
+			if d.Broken {
+				mark = "BROKEN"
+				if d.Error != "" {
+					note = d.Error
+				}
+			} else if d.Installed {
 				mark = "OK"
 			}
-			fmt.Printf("%-10s %-8s %s\n", d.Name, mark, d.Required)
+			fmt.Printf("%-10s %-8s %s\n", d.Name, mark, note)
 		}
 		return 0
 	default:

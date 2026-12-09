@@ -11,12 +11,16 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// DepStatus reports whether a local tool is installed and found.
+// DepStatus reports whether a local tool is installed, found, and healthy.
 type DepStatus struct {
 	Name      string `json:"name"`
 	Installed bool   `json:"installed"`
+	Broken    bool   `json:"broken,omitempty"`
+	Error     string `json:"error,omitempty"`
 	Path      string `json:"path,omitempty"`
 	Required  string `json:"required_for"`
 }
@@ -146,18 +150,80 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	return cmd.Start()
 }
 
-// CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming.
-func CheckDeps(_ context.Context) []DepStatus {
-	check := func(name, bin, req string) DepStatus {
-		p, err := exec.LookPath(bin)
-		return DepStatus{Name: name, Installed: err == nil, Path: p, Required: req}
+func summarizeDepFailure(name, raw string, err error) string {
+	if strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'") {
+		return "Broken Python awscli shim — reinstall AWS CLI v2"
+	}
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			return fmt.Sprintf("%s failed health check: %s", name, line)
+		}
+	}
+	return fmt.Sprintf("%s failed health check: %v", name, err)
+}
+
+func probeCLI(parent context.Context, name, bin string, versionArgs []string, req string) DepStatus {
+	p, err := exec.LookPath(bin)
+	if err != nil {
+		return DepStatus{Name: name, Installed: false, Required: req}
+	}
+	if len(versionArgs) > 0 {
+		tctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		out, runErr := exec.CommandContext(tctx, p, versionArgs...).CombinedOutput()
+		if runErr != nil {
+			return DepStatus{
+				Name:      name,
+				Installed: true,
+				Broken:    true,
+				Error:     summarizeDepFailure(name, string(out), runErr),
+				Path:      p,
+				Required:  req,
+			}
+		}
+	}
+	return DepStatus{Name: name, Installed: true, Path: p, Required: req}
+}
+
+// CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming,
+// running a lightweight --version health check on CLI binaries to detect broken shims.
+func CheckDeps(ctx context.Context) []DepStatus {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	moonPath := FindMoonlight()
-	return []DepStatus{
-		{Name: "moonlight", Installed: moonPath != "", Path: moonPath, Required: "Streaming games (all providers)"},
-		check("tailscale", "tailscale", "Private encrypted tunnel to cloud VM"),
-		check("gcloud", "gcloud", "GCP auth fallback (optional if using Service Account JSON)"),
-		check("aws", "aws", "AWS EC2 Spot provisioning"),
-		check("ssh", "ssh", "Direct shell / own Linux host"),
+	results := make([]DepStatus, 5)
+	results[0] = DepStatus{
+		Name:      "moonlight",
+		Installed: moonPath != "",
+		Path:      moonPath,
+		Required:  "Streaming games (all providers)",
 	}
+
+	type spec struct {
+		idx  int
+		name string
+		bin  string
+		args []string
+		req  string
+	}
+	specs := []spec{
+		{1, "tailscale", "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
+		{2, "gcloud", "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
+		{3, "aws", "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
+		{4, "ssh", "ssh", []string{"-V"}, "Direct shell / own Linux host"},
+	}
+
+	var wg sync.WaitGroup
+	for _, s := range specs {
+		wg.Add(1)
+		go func(sp spec) {
+			defer wg.Done()
+			results[sp.idx] = probeCLI(ctx, sp.name, sp.bin, sp.args, sp.req)
+		}(s)
+	}
+	wg.Wait()
+	return results
 }
