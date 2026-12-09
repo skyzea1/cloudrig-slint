@@ -2,6 +2,16 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.5.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.2) — 2026-12-09
+- **CI/CD Semantic Version Rollover:**
+  - Updated `.github/workflows/windows-build.yml` so automatic semantic version bumps cap both **patch** and **minor** at `9` (`v0.5.9` → `v0.6.0`, `v0.9.9` → `v1.0.0`) with unlimited **major** versions (`v9.9.9` → `v10.0.0`).
+  - Synced the in-repo workflow template in `docs/windows-build.yml` with the updated rollover rule.
+
+## [v0.5.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.1) — 2026-12-09
+- **Documentation:**
+  - Updated `README.md` with the Go 1.23 backend architecture, Rust Slint 1.19 GUI overview, Windows build instructions, aligned `cmd/cloudrig` CLI commands, and corrected `GAME_IDLE_MIN=15` default.
+  - Updated `CHANGELOG.md` with full release notes for the `v0.5.0` Slint rewrite and Go backend refactor.
+
 ## [v0.5.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.0) — 2026-12-09
 - **Rust (`Slint 1.19`) Native Windows GUI Rewrite:**
   - Replaced the legacy `egui` frontend with a hardware-accelerated declarative **Slint 1.19** (`fluent-dark`) desktop UI split across `theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular tab views (`Home`, `Machine`, `Safety`, `Spending`, `Config`, `Logs`).

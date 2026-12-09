@@ -35,11 +35,15 @@ jobs:
               $major = [int]$parts[0]
               $minor = [int]$parts[1]
               $patch = [int]$parts[2] + 1
-              if ($major -eq 0 -and $minor -lt 5) {
-                $tag = "v0.5.0"
-              } else {
-                $tag = "v$major.$minor.$patch"
+              if ($patch -gt 9) {
+                $patch = 0
+                $minor += 1
               }
+              if ($minor -gt 9) {
+                $minor = 0
+                $major += 1
+              }
+              $tag = "v$major.$minor.$patch"
             }
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -54,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           go vet ./...
-          go test ./...
+          go test -v ./...
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
           go build -ldflags="-s -w -X main.version=${{ steps.ver.outputs.tag }}" -o dist/cloudrig.exe ./cmd/cloudrig
