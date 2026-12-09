@@ -72,14 +72,14 @@ jobs:
         with:
           workspaces: gui
 
-      - name: Build single-file Rust Slint GUI (cloudrig-gui.exe)
+      - name: Build single-file Rust Slint GUI (cloudrig-slint-gui.exe)
         shell: pwsh
         working-directory: gui
         env:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
         run: |
           cargo build --release
-          Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-gui.exe -Force
+          Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets
         shell: pwsh
@@ -88,9 +88,9 @@ jobs:
           Copy-Item .env.example dist/.env.example -Force
           Copy-Item README* dist/ -Force
           New-Item -ItemType Directory -Force -Path release | Out-Null
-          Copy-Item dist/cloudrig-gui.exe "release/cloudrig-gui-$tag.exe" -Force
-          Copy-Item dist/cloudrig.exe "release/cloudrig-$tag.exe" -Force
-          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip" -Force
+          Copy-Item dist/cloudrig-slint-gui.exe "release/cloudrig-slint-gui-$tag.exe" -Force
+          Copy-Item dist/cloudrig.exe "release/cloudrig-slint-cli-$tag.exe" -Force
+          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Upload Windows portable bundle (Actions artifact)
         uses: actions/upload-artifact@v4
@@ -144,8 +144,8 @@ jobs:
           }
 
           $lines += '### Downloads'
-          $lines += '- **Recommended (Single-File Slint GUI):** `cloudrig-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
-          $lines += '- **CLI Only:** `cloudrig-' + $tag + '.exe`'
+          $lines += '- **Recommended (Single-File Slint GUI):** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
+          $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
           $lines += ''
           if ($prev) {
@@ -164,6 +164,6 @@ jobs:
           make_latest: true
           body_path: release_notes.txt
           files: |
-            release/cloudrig-gui-${{ steps.ver.outputs.tag }}.exe
-            release/cloudrig-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
