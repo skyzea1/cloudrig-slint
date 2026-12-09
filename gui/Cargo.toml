@@ -1,0 +1,23 @@
+[package]
+name = "cloudrig-gui"
+version = "0.5.0"
+edition = "2021"
+description = "Native Windows Rust + Slint frontend for CloudRig (GCP & AWS Spot GPU gaming)"
+
+[dependencies]
+slint = "1.19"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

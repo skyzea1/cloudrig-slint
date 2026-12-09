@@ -1,0 +1,497 @@
+use crate::state::{
+    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
+    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
+};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(all(windows, has_bundled_backend))]
+static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
+
+fn hidden_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn extract_embedded_backend() -> Option<PathBuf> {
+    if EMBEDDED_BACKEND.is_empty() {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("CloudRig").join("bin");
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join(format!("cloudrig-{}.exe", crate::APP_VERSION));
+    if !target.exists()
+        || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0)
+            != EMBEDDED_BACKEND.len() as u64
+    {
+        if std::fs::write(&target, EMBEDDED_BACKEND).is_err() {
+            return None;
+        }
+    }
+    Some(target)
+}
+
+pub fn find_backend() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(if cfg!(windows) {
+                "cloudrig.exe"
+            } else {
+                "cloudrig"
+            });
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    #[cfg(all(windows, has_bundled_backend))]
+    if let Some(extracted) = extract_embedded_backend() {
+        return extracted;
+    }
+    PathBuf::from(if cfg!(windows) {
+        "cloudrig.exe"
+    } else {
+        "cloudrig"
+    })
+}
+
+pub fn backend_is_available() -> bool {
+    let bin = find_backend();
+    hidden_command(&bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+pub fn run_winget_install(tx: Sender<BackendEvent>, winget_id: String, tool_name: String) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Installing {tool_name} via winget ({winget_id})..."
+        )));
+
+        let mut cmd = Command::new("winget");
+        cmd.args([
+            "install",
+            "-e",
+            "--id",
+            &winget_id,
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        match cmd.output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().take(20) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                    }
+                }
+                if out.status.success() {
+                    let _ = tx.send(BackendEvent::ActionFinished {
+                        ok: true,
+                        message: format!("Installed {tool_name}. Refreshing tool check..."),
+                        error_hint: None,
+                    });
+                } else {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let _ = tx.send(BackendEvent::ActionFinished {
+                        ok: false,
+                        message: format!("winget install for {tool_name} failed: {}", err.trim()),
+                        error_hint: Some(format!(
+                            "Try running `winget install -e --id {winget_id}` in Windows Terminal."
+                        )),
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: false,
+                    message: format!("Could not run winget: {e}"),
+                    error_hint: Some(
+                        "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    });
+}
+
+pub fn run_aws_configure(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("cmd")
+                .args(["/C", "start", "cmd", "/K", "aws configure"])
+                .spawn();
+        }
+        let _ = tx.send(BackendEvent::LogLine(
+            "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                .to_string(),
+        ));
+    });
+}
+
+pub fn translate_error_hint(raw: &str) -> Option<String> {
+    let lower = raw.to_lowercase();
+    if lower.contains("zone_resource_pool_exhausted") || lower.contains("stockout") {
+        return Some(
+            "GCP Spot GPUs are temporarily out of stock in this zone. Switch to another zone (e.g. asia-southeast1-a / c or asia-east1-a) in Machine tab."
+                .to_string(),
+        );
+    }
+    if lower.contains("quota") || lower.contains("vcpu limit") {
+        return Some(
+            "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
+                .to_string(),
+        );
+    }
+    if lower.contains("tailscale") && (lower.contains("auth") || lower.contains("key")) {
+        return Some(
+            "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
+                .to_string(),
+        );
+    }
+    if lower.contains("moonlight") && lower.contains("not found") {
+        return Some(
+            "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
+                .to_string(),
+        );
+    }
+    if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
+        return Some(
+            "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
+                .to_string(),
+        );
+    }
+    None
+}
+
+pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
+    let label = label.into();
+    let bin = find_backend();
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "> cloudrig {}",
+            args.join(" ")
+        )));
+
+        let mut cmd = hidden_command(&bin);
+        cmd.arg("--json")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: false,
+                    message: format!("Failed to start backend: {e}"),
+                    error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+                });
+                return;
+            }
+        };
+
+        let mut last_error_text = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
+                    if !ev.text.is_empty() {
+                        if ev.t == "error" {
+                            last_error_text = ev.text.clone();
+                        }
+                        let prefix = if ev.t == "error" {
+                            "[ERROR]"
+                        } else if ev.t == "warn" {
+                            "[WARN]"
+                        } else if ev.state == "ok" {
+                            "[OK]"
+                        } else {
+                            "[INFO]"
+                        };
+                        let _ = tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                    }
+                } else {
+                    last_error_text = trimmed.to_string();
+                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        }
+
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        }
+
+        let status = child.wait();
+        let ok = status.map(|s| s.success()).unwrap_or(false);
+
+        let hint = if ok {
+            None
+        } else {
+            translate_error_hint(&last_error_text)
+        };
+        let message = if ok {
+            format!("{label} completed.")
+        } else if !last_error_text.is_empty() {
+            format!("{label} failed: {last_error_text}")
+        } else {
+            format!("{label} failed.")
+        };
+
+        let _ = tx.send(BackendEvent::ActionFinished {
+            ok,
+            message,
+            error_hint: hint,
+        });
+    });
+}
+
+fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+    let bin = find_backend();
+    let out = hidden_command(&bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("spawn backend: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() && stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("backend exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(stdout)
+}
+
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
+    thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
+        Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
+            Ok(st) => {
+                let _ = tx.send(BackendEvent::StatusLoaded(st));
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[WARN] Could not parse status JSON: {e}"
+                )));
+            }
+        },
+        Err(e) => {
+            let _ = tx.send(BackendEvent::LogLine(format!(
+                "[WARN] Status check failed: {e}"
+            )));
+        }
+    });
+}
+
+pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
+    thread::spawn(move || match run_json_cmd(&["gcp", "discover", "--json"]) {
+        Ok(raw) => match serde_json::from_str::<GcpDiscovery>(&raw) {
+            Ok(disc) => {
+                let _ = tx.send(BackendEvent::GcpDiscovered(disc));
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[WARN] Could not parse GCP discovery JSON: {e}"
+                )));
+            }
+        },
+        Err(e) => {
+            let _ = tx.send(BackendEvent::LogLine(format!(
+                "[WARN] GCP discovery failed: {e}"
+            )));
+        }
+    });
+}
+
+pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
+    thread::spawn(move || match run_json_cmd(&["aws", "discover", "--json"]) {
+        Ok(raw) => match serde_json::from_str::<AwsDiscovery>(&raw) {
+            Ok(disc) => {
+                let _ = tx.send(BackendEvent::AwsDiscovered(disc));
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[WARN] Could not parse AWS discovery JSON: {e}"
+                )));
+            }
+        },
+        Err(e) => {
+            let _ = tx.send(BackendEvent::LogLine(format!(
+                "[WARN] AWS discovery failed: {e}"
+            )));
+        }
+    });
+}
+
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Checking live {} GPU quotas...",
+            provider.short_label()
+        )));
+
+        match run_json_cmd(&[provider.as_str(), "quota", "--json"]) {
+            Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
+                Ok(rep) => {
+                    let _ = tx.send(BackendEvent::QuotaLoaded(rep));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[WARN] Could not parse quota JSON: {e}"
+                    )));
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[WARN] Quota check failed: {e}"
+                )));
+            }
+        }
+    });
+}
+
+pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(
+            "[INFO] Fetching live AWS month-to-date spend...".to_string(),
+        ));
+
+        match run_json_cmd(&["aws", "spend", "--json"]) {
+            Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
+                Ok(rep) => {
+                    let _ = tx.send(BackendEvent::AwsSpendLoaded(rep));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[WARN] Could not parse AWS spend JSON: {e}"
+                    )));
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[WARN] AWS spend check failed: {e}"
+                )));
+            }
+        }
+    });
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+    thread::spawn(move || {
+        if let Ok(raw) = run_json_cmd(&["bootstrap-log", "--json"]) {
+            if let Ok(bs) = serde_json::from_str::<BootstrapStatus>(&raw) {
+                let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
+            }
+        }
+    });
+}
+
+pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        if let Ok(raw) = run_json_cmd(&["gcp", "snapshot", "list", "--json"]) {
+            if let Ok(snaps) = serde_json::from_str::<Vec<SnapshotInfo>>(&raw) {
+                let _ = tx.send(BackendEvent::SnapshotsLoaded(snaps));
+            }
+        }
+    });
+}
+
+pub fn fetch_deps(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        if let Ok(raw) = run_json_cmd(&["deps", "--json"]) {
+            if let Ok(deps) = serde_json::from_str::<Vec<DepStatus>>(&raw) {
+                let _ = tx.send(BackendEvent::DepsLoaded(deps));
+            }
+        }
+    });
+}
+
+pub fn fetch_config(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        if let Ok(raw) = run_json_cmd(&["config", "list", "--json"]) {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                let _ = tx.send(BackendEvent::ConfigLoaded(map));
+            }
+        }
+    });
+}
+
+pub fn save_config_batch(tx: Sender<BackendEvent>, entries: Vec<(String, String)>) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut all_ok = true;
+        for (k, v) in entries {
+            let ok = hidden_command(&bin)
+                .args(["config", "set", &k, &v])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                all_ok = false;
+            }
+        }
+        let _ = tx.send(BackendEvent::ActionFinished {
+            ok: all_ok,
+            message: if all_ok {
+                "Settings saved to .env".to_string()
+            } else {
+                "Some settings could not be saved.".to_string()
+            },
+            error_hint: None,
+        });
+    });
+}

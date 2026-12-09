@@ -1,0 +1,356 @@
+use crate::state::{BackendEvent, UpdateInfo};
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::Sender;
+use std::thread;
+
+pub const GITHUB_REPO: &str = "skyzea1/cloudrig-slint";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/releases";
+
+fn is_gui_exe_asset(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "cloudrig-gui.exe" || (low.starts_with("cloudrig-gui-") && low.ends_with(".exe"))
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+fn hidden_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn curl_bin() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe"
+    } else {
+        "curl"
+    }
+}
+
+/// Removes any leftover `cloudrig-gui*.exe.old` left behind after an in-app self-update.
+pub fn cleanup_old_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = PathBuf::from(format!("{}.old", exe.display()));
+        if old.exists() {
+            let _ = fs::remove_file(&old);
+        }
+    }
+}
+
+fn env_file_path() -> PathBuf {
+    let cwd = PathBuf::from(".env");
+    if cwd.exists() {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(".env");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    cwd
+}
+
+/// Reads optional `GITHUB_TOKEN` from environment or local `.env` (for private repo updates).
+pub fn read_github_token() -> String {
+    if let Ok(v) = std::env::var("GITHUB_TOKEN") {
+        if !v.trim().is_empty() {
+            return v.trim().to_string();
+        }
+    }
+    for path in [
+        PathBuf::from(".env"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(".env")))
+            .unwrap_or_else(|| PathBuf::from(".env")),
+    ] {
+        if let Ok(content) = fs::read_to_string(&path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if !val.is_empty() {
+                        return val;
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Saves or updates `GITHUB_TOKEN` in `.env` without disturbing other settings.
+pub fn save_github_token(token: &str) {
+    let path = env_file_path();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with("GITHUB_TOKEN=") {
+            if !token.trim().is_empty() {
+                lines.push(format!("GITHUB_TOKEN={}", token.trim()));
+            }
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced && !token.trim().is_empty() {
+        lines.push(format!("GITHUB_TOKEN={}", token.trim()));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = fs::write(path, out);
+}
+
+fn parse_semver(tag: &str) -> (u64, u64, u64) {
+    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn is_newer(current: &str, latest: &str) -> bool {
+    parse_semver(latest) > parse_semver(current)
+}
+
+pub fn check_for_updates(
+    tx: Sender<BackendEvent>,
+    current_version: String,
+    token_override: String,
+) {
+    thread::spawn(move || {
+        let token = if !token_override.trim().is_empty() {
+            token_override.trim().to_string()
+        } else {
+            read_github_token()
+        };
+        let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+        let mut cmd = hidden_cmd(curl_bin());
+        cmd.args([
+            "-sS",
+            "-L",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            "-w",
+            "\n%{http_code}",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: CloudRig-Updater",
+        ]);
+        if !token.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
+        }
+        cmd.arg(&url);
+
+        let mut info = UpdateInfo {
+            release_url: RELEASES_PAGE_URL.to_string(),
+            ..Default::default()
+        };
+
+        match cmd.output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lines: Vec<&str> = text.lines().collect();
+                let code = lines.pop().unwrap_or("").trim().to_string();
+                let body = lines.join("\n");
+
+                if code == "200" {
+                    match serde_json::from_str::<GhRelease>(&body) {
+                        Ok(rel) => {
+                            info.latest_version = rel.tag_name.clone();
+                            if !rel.html_url.is_empty() {
+                                info.release_url = rel.html_url;
+                            }
+                            info.release_notes = rel.body;
+                            info.update_available = is_newer(&current_version, &rel.tag_name);
+                            if let Some(asset) = rel
+                                .assets
+                                .iter()
+                                .find(|a| is_gui_exe_asset(&a.name))
+                            {
+                                info.asset_api_url = asset.url.clone();
+                                info.asset_size = asset.size;
+                            }
+                        }
+                        Err(e) => {
+                            info.error = Some(format!("Failed to parse release metadata: {e}"));
+                        }
+                    }
+                } else if (code == "404" || code == "401") && token.is_empty() {
+                    info.private_hint = Some(
+                        "Repo is private — add a read-only GitHub token (Contents: Read) in Config for 1-click updates."
+                            .to_string(),
+                    );
+                } else if code == "401" || code == "403" {
+                    info.error = Some(format!(
+                        "GitHub token rejected (HTTP {code}) — ensure Contents: Read permission on {GITHUB_REPO}."
+                    ));
+                } else if code == "404" {
+                    info.error = Some(format!(
+                        "GitHub returned HTTP 404 — verify your token has access to private repo {GITHUB_REPO}."
+                    ));
+                } else if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    info.error = Some(format!("Update check failed: {}", err.trim()));
+                } else {
+                    info.error = Some(format!("GitHub API returned HTTP {code}"));
+                }
+            }
+            Err(e) => {
+                info.error = Some(format!("Update check failed (curl): {e}"));
+            }
+        }
+
+        let _ = tx.send(BackendEvent::UpdateChecked(info));
+    });
+}
+
+pub fn apply_update(
+    tx: Sender<BackendEvent>,
+    asset_api_url: String,
+    new_version: String,
+    token_override: String,
+) {
+    thread::spawn(move || {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(BackendEvent::UpdateApplied {
+                    ok: false,
+                    message: format!("Cannot locate current executable: {e}"),
+                    restart_exe: None,
+                });
+                return;
+            }
+        };
+
+        let new_path = PathBuf::from(format!("{}.new", exe_path.display()));
+        let old_path = PathBuf::from(format!("{}.old", exe_path.display()));
+        let token = if !token_override.trim().is_empty() {
+            token_override.trim().to_string()
+        } else {
+            read_github_token()
+        };
+
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Downloading CloudRig {new_version}..."
+        )));
+
+        let mut cmd = hidden_cmd(curl_bin());
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "-H",
+            "Accept: application/octet-stream",
+            "-H",
+            "User-Agent: CloudRig-Updater",
+        ]);
+        if !token.is_empty() {
+            cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
+        }
+        cmd.args(["-o", &new_path.display().to_string(), &asset_api_url]);
+
+        match cmd.output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let _ = fs::remove_file(&new_path);
+                let _ = tx.send(BackendEvent::UpdateApplied {
+                    ok: false,
+                    message: format!("Download failed: {}", err.trim()),
+                    restart_exe: None,
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&new_path);
+                let _ = tx.send(BackendEvent::UpdateApplied {
+                    ok: false,
+                    message: format!("Failed to invoke curl: {e}"),
+                    restart_exe: None,
+                });
+                return;
+            }
+        }
+
+        let valid_pe = fs::read(&new_path)
+            .map(|bytes| bytes.len() > 100_000 && bytes.starts_with(b"MZ"))
+            .unwrap_or(false);
+        if !valid_pe {
+            let _ = fs::remove_file(&new_path);
+            let _ = tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: "Downloaded file was not a valid Windows executable (check token/network)."
+                    .to_string(),
+                restart_exe: None,
+            });
+            return;
+        }
+
+        let _ = fs::remove_file(&old_path);
+        if let Err(e) = fs::rename(&exe_path, &old_path) {
+            let _ = fs::remove_file(&new_path);
+            let _ = tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: format!("Could not stage current exe for replacement: {e}"),
+                restart_exe: None,
+            });
+            return;
+        }
+
+        if let Err(e) = fs::rename(&new_path, &exe_path) {
+            let _ = fs::rename(&old_path, &exe_path);
+            let _ = tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: format!("Could not activate new exe (rolled back): {e}"),
+                restart_exe: None,
+            });
+            return;
+        }
+
+        let _ = tx.send(BackendEvent::UpdateApplied {
+            ok: true,
+            message: format!("Updated to CloudRig {new_version} — restarting..."),
+            restart_exe: Some(exe_path.display().to_string()),
+        });
+    });
+}
