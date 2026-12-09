@@ -8,8 +8,8 @@ use crate::state::{
 };
 use crate::updater;
 use crate::{
-    AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow, SnapshotRow,
-    APP_VERSION,
+    ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
+    ResourceRow, SnapshotRow, APP_VERSION,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -31,6 +31,7 @@ pub struct AppController {
     checking_quota: bool,
     checking_spend: bool,
     update_check_manual: bool,
+    gpu_filter_index: i32,
 
     status: BoxStatus,
     config: BTreeMap<String, String>,
@@ -65,6 +66,7 @@ impl AppController {
             checking_quota: false,
             checking_spend: false,
             update_check_manual: false,
+            gpu_filter_index: 0,
             status: BoxStatus::default(),
             config: BTreeMap::new(),
             deps: Vec::new(),
@@ -120,6 +122,7 @@ impl AppController {
 
             ctrl.sync_region_model(ui);
             ctrl.sync_hero_metrics(ui);
+            ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
         }
 
@@ -262,11 +265,47 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_confirm_destroy_box(move || {
+            logic.on_confirm_destroy_box(move |include_resources| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
-                    c.start_action(&ui, vec![p, "destroy".into()], "Destroy Box");
+                    let mut args = vec![p, "destroy".into()];
+                    let label = if include_resources {
+                        args.push("--include-disks".into());
+                        "Delete VM & Related Resources"
+                    } else {
+                        "Delete VM"
+                    };
+                    c.start_action(&ui, args, label);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_stop_specific_vm(move |name, location, instance_id| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let args = match c.provider {
+                        Provider::Gcp => {
+                            let mut a = vec!["gcp".into(), "stop".into(), "--name".into(), name.to_string()];
+                            if !location.is_empty() {
+                                a.push("--zone".into());
+                                a.push(location.to_string());
+                            }
+                            a
+                        }
+                        Provider::Aws => {
+                            let mut a = vec!["aws".into(), "stop".into()];
+                            if !instance_id.is_empty() {
+                                a.push("--instance-id".into());
+                                a.push(instance_id.to_string());
+                            }
+                            a
+                        }
+                    };
+                    c.start_action(&ui, args, &format!("Stop VM {name}"));
                 }
             });
         }
@@ -322,6 +361,19 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_gpu_filter(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.gpu_filter_index = idx;
+                    ui.global::<AppState>().set_gpu_filter_index(idx);
+                    c.sync_gpu_presets(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_select_gpu_preset(move |machine_type, gpu_type| {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().select_gpu_preset(
@@ -342,6 +394,7 @@ impl AppController {
                     let val = if idx == 1 { "windows" } else { "linux" };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
+                    c.sync_vm_specs(&ui);
                     c.save_entries(&ui, vec![("VM_OS_MODE".into(), val.into())]);
                 }
             });
@@ -596,6 +649,7 @@ impl AppController {
                     self.sync_region_model(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
+                    self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
                 }
                 BackendEvent::StatusLoaded(st) => {
@@ -632,10 +686,12 @@ impl AppController {
                 BackendEvent::SnapshotsLoaded(snaps) => {
                     self.snapshots = snaps;
                     self.sync_storage_models(ui);
+                    self.sync_multi_vm_and_inventory(ui);
                 }
                 BackendEvent::GcpDiscovered(disc) => {
                     for w in &disc.warnings {
-                        self.push_log(ui, format!("[WARN] {w}"));
+                        let clean = backend::clean_log_message(w);
+                        self.push_log(ui, format!("[WARN] {clean}"));
                     }
                     if !disc.snapshots.is_empty() {
                         self.snapshots = disc.snapshots.clone();
@@ -644,22 +700,27 @@ impl AppController {
                     self.sync_region_model(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
+                    self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
                     self.sync_storage_models(ui);
+                    self.sync_multi_vm_and_inventory(ui);
                     let state = ui.global::<AppState>();
                     state.set_banner_ok(true);
                     state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
                 }
                 BackendEvent::AwsDiscovered(disc) => {
                     for w in &disc.warnings {
-                        self.push_log(ui, format!("[WARN] {w}"));
+                        let clean = backend::clean_log_message(w);
+                        self.push_log(ui, format!("[WARN] {clean}"));
                     }
                     self.aws_disc = Some(disc);
                     self.sync_region_model(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
+                    self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
                     self.sync_storage_models(ui);
+                    self.sync_multi_vm_and_inventory(ui);
                     let state = ui.global::<AppState>();
                     state.set_banner_ok(true);
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
@@ -747,8 +808,10 @@ impl AppController {
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
+        self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
+        self.sync_multi_vm_and_inventory(ui);
         self.refresh_all(ui);
     }
 
@@ -803,7 +866,7 @@ impl AppController {
         state.set_updating(true);
         state.set_banner_ok(true);
         state.set_banner_text(format!("Downloading CloudRig {}...", info.latest_version).into());
-        let token = updater::sanitize_token(&state.get_github_token());
+        let token = state.get_github_token().to_string();
         updater::apply_update(
             self.tx.clone(),
             info.asset_api_url.clone(),
@@ -844,6 +907,7 @@ impl AppController {
         }
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
+        self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, entries);
     }
@@ -922,6 +986,7 @@ impl AppController {
         state.set_github_token(clean_gh.clone().into());
         let _ = updater::save_github_token(&clean_gh);
         self.update_setup_incomplete(ui);
+        self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, entries);
     }
@@ -1212,6 +1277,28 @@ impl AppController {
         state.set_selected_region_index(selected_idx);
     }
 
+    fn is_nvidia_gpu(gpu_type: &str, gpu_label: &str) -> bool {
+        let s = format!("{gpu_type} {gpu_label}").to_ascii_lowercase();
+        s.contains("nvidia")
+            || s.contains("rtx")
+            || s.contains("tesla")
+            || s.contains("a10g")
+            || s.contains(" l4")
+            || s.contains(" t4")
+            || s.contains(" p4")
+            || s.contains("v100")
+            || s.contains("a100")
+            || s.contains("h100")
+    }
+
+    fn matches_gpu_filter(&self, gpu_type: &str, gpu_label: &str) -> bool {
+        match self.gpu_filter_index {
+            1 => Self::is_nvidia_gpu(gpu_type, gpu_label),
+            2 => !Self::is_nvidia_gpu(gpu_type, gpu_label),
+            _ => true,
+        }
+    }
+
     fn sync_gpu_presets(&self, ui: &AppWindow) {
         let mut rows: Vec<GpuPresetRow> = Vec::new();
         match self.provider {
@@ -1223,6 +1310,9 @@ impl AppController {
                     .unwrap_or("n1-standard-4");
                 if let Some(disc) = &self.gcp_disc {
                     for p in &disc.presets {
+                        if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
+                            continue;
+                        }
                         rows.push(GpuPresetRow {
                             machine_type: p.machine_type.clone().into(),
                             gpu_type: p.gpu_type.clone().into(),
@@ -1248,6 +1338,9 @@ impl AppController {
                     .unwrap_or("g4dn.xlarge");
                 if let Some(disc) = &self.aws_disc {
                     for p in &disc.presets {
+                        if !self.matches_gpu_filter("", &p.gpu_label) {
+                            continue;
+                        }
                         rows.push(GpuPresetRow {
                             machine_type: p.machine_type.clone().into(),
                             gpu_type: SharedString::default(),
@@ -1264,6 +1357,199 @@ impl AppController {
         }
         ui.global::<AppState>()
             .set_gpu_presets(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn sync_vm_specs(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let is_win = state.get_vm_os_mode_index() == 1;
+        let os_text = if is_win {
+            match self.provider {
+                Provider::Gcp => {
+                    let img = state.get_gcp_custom_image().trim().to_string();
+                    if img.is_empty() {
+                        "Windows Server 2022 (Auto Bootstrap)".to_string()
+                    } else {
+                        format!("Windows Custom ({img})")
+                    }
+                }
+                Provider::Aws => {
+                    let ami = state.get_aws_windows_ami().trim().to_string();
+                    if ami.is_empty() {
+                        "Windows Server 2022 (Auto Bootstrap)".to_string()
+                    } else {
+                        format!("Windows Custom ({ami})")
+                    }
+                }
+            }
+        } else {
+            "Linux (Ubuntu 22.04 + NVIDIA + Steam)".to_string()
+        };
+
+        let machine_text = match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("n1-standard-4");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if mt.starts_with("g2-") { "nvidia-l4" } else { "nvidia-tesla-t4" });
+                format!("{mt} · {gpu} (Spot)")
+            }
+            Provider::Aws => {
+                let mt = self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("g4dn.xlarge");
+                format!("{mt} (EC2 Spot)")
+            }
+        };
+
+        let storage_text = match self.provider {
+            Provider::Gcp => {
+                let boot = state.get_gcp_disk_gb();
+                let games = state.get_gcp_games_disk_gb();
+                if games.trim() == "0" || games.trim().is_empty() {
+                    format!("{boot} GB Boot (single disk)")
+                } else {
+                    format!("{boot} GB Boot + {games} GB Persistent Games")
+                }
+            }
+            Provider::Aws => format!("{} GB gp3 EBS Root", state.get_aws_disk_gb()),
+        };
+
+        let tier = if state.get_gcp_network_tier_index() == 1 {
+            "PREMIUM"
+        } else {
+            "STANDARD"
+        };
+        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
+        let stream_text = format!(
+            "{} · {} @ {} FPS · {:.0} Mbps",
+            if self.provider == Provider::Gcp { tier } else { "EC2" },
+            state.get_game_res(),
+            state.get_game_fps(),
+            kbps / 1000.0
+        );
+
+        state.set_spec_os_text(os_text.into());
+        state.set_spec_machine_text(machine_text.into());
+        state.set_spec_storage_text(storage_text.into());
+        state.set_spec_stream_text(stream_text.into());
+    }
+
+    fn sync_multi_vm_and_inventory(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let mut vm_rows: Vec<ActiveVmRow> = Vec::new();
+        let mut running_count: i32 = 0;
+        let mut res_rows: Vec<ResourceRow> = Vec::new();
+
+        match self.provider {
+            Provider::Gcp => {
+                if let Some(disc) = &self.gcp_disc {
+                    for v in &disc.instances {
+                        let running = v.status.eq_ignore_ascii_case("RUNNING");
+                        if running {
+                            running_count += 1;
+                        }
+                        let shape = if !v.gpu_type.is_empty() {
+                            format!("{} · {}", v.machine_type, v.gpu_type)
+                        } else {
+                            v.machine_type.clone()
+                        };
+                        vm_rows.push(ActiveVmRow {
+                            name: v.name.clone().into(),
+                            location: v.zone.clone().into(),
+                            instance_id: SharedString::default(),
+                            machine_type: shape.into(),
+                            status: v.status.to_ascii_uppercase().into(),
+                            running,
+                            ip: v.external_ip.clone().into(),
+                        });
+                    }
+                    for d in &disc.disks {
+                        let status_lbl = if d.in_use { "Attached" } else { "Unattached (Billed)" };
+                        res_rows.push(ResourceRow {
+                            kind: "Disk".into(),
+                            name: d.name.clone().into(),
+                            detail: format!("{} GB · {} · {}", d.size_gb, d.r#type, d.zone).into(),
+                            status: status_lbl.into(),
+                            warn: !d.in_use,
+                        });
+                    }
+                    for s in &self.snapshots {
+                        res_rows.push(ResourceRow {
+                            kind: "Snapshot".into(),
+                            name: s.name.clone().into(),
+                            detail: format!("{} GB · {}", s.disk_size_gb, s.created_at).into(),
+                            status: s.status.clone().into(),
+                            warn: false,
+                        });
+                    }
+                    for fw in &disc.firewalls {
+                        res_rows.push(ResourceRow {
+                            kind: "Firewall".into(),
+                            name: fw.name.clone().into(),
+                            detail: format!("Network: {} · {}", fw.network, fw.ports).into(),
+                            status: "Active".into(),
+                            warn: false,
+                        });
+                    }
+                    for sc in &disc.schedules {
+                        res_rows.push(ResourceRow {
+                            kind: "Schedule".into(),
+                            name: sc.name.clone().into(),
+                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone).into(),
+                            status: "Armed".into(),
+                            warn: false,
+                        });
+                    }
+                }
+            }
+            Provider::Aws => {
+                if let Some(disc) = &self.aws_disc {
+                    for v in &disc.instances {
+                        let running = v.status.eq_ignore_ascii_case("RUNNING");
+                        if running {
+                            running_count += 1;
+                        }
+                        vm_rows.push(ActiveVmRow {
+                            name: v.name.clone().into(),
+                            location: self
+                                .config
+                                .get("AWS_REGION")
+                                .cloned()
+                                .unwrap_or_else(|| "ap-southeast-1".into())
+                                .into(),
+                            instance_id: v.instance_id.clone().into(),
+                            machine_type: v.machine_type.clone().into(),
+                            status: v.status.to_ascii_uppercase().into(),
+                            running,
+                            ip: v.external_ip.clone().into(),
+                        });
+                    }
+                    for d in &disc.disks {
+                        let unattached = d.status.eq_ignore_ascii_case("available");
+                        res_rows.push(ResourceRow {
+                            kind: "EBS".into(),
+                            name: d.name.clone().into(),
+                            detail: format!("{} GB · {}", d.size_gb, d.r#type).into(),
+                            status: if unattached { "Unattached (Billed)".into() } else { d.status.clone().into() },
+                            warn: unattached,
+                        });
+                    }
+                }
+            }
+        }
+
+        state.set_active_vm_count(running_count);
+        state.set_active_vms(ModelRc::new(VecModel::from(vm_rows)));
+        state.set_resource_inventory(ModelRc::new(VecModel::from(res_rows)));
     }
 
     fn sync_cost_estimator(&self, ui: &AppWindow) {
