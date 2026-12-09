@@ -32,6 +32,7 @@ pub struct AppController {
     checking_spend: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
+    selected_vm_name: Option<String>,
 
     status: BoxStatus,
     config: BTreeMap<String, String>,
@@ -67,6 +68,7 @@ impl AppController {
             checking_spend: false,
             update_check_manual: false,
             gpu_filter_index: 0,
+            selected_vm_name: None,
             status: BoxStatus::default(),
             config: BTreeMap::new(),
             deps: Vec::new(),
@@ -153,6 +155,7 @@ impl AppController {
                     ui.global::<AppState>().set_currency_index(idx);
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
+                    c.sync_multi_vm_and_inventory(&ui);
                     c.sync_cost_estimator(&ui);
                     c.sync_aws_spend(&ui);
                 }
@@ -313,6 +316,20 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_active_vm(move |name| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let name_str = name.to_string();
+                    c.selected_vm_name = if name_str.is_empty() { None } else { Some(name_str) };
+                    c.sync_multi_vm_and_inventory(&ui);
+                    c.sync_cost_estimator(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_play_own_pc(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut()
@@ -403,6 +420,61 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_disk_type(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let (key, val) = match c.provider {
+                        Provider::Gcp => {
+                            let v = match idx {
+                                1 => "pd-ssd",
+                                2 => "pd-standard",
+                                _ => "pd-balanced",
+                            };
+                            ui.global::<AppState>().set_gcp_disk_type_index(idx);
+                            ("GCP_DISK_TYPE", v)
+                        }
+                        Provider::Aws => {
+                            let v = match idx {
+                                1 => "gp2",
+                                2 => "io2",
+                                _ => "gp3",
+                            };
+                            ui.global::<AppState>().set_aws_disk_type_index(idx);
+                            ("AWS_DISK_TYPE", v)
+                        }
+                    };
+                    c.config.insert(key.into(), val.into());
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
+                    c.save_entries(&ui, vec![(key.into(), val.into())]);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_spot(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let key = match c.provider {
+                        Provider::Gcp => "GCP_SPOT",
+                        Provider::Aws => "AWS_SPOT",
+                    };
+                    let val = if enabled { "1" } else { "0" };
+                    c.config.insert(key.into(), val.into());
+                    ui.global::<AppState>().set_use_spot(enabled);
+                    c.sync_hero_metrics(&ui);
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
+                    c.save_entries(&ui, vec![(key.into(), val.into())]);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_all_settings(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_all_settings(&ui);
@@ -465,6 +537,36 @@ impl AppController {
         }
 
         // Spending actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_estimator_vm(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.selected_vm_name = if idx <= 0 {
+                        None
+                    } else {
+                        let target_idx = (idx - 1) as usize;
+                        match c.provider {
+                            Provider::Gcp => c
+                                .gcp_disc
+                                .as_ref()
+                                .and_then(|d| d.instances.get(target_idx))
+                                .map(|v| v.name.clone()),
+                            Provider::Aws => c
+                                .aws_disc
+                                .as_ref()
+                                .and_then(|d| d.instances.get(target_idx))
+                                .map(|v| v.name.clone()),
+                        }
+                    };
+                    ui.global::<AppState>().set_selected_estimator_vm_index(idx);
+                    c.sync_multi_vm_and_inventory(&ui);
+                    c.sync_cost_estimator(&ui);
+                }
+            });
+        }
+
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
@@ -797,11 +899,13 @@ impl AppController {
             return;
         }
         self.provider = provider;
+        self.selected_vm_name = None;
         self.status = BoxStatus::default();
         self.running_since = None;
         self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
+        state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
         self.update_setup_incomplete(ui);
@@ -957,9 +1061,35 @@ impl AppController {
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
             ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
             ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
+            (
+                "GCP_DISK_TYPE".into(),
+                match state.get_gcp_disk_type_index() {
+                    1 => "pd-ssd",
+                    2 => "pd-standard",
+                    _ => "pd-balanced",
+                }
+                .into(),
+            ),
             ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
             ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
             ("AWS_DISK_GB".into(), state.get_aws_disk_gb().trim().into()),
+            (
+                "AWS_DISK_TYPE".into(),
+                match state.get_aws_disk_type_index() {
+                    1 => "gp2",
+                    2 => "io2",
+                    _ => "gp3",
+                }
+                .into(),
+            ),
+            (
+                match self.provider {
+                    Provider::Gcp => "GCP_SPOT",
+                    Provider::Aws => "AWS_SPOT",
+                }
+                .into(),
+                if state.get_use_spot() { "1" } else { "0" }.into(),
+            ),
             ("VM_OS_MODE".into(), vm_os_mode.into()),
             ("OWN_HOST".into(), state.get_own_host().trim().into()),
             ("OWN_MAC".into(), state.get_own_mac().trim().into()),
@@ -1018,10 +1148,21 @@ impl AppController {
         ));
         state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
         state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
+        state.set_gcp_disk_type_index(match get("GCP_DISK_TYPE", "pd-balanced").to_ascii_lowercase().as_str() {
+            "pd-ssd" => 1,
+            "pd-standard" => 2,
+            _ => 0,
+        });
 
         state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
         state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
-        state.set_aws_disk_gb(get("AWS_DISK_GB", "100").into());
+        state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+        state.set_aws_disk_type_index(match get("AWS_DISK_TYPE", "gp3").to_ascii_lowercase().as_str() {
+            "gp2" => 1,
+            "io2" => 2,
+            _ => 0,
+        });
+        state.set_use_spot(self.is_spot_enabled());
 
         state.set_vm_os_mode_index(
             if get("VM_OS_MODE", "linux").eq_ignore_ascii_case("windows") {
@@ -1110,8 +1251,93 @@ impl AppController {
         !self.status.exists || s.is_empty() || s == "NOT_FOUND" || s == "NOT_CREATED" || s == "UNKNOWN"
     }
 
+    fn is_spot_enabled(&self) -> bool {
+        let key = match self.provider {
+            Provider::Gcp => "GCP_SPOT",
+            Provider::Aws => "AWS_SPOT",
+        };
+        !matches!(
+            self.config.get(key).map(|s| s.trim()).unwrap_or("1"),
+            "0" | "false" | "FALSE" | "no"
+        )
+    }
+
+    fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
+        let state = ui.global::<AppState>();
+        match self.provider {
+            Provider::Gcp => match state.get_gcp_disk_type_index() {
+                1 => (0.17, "pd-ssd"),
+                2 => (0.04, "pd-standard"),
+                _ => (0.10, "pd-balanced"),
+            },
+            Provider::Aws => match state.get_aws_disk_type_index() {
+                1 => (0.10, "gp2"),
+                2 => (0.125, "io2"),
+                _ => (0.08, "gp3"),
+            },
+        }
+    }
+
+    fn estimate_vm_hourly_usd(&self, machine_type: &str, gpu_type: &str, spot: bool) -> f64 {
+        match self.provider {
+            Provider::Gcp => {
+                if let Some(disc) = &self.gcp_disc {
+                    let matched = disc
+                        .presets
+                        .iter()
+                        .find(|p| {
+                            p.machine_type == machine_type
+                                && (gpu_type.is_empty() || p.gpu_type == gpu_type)
+                        })
+                        .or_else(|| disc.presets.iter().find(|p| p.machine_type == machine_type));
+                    if let Some(p) = matched {
+                        return if spot {
+                            p.est_spot_usd_per_hour
+                        } else if p.est_ondemand_usd_per_hour > 0.0 {
+                            p.est_ondemand_usd_per_hour
+                        } else {
+                            p.est_spot_usd_per_hour * 2.8
+                        };
+                    }
+                }
+                let base_spot = if machine_type.starts_with("g2-standard-8") {
+                    0.42
+                } else if machine_type.starts_with("g2-") {
+                    0.34
+                } else if machine_type.starts_with("a2-") {
+                    1.34
+                } else if machine_type.starts_with("a3-") {
+                    3.87
+                } else {
+                    0.18
+                };
+                if spot { base_spot } else { base_spot * 2.8 }
+            }
+            Provider::Aws => {
+                if let Some(disc) = &self.aws_disc {
+                    if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
+                        return if spot {
+                            p.est_spot_usd_per_hour
+                        } else {
+                            p.est_spot_usd_per_hour * 2.9
+                        };
+                    }
+                }
+                let base_spot = if machine_type.starts_with("g6.") {
+                    0.30
+                } else if machine_type.starts_with("g5.") {
+                    0.35
+                } else {
+                    0.18
+                };
+                if spot { base_spot } else { base_spot * 2.9 }
+            }
+        }
+    }
+
     fn current_spot_usd_per_hr(&self) -> f64 {
-        if self.status.est_hourly_usd > 0.0 {
+        let spot = self.is_spot_enabled();
+        if spot && self.status.est_hourly_usd > 0.0 {
             return self.status.est_hourly_usd;
         }
         match self.provider {
@@ -1121,11 +1347,12 @@ impl AppController {
                     .get("GCP_MACHINE_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("n1-standard-4");
-                self.gcp_disc
-                    .as_ref()
-                    .and_then(|d| d.presets.iter().find(|p| p.machine_type == mt))
-                    .map(|p| p.est_spot_usd_per_hour)
-                    .unwrap_or(0.16)
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                self.estimate_vm_hourly_usd(mt, gpu, spot)
             }
             Provider::Aws => {
                 let mt = self
@@ -1133,11 +1360,7 @@ impl AppController {
                     .get("AWS_INSTANCE_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("g4dn.xlarge");
-                self.aws_disc
-                    .as_ref()
-                    .and_then(|d| d.presets.iter().find(|p| p.machine_type == mt))
-                    .map(|p| p.est_spot_usd_per_hour)
-                    .unwrap_or(0.18)
+                self.estimate_vm_hourly_usd(mt, "", spot)
             }
         }
     }
@@ -1385,6 +1608,7 @@ impl AppController {
             "Linux (Ubuntu 22.04 + NVIDIA + Steam)".to_string()
         };
 
+        let prov_mode = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
         let machine_text = match self.provider {
             Provider::Gcp => {
                 let mt = self
@@ -1398,7 +1622,7 @@ impl AppController {
                     .map(|s| s.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(if mt.starts_with("g2-") { "nvidia-l4" } else { "nvidia-tesla-t4" });
-                format!("{mt} · {gpu} (Spot)")
+                format!("{mt} · {gpu} ({prov_mode})")
             }
             Provider::Aws => {
                 let mt = self
@@ -1406,21 +1630,22 @@ impl AppController {
                     .get("AWS_INSTANCE_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("g4dn.xlarge");
-                format!("{mt} (EC2 Spot)")
+                format!("{mt} (EC2 {prov_mode})")
             }
         };
 
+        let (_, disk_type_lbl) = self.disk_rate_and_label(ui);
         let storage_text = match self.provider {
             Provider::Gcp => {
                 let boot = state.get_gcp_disk_gb();
                 let games = state.get_gcp_games_disk_gb();
                 if games.trim() == "0" || games.trim().is_empty() {
-                    format!("{boot} GB Boot (single disk)")
+                    format!("{boot} GB Boot ({disk_type_lbl})")
                 } else {
-                    format!("{boot} GB Boot + {games} GB Persistent Games")
+                    format!("{boot} GB Boot + {games} GB Games ({disk_type_lbl})")
                 }
             }
-            Provider::Aws => format!("{} GB gp3 EBS Root", state.get_aws_disk_gb()),
+            Provider::Aws => format!("{} GB Root EBS ({disk_type_lbl})", state.get_aws_disk_gb()),
         };
 
         let tier = if state.get_gcp_network_tier_index() == 1 {
@@ -1443,25 +1668,82 @@ impl AppController {
         state.set_spec_stream_text(stream_text.into());
     }
 
-    fn sync_multi_vm_and_inventory(&self, ui: &AppWindow) {
+    fn sync_multi_vm_and_inventory(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let mut vm_rows: Vec<ActiveVmRow> = Vec::new();
         let mut running_count: i32 = 0;
         let mut res_rows: Vec<ResourceRow> = Vec::new();
 
+        let configured_shape = match self.provider {
+            Provider::Gcp => self
+                .config
+                .get("GCP_MACHINE_TYPE")
+                .cloned()
+                .unwrap_or_else(|| "n1-standard-4".into()),
+            Provider::Aws => self
+                .config
+                .get("AWS_INSTANCE_TYPE")
+                .cloned()
+                .unwrap_or_else(|| "g4dn.xlarge".into()),
+        };
+        let mut est_options: Vec<SharedString> = vec![
+            format!("Configured VM ({configured_shape})").into(),
+        ];
+
+        // Collect discovered VMs for the active provider
+        let discovered_names: Vec<String> = match self.provider {
+            Provider::Gcp => self
+                .gcp_disc
+                .as_ref()
+                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
+                .unwrap_or_default(),
+            Provider::Aws => self
+                .aws_disc
+                .as_ref()
+                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
+                .unwrap_or_default(),
+        };
+
+        // Clear stale selection if the VM no longer exists
+        if let Some(sel) = &self.selected_vm_name {
+            if !discovered_names.iter().any(|n| n == sel) {
+                self.selected_vm_name = None;
+            }
+        }
+
+        let mut selected_est_idx: i32 = 0;
+
         match self.provider {
             Provider::Gcp => {
                 if let Some(disc) = &self.gcp_disc {
-                    for v in &disc.instances {
+                    for (idx, v) in disc.instances.iter().enumerate() {
                         let running = v.status.eq_ignore_ascii_case("RUNNING");
                         if running {
                             running_count += 1;
+                        }
+                        let is_selected = self
+                            .selected_vm_name
+                            .as_deref()
+                            .map(|s| s == v.name)
+                            .unwrap_or(false);
+                        if is_selected {
+                            selected_est_idx = (idx + 1) as i32;
                         }
                         let shape = if !v.gpu_type.is_empty() {
                             format!("{} · {}", v.machine_type, v.gpu_type)
                         } else {
                             v.machine_type.clone()
                         };
+                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
+                        let rate_lbl = format!(
+                            "{} {}",
+                            self.format_rate(hr_usd),
+                            if v.spot { "Spot" } else { "On-Demand" }
+                        );
+                        est_options.push(
+                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
+                                .into(),
+                        );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
                             location: v.zone.clone().into(),
@@ -1470,6 +1752,8 @@ impl AppController {
                             status: v.status.to_ascii_uppercase().into(),
                             running,
                             ip: v.external_ip.clone().into(),
+                            hourly_rate: rate_lbl.into(),
+                            selected: is_selected,
                         });
                     }
                     for d in &disc.disks {
@@ -1513,11 +1797,29 @@ impl AppController {
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
-                    for v in &disc.instances {
+                    for (idx, v) in disc.instances.iter().enumerate() {
                         let running = v.status.eq_ignore_ascii_case("RUNNING");
                         if running {
                             running_count += 1;
                         }
+                        let is_selected = self
+                            .selected_vm_name
+                            .as_deref()
+                            .map(|s| s == v.name)
+                            .unwrap_or(false);
+                        if is_selected {
+                            selected_est_idx = (idx + 1) as i32;
+                        }
+                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, "", v.spot);
+                        let rate_lbl = format!(
+                            "{} {}",
+                            self.format_rate(hr_usd),
+                            if v.spot { "Spot" } else { "On-Demand" }
+                        );
+                        est_options.push(
+                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
+                                .into(),
+                        );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
                             location: self
@@ -1531,6 +1833,8 @@ impl AppController {
                             status: v.status.to_ascii_uppercase().into(),
                             running,
                             ip: v.external_ip.clone().into(),
+                            hourly_rate: rate_lbl.into(),
+                            selected: is_selected,
                         });
                     }
                     for d in &disc.disks {
@@ -1539,7 +1843,11 @@ impl AppController {
                             kind: "EBS".into(),
                             name: d.name.clone().into(),
                             detail: format!("{} GB · {}", d.size_gb, d.r#type).into(),
-                            status: if unattached { "Unattached (Billed)".into() } else { d.status.clone().into() },
+                            status: if unattached {
+                                "Unattached (Billed)".into()
+                            } else {
+                                d.status.clone().into()
+                            },
                             warn: unattached,
                         });
                     }
@@ -1549,14 +1857,40 @@ impl AppController {
 
         state.set_active_vm_count(running_count);
         state.set_active_vms(ModelRc::new(VecModel::from(vm_rows)));
+        state.set_estimator_vm_options(ModelRc::new(VecModel::from(est_options)));
+        state.set_selected_estimator_vm_index(selected_est_idx);
         state.set_resource_inventory(ModelRc::new(VecModel::from(res_rows)));
     }
 
     fn sync_cost_estimator(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let monthly_hours = (self.hours_per_week as f64) * 4.33;
-        let spot_hr = self.current_spot_usd_per_hr();
-        let monthly_compute_usd = monthly_hours * spot_hr;
+
+        // Check if a specific VM from the Multi-VM tracker is selected
+        let selected_vm = self.selected_vm_name.as_deref().and_then(|sel_name| {
+            match self.provider {
+                Provider::Gcp => self
+                    .gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+                Provider::Aws => self
+                    .aws_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+            }
+        });
+
+        let (hourly_usd, pricing_tag) = if let Some(vm) = selected_vm {
+            let rate = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+            let tag = if vm.spot { "Spot" } else { "On-Demand" };
+            (rate, tag)
+        } else {
+            let rate = self.current_spot_usd_per_hr();
+            let tag = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
+            (rate, tag)
+        };
+
+        let monthly_compute_usd = monthly_hours * hourly_usd;
 
         let total_disk_gb: f64 = match self.provider {
             Provider::Gcp => {
@@ -1564,9 +1898,10 @@ impl AppController {
                 let games_gb: f64 = state.get_gcp_games_disk_gb().trim().parse().unwrap_or(100.0);
                 os_gb + games_gb
             }
-            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(100.0),
+            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
         };
-        let monthly_disk_usd = total_disk_gb * 0.08;
+        let (disk_rate_usd, disk_type_lbl) = self.disk_rate_and_label(ui);
+        let monthly_disk_usd = total_disk_gb * disk_rate_usd;
 
         let bitrate_kbps: f64 = state
             .get_game_bitrate_kbps()
@@ -1577,7 +1912,13 @@ impl AppController {
         let monthly_gb = gb_per_hr * monthly_hours;
 
         let monthly_egress_usd = match self.provider {
-            Provider::Gcp => (monthly_gb - 200.0).max(0.0) * 0.085,
+            Provider::Gcp => {
+                if state.get_gcp_network_tier_index() == 1 {
+                    monthly_gb * 0.12
+                } else {
+                    (monthly_gb - 200.0).max(0.0) * 0.085
+                }
+            }
             Provider::Aws => monthly_gb * 0.09,
         };
         let total_usd = monthly_compute_usd + monthly_disk_usd + monthly_egress_usd;
@@ -1585,9 +1926,11 @@ impl AppController {
 
         state.set_monthly_hours_label(format!("({:.0} hrs/month)", monthly_hours).into());
         state.set_monthly_compute_text(self.format_money(monthly_compute_usd).into());
-        state.set_monthly_compute_sub(format!("{} Spot", self.format_rate(spot_hr)).into());
+        state.set_monthly_compute_sub(format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into());
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
-        state.set_monthly_disk_sub(format!("{:.0} GB stored", total_disk_gb).into());
+        state.set_monthly_disk_sub(
+            format!("{:.0} GB {} (${:.2}/GB)", total_disk_gb, disk_type_lbl, disk_rate_usd).into(),
+        );
         state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
         state.set_monthly_egress_free(monthly_egress_usd < 0.01);
         state.set_monthly_egress_sub(
@@ -1604,10 +1947,56 @@ impl AppController {
         );
         state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
         let tip = match self.provider {
-            Provider::Gcp => "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier.",
+            Provider::Gcp => {
+                if state.get_gcp_network_tier_index() == 1 {
+                    "GCP Premium Network Tier has no free egress allowance (~$0.12/GB). Switch to Standard Tier in Machine Wizard for 200 GiB/month free egress."
+                } else {
+                    "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier."
+                }
+            }
             Provider::Aws => "AWS charges ~$0.09/GB internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
         };
         state.set_egress_tip(tip.into());
+
+        // Populate HomeTab inline Selected VM Cost Estimate panel
+        if let Some(vm) = selected_vm {
+            let running = vm.status.eq_ignore_ascii_case("RUNNING");
+            let shape = if !vm.gpu_type.is_empty() {
+                format!("{} · {}", vm.machine_type, vm.gpu_type)
+            } else {
+                vm.machine_type.clone()
+            };
+            let loc = if !vm.zone.is_empty() {
+                vm.zone.clone()
+            } else {
+                self.config
+                    .get("AWS_REGION")
+                    .cloned()
+                    .unwrap_or_else(|| "ap-southeast-1".into())
+            };
+            let usage_note = if running {
+                format!("RUNNING ({} live)", self.format_rate(hourly_usd))
+            } else {
+                format!("{} (Disk only: {}/mo)", vm.status.to_ascii_uppercase(), self.format_money(monthly_disk_usd))
+            };
+            state.set_selected_vm_name(vm.name.clone().into());
+            state.set_selected_vm_summary(
+                format!("{shape} · {loc} · {pricing_tag} · {total_disk_gb:.0} GB {disk_type_lbl}").into(),
+            );
+            state.set_selected_vm_hourly_text(
+                format!("{} ({pricing_tag})", self.format_rate(hourly_usd)).into(),
+            );
+            state.set_selected_vm_usage_note(usage_note.into());
+            state.set_selected_vm_monthly_text(
+                format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
+            );
+        } else {
+            state.set_selected_vm_name(SharedString::default());
+            state.set_selected_vm_summary(SharedString::default());
+            state.set_selected_vm_hourly_text(SharedString::default());
+            state.set_selected_vm_usage_note(SharedString::default());
+            state.set_selected_vm_monthly_text(SharedString::default());
+        }
     }
 
     fn sync_quota_model(&self, ui: &AppWindow) {
