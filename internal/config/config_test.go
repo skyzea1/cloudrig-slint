@@ -30,6 +30,9 @@ func TestValidateAndSave(t *testing.T) {
 	if msg := Validate("GAME_PERF_OVERLAY", "1"); msg != "" {
 		t.Fatalf("expected GAME_PERF_OVERLAY=1 valid, got %q", msg)
 	}
+	if msg := Validate("GCP_PROJECT", "demo\nEVIL=1"); msg == "" {
+		t.Fatalf("expected newline injection rejected")
+	}
 
 	tmp := filepath.Join(t.TempDir(), ".env")
 	env := Load(tmp)
@@ -38,6 +41,9 @@ func TestValidateAndSave(t *testing.T) {
 	}
 	if err := env.Set("OWN_HOST", "home-rig"); err != nil {
 		t.Fatalf("set OWN_HOST: %v", err)
+	}
+	if err := env.Set("GCP_PROJECT", "bad\r\nvalue"); err == nil {
+		t.Fatalf("expected Set to reject newline value")
 	}
 	reloaded := Load(tmp)
 	if got := reloaded.Get("GCP_PROJECT"); got != "demo-proj" {

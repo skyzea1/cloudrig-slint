@@ -1,19 +1,27 @@
 package gcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
+
+const maxDiscoveryResponseBytes = 16 << 20 // 16 MiB (Cloud Billing SKU catalog can be large)
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
 type DiskInfo struct {
@@ -69,8 +77,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	httpClient := &http.Client{Timeout: 20 * time.Second}
 	res := &DiscoveryResult{
 		Provider: "gcp",
-		Presets:  append([]MachinePreset(nil), GamingPresets...),
-		USDToMYR: fetchUSDToMYR(ctx, httpClient),
+		Presets:  slices.Clone(GamingPresets),
 	}
 	zoneSet := map[string]bool{}
 	for _, r := range GamingRegions {
@@ -86,14 +93,34 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		projSet[p] = true
 	}
 
-	tok, err := AccessToken(ctx, credFile)
-	if err != nil {
-		res.Warnings = append(res.Warnings, err.Error())
+	// Fetch FX rate concurrently while obtaining the OAuth2 access token.
+	var (
+		fxRate float64
+		tok    string
+		tokExp time.Time
+		tokErr error
+		initWG sync.WaitGroup
+	)
+	initWG.Add(2)
+	go func() {
+		defer initWG.Done()
+		fxRate = fx.FetchUSDToMYR(ctx, httpClient)
+	}()
+	go func() {
+		defer initWG.Done()
+		tok, tokExp, tokErr = accessTokenWithExpiry(ctx, credFile)
+	}()
+	initWG.Wait()
+	res.USDToMYR = fxRate
+
+	if tokErr != nil {
+		res.Warnings = append(res.Warnings, tokErr.Error())
 		res.Projects = sortedKeys(projSet)
 		res.Zones = sortedKeys(zoneSet)
 		return res
 	}
 
+	// 1. Discover active GCP projects via Resource Manager API (or gcloud fallback)
 	if projs := fetchProjectsAPI(ctx, httpClient, tok); len(projs) > 0 {
 		for _, p := range projs {
 			projSet[p] = true
@@ -109,44 +136,79 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	if activeProj == "" && len(res.Projects) > 0 {
 		activeProj = res.Projects[0]
 	}
-	activeZone := strings.TrimSpace(env.Get("GCP_ZONE"))
-	if activeZone == "" {
-		activeZone = "asia-southeast1-b"
-	}
+	activeZone := cmp.Or(strings.TrimSpace(env.Get("GCP_ZONE")), "asia-southeast1-b")
 	zoneSet[activeZone] = true
 
 	if activeProj != "" {
 		c := &Client{Project: activeProj, Zone: activeZone, CredFile: credFile, HTTP: httpClient}
+		c.setToken(tok, tokExp)
 
-		if zList := c.listZones(ctx); len(zList) > 0 {
-			for _, z := range zList {
-				zoneSet[z] = true
-			}
+		region := RegionFromZone(activeZone)
+
+		var (
+			zList    []string
+			accels   map[string]accelInfo
+			machines []machineInfo
+			liveSkus map[string]float64
+			vms      []VMInfo
+			vmsErr   error
+			disks    []DiskInfo
+			disksErr error
+			snaps    []SnapshotInfo
+			snapsErr error
+			wg       sync.WaitGroup
+		)
+
+		// Run all independent zone/project queries concurrently using the cached token.
+		wg.Add(7)
+		go func() {
+			defer wg.Done()
+			zList = c.listZones(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			accels = c.listAcceleratorTypes(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			machines = c.listMachineTypes(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			liveSkus = fetchRegionSpotRates(ctx, httpClient, tok, region)
+		}()
+		go func() {
+			defer wg.Done()
+			vms, vmsErr = c.listInstances(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			disks, disksErr = c.listDisks(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			snaps, snapsErr = c.ListSnapshots(ctx)
+		}()
+		wg.Wait()
+
+		for _, z := range zList {
+			zoneSet[z] = true
 		}
-
-		accels := c.listAcceleratorTypes(ctx)
-		machines := c.listMachineTypes(ctx)
 		if len(accels) > 0 || len(machines) > 0 {
-			region := regionFromZone(activeZone)
-			liveSkus := fetchRegionSpotRates(ctx, httpClient, tok, region)
 			res.LivePricing = len(liveSkus) > 0
-			built := buildLiveZonePresets(region, accels, machines, liveSkus)
-			if len(built) > 0 {
+			if built := buildLiveZonePresets(region, accels, machines, liveSkus); len(built) > 0 {
 				res.Presets = built
 			}
 		}
-
-		if vms, err := c.listInstances(ctx); err == nil {
+		if vmsErr == nil {
 			res.Instances = vms
 		} else {
-			res.Warnings = append(res.Warnings, "instances: "+err.Error())
+			res.Warnings = append(res.Warnings, "instances: "+vmsErr.Error())
 		}
-
-		if disks, err := c.listDisks(ctx); err == nil {
+		if disksErr == nil {
 			res.Disks = disks
 		}
-
-		if snaps, err := c.ListSnapshots(ctx); err == nil {
+		if snapsErr == nil {
 			res.Snapshots = snaps
 		}
 	}
@@ -226,14 +288,7 @@ func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
 	return out
 }
 
-func regionFromZone(zone string) string {
-	idx := strings.LastIndex(zone, "-")
-	if idx <= 0 {
-		return zone
-	}
-	return zone[:idx]
-}
-
+// regionMultiplier approximates regional GCP compute price deltas when Cloud Billing Catalog API is disabled.
 func regionMultiplier(region string) float64 {
 	switch {
 	case strings.HasPrefix(region, "us-"):
@@ -259,6 +314,7 @@ func regionMultiplier(region string) float64 {
 	}
 }
 
+// fetchRegionSpotRates optionally queries Google Cloud Billing Catalog API for live regional Spot GPU rates.
 func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region string) map[string]float64 {
 	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -269,13 +325,13 @@ func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region stri
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := hc.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
+	if err != nil {
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 
 	var body struct {
 		Skus []struct {
@@ -298,7 +354,7 @@ func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region stri
 			} `json:"pricingInfo"`
 		} `json:"skus"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoveryResponseBytes)).Decode(&body); err != nil {
 		return nil
 	}
 
@@ -307,19 +363,11 @@ func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region stri
 		if !strings.EqualFold(s.Category.UsageType, "Preemptible") {
 			continue
 		}
-		inReg := false
-		for _, r := range s.ServiceRegions {
-			if r == region {
-				inReg = true
-				break
-			}
-		}
-		if !inReg || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
+		if !slices.Contains(s.ServiceRegions, region) || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 			continue
 		}
 		up := s.PricingInfo[0].PricingExpression.TieredRates[0].UnitPrice
-		var units float64
-		fmt.Sscanf(up.Units, "%f", &units)
+		units, _ := strconv.ParseFloat(up.Units, 64)
 		price := units + float64(up.Nanos)/1e9
 		if price <= 0 {
 			continue
@@ -378,6 +426,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 		if strings.HasPrefix(m.Name, "n1-standard-") || strings.HasPrefix(m.Name, "n1-highmem-") {
 			n1Shapes[m.Name] = m
 		}
+		// 1) Built-in GPU machines discovered directly from live zone machineTypes (g2-*, a2-*, a3-*)
 		if BuiltInGPUMachine(m.Name) && m.GuestCpus <= 32 {
 			gpu := "nvidia-l4"
 			gpuCount := 1
@@ -391,6 +440,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			} else if strings.HasPrefix(m.Name, "a3-") {
 				gpu = "nvidia-h100-80gb"
 			}
+			// Focus on single-GPU shapes for cloud gaming
 			if gpuCount > 1 {
 				continue
 			}
@@ -426,8 +476,10 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 		}
 	}
 
+	// 2) Attachable N1 GPUs discovered directly from live zone acceleratorTypes
 	preferredN1 := []string{"n1-standard-4", "n1-standard-8", "n1-standard-16", "n1-highmem-8"}
 	for gpuNameKey := range accels {
+		// Skip built-in-only accelerators that cannot attach to N1
 		if gpuNameKey == "nvidia-l4" || strings.Contains(gpuNameKey, "a100") || strings.Contains(gpuNameKey, "h100") || strings.Contains(gpuNameKey, "b200") || strings.Contains(gpuNameKey, "tpu") {
 			continue
 		}
@@ -443,6 +495,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			if !ok {
 				continue
 			}
+			// Pair V100/P100 with 8+ vCPU only to keep dropdown focused
 			if (gpuNameKey == "nvidia-tesla-v100" || gpuNameKey == "nvidia-tesla-p100") && m.GuestCpus < 8 {
 				continue
 			}
@@ -471,42 +524,19 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].InZone != out[j].InZone {
-			return out[i].InZone
+	slices.SortFunc(out, func(a, b MachinePreset) int {
+		if a.InZone != b.InZone {
+			if a.InZone {
+				return -1
+			}
+			return 1
 		}
-		if out[i].EstSpotHour != out[j].EstSpotHour {
-			return out[i].EstSpotHour < out[j].EstSpotHour
+		if c := cmp.Compare(a.EstSpotHour, b.EstSpotHour); c != 0 {
+			return c
 		}
-		return out[i].MachineType < out[j].MachineType
+		return cmp.Compare(a.MachineType, b.MachineType)
 	})
 	return out
-}
-
-func fetchUSDToMYR(ctx context.Context, hc *http.Client) float64 {
-	fxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(fxCtx, http.MethodGet, "https://open.er-api.com/v6/latest/USD", nil)
-	if err != nil {
-		return 4.45
-	}
-	resp, err := hc.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return 4.45
-	}
-	defer resp.Body.Close()
-	var body struct {
-		Rates map[string]float64 `json:"rates"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&body) == nil {
-		if r := body.Rates["MYR"]; r > 2.0 && r < 10.0 {
-			return round2(r)
-		}
-	}
-	return 4.45
 }
 
 func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string {
@@ -529,7 +559,7 @@ func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string
 			ProjectID string `json:"projectId"`
 		} `json:"projects"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(&body); err != nil {
 		return nil
 	}
 	out := make([]string, 0, len(body.Projects))
@@ -626,11 +656,10 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 
 func sortedKeys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
-	for k := range m {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if k != "" {
 			out = append(out, k)
 		}
 	}
-	sort.Strings(out)
 	return out
 }

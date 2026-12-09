@@ -2,19 +2,27 @@ package gcp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	cloudrig "github.com/skyzea1/cloudrig-win"
-	"github.com/skyzea1/cloudrig-win/internal/config"
+	cloudrig "github.com/skyzea1/cloudrig-slint"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
-const computeBaseURL = "https://compute.googleapis.com/compute/v1"
+const (
+	computeBaseURL      = "https://compute.googleapis.com/compute/v1"
+	maxGCPResponseBytes = 8 << 20 // 8 MiB
+	defaultOpTimeout    = 15 * time.Minute
+	managedByLabelValue = "cloudrig-slint"
+)
 
 // Client talks directly to Google Compute Engine v1 REST API.
 type Client struct {
@@ -22,6 +30,10 @@ type Client struct {
 	Zone     string
 	CredFile string
 	HTTP     *http.Client
+
+	tokenMu     sync.Mutex
+	cachedToken string
+	tokenExpiry time.Time
 }
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
@@ -34,7 +46,7 @@ type InstanceStatus struct {
 	MachineType  string  `json:"machine_type"`
 	GPUType      string  `json:"gpu_type"`
 	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"`
+	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
 	ExternalIP   string  `json:"external_ip,omitempty"`
 	InternalIP   string  `json:"internal_ip,omitempty"`
 	NetworkTier  string  `json:"network_tier,omitempty"`
@@ -47,10 +59,7 @@ func NewClient(env *config.Env) (*Client, error) {
 	if proj == "" {
 		return nil, fmt.Errorf("GCP_PROJECT is not set (configure it in Cloud Config or .env)")
 	}
-	zone := strings.TrimSpace(env.Get("GCP_ZONE"))
-	if zone == "" {
-		zone = "asia-southeast1-b"
-	}
+	zone := cmp.Or(strings.TrimSpace(env.Get("GCP_ZONE")), "asia-southeast1-b")
 	return &Client{
 		Project:  proj,
 		Zone:     zone,
@@ -59,8 +68,32 @@ func NewClient(env *config.Env) (*Client, error) {
 	}, nil
 }
 
+func (c *Client) setToken(tok string, exp time.Time) {
+	c.tokenMu.Lock()
+	c.cachedToken = tok
+	c.tokenExpiry = exp
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) getToken(ctx context.Context) (string, error) {
+	c.tokenMu.Lock()
+	if c.cachedToken != "" && time.Now().Add(2*time.Minute).Before(c.tokenExpiry) {
+		tok := c.cachedToken
+		c.tokenMu.Unlock()
+		return tok, nil
+	}
+	c.tokenMu.Unlock()
+
+	tok, exp, err := accessTokenWithExpiry(ctx, c.CredFile)
+	if err != nil {
+		return "", err
+	}
+	c.setToken(tok, exp)
+	return tok, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, out any) (int, error) {
-	tok, err := AccessToken(ctx, c.CredFile)
+	tok, err := c.getToken(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -81,18 +114,25 @@ func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, ou
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.HTTP.Do(req)
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 45 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, url, err)
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return http.StatusNotFound, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("GCP API %s %s failed (%d): %s", method, url, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, fmt.Errorf("gcp API %s %s failed (%d): %s", method, url, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -114,7 +154,15 @@ type gceOperation struct {
 }
 
 func (c *Client) waitOp(ctx context.Context, opName string) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
+		defer cancel()
+	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
 	for {
 		var op gceOperation
 		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
@@ -123,14 +171,14 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
-				return fmt.Errorf("GCP operation %s failed (%s): %s", opName, e.Code, e.Message)
+				return fmt.Errorf("gcp operation %s failed (%s): %s", opName, e.Code, e.Message)
 			}
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(3 * time.Second):
+		case <-ticker.C:
 		}
 	}
 }
@@ -244,14 +292,21 @@ export CLOUDRIG_GAME_RES=%q
 	return header + "\n" + string(raw), nil
 }
 
+func escapePowerShellSingleQuoted(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.ReplaceAll(s, "'", "''")
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
-	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	if tsHost == "" {
-		tsHost = "cloudrig-box"
-	}
+	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
+	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
@@ -261,7 +316,9 @@ func BuildWindowsBootScript(env *config.Env) string {
 	return b.String()
 }
 
-// CreateInstance creates a new GCP Spot (or Standard) GPU VM.
+// CreateInstance creates a new GCP Spot (or Standard) GPU VM modeled after
+// Cloudy Pad's GCP configuration, supporting both automated Ubuntu 22.04 and
+// pre-baked custom Windows gaming images.
 func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	name := env.Get("GCP_INSTANCE_NAME")
 	mt := env.Get("GCP_MACHINE_TYPE")
@@ -307,12 +364,13 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 			"autoDelete": true,
 			"initializeParams": map[string]any{
 				"sourceImage": sourceImage,
-				"diskSizeGb":  fmt.Sprintf("%d", diskGB),
+				"diskSizeGb":  strconv.Itoa(diskGB),
 				"diskType":    fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
 			},
 		},
 	}
 
+	// Attach persistent secondary games disk (survives VM deletion)
 	if gamesDiskGB > 0 {
 		diskSource, err := c.EnsureGamesDisk(ctx, name, gamesDiskGB, diskType)
 		if err != nil {
@@ -363,7 +421,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 			"items": []string{"cloudrig-gaming"},
 		},
 		"labels": map[string]string{
-			"managed-by": "cloudrig-win",
+			"managed-by": managedByLabelValue,
 		},
 	}
 
@@ -380,6 +438,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
+	// Best-effort: attach cloud-side daily stop schedule if configured without blocking VM creation.
 	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
 		if policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE")); err == nil && policyRef != "" {
 			payload["resourcePolicies"] = []string{policyRef}
@@ -404,7 +463,7 @@ func (c *Client) StartInstance(ctx context.Context, name string) error {
 	return c.waitOp(ctx, op.Name)
 }
 
-// StopInstance stops a running GCP VM.
+// StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
 	var op gceOperation
@@ -414,7 +473,8 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 	return c.waitOp(ctx, op.Name)
 }
 
-// DeleteInstance permanently removes the GCP VM.
+// DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
+// persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
 	var op gceOperation

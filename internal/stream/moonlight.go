@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -68,6 +69,8 @@ func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 }
 
 // LaunchMoonlight starts Moonlight detached against the target host.
+// Optional environment overrides GAME_DISPLAY_MODE, GAME_VIDEO_CODEC, and
+// GAME_PERF_OVERLAY are applied automatically when set.
 func LaunchMoonlight(host, res string, fps, bitrateKbps int) error {
 	perfRaw := strings.ToLower(strings.TrimSpace(os.Getenv("GAME_PERF_OVERLAY")))
 	return LaunchMoonlightWithOptions(LaunchOptions{
@@ -84,19 +87,26 @@ func LaunchMoonlight(host, res string, fps, bitrateKbps int) error {
 // LaunchMoonlightWithOptions starts Moonlight Qt with full display, codec,
 // performance overlay, and system-key capture flags.
 func LaunchMoonlightWithOptions(opts LaunchOptions) error {
+	return LaunchMoonlightWithContext(context.Background(), opts)
+}
+
+// LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
+// when opts.WaitForExit is true.
+func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	bin := FindMoonlight()
 	if bin == "" {
-		return fmt.Errorf("Moonlight client not found; install it from https://moonlight-stream.org")
+		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
 	}
 	args := []string{}
 	if opts.Host != "" {
 		args = append(args, "stream", opts.Host, "Desktop")
+		// Forward Alt+Tab and Windows key directly to the cloud gaming PC
 		args = append(args, "--capture-system-keys", "always")
 		if opts.FPS > 0 {
-			args = append(args, "--fps", fmt.Sprintf("%d", opts.FPS))
+			args = append(args, "--fps", strconv.Itoa(opts.FPS))
 		}
 		if opts.BitrateKbps > 0 {
-			args = append(args, "--bitrate", fmt.Sprintf("%d", opts.BitrateKbps))
+			args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
 		}
 		if opts.Resolution != "" {
 			switch opts.Resolution {
@@ -128,10 +138,11 @@ func LaunchMoonlightWithOptions(opts LaunchOptions) error {
 			args = append(args, "--performance-overlay")
 		}
 	}
-	cmd := exec.Command(bin, args...)
 	if opts.WaitForExit {
+		cmd := exec.CommandContext(ctx, bin, args...)
 		return cmd.Run()
 	}
+	cmd := exec.Command(bin, args...)
 	return cmd.Start()
 }
 

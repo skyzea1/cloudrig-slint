@@ -10,7 +10,7 @@ import (
 // QuotaItem describes a single GCP Compute Engine GPU quota entry.
 type QuotaItem struct {
 	Metric    string  `json:"metric"`
-	Scope     string  `json:"scope"`
+	Scope     string  `json:"scope"` // global | region
 	Limit     float64 `json:"limit"`
 	Usage     float64 `json:"usage"`
 	Available float64 `json:"available"`
@@ -49,6 +49,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	globalOK := false
 	regionalOK := false
 
+	// 1. Global project quota: GPUS_ALL_REGIONS
 	projURL := fmt.Sprintf("%s/projects/%s", computeBaseURL, c.Project)
 	var projResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
@@ -60,10 +61,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	for _, q := range projResp.Quotas {
 		if q.Metric == "GPUS_ALL_REGIONS" {
 			foundGlobal = true
-			avail := q.Limit - q.Usage
-			if avail < 0 {
-				avail = 0
-			}
+			avail := max(q.Limit-q.Usage, 0)
 			ok := q.Limit >= 1
 			if ok {
 				globalOK = true
@@ -88,6 +86,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 		rep.Warnings = append(rep.Warnings, "GPUS_ALL_REGIONS metric not returned by Compute Engine API")
 	}
 
+	// 2. Regional GPU quotas
 	regURL := fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, region)
 	var regResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
@@ -110,10 +109,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 					continue
 				}
 			}
-			avail := q.Limit - q.Usage
-			if avail < 0 {
-				avail = 0
-			}
+			avail := max(q.Limit-q.Usage, 0)
 			ok := q.Limit >= 1
 			if ok {
 				regionalOK = true

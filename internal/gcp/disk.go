@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -37,10 +38,10 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 
 	payload := map[string]any{
 		"name":   diskName,
-		"sizeGb": fmt.Sprintf("%d", sizeGB),
+		"sizeGb": strconv.Itoa(sizeGB),
 		"type":   fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
 		"labels": map[string]string{
-			"managed-by": "cloudrig-win",
+			"managed-by": managedByLabelValue,
 			"role":       "games-library",
 		},
 	}
@@ -55,7 +56,8 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
 }
 
-// CreateGamesSnapshot creates a compressed GCP snapshot of the persistent games disk.
+// CreateGamesSnapshot creates a compressed GCP snapshot of the persistent games
+// disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
 	diskName := GamesDiskName(instanceName)
 	snapName := fmt.Sprintf("%s-%s", diskName, time.Now().UTC().Format("20060102-150405"))
@@ -64,7 +66,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 		"name":        snapName,
 		"description": "CloudRig games library snapshot",
 		"labels": map[string]string{
-			"managed-by": "cloudrig-win",
+			"managed-by": managedByLabelValue,
 		},
 	}
 	var op gceOperation
@@ -79,7 +81,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 
 // ListSnapshots returns all CloudRig-managed disk snapshots in the project.
 func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
-	url := fmt.Sprintf("%s/projects/%s/global/snapshots?filter=labels.managed-by=cloudrig-win", computeBaseURL, c.Project)
+	url := fmt.Sprintf("%s/projects/%s/global/snapshots?filter=labels.managed-by=%s", computeBaseURL, c.Project, managedByLabelValue)
 	var resp struct {
 		Items []struct {
 			Name              string `json:"name"`
@@ -95,8 +97,7 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 	}
 	out := make([]SnapshotInfo, 0, len(resp.Items))
 	for _, it := range resp.Items {
-		var sb int64
-		_, _ = fmt.Sscanf(it.StorageBytes, "%d", &sb)
+		sb, _ := strconv.ParseInt(it.StorageBytes, 10, 64)
 		out = append(out, SnapshotInfo{
 			Name:       it.Name,
 			Status:     it.Status,
@@ -116,5 +117,6 @@ func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
 	if _, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op); err != nil {
 		return err
 	}
+	// Global operation polling is optional; return nil once accepted.
 	return nil
 }

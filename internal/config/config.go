@@ -5,9 +5,10 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -91,6 +92,7 @@ func DefaultEnvPath() string {
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
+		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
 		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
 			candidate := filepath.Join(dir, ".env")
 			if _, err := os.Stat(candidate); err == nil {
@@ -111,7 +113,6 @@ func Load(path string) *Env {
 		vals[s.Key] = s.Default
 	}
 	if f, err := os.Open(path); err == nil {
-		defer f.Close()
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
@@ -126,6 +127,8 @@ func Load(path string) *Env {
 			v = strings.Trim(strings.TrimSpace(v), `"'`)
 			vals[k] = v
 		}
+		_ = sc.Err()
+		_ = f.Close()
 	}
 	for _, s := range Registry {
 		if ov, ok := os.LookupEnv(s.Key); ok && ov != "" {
@@ -158,23 +161,57 @@ func (e *Env) Set(key, value string) error {
 	return e.Save()
 }
 
-// Save writes all known settings cleanly to .env.
+// Save writes all known settings cleanly and atomically to .env.
 func (e *Env) Save() error {
 	var b strings.Builder
 	b.WriteString("# CloudRig configuration (auto-saved)\n")
-	keys := make([]string, 0, len(e.Values))
-	for k := range e.Values {
-		keys = append(keys, k)
+	for _, k := range slices.Sorted(maps.Keys(e.Values)) {
+		if strings.ContainsAny(k, "\r\n=") {
+			return fmt.Errorf("invalid config key %q", k)
+		}
+		v := e.Values[k]
+		if strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("invalid config value for %s: must not contain newlines", k)
+		}
+		fmt.Fprintf(&b, "%s=%s\n", k, v)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		fmt.Fprintf(&b, "%s=%s\n", k, e.Values[k])
+
+	dir := filepath.Dir(e.Path)
+	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config file: %w", err)
 	}
-	return os.WriteFile(e.Path, []byte(b.String()), 0600)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp config file: %w", err)
+	}
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config file: %w", err)
+	}
+	if err := os.Rename(tmpPath, e.Path); err != nil {
+		return fmt.Errorf("replace config file %q: %w", e.Path, err)
+	}
+	cleanup = false
+	return nil
 }
 
-// Validate checks a value against Registry rules.
+// Validate checks a value against Registry rules and rejects newline injection.
 func Validate(key, value string) string {
+	if strings.ContainsAny(value, "\r\n") {
+		return "must not contain newlines"
+	}
 	for _, s := range Registry {
 		if s.Key != key {
 			continue
@@ -186,17 +223,14 @@ func Validate(key, value string) string {
 				return "must be a whole number"
 			}
 			if s.Rule != "" {
-				minVal, _ := strconv.Atoi(s.Rule)
-				if n < minVal {
+				if minVal, err := strconv.Atoi(s.Rule); err == nil && n < minVal {
 					return fmt.Sprintf("must be at least %d", minVal)
 				}
 			}
 		case "choice":
 			allowed := strings.Split(s.Rule, ",")
-			for _, a := range allowed {
-				if value == a {
-					return ""
-				}
+			if slices.Contains(allowed, value) {
+				return ""
 			}
 			return fmt.Sprintf("must be one of: %s", s.Rule)
 		}

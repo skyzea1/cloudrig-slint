@@ -1,7 +1,7 @@
 package gcp
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -21,6 +21,13 @@ import (
 	"time"
 )
 
+const (
+	defaultTokenURI       = "https://oauth2.googleapis.com/token"
+	maxTokenResponseBytes = 1 << 20 // 1 MiB
+)
+
+var tokenHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
 type serviceAccountKey struct {
 	ClientEmail string `json:"client_email"`
 	PrivateKey  string `json:"private_key"`
@@ -29,6 +36,7 @@ type serviceAccountKey struct {
 
 type tokenResponse struct {
 	AccessToken string `json:"access_token"`
+	ExpiresIn   int    `json:"expires_in"`
 	Error       string `json:"error"`
 	ErrorDesc   string `json:"error_description"`
 }
@@ -37,20 +45,29 @@ type tokenResponse struct {
 // Account JSON key file (pure Go RS256 JWT, zero external deps) or by falling
 // back to `gcloud auth print-access-token`.
 func AccessToken(ctx context.Context, credFile string) (string, error) {
+	tok, _, err := accessTokenWithExpiry(ctx, credFile)
+	return tok, err
+}
+
+func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.Time, error) {
 	if credFile == "" {
 		credFile = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
 	}
 	if credFile != "" {
 		return tokenFromServiceAccount(ctx, credFile)
 	}
-	return tokenFromGcloud(ctx)
+	tok, err := tokenFromGcloud(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return tok, time.Now().Add(15 * time.Minute), nil
 }
 
 func tokenFromGcloud(ctx context.Context) (string, error) {
 	cmd := exec.CommandContext(ctx, "gcloud", "auth", "print-access-token")
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("GCP auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login` (%w)", err)
+		return "", fmt.Errorf("gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`: %w", err)
 	}
 	tok := strings.TrimSpace(string(out))
 	if tok == "" {
@@ -59,45 +76,45 @@ func tokenFromGcloud(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func tokenFromServiceAccount(ctx context.Context, path string) (string, error) {
+func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Time, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read GCP credentials file %q: %w", path, err)
+		return "", time.Time{}, fmt.Errorf("read GCP credentials file %q: %w", path, err)
 	}
 	var sa serviceAccountKey
 	if err := json.Unmarshal(raw, &sa); err != nil {
-		return "", fmt.Errorf("parse GCP service account JSON: %w", err)
+		return "", time.Time{}, fmt.Errorf("parse GCP service account JSON: %w", err)
 	}
 	if sa.ClientEmail == "" || sa.PrivateKey == "" {
-		return "", fmt.Errorf("GCP service account JSON missing client_email or private_key")
+		return "", time.Time{}, fmt.Errorf("gcp service account JSON missing client_email or private_key")
 	}
-	tokenURI := sa.TokenURI
-	if tokenURI == "" {
-		tokenURI = "https://oauth2.googleapis.com/token"
-	}
+	tokenURI := cmp.Or(sa.TokenURI, defaultTokenURI)
 
 	privKey, err := parsePrivateKey(sa.PrivateKey)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 
-	now := time.Now().Unix()
+	now := time.Now()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 	claimsMap := map[string]any{
 		"iss":   sa.ClientEmail,
 		"scope": "https://www.googleapis.com/auth/compute",
 		"aud":   tokenURI,
-		"iat":   now,
-		"exp":   now + 3600,
+		"iat":   now.Unix(),
+		"exp":   now.Unix() + 3600,
 	}
-	claimsJSON, _ := json.Marshal(claimsMap)
+	claimsJSON, err := json.Marshal(claimsMap)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("marshal GCP JWT claims: %w", err)
+	}
 	claims := base64.RawURLEncoding.EncodeToString(claimsJSON)
 
 	signingInput := header + "." + claims
 	digest := sha256.Sum256([]byte(signingInput))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, digest[:])
 	if err != nil {
-		return "", fmt.Errorf("sign GCP JWT: %w", err)
+		return "", time.Time{}, fmt.Errorf("sign GCP JWT: %w", err)
 	}
 	assertion := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 
@@ -107,25 +124,32 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tokenHTTPClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("request GCP OAuth2 token: %w", err)
+		return "", time.Time{}, fmt.Errorf("request GCP OAuth2 token: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("read GCP token response: %w", err)
+	}
 	var tr tokenResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return "", fmt.Errorf("decode GCP token response: %w", err)
+		return "", time.Time{}, fmt.Errorf("decode GCP token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK || tr.AccessToken == "" {
-		return "", fmt.Errorf("GCP OAuth2 error (%d): %s %s", resp.StatusCode, tr.Error, tr.ErrorDesc)
+		return "", time.Time{}, fmt.Errorf("gcp OAuth2 error (%d): %s %s", resp.StatusCode, tr.Error, tr.ErrorDesc)
 	}
-	return tr.AccessToken, nil
+	ttl := 55 * time.Minute
+	if tr.ExpiresIn > 0 {
+		ttl = time.Duration(tr.ExpiresIn) * time.Second
+	}
+	return tr.AccessToken, now.Add(ttl), nil
 }
 
 func parsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
@@ -137,7 +161,7 @@ func parsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
 		if rk, ok := k.(*rsa.PrivateKey); ok {
 			return rk, nil
 		}
-		return nil, fmt.Errorf("GCP private_key is not RSA")
+		return nil, fmt.Errorf("gcp private_key is not RSA")
 	}
 	rk, err := x509.ParsePKCS1PrivateKey(block.Bytes)
 	if err != nil {
@@ -145,5 +169,3 @@ func parsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
 	}
 	return rk, nil
 }
-
-var _ = bytes.NewReader

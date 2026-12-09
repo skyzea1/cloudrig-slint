@@ -31,7 +31,7 @@ func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, erro
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("SSH to gamer@%s failed (VM may still be booting): %s", host, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("ssh to gamer@%s failed (VM may still be booting): %s: %w", host, strings.TrimSpace(string(out)), err)
 	}
 	rawLines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
 	ready := false

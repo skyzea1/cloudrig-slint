@@ -13,8 +13,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/skyzea1/cloudrig-win/internal/config"
-	"github.com/skyzea1/cloudrig-win/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
@@ -53,7 +53,7 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s (%w)", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
 }
@@ -149,7 +149,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 
 	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"gp3","DeleteOnTermination":true}}]`, diskGB)
-	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-win}]`, name)
+	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name)
 
 	args := []string{
 		"ec2", "run-instances",
@@ -170,11 +170,22 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	return err
 }
 
+func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	st, err := GetStatus(ctx, env)
+	if err != nil {
+		return nil, fmt.Errorf("check AWS instance status: %w", err)
+	}
+	if !st.Exists {
+		return nil, fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	}
+	return st, nil
+}
+
 // StartInstance starts a stopped EC2 instance.
 func StartInstance(ctx context.Context, env *config.Env) error {
-	st, err := GetStatus(ctx, env)
-	if err != nil || !st.Exists {
-		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
 	}
 	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
 	return err
@@ -182,9 +193,9 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 
 // StopInstance stops a running EC2 instance.
 func StopInstance(ctx context.Context, env *config.Env) error {
-	st, err := GetStatus(ctx, env)
-	if err != nil || !st.Exists {
-		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
 	}
 	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "stop-instances", "--instance-ids", st.InstanceID)
 	return err
@@ -192,9 +203,9 @@ func StopInstance(ctx context.Context, env *config.Env) error {
 
 // DeleteInstance terminates the EC2 instance.
 func DeleteInstance(ctx context.Context, env *config.Env) error {
-	st, err := GetStatus(ctx, env)
-	if err != nil || !st.Exists {
-		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
 	}
 	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
 	return err

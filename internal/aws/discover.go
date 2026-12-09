@@ -1,17 +1,18 @@
 package aws
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
-	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
 // MachineOption describes an AWS GPU instance type discovered live with Spot pricing.
@@ -70,114 +71,162 @@ var defaultPresets = []MachineOption{
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
 func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
-	if region == "" {
-		region = "ap-southeast-1"
-	}
+	region := cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "ap-southeast-1")
 	res := &DiscoveryResult{
 		Provider: "aws",
-		Regions:  append([]string(nil), defaultRegions...),
-		Presets:  append([]MachineOption(nil), defaultPresets...),
-		USDToMYR: fetchUSDToMYR(ctx),
+		Regions:  slices.Clone(defaultRegions),
+		Presets:  slices.Clone(defaultPresets),
 	}
 
-	// 1. Live enabled regions
-	if raw, err := runAWS(ctx, region, "ec2", "describe-regions"); err == nil {
-		var rResp struct {
-			Regions []struct {
-				RegionName string `json:"RegionName"`
-			} `json:"Regions"`
-		}
-		if json.Unmarshal(raw, &rResp) == nil && len(rResp.Regions) > 0 {
-			regs := make([]string, 0, len(rResp.Regions))
-			for _, r := range rResp.Regions {
-				if r.RegionName != "" {
-					regs = append(regs, r.RegionName)
-				}
-			}
-			sort.Strings(regs)
-			res.Regions = regs
-		}
-	} else {
-		res.Warnings = append(res.Warnings, err.Error())
+	// 1. Fetch FX rate and live enabled regions concurrently.
+	var (
+		fxRate float64
+		rawReg []byte
+		regErr error
+		initWG sync.WaitGroup
+	)
+	initWG.Add(2)
+	go func() {
+		defer initWG.Done()
+		fxRate = fx.FetchUSDToMYR(ctx, nil)
+	}()
+	go func() {
+		defer initWG.Done()
+		rawReg, regErr = runAWS(ctx, region, "ec2", "describe-regions")
+	}()
+	initWG.Wait()
+	res.USDToMYR = fxRate
+
+	if regErr != nil {
+		res.Warnings = append(res.Warnings, regErr.Error())
 		return res
 	}
+	var rResp struct {
+		Regions []struct {
+			RegionName string `json:"RegionName"`
+		} `json:"Regions"`
+	}
+	if json.Unmarshal(rawReg, &rResp) == nil && len(rResp.Regions) > 0 {
+		regs := make([]string, 0, len(rResp.Regions))
+		for _, r := range rResp.Regions {
+			if r.RegionName != "" {
+				regs = append(regs, r.RegionName)
+			}
+		}
+		slices.Sort(regs)
+		res.Regions = regs
+	}
 
-	// 2. Softcoded live GPU instance discovery in the selected region
-	if livePresets := discoverLiveRegionGPUs(ctx, region); len(livePresets) > 0 {
+	// 2-4. Run GPU preset discovery, instance listing, and volume listing concurrently.
+	var (
+		livePresets []MachineOption
+		instances   []VMInfo
+		disks       []DiskInfo
+		wg          sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		livePresets = discoverLiveRegionGPUs(ctx, region)
+	}()
+	go func() {
+		defer wg.Done()
+		instances = listInstances(ctx, region)
+	}()
+	go func() {
+		defer wg.Done()
+		disks = listVolumes(ctx, region)
+	}()
+	wg.Wait()
+
+	if len(livePresets) > 0 {
 		res.Presets = livePresets
 	} else {
-		// Fallback: refresh live Spot prices on default presets
 		refreshSpotPrices(ctx, region, res.Presets)
 	}
-
-	// 3. Existing EC2 instances
-	if raw, err := runAWS(ctx, region, "ec2", "describe-instances",
-		"--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped"); err == nil {
-		var iResp struct {
-			Reservations []struct {
-				Instances []struct {
-					InstanceId      string `json:"InstanceId"`
-					InstanceType    string `json:"InstanceType"`
-					PublicIpAddress string `json:"PublicIpAddress"`
-					State           struct {
-						Name string `json:"Name"`
-					} `json:"State"`
-					Tags []struct {
-						Key   string `json:"Key"`
-						Value string `json:"Value"`
-					} `json:"Tags"`
-				} `json:"Instances"`
-			} `json:"Reservations"`
-		}
-		if json.Unmarshal(raw, &iResp) == nil {
-			for _, r := range iResp.Reservations {
-				for _, inst := range r.Instances {
-					name := inst.InstanceId
-					for _, t := range inst.Tags {
-						if t.Key == "Name" && t.Value != "" {
-							name = t.Value
-							break
-						}
-					}
-					res.Instances = append(res.Instances, VMInfo{
-						Name:        name,
-						InstanceID:  inst.InstanceId,
-						Status:      strings.ToUpper(inst.State.Name),
-						MachineType: inst.InstanceType,
-						ExternalIP:  inst.PublicIpAddress,
-					})
-				}
-			}
-		}
-	}
-
-	// 4. Existing EBS volumes
-	if raw, err := runAWS(ctx, region, "ec2", "describe-volumes"); err == nil {
-		var vResp struct {
-			Volumes []struct {
-				VolumeId   string `json:"VolumeId"`
-				Size       int    `json:"Size"`
-				VolumeType string `json:"VolumeType"`
-				State      string `json:"State"`
-			} `json:"Volumes"`
-		}
-		if json.Unmarshal(raw, &vResp) == nil {
-			for _, v := range vResp.Volumes {
-				res.Disks = append(res.Disks, DiskInfo{
-					Name:   v.VolumeId,
-					SizeGB: fmt.Sprintf("%d", v.Size),
-					Type:   v.VolumeType,
-					Status: v.State,
-				})
-			}
-		}
-	}
+	res.Instances = instances
+	res.Disks = disks
 
 	return res
 }
 
+func listInstances(ctx context.Context, region string) []VMInfo {
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+		"--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped")
+	if err != nil {
+		return nil
+	}
+	var iResp struct {
+		Reservations []struct {
+			Instances []struct {
+				InstanceId      string `json:"InstanceId"`
+				InstanceType    string `json:"InstanceType"`
+				PublicIpAddress string `json:"PublicIpAddress"`
+				State           struct {
+					Name string `json:"Name"`
+				} `json:"State"`
+				Tags []struct {
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Tags"`
+			} `json:"Instances"`
+		} `json:"Reservations"`
+	}
+	if json.Unmarshal(raw, &iResp) != nil {
+		return nil
+	}
+	var out []VMInfo
+	for _, r := range iResp.Reservations {
+		for _, inst := range r.Instances {
+			name := inst.InstanceId
+			for _, t := range inst.Tags {
+				if t.Key == "Name" && t.Value != "" {
+					name = t.Value
+					break
+				}
+			}
+			out = append(out, VMInfo{
+				Name:        name,
+				InstanceID:  inst.InstanceId,
+				Status:      strings.ToUpper(inst.State.Name),
+				MachineType: inst.InstanceType,
+				ExternalIP:  inst.PublicIpAddress,
+			})
+		}
+	}
+	return out
+}
+
+func listVolumes(ctx context.Context, region string) []DiskInfo {
+	raw, err := runAWS(ctx, region, "ec2", "describe-volumes")
+	if err != nil {
+		return nil
+	}
+	var vResp struct {
+		Volumes []struct {
+			VolumeId   string `json:"VolumeId"`
+			Size       int    `json:"Size"`
+			VolumeType string `json:"VolumeType"`
+			State      string `json:"State"`
+		} `json:"Volumes"`
+	}
+	if json.Unmarshal(raw, &vResp) != nil {
+		return nil
+	}
+	out := make([]DiskInfo, 0, len(vResp.Volumes))
+	for _, v := range vResp.Volumes {
+		out = append(out, DiskInfo{
+			Name:   v.VolumeId,
+			SizeGB: strconv.Itoa(v.Size),
+			Type:   v.VolumeType,
+			Status: v.State,
+		})
+	}
+	return out
+}
+
 func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption {
+	// 2a. Query offered GPU instance types in this region
 	rawOff, err := runAWS(ctx, region, "ec2", "describe-instance-type-offerings",
 		"--location-type", "region",
 		"--filters", "Name=instance-type,Values=g4dn.*,g5.*,g6.*,g6e.*")
@@ -195,6 +244,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 
 	offered := make([]string, 0, len(offResp.InstanceTypeOfferings))
 	for _, o := range offResp.InstanceTypeOfferings {
+		// Skip bare metal / ultra-massive multi-GPU shapes for gaming picker
 		if strings.HasSuffix(o.InstanceType, ".metal") || strings.Contains(o.InstanceType, "48xlarge") || strings.Contains(o.InstanceType, "24xlarge") {
 			continue
 		}
@@ -203,11 +253,12 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 	if len(offered) == 0 {
 		return nil
 	}
-	sort.Strings(offered)
+	slices.Sort(offered)
 	if len(offered) > 25 {
 		offered = offered[:25]
 	}
 
+	// 2b. Query live hardware specs (vCPU, RAM, GPU model, VRAM) via describe-instance-types
 	args := append([]string{"ec2", "describe-instance-types", "--instance-types"}, offered...)
 	rawTypes, err := runAWS(ctx, region, args...)
 	if err != nil {
@@ -245,7 +296,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		}
 		g := it.GpuInfo.Gpus[0]
 		if g.Count > 1 {
-			continue
+			continue // keep single-GPU gaming shapes clean
 		}
 		vramGB := int(math.Round(float64(g.MemoryInfo.SizeInMiB) / 1024.0))
 		ramGB := int(math.Round(float64(it.MemoryInfo.SizeInMiB) / 1024.0))
@@ -263,16 +314,20 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		return nil
 	}
 
+	// 2c. Attach 100% live Spot prices
 	refreshSpotPrices(ctx, region, presets)
 
-	sort.Slice(presets, func(i, j int) bool {
-		if presets[i].LivePrice != presets[j].LivePrice {
-			return presets[i].LivePrice
+	slices.SortFunc(presets, func(a, b MachineOption) int {
+		if a.LivePrice != b.LivePrice {
+			if a.LivePrice {
+				return -1
+			}
+			return 1
 		}
-		if presets[i].EstSpotHour != presets[j].EstSpotHour {
-			return presets[i].EstSpotHour < presets[j].EstSpotHour
+		if c := cmp.Compare(a.EstSpotHour, b.EstSpotHour); c != 0 {
+			return c
 		}
-		return presets[i].MachineType < presets[j].MachineType
+		return cmp.Compare(a.MachineType, b.MachineType)
 	})
 	return presets
 }
@@ -313,31 +368,4 @@ func refreshSpotPrices(ctx context.Context, region string, presets []MachineOpti
 			presets[i].LivePrice = true
 		}
 	}
-}
-
-func fetchUSDToMYR(ctx context.Context) float64 {
-	fxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	hc := &http.Client{Timeout: 4 * time.Second}
-	req, err := http.NewRequestWithContext(fxCtx, http.MethodGet, "https://open.er-api.com/v6/latest/USD", nil)
-	if err != nil {
-		return 4.45
-	}
-	resp, err := hc.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return 4.45
-	}
-	defer resp.Body.Close()
-	var body struct {
-		Rates map[string]float64 `json:"rates"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&body) == nil {
-		if r := body.Rates["MYR"]; r > 2.0 && r < 10.0 {
-			return math.Round(r*100) / 100
-		}
-	}
-	return 4.45
 }

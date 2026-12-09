@@ -1,6 +1,7 @@
 package gcp
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -22,14 +23,13 @@ func SchedulePolicyName(instanceName string) string {
 }
 
 // EnsureDailyStopSchedule creates a native Google Compute Engine Instance
-// Schedule resource policy that forces a daily VM stop on Google's side.
+// Schedule resource policy that forces a daily VM stop on Google's side even
+// if the VM OS hangs or loses network connectivity (zero extra cloud cost).
 func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) (string, error) {
 	if strings.TrimSpace(cronExpr) == "" {
 		return "", nil
 	}
-	if strings.TrimSpace(timeZone) == "" {
-		timeZone = "UTC"
-	}
+	timeZone = cmp.Or(strings.TrimSpace(timeZone), "UTC")
 	region := RegionFromZone(c.Zone)
 	policyName := SchedulePolicyName(instanceName)
 	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)

@@ -7,7 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
 // SpendReport holds month-to-date AWS unblended spend from AWS Cost Explorer.
@@ -33,15 +34,16 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		end = now.AddDate(0, 0, 2).Format("2006-01-02")
 	}
 
-	fx := fetchUSDToMYR(ctx)
+	fxRate := fx.FetchUSDToMYR(ctx, nil)
 	rep := &SpendReport{
 		Provider:    "aws",
 		PeriodStart: start,
 		PeriodEnd:   end,
-		FXRate:      fx,
+		FXRate:      fxRate,
 		ConsoleURL:  "https://us-east-1.console.aws.amazon.com/costmanagement/home#/cost-explorer",
 	}
 
+	// Cost Explorer API always runs in us-east-1.
 	raw, err := runAWS(ctx, "us-east-1", "ce", "get-cost-and-usage",
 		"--time-period", fmt.Sprintf("Start=%s,End=%s", start, end),
 		"--granularity", "MONTHLY",
@@ -76,7 +78,7 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		}
 	}
 	rep.TotalUSD = total
-	rep.TotalMYR = total * fx
+	rep.TotalMYR = total * fxRate
 	rep.Available = true
 	return rep
 }

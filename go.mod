@@ -1,3 +1,3 @@
-module github.com/skyzea1/cloudrig-win
+module github.com/skyzea1/cloudrig-slint
 
 go 1.23

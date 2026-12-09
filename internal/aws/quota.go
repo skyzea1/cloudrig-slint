@@ -1,12 +1,14 @@
 package aws
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
-	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
 // QuotaItem describes a single AWS EC2 Service Quota entry.
@@ -32,10 +34,7 @@ type QuotaReport struct {
 // CheckGPUQuotas queries AWS Service Quotas for G and VT Spot (L-3819A6DF)
 // and On-Demand (L-DB2E81BA) vCPU limits in the configured AWS region.
 func CheckGPUQuotas(ctx context.Context, env *config.Env) *QuotaReport {
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
-	if region == "" {
-		region = "ap-southeast-1"
-	}
+	region := cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "ap-southeast-1")
 	useSpot := env.Get("AWS_SPOT") != "0"
 
 	rep := &QuotaReport{
@@ -61,59 +60,84 @@ func CheckGPUQuotas(ctx context.Context, env *config.Env) *QuotaReport {
 		},
 	}
 
+	type quotaResult struct {
+		item    *QuotaItem
+		warning string
+		ok      bool
+	}
+	results := make([]quotaResult, len(specs))
+
+	var wg sync.WaitGroup
+	for i, sp := range specs {
+		wg.Add(1)
+		go func(idx int, code, defaultName, defaultNote string) {
+			defer wg.Done()
+			raw, err := runAWS(ctx, region, "service-quotas", "get-service-quota",
+				"--service-code", "ec2",
+				"--quota-code", code,
+			)
+			if err != nil {
+				results[idx] = quotaResult{
+					warning: fmt.Sprintf("%s: %v", code, err),
+					item: &QuotaItem{
+						Code: code,
+						Name: defaultName,
+						Unit: "vCPU",
+						OK:   false,
+						Note: "Could not query (check AWS CLI auth & servicequotas:GetServiceQuota permission)",
+					},
+				}
+				return
+			}
+			var resp struct {
+				Quota struct {
+					QuotaName string  `json:"QuotaName"`
+					Value     float64 `json:"Value"`
+					Unit      string  `json:"Unit"`
+				} `json:"Quota"`
+			}
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				results[idx] = quotaResult{
+					warning: fmt.Sprintf("parse %s: %v", code, err),
+				}
+				return
+			}
+			name := cmp.Or(resp.Quota.QuotaName, defaultName)
+			ok := resp.Quota.Value >= 4
+			note := defaultNote
+			if !ok {
+				note = fmt.Sprintf("Current limit is %.0f vCPUs — request >= 4 vCPUs in AWS Service Quotas", resp.Quota.Value)
+			}
+			results[idx] = quotaResult{
+				ok: ok,
+				item: &QuotaItem{
+					Code:  code,
+					Name:  name,
+					Limit: resp.Quota.Value,
+					Unit:  "vCPU",
+					OK:    ok,
+					Note:  note,
+				},
+			}
+		}(i, sp.code, sp.name, sp.note)
+	}
+	wg.Wait()
+
 	spotOK := false
 	odOK := false
-
-	for _, sp := range specs {
-		raw, err := runAWS(ctx, region, "service-quotas", "get-service-quota",
-			"--service-code", "ec2",
-			"--quota-code", sp.code,
-		)
-		if err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s: %v", sp.code, err))
-			rep.Quotas = append(rep.Quotas, QuotaItem{
-				Code: sp.code,
-				Name: sp.name,
-				Unit: "vCPU",
-				OK:   false,
-				Note: "Could not query (check AWS CLI auth & servicequotas:GetServiceQuota permission)",
-			})
-			continue
+	for i, r := range results {
+		if r.warning != "" {
+			rep.Warnings = append(rep.Warnings, r.warning)
 		}
-		var resp struct {
-			Quota struct {
-				QuotaName string  `json:"QuotaName"`
-				Value     float64 `json:"Value"`
-				Unit      string  `json:"Unit"`
-			} `json:"Quota"`
+		if r.item != nil {
+			rep.Quotas = append(rep.Quotas, *r.item)
 		}
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("parse %s: %v", sp.code, err))
-			continue
-		}
-		name := resp.Quota.QuotaName
-		if name == "" {
-			name = sp.name
-		}
-		ok := resp.Quota.Value >= 4
-		if sp.code == "L-3819A6DF" && ok {
+		if specs[i].code == "L-3819A6DF" && r.ok {
 			spotOK = true
 		}
-		if sp.code == "L-DB2E81BA" && ok {
+		if specs[i].code == "L-DB2E81BA" && r.ok {
 			odOK = true
 		}
-		note := sp.note
-		if !ok {
-			note = fmt.Sprintf("Current limit is %.0f vCPUs — request >= 4 vCPUs in AWS Service Quotas", resp.Quota.Value)
-		}
-		rep.Quotas = append(rep.Quotas, QuotaItem{
-			Code:  sp.code,
-			Name:  name,
-			Limit: resp.Quota.Value,
-			Unit:  "vCPU",
-			OK:    ok,
-			Note:  note,
-		})
 	}
 
 	if useSpot {
