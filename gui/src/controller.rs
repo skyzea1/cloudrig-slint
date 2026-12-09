@@ -1,0 +1,1532 @@
+use crate::backend;
+use crate::regions::{
+    aws_region_label, default_aws_regions, default_gcp_zones, gcp_zone_label,
+};
+use crate::state::{
+    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
+    GcpDiscovery, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
+};
+use crate::updater;
+use crate::{
+    AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow, SnapshotRow,
+    APP_VERSION,
+};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+const MAX_LOG_LINES: usize = 600;
+const RECENT_LOG_COUNT: usize = 6;
+const DEFAULT_FX_RATE: f64 = 4.45;
+
+pub struct AppController {
+    provider: Provider,
+    currency: Currency,
+    backend_ok: bool,
+    busy: bool,
+    updating: bool,
+    checking_quota: bool,
+    checking_spend: bool,
+
+    status: BoxStatus,
+    config: BTreeMap<String, String>,
+    deps: Vec<DepStatus>,
+    bootstrap: BootstrapStatus,
+    snapshots: Vec<SnapshotInfo>,
+    gcp_disc: Option<GcpDiscovery>,
+    aws_disc: Option<AwsDiscovery>,
+    quota_report: Option<QuotaReport>,
+    aws_spend: Option<AwsSpendReport>,
+    update_info: Option<UpdateInfo>,
+
+    region_codes: Vec<String>,
+    hours_per_week: f32,
+    running_since: Option<Instant>,
+    logs: Vec<String>,
+
+    tx: Sender<BackendEvent>,
+    rx: Receiver<BackendEvent>,
+}
+
+impl AppController {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let backend_ok = backend::backend_is_available();
+        Self {
+            provider: Provider::Gcp,
+            currency: Currency::Myr,
+            backend_ok,
+            busy: false,
+            updating: false,
+            checking_quota: false,
+            checking_spend: false,
+            status: BoxStatus::default(),
+            config: BTreeMap::new(),
+            deps: Vec::new(),
+            bootstrap: BootstrapStatus::default(),
+            snapshots: Vec::new(),
+            gcp_disc: None,
+            aws_disc: None,
+            quota_report: None,
+            aws_spend: None,
+            update_info: None,
+            region_codes: default_gcp_zones(),
+            hours_per_week: 10.0,
+            running_since: None,
+            logs: Vec::new(),
+            tx,
+            rx,
+        }
+    }
+
+    pub fn init_and_bind(ui: &AppWindow) -> Rc<RefCell<Self>> {
+        let controller = Rc::new(RefCell::new(Self::new()));
+
+        {
+            let mut ctrl = controller.borrow_mut();
+            let state = ui.global::<AppState>();
+            state.set_app_version(APP_VERSION.into());
+            state.set_backend_ok(ctrl.backend_ok);
+            state.set_provider_index(ctrl.provider.to_index());
+            state.set_currency_index(0);
+            state.set_hours_per_week(ctrl.hours_per_week);
+            state.set_github_token(updater::read_github_token().into());
+
+            if !ctrl.backend_ok {
+                state.set_banner_ok(false);
+                state.set_banner_text(
+                    "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
+                );
+            } else {
+                state.set_banner_ok(true);
+                state.set_banner_text("Syncing cloud status & configuration...".into());
+                backend::fetch_config(ctrl.tx.clone());
+                backend::fetch_deps(ctrl.tx.clone());
+                backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
+                backend::fetch_gcp_discover(ctrl.tx.clone());
+                backend::fetch_snapshots(ctrl.tx.clone());
+            }
+
+            updater::check_for_updates(
+                ctrl.tx.clone(),
+                APP_VERSION.to_string(),
+                updater::read_github_token(),
+            );
+
+            ctrl.sync_region_model(ui);
+            ctrl.sync_hero_metrics(ui);
+            ctrl.sync_cost_estimator(ui);
+        }
+
+        Self::bind_callbacks(ui, &controller);
+        controller
+    }
+
+    fn bind_callbacks(ui: &AppWindow, ctrl_rc: &Rc<RefCell<Self>>) {
+        let logic = ui.global::<AppLogic>();
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_provider(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().select_provider(&ui, Provider::from_index(idx));
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_currency(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.currency = Currency::from_index(idx);
+                    ui.global::<AppState>().set_currency_index(idx);
+                    c.sync_hero_metrics(&ui);
+                    c.sync_gpu_presets(&ui);
+                    c.sync_cost_estimator(&ui);
+                    c.sync_aws_spend(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_sync_cloud(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().refresh_all(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_start_update(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_update(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_check_updates(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    let token = ui.global::<AppState>().get_github_token().to_string();
+                    ui.global::<AppState>()
+                        .set_update_status_text("Checking GitHub releases...".into());
+                    updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
+                }
+            });
+        }
+
+        {
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_open_releases(move || {
+                let c = ctrl.borrow();
+                let url = c
+                    .update_info
+                    .as_ref()
+                    .map(|u| u.release_url.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(updater::RELEASES_PAGE_URL);
+                backend::open_url(url);
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_dismiss_error_hint(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<AppState>().set_error_hint(SharedString::default());
+                }
+            });
+        }
+
+        // Home actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_start_and_play(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "open".into()], "Start & Play");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_stop_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "stop".into()], "Stop Box");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_create_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    let label = if c.vm_is_missing() {
+                        "Create Box"
+                    } else {
+                        "Start Box"
+                    };
+                    c.start_action(&ui, vec![p, "create".into()], label);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_destroy_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "destroy".into()], "Destroy Box");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_play_own_pc(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut()
+                        .start_action(&ui, vec!["own".into(), "open".into()], "Play Own PC");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_pair_sunshine(move |pin| {
+                if let Some(ui) = weak.upgrade() {
+                    let trimmed = pin.trim().to_string();
+                    if trimmed.len() == 4 {
+                        let mut c = ctrl.borrow_mut();
+                        c.start_action(
+                            &ui,
+                            vec!["pair".into(), trimmed],
+                            "Moonlight PIN Pairing",
+                        );
+                    }
+                }
+            });
+        }
+
+        {
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_check_bootstrap(move || {
+                let c = ctrl.borrow();
+                backend::fetch_bootstrap(c.tx.clone(), c.provider);
+            });
+        }
+
+        // Machine actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_region(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().select_region(&ui, idx);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_gpu_preset(move |machine_type, gpu_type| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().select_gpu_preset(
+                        &ui,
+                        machine_type.to_string(),
+                        gpu_type.to_string(),
+                    );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_vm_os_mode(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let val = if idx == 1 { "windows" } else { "linux" };
+                    c.config.insert("VM_OS_MODE".into(), val.into());
+                    ui.global::<AppState>().set_vm_os_mode_index(idx);
+                    c.save_entries(&ui, vec![("VM_OS_MODE".into(), val.into())]);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_all_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_all_settings(&ui);
+                }
+            });
+        }
+
+        // Safety actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_auto_stop(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let val = if enabled { "1" } else { "0" };
+                    c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
+                    ui.global::<AppState>().set_auto_stop_on_exit(enabled);
+                    c.save_entries(&ui, vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())]);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_arm_gcp_daily_stop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_action(
+                        &ui,
+                        vec!["gcp".into(), "watchdog".into()],
+                        "Arm GCP Daily Stop",
+                    );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_check_quotas(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.checking_quota = true;
+                    ui.global::<AppState>().set_checking_quota(true);
+                    backend::fetch_quota(c.tx.clone(), c.provider);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_quotas_console(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let url = ui.global::<AppState>().get_quota_console_url().to_string();
+                    if !url.is_empty() {
+                        backend::open_url(&url);
+                    }
+                }
+            });
+        }
+
+        // Spending actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_set_hours_per_week(move |hrs| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.hours_per_week = hrs.clamp(1.0, 40.0);
+                    ui.global::<AppState>().set_hours_per_week(c.hours_per_week);
+                    c.sync_cost_estimator(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_refresh_aws_spend(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.checking_spend = true;
+                    ui.global::<AppState>().set_checking_spend(true);
+                    backend::fetch_aws_spend(c.tx.clone());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_aws_billing(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let url = ui.global::<AppState>().get_aws_billing_url().to_string();
+                    let target = if url.is_empty() {
+                        "https://console.aws.amazon.com/billing/home#/"
+                    } else {
+                        url.as_str()
+                    };
+                    backend::open_url(target);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_create_gcp_snapshot(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_action(
+                        &ui,
+                        vec!["gcp".into(), "snapshot".into(), "create".into()],
+                        "Create GCP Snapshot",
+                    );
+                }
+            });
+        }
+
+        // Config & Wizard actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_browse_gcp_credentials(move || {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("GCP Service Account JSON", &["json"])
+                    .pick_file()
+                {
+                    if let Some(ui) = weak.upgrade() {
+                        let path_str = path.display().to_string();
+                        let state = ui.global::<AppState>();
+                        state.set_gcp_credentials_file(path_str.clone().into());
+                        let mut c = ctrl.borrow_mut();
+                        c.config
+                            .insert("GCP_CREDENTIALS_FILE".into(), path_str.clone());
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                if let Some(pid) = v.get("project_id").and_then(|x| x.as_str()) {
+                                    if state.get_gcp_project().trim().is_empty() {
+                                        state.set_gcp_project(pid.into());
+                                        c.config.insert("GCP_PROJECT".into(), pid.into());
+                                    }
+                                }
+                            }
+                        }
+                        c.save_all_settings(&ui);
+                    }
+                }
+            });
+        }
+
+        {
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_run_aws_configure(move || {
+                backend::run_aws_configure(ctrl.borrow().tx.clone());
+            });
+        }
+
+        {
+            logic.on_open_tailscale_keys(|| {
+                backend::open_url("https://login.tailscale.com/admin/settings/keys");
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_and_check_updates(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    let token = ui.global::<AppState>().get_github_token().to_string();
+                    updater::save_github_token(&token);
+                    ui.global::<AppState>()
+                        .set_banner_text("Saved GitHub token — checking for updates...".into());
+                    updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_and_sync_cloud(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.save_all_settings(&ui);
+                    c.refresh_all(&ui);
+                }
+            });
+        }
+
+        {
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_recheck_deps(move || {
+                backend::fetch_deps(ctrl.borrow().tx.clone());
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_install_dep(move |winget_id, name| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.busy = true;
+                    ui.global::<AppState>().set_busy(true);
+                    ui.global::<AppState>()
+                        .set_banner_text(format!("Installing {name} via winget...").into());
+                    backend::run_winget_install(
+                        c.tx.clone(),
+                        winget_id.to_string(),
+                        name.to_string(),
+                    );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_clear_logs(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.logs.clear();
+                    c.sync_log_models(&ui);
+                }
+            });
+        }
+    }
+
+    pub fn poll_events(&mut self, ui: &AppWindow) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                BackendEvent::ConfigLoaded(map) => {
+                    self.config = map;
+                    self.push_config_to_ui(ui);
+                    self.sync_region_model(ui);
+                    self.sync_gpu_presets(ui);
+                    self.sync_hero_metrics(ui);
+                    self.sync_cost_estimator(ui);
+                    self.update_setup_incomplete(ui);
+                }
+                BackendEvent::StatusLoaded(st) => {
+                    let is_running = st.state.eq_ignore_ascii_case("RUNNING");
+                    if is_running {
+                        if self.running_since.is_none() {
+                            self.running_since = Some(Instant::now());
+                        }
+                    } else {
+                        self.running_since = None;
+                    }
+                    self.status = st;
+                    self.sync_hero_metrics(ui);
+                }
+                BackendEvent::DepsLoaded(deps) => {
+                    self.deps = deps;
+                    self.sync_deps_model(ui);
+                }
+                BackendEvent::BootstrapLoaded(bs) => {
+                    self.bootstrap = bs;
+                    let state = ui.global::<AppState>();
+                    state.set_bootstrap_ready(self.bootstrap.ready);
+                    let tail: Vec<SharedString> = self
+                        .bootstrap
+                        .last_lines
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .rev()
+                        .map(|s| SharedString::from(s.as_str()))
+                        .collect();
+                    state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
+                }
+                BackendEvent::SnapshotsLoaded(snaps) => {
+                    self.snapshots = snaps;
+                    self.sync_storage_models(ui);
+                }
+                BackendEvent::GcpDiscovered(disc) => {
+                    for w in &disc.warnings {
+                        self.push_log(ui, format!("[WARN] {w}"));
+                    }
+                    if !disc.snapshots.is_empty() {
+                        self.snapshots = disc.snapshots.clone();
+                    }
+                    self.gcp_disc = Some(disc);
+                    self.sync_region_model(ui);
+                    self.sync_gpu_presets(ui);
+                    self.sync_hero_metrics(ui);
+                    self.sync_cost_estimator(ui);
+                    self.sync_storage_models(ui);
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(true);
+                    state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
+                }
+                BackendEvent::AwsDiscovered(disc) => {
+                    for w in &disc.warnings {
+                        self.push_log(ui, format!("[WARN] {w}"));
+                    }
+                    self.aws_disc = Some(disc);
+                    self.sync_region_model(ui);
+                    self.sync_gpu_presets(ui);
+                    self.sync_hero_metrics(ui);
+                    self.sync_cost_estimator(ui);
+                    self.sync_storage_models(ui);
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(true);
+                    state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
+                }
+                BackendEvent::QuotaLoaded(rep) => {
+                    self.checking_quota = false;
+                    ui.global::<AppState>().set_checking_quota(false);
+                    self.quota_report = Some(rep);
+                    self.sync_quota_model(ui);
+                }
+                BackendEvent::AwsSpendLoaded(rep) => {
+                    self.checking_spend = false;
+                    ui.global::<AppState>().set_checking_spend(false);
+                    self.aws_spend = Some(rep);
+                    self.sync_aws_spend(ui);
+                }
+                BackendEvent::UpdateChecked(info) => {
+                    self.update_info = Some(info);
+                    self.sync_update_ui(ui);
+                }
+                BackendEvent::UpdateApplied {
+                    ok,
+                    message,
+                    restart_exe,
+                } => {
+                    self.updating = false;
+                    let state = ui.global::<AppState>();
+                    state.set_updating(false);
+                    state.set_banner_ok(ok);
+                    state.set_banner_text(message.clone().into());
+                    self.push_log(
+                        ui,
+                        format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
+                    );
+                    if ok {
+                        if let Some(exe) = restart_exe {
+                            let _ = std::process::Command::new(exe).spawn();
+                            let _ = ui.hide();
+                        }
+                    }
+                }
+                BackendEvent::LogLine(line) => {
+                    self.push_log(ui, line);
+                }
+                BackendEvent::ActionFinished {
+                    ok,
+                    message,
+                    error_hint,
+                } => {
+                    self.busy = false;
+                    let state = ui.global::<AppState>();
+                    state.set_busy(false);
+                    state.set_banner_ok(ok);
+                    state.set_banner_text(message.clone().into());
+                    state.set_error_hint(error_hint.unwrap_or_default().into());
+                    self.push_log(
+                        ui,
+                        format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
+                    );
+                    backend::fetch_status(self.tx.clone(), self.provider);
+                    backend::fetch_deps(self.tx.clone());
+                }
+            }
+        }
+
+        // Live 1-second session timer refresh while VM is running
+        if self.running_since.is_some() {
+            self.sync_session_timer(ui);
+        }
+    }
+
+    fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+        if self.provider == provider {
+            return;
+        }
+        self.provider = provider;
+        self.status = BoxStatus::default();
+        self.running_since = None;
+        self.quota_report = None;
+        let state = ui.global::<AppState>();
+        state.set_provider_index(provider.to_index());
+        state.set_provider_short(provider.short_label().into());
+        state.set_has_quota_report(false);
+        self.sync_region_model(ui);
+        self.sync_gpu_presets(ui);
+        self.sync_hero_metrics(ui);
+        self.sync_cost_estimator(ui);
+        self.sync_storage_models(ui);
+        self.update_setup_incomplete(ui);
+        self.refresh_all(ui);
+    }
+
+    fn refresh_all(&mut self, ui: &AppWindow) {
+        if !self.backend_ok {
+            return;
+        }
+        let state = ui.global::<AppState>();
+        state.set_banner_ok(true);
+        state.set_banner_text(
+            format!("Syncing {} cloud status & live Spot pricing...", self.provider.short_label())
+                .into(),
+        );
+        backend::fetch_status(self.tx.clone(), self.provider);
+        match self.provider {
+            Provider::Gcp => {
+                backend::fetch_gcp_discover(self.tx.clone());
+                backend::fetch_snapshots(self.tx.clone());
+            }
+            Provider::Aws => {
+                backend::fetch_aws_discover(self.tx.clone());
+            }
+        }
+    }
+
+    fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
+        if !self.backend_ok || self.busy {
+            return;
+        }
+        self.busy = true;
+        let state = ui.global::<AppState>();
+        state.set_busy(true);
+        state.set_banner_ok(true);
+        state.set_banner_text(format!("Running {label}...").into());
+        state.set_error_hint(SharedString::default());
+        backend::run_action(self.tx.clone(), args, label);
+    }
+
+    fn start_update(&mut self, ui: &AppWindow) {
+        if self.updating {
+            return;
+        }
+        let Some(info) = self.update_info.as_ref() else {
+            return;
+        };
+        if info.asset_api_url.is_empty() {
+            backend::open_url(&info.release_url);
+            return;
+        }
+        self.updating = true;
+        let state = ui.global::<AppState>();
+        state.set_updating(true);
+        state.set_banner_ok(true);
+        state.set_banner_text(format!("Downloading CloudRig {}...", info.latest_version).into());
+        let token = state.get_github_token().to_string();
+        updater::apply_update(
+            self.tx.clone(),
+            info.asset_api_url.clone(),
+            info.latest_version.clone(),
+            token,
+        );
+    }
+
+    fn select_region(&mut self, ui: &AppWindow, idx: i32) {
+        let Some(code) = self.region_codes.get(idx as usize).cloned() else {
+            return;
+        };
+        let key = match self.provider {
+            Provider::Gcp => "GCP_ZONE",
+            Provider::Aws => "AWS_REGION",
+        };
+        self.config.insert(key.into(), code.clone());
+        ui.global::<AppState>().set_selected_region_index(idx);
+        self.save_entries(ui, vec![(key.into(), code)]);
+        self.refresh_all(ui);
+    }
+
+    fn select_gpu_preset(&mut self, ui: &AppWindow, machine_type: String, gpu_type: String) {
+        let mut entries = Vec::new();
+        match self.provider {
+            Provider::Gcp => {
+                self.config
+                    .insert("GCP_MACHINE_TYPE".into(), machine_type.clone());
+                self.config.insert("GCP_GPU_TYPE".into(), gpu_type.clone());
+                entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
+                entries.push(("GCP_GPU_TYPE".into(), gpu_type));
+            }
+            Provider::Aws => {
+                self.config
+                    .insert("AWS_INSTANCE_TYPE".into(), machine_type.clone());
+                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type));
+            }
+        }
+        self.sync_gpu_presets(ui);
+        self.sync_hero_metrics(ui);
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, entries);
+    }
+
+    fn save_entries(&mut self, ui: &AppWindow, entries: Vec<(String, String)>) {
+        if !self.backend_ok || entries.is_empty() {
+            return;
+        }
+        self.busy = true;
+        let state = ui.global::<AppState>();
+        state.set_busy(true);
+        state.set_banner_ok(true);
+        state.set_banner_text("Saving settings to .env...".into());
+        backend::save_config_batch(self.tx.clone(), entries);
+    }
+
+    fn save_all_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
+            "windows"
+        } else {
+            "linux"
+        };
+        let net_tier = if state.get_gcp_network_tier_index() == 1 {
+            "PREMIUM"
+        } else {
+            "STANDARD"
+        };
+        let display_mode = match state.get_display_mode_index() {
+            1 => "borderless",
+            2 => "windowed",
+            _ => "fullscreen",
+        };
+        let codec = match state.get_video_codec_index() {
+            1 => "H.264",
+            2 => "HEVC",
+            3 => "AV1",
+            _ => "auto",
+        };
+
+        let entries: Vec<(String, String)> = vec![
+            ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
+            ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
+            ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
+            ("GCP_NETWORK_TIER".into(), net_tier.into()),
+            ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
+            ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
+            ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
+            ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
+            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
+            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
+            ("AWS_DISK_GB".into(), state.get_aws_disk_gb().trim().into()),
+            ("VM_OS_MODE".into(), vm_os_mode.into()),
+            ("OWN_HOST".into(), state.get_own_host().trim().into()),
+            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
+            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
+            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
+            ("GAME_RES".into(), state.get_game_res().trim().into()),
+            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
+            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
+            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
+            ("GAME_VIDEO_CODEC".into(), codec.into()),
+            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
+            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
+            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
+            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
+            ("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()),
+            ("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()),
+        ];
+
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        updater::save_github_token(state.get_github_token().trim());
+        self.update_setup_incomplete(ui);
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, entries);
+    }
+
+    fn push_config_to_ui(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let get = |k: &str, default: &str| -> String {
+            self.config
+                .get(k)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+
+        state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
+        state.set_gcp_project(get("GCP_PROJECT", "").into());
+        state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
+        state.set_gcp_network_tier_index(
+            if get("GCP_NETWORK_TIER", "STANDARD").eq_ignore_ascii_case("PREMIUM") {
+                1
+            } else {
+                0
+            },
+        );
+        state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
+        state.set_gcp_vws_gpu(matches!(
+            get("GCP_VWS_GPU", "0").as_str(),
+            "1" | "true" | "TRUE" | "yes"
+        ));
+        state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
+        state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
+
+        state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
+        state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
+        state.set_aws_disk_gb(get("AWS_DISK_GB", "100").into());
+
+        state.set_vm_os_mode_index(
+            if get("VM_OS_MODE", "linux").eq_ignore_ascii_case("windows") {
+                1
+            } else {
+                0
+            },
+        );
+
+        state.set_own_host(get("OWN_HOST", "").into());
+        state.set_own_mac(get("OWN_MAC", "").into());
+
+        state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
+        state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
+        state.set_game_res(get("GAME_RES", "1920x1080").into());
+        state.set_game_fps(get("GAME_FPS", "60").into());
+        state.set_game_bitrate_kbps(get("GAME_BITRATE_KBPS", "20000").into());
+
+        let dm = get("GAME_DISPLAY_MODE", "fullscreen").to_ascii_lowercase();
+        state.set_display_mode_index(match dm.as_str() {
+            "borderless" => 1,
+            "windowed" => 2,
+            _ => 0,
+        });
+        let codec = get("GAME_VIDEO_CODEC", "auto").to_ascii_uppercase();
+        state.set_video_codec_index(match codec.as_str() {
+            "H.264" | "H264" => 1,
+            "HEVC" | "H.265" | "H265" => 2,
+            "AV1" => 3,
+            _ => 0,
+        });
+        state.set_game_perf_overlay(matches!(
+            get("GAME_PERF_OVERLAY", "0").as_str(),
+            "1" | "true" | "TRUE" | "yes"
+        ));
+
+        state.set_auto_stop_on_exit(!matches!(
+            get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
+            "0" | "false" | "FALSE" | "no"
+        ));
+        state.set_game_idle_min(get("GAME_IDLE_MIN", "30").into());
+        state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
+        state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
+        state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+    }
+
+    fn fx_rate(&self) -> f64 {
+        if let Some(d) = &self.gcp_disc {
+            if d.usd_to_myr > 0.5 {
+                return d.usd_to_myr;
+            }
+        }
+        if let Some(d) = &self.aws_disc {
+            if d.usd_to_myr > 0.5 {
+                return d.usd_to_myr;
+            }
+        }
+        if let Some(s) = &self.aws_spend {
+            if s.fx_rate > 0.5 {
+                return s.fx_rate;
+            }
+        }
+        DEFAULT_FX_RATE
+    }
+
+    fn format_money(&self, usd: f64) -> String {
+        match self.currency {
+            Currency::Myr => format!("RM {:.2}", usd * self.fx_rate()),
+            Currency::Usd => format!("${:.2}", usd),
+        }
+    }
+
+    fn format_rate(&self, usd_per_hr: f64) -> String {
+        match self.currency {
+            Currency::Myr => format!("RM {:.2}/hr", usd_per_hr * self.fx_rate()),
+            Currency::Usd => format!("${:.3}/hr", usd_per_hr),
+        }
+    }
+
+    fn vm_is_missing(&self) -> bool {
+        let s = self.status.state.to_ascii_uppercase();
+        !self.status.exists || s.is_empty() || s == "NOT_FOUND" || s == "NOT_CREATED" || s == "UNKNOWN"
+    }
+
+    fn current_spot_usd_per_hr(&self) -> f64 {
+        if self.status.est_hourly_usd > 0.0 {
+            return self.status.est_hourly_usd;
+        }
+        match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("n1-standard-4");
+                self.gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.presets.iter().find(|p| p.machine_type == mt))
+                    .map(|p| p.est_spot_usd_per_hour)
+                    .unwrap_or(0.16)
+            }
+            Provider::Aws => {
+                let mt = self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("g4dn.xlarge");
+                self.aws_disc
+                    .as_ref()
+                    .and_then(|d| d.presets.iter().find(|p| p.machine_type == mt))
+                    .map(|p| p.est_spot_usd_per_hour)
+                    .unwrap_or(0.18)
+            }
+        }
+    }
+
+    fn sync_hero_metrics(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let raw_state = if self.status.state.is_empty() {
+            "UNKNOWN"
+        } else {
+            self.status.state.as_str()
+        };
+        let running = raw_state.eq_ignore_ascii_case("RUNNING");
+        state.set_provider_short(self.provider.short_label().into());
+        state.set_vm_state(raw_state.to_ascii_uppercase().into());
+        state.set_vm_running(running);
+        state.set_vm_missing(self.vm_is_missing());
+
+        let loc_code = match self.provider {
+            Provider::Gcp => {
+                if !self.status.zone.is_empty() {
+                    self.status.zone.clone()
+                } else {
+                    self.config
+                        .get("GCP_ZONE")
+                        .cloned()
+                        .unwrap_or_else(|| "asia-southeast1-b".into())
+                }
+            }
+            Provider::Aws => {
+                if !self.status.region.is_empty() {
+                    self.status.region.clone()
+                } else {
+                    self.config
+                        .get("AWS_REGION")
+                        .cloned()
+                        .unwrap_or_else(|| "ap-southeast-1".into())
+                }
+            }
+        };
+        let loc_pretty = match self.provider {
+            Provider::Gcp => gcp_zone_label(&loc_code),
+            Provider::Aws => aws_region_label(&loc_code),
+        };
+        state.set_vm_location(loc_pretty.into());
+
+        let shape = if !self.status.machine_type.is_empty() {
+            self.status.machine_type.clone()
+        } else {
+            match self.provider {
+                Provider::Gcp => self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .cloned()
+                    .unwrap_or_else(|| "n1-standard-4".into()),
+                Provider::Aws => self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .cloned()
+                    .unwrap_or_else(|| "g4dn.xlarge".into()),
+            }
+        };
+        state.set_vm_shape(shape.into());
+        state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
+        state.set_vm_public_ip(self.status.external_ip.clone().into());
+        state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
+        self.sync_session_timer(ui);
+    }
+
+    fn sync_session_timer(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        if let Some(started) = self.running_since {
+            let secs = started.elapsed().as_secs();
+            let hrs = secs / 3600;
+            let mins = (secs % 3600) / 60;
+            let rem = secs % 60;
+            let usd = (secs as f64 / 3600.0) * self.current_spot_usd_per_hr();
+            state.set_vm_session_timer(
+                format!("{hrs:02}:{mins:02}:{rem:02} ({})", self.format_money(usd)).into(),
+            );
+        } else {
+            state.set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+        }
+    }
+
+    fn sync_region_model(&mut self, ui: &AppWindow) {
+        let (codes, current) = match self.provider {
+            Provider::Gcp => {
+                let discovered = self
+                    .gcp_disc
+                    .as_ref()
+                    .map(|d| d.zones.clone())
+                    .filter(|z| !z.is_empty())
+                    .unwrap_or_else(default_gcp_zones);
+                let cur = self
+                    .config
+                    .get("GCP_ZONE")
+                    .cloned()
+                    .unwrap_or_else(|| "asia-southeast1-b".into());
+                (discovered, cur)
+            }
+            Provider::Aws => {
+                let discovered = self
+                    .aws_disc
+                    .as_ref()
+                    .map(|d| d.regions.clone())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(default_aws_regions);
+                let cur = self
+                    .config
+                    .get("AWS_REGION")
+                    .cloned()
+                    .unwrap_or_else(|| "ap-southeast-1".into());
+                (discovered, cur)
+            }
+        };
+
+        let mut list = codes;
+        if !current.is_empty() && !list.iter().any(|c| c == &current) {
+            list.insert(0, current.clone());
+        }
+        let selected_idx = list.iter().position(|c| c == &current).unwrap_or(0) as i32;
+        let labels: Vec<SharedString> = list
+            .iter()
+            .map(|c| match self.provider {
+                Provider::Gcp => SharedString::from(gcp_zone_label(c)),
+                Provider::Aws => SharedString::from(aws_region_label(c)),
+            })
+            .collect();
+        self.region_codes = list;
+
+        let state = ui.global::<AppState>();
+        state.set_region_options(ModelRc::new(VecModel::from(labels)));
+        state.set_selected_region_index(selected_idx);
+    }
+
+    fn sync_gpu_presets(&self, ui: &AppWindow) {
+        let mut rows: Vec<GpuPresetRow> = Vec::new();
+        match self.provider {
+            Provider::Gcp => {
+                let active_mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("n1-standard-4");
+                if let Some(disc) = &self.gcp_disc {
+                    for p in &disc.presets {
+                        rows.push(GpuPresetRow {
+                            machine_type: p.machine_type.clone().into(),
+                            gpu_type: p.gpu_type.clone().into(),
+                            gpu_label: p.gpu_label.clone().into(),
+                            spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
+                            ondemand_price: if p.est_ondemand_usd_per_hour > 0.0 {
+                                self.format_rate(p.est_ondemand_usd_per_hour).into()
+                            } else {
+                                "—".into()
+                            },
+                            source_label: if p.live_price { "LIVE" } else { "EST" }.into(),
+                            live_price: p.live_price,
+                            selected: p.machine_type == active_mt,
+                        });
+                    }
+                }
+            }
+            Provider::Aws => {
+                let active_mt = self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("g4dn.xlarge");
+                if let Some(disc) = &self.aws_disc {
+                    for p in &disc.presets {
+                        rows.push(GpuPresetRow {
+                            machine_type: p.machine_type.clone().into(),
+                            gpu_type: SharedString::default(),
+                            gpu_label: p.gpu_label.clone().into(),
+                            spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
+                            ondemand_price: "—".into(),
+                            source_label: if p.live_price { "LIVE" } else { "EST" }.into(),
+                            live_price: p.live_price,
+                            selected: p.machine_type == active_mt,
+                        });
+                    }
+                }
+            }
+        }
+        ui.global::<AppState>()
+            .set_gpu_presets(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn sync_cost_estimator(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let monthly_hours = (self.hours_per_week as f64) * 4.33;
+        let spot_hr = self.current_spot_usd_per_hr();
+        let monthly_compute_usd = monthly_hours * spot_hr;
+
+        let total_disk_gb: f64 = match self.provider {
+            Provider::Gcp => {
+                let os_gb: f64 = state.get_gcp_disk_gb().trim().parse().unwrap_or(60.0);
+                let games_gb: f64 = state.get_gcp_games_disk_gb().trim().parse().unwrap_or(100.0);
+                os_gb + games_gb
+            }
+            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(100.0),
+        };
+        let monthly_disk_usd = total_disk_gb * 0.08;
+
+        let bitrate_kbps: f64 = state
+            .get_game_bitrate_kbps()
+            .trim()
+            .parse()
+            .unwrap_or(20000.0);
+        let gb_per_hr = bitrate_kbps * 3600.0 / 8.0 / 1_000_000.0;
+        let monthly_gb = gb_per_hr * monthly_hours;
+
+        let monthly_egress_usd = match self.provider {
+            Provider::Gcp => (monthly_gb - 200.0).max(0.0) * 0.085,
+            Provider::Aws => monthly_gb * 0.09,
+        };
+        let total_usd = monthly_compute_usd + monthly_disk_usd + monthly_egress_usd;
+        let fx = self.fx_rate();
+
+        state.set_monthly_hours_label(format!("({:.0} hrs/month)", monthly_hours).into());
+        state.set_monthly_compute_text(self.format_money(monthly_compute_usd).into());
+        state.set_monthly_compute_sub(format!("{} Spot", self.format_rate(spot_hr)).into());
+        state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
+        state.set_monthly_disk_sub(format!("{:.0} GB stored", total_disk_gb).into());
+        state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
+        state.set_monthly_egress_free(monthly_egress_usd < 0.01);
+        state.set_monthly_egress_sub(
+            format!(
+                "{:.1} GB/hr ({:.0} GB/mo @ {:.0} Mbps)",
+                gb_per_hr,
+                monthly_gb,
+                bitrate_kbps / 1000.0
+            )
+            .into(),
+        );
+        state.set_monthly_total_text(
+            format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
+        );
+        state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
+        let tip = match self.provider {
+            Provider::Gcp => "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier.",
+            Provider::Aws => "AWS charges ~$0.09/GB internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
+        };
+        state.set_egress_tip(tip.into());
+    }
+
+    fn sync_quota_model(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(rep) = &self.quota_report else {
+            state.set_has_quota_report(false);
+            return;
+        };
+        state.set_has_quota_report(true);
+        state.set_quota_all_ok(rep.all_ok);
+        state.set_quota_console_url(rep.console_url.clone().into());
+        let warnings: Vec<SharedString> = rep
+            .warnings
+            .iter()
+            .map(|w| SharedString::from(w.as_str()))
+            .collect();
+        state.set_quota_warnings(ModelRc::new(VecModel::from(warnings)));
+
+        let rows: Vec<QuotaRow> = rep
+            .quotas
+            .iter()
+            .map(|q| {
+                let label = if !q.name.is_empty() {
+                    q.name.clone()
+                } else if !q.metric.is_empty() {
+                    q.metric.clone()
+                } else {
+                    q.code.clone()
+                };
+                QuotaRow {
+                    label: label.into(),
+                    scope: q.scope.clone().into(),
+                    limit_text: format!("{:.0} {}", q.limit, q.unit).trim().into(),
+                    usage_text: format!("{:.0}", q.usage).into(),
+                    ok: q.ok,
+                    note: q.note.clone().into(),
+                }
+            })
+            .collect();
+        state.set_quota_rows(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn sync_aws_spend(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(rep) = &self.aws_spend else {
+            state.set_has_aws_spend(false);
+            return;
+        };
+        state.set_has_aws_spend(true);
+        state.set_aws_spend_available(rep.available);
+        let total = if rep.total_myr > 0.0 && self.currency == Currency::Myr {
+            format!("RM {:.2} (${:.2})", rep.total_myr, rep.total_usd)
+        } else {
+            format!("{} (${:.2})", self.format_money(rep.total_usd), rep.total_usd)
+        };
+        state.set_aws_spend_total(total.into());
+        state.set_aws_spend_period(format!("{} -> {}", rep.period_start, rep.period_end).into());
+        state.set_aws_spend_note(rep.note.clone().into());
+        state.set_aws_billing_url(rep.console_url.clone().into());
+    }
+
+    fn sync_storage_models(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let disk_rows: Vec<DiskRow> = match self.provider {
+            Provider::Gcp => self
+                .gcp_disc
+                .as_ref()
+                .map(|d| {
+                    d.disks
+                        .iter()
+                        .map(|dk| DiskRow {
+                            summary: format!(
+                                "{}  |  {} GB  |  {}  |  {}",
+                                dk.name, dk.size_gb, dk.r#type, dk.status
+                            )
+                            .into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Provider::Aws => self
+                .aws_disc
+                .as_ref()
+                .map(|d| {
+                    d.disks
+                        .iter()
+                        .map(|dk| DiskRow {
+                            summary: format!(
+                                "{}  |  {} GB  |  {}  |  {}",
+                                dk.name, dk.size_gb, dk.r#type, dk.status
+                            )
+                            .into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        state.set_disk_rows(ModelRc::new(VecModel::from(disk_rows)));
+
+        let snap_rows: Vec<SnapshotRow> = self
+            .snapshots
+            .iter()
+            .map(|s| SnapshotRow {
+                summary: format!(
+                    "{}  |  {} GB  |  {}  |  {}",
+                    s.name, s.disk_size_gb, s.status, s.created_at
+                )
+                .into(),
+            })
+            .collect();
+        state.set_snapshot_rows(ModelRc::new(VecModel::from(snap_rows)));
+    }
+
+    fn sync_deps_model(&self, ui: &AppWindow) {
+        let rows: Vec<DepRow> = self
+            .deps
+            .iter()
+            .map(|d| {
+                let winget_id = match d.name.to_ascii_lowercase().as_str() {
+                    "moonlight" => "MoonlightGameStreamingProject.Moonlight",
+                    "tailscale" => "tailscale.tailscale",
+                    "aws" => "Amazon.AWSCLI",
+                    "gcloud" => "Google.CloudSDK",
+                    _ => "",
+                };
+                let detail = if d.installed {
+                    if d.path.is_empty() {
+                        "Installed".to_string()
+                    } else {
+                        d.path.clone()
+                    }
+                } else if !d.required_for.is_empty() {
+                    d.required_for.clone()
+                } else {
+                    "Not installed".to_string()
+                };
+                DepRow {
+                    name: d.name.clone().into(),
+                    installed: d.installed,
+                    detail: detail.into(),
+                    winget_id: winget_id.into(),
+                }
+            })
+            .collect();
+        ui.global::<AppState>()
+            .set_dep_rows(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn sync_update_ui(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(info) = &self.update_info else {
+            return;
+        };
+        state.set_update_available(info.update_available);
+        state.set_latest_version(info.latest_version.clone().into());
+        state.set_release_notes(info.release_notes.clone().into());
+
+        if let Some(err) = &info.error {
+            state.set_update_status_text(err.clone().into());
+            state.set_update_status_level("error".into());
+        } else if let Some(hint) = &info.private_hint {
+            state.set_update_status_text(hint.clone().into());
+            state.set_update_status_level("warn".into());
+        } else if info.update_available {
+            let mb = info.asset_size as f64 / (1024.0 * 1024.0);
+            let msg = if info.asset_size > 0 {
+                format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
+            } else {
+                format!("Update available: {}", info.latest_version)
+            };
+            state.set_update_status_text(msg.into());
+            state.set_update_status_level("ok".into());
+        } else {
+            state.set_update_status_text(
+                format!("Up to date (latest: {}).", info.latest_version).into(),
+            );
+            state.set_update_status_level("ok".into());
+        }
+    }
+
+    fn update_setup_incomplete(&self, ui: &AppWindow) {
+        let incomplete = match self.provider {
+            Provider::Gcp => {
+                self.config
+                    .get("GCP_PROJECT")
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                    || self
+                        .config
+                        .get("GCP_CREDENTIALS_FILE")
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+            }
+            Provider::Aws => false,
+        };
+        ui.global::<AppState>().set_setup_incomplete(incomplete);
+    }
+
+    fn push_log(&mut self, ui: &AppWindow, line: String) {
+        self.logs.push(line);
+        if self.logs.len() > MAX_LOG_LINES {
+            let excess = self.logs.len() - MAX_LOG_LINES;
+            self.logs.drain(0..excess);
+        }
+        self.sync_log_models(ui);
+    }
+
+    fn sync_log_models(&self, ui: &AppWindow) {
+        let to_row = |line: &String| -> LogRow {
+            let level = if line.starts_with("[ERROR]") || line.starts_with("[ERR]") {
+                "error"
+            } else if line.starts_with("[OK]") {
+                "ok"
+            } else if line.starts_with("[WARN]") {
+                "warn"
+            } else {
+                "info"
+            };
+            LogRow {
+                text: SharedString::from(line.as_str()),
+                level: SharedString::from(level),
+            }
+        };
+
+        let all: Vec<LogRow> = self.logs.iter().map(to_row).collect();
+        let start = self.logs.len().saturating_sub(RECENT_LOG_COUNT);
+        let recent: Vec<LogRow> = self.logs[start..].iter().map(to_row).collect();
+
+        let state = ui.global::<AppState>();
+        state.set_all_logs(ModelRc::new(VecModel::from(all)));
+        state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
