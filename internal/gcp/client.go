@@ -617,10 +617,17 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
 			accel = accel + "-vws"
 		}
+		gpuCount := env.GetInt("GCP_GPU_COUNT", 1)
+		if gpuCount < 1 {
+			gpuCount = 1
+		}
+		if gpuCount > 8 {
+			gpuCount = 8
+		}
 		payload["guestAccelerators"] = []map[string]any{
 			{
 				"acceleratorType":  fmt.Sprintf("zones/%s/acceleratorTypes/%s", c.Zone, accel),
-				"acceleratorCount": 1,
+				"acceleratorCount": gpuCount,
 			},
 		}
 	}
