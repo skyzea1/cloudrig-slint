@@ -1,0 +1,20 @@
+# Secrets and local environment
+.env
+*.pem
+*.key
+*service-account*.json
+gcp-key.json
+
+# Build outputs
+/bin/
+/dist/
+*.exe
+cloudrig
+cloudrig-gui
+gui/target/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
