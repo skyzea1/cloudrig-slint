@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -527,6 +528,79 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
 		}
 		return 0
+	case "disk":
+		action := ""
+		if len(args) > 1 {
+			action = args[1]
+		}
+		switch action {
+		case "resize":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>]")
+				return 1
+			}
+			newSize, err := strconv.Atoi(strings.TrimSpace(args[2]))
+			if err != nil || newSize <= 0 {
+				out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", args[2]))
+				return 1
+			}
+			diskName := gcp.GamesDiskName(name)
+			configKey := "GCP_GAMES_DISK_GB"
+			for i := 3; i < len(args); i++ {
+				switch args[i] {
+				case "--boot":
+					diskName = name
+					configKey = "GCP_DISK_GB"
+				case "--games":
+					diskName = gcp.GamesDiskName(name)
+					configKey = "GCP_GAMES_DISK_GB"
+				case "--name":
+					if i+1 < len(args) {
+						diskName = args[i+1]
+						configKey = ""
+						i++
+					}
+				}
+			}
+			out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
+			if err := c.ResizeDisk(ctx, diskName, newSize); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if configKey != "" {
+				_ = env.Set(configKey, strconv.Itoa(newSize))
+			}
+			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, newSize))
+			return 0
+		case "restore":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig gcp disk restore <snapshot-name> [--size <gb>]")
+				return 1
+			}
+			snapName := strings.TrimSpace(args[2])
+			sizeGB := 0
+			for i := 3; i < len(args); i++ {
+				if args[i] == "--size" && i+1 < len(args) {
+					sizeGB, _ = strconv.Atoi(strings.TrimSpace(args[i+1]))
+					i++
+				}
+			}
+			diskType := env.Get("GCP_DISK_TYPE")
+			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", gcp.GamesDiskName(name), c.Zone, snapName))
+			ref, err := c.RestoreGamesDiskFromSnapshot(ctx, name, snapName, sizeGB, diskType)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if sizeGB > 0 {
+				_ = env.Set("GCP_GAMES_DISK_GB", strconv.Itoa(sizeGB))
+			}
+			out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
+			return 0
+		default:
+			out.Die("usage: cloudrig gcp disk [resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
+			return 1
+		}
 	case "snapshot":
 		action := "list"
 		if len(args) > 1 {
@@ -580,7 +654,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
 		return 0
 	default:
-		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|snapshot|watchdog|machines|regions|quota]")
+		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
 		return 1
 	}
 }

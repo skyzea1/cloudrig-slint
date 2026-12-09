@@ -53,6 +53,8 @@ if [ -n "$GAMES_DEV" ]; then
   fi
   mkdir -p /home/gamer/Games
   mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games || true
+  # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
+  resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
   chown -R gamer:gamer /home/gamer/Games
   if ! grep -q "/home/gamer/Games" /etc/fstab; then
     echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
