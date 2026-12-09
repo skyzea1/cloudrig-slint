@@ -862,17 +862,30 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_install_dep(move |winget_id, name| {
+            logic.on_install_dep(move |winget_id, name, force_reinstall| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.busy = true;
-                    ui.global::<AppState>().set_busy(true);
-                    ui.global::<AppState>()
-                        .set_banner_text(format!("Installing {name} via winget...").into());
+                    let verb = if force_reinstall {
+                        "Reinstalling"
+                    } else {
+                        "Installing"
+                    };
+                    let status = format!("{verb} {name} via winget...");
+                    let state = ui.global::<AppState>();
+                    state.set_busy(true);
+                    state.set_dep_installing(true);
+                    state.set_dep_installing_name(name.clone());
+                    state.set_dep_install_progress(0.05);
+                    state.set_dep_install_percent(5);
+                    state.set_dep_install_text(status.clone().into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text(status.into());
                     backend::run_winget_install(
                         c.tx.clone(),
                         winget_id.to_string(),
                         name.to_string(),
+                        force_reinstall,
                     );
                 }
             });
@@ -1228,6 +1241,21 @@ impl AppController {
                         }
                     }
                 }
+                BackendEvent::DepInstallProgress {
+                    tool_name,
+                    percent,
+                    stage,
+                } => {
+                    let state = ui.global::<AppState>();
+                    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+                    state.set_dep_installing(true);
+                    state.set_dep_installing_name(tool_name.into());
+                    state.set_dep_install_progress(frac);
+                    state.set_dep_install_percent(percent as i32);
+                    state.set_dep_install_text(stage.clone().into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text(stage.into());
+                }
                 BackendEvent::LogLine(line) => {
                     self.push_log(ui, line);
                 }
@@ -1238,10 +1266,19 @@ impl AppController {
                 } => {
                     self.busy = false;
                     let state = ui.global::<AppState>();
+                    let was_dep_install = state.get_dep_installing();
                     state.set_busy(false);
+                    state.set_dep_installing(false);
+                    state.set_dep_installing_name(SharedString::default());
+                    state.set_dep_install_progress(0.0);
+                    state.set_dep_install_percent(0);
+                    state.set_dep_install_text(SharedString::default());
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
                     state.set_error_hint(error_hint.unwrap_or_default().into());
+                    if was_dep_install {
+                        self.show_toast(ui, ok, message.clone());
+                    }
                     self.push_log(
                         ui,
                         format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
