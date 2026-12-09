@@ -90,6 +90,10 @@ pub struct DepStatus {
     #[serde(default)]
     pub installed: bool,
     #[serde(default)]
+    pub broken: bool,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub required_for: String,

@@ -56,6 +56,7 @@ pub struct AppController {
     running_since: Option<Instant>,
     env_path: String,
     log_filter_index: i32,
+    log_newest_first: bool,
     toast_expires_at: Option<Instant>,
     recent_log_dedup: HashMap<String, Instant>,
     logs: Vec<String>,
@@ -99,6 +100,7 @@ impl AppController {
             running_since: None,
             env_path: ".env".into(),
             log_filter_index: 0,
+            log_newest_first: true,
             toast_expires_at: None,
             recent_log_dedup: HashMap::new(),
             logs: Vec::new(),
@@ -616,6 +618,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_safety_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_safety_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_toggle_auto_stop(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
@@ -808,7 +820,15 @@ impl AppController {
                     let token = updater::sanitize_token(&state.get_github_token());
                     state.set_github_token(token.clone().into());
                     c.config.insert("GITHUB_TOKEN".into(), token.clone());
-                    if let Err(err) = updater::save_github_token(&token) {
+                    if c.backend_ok {
+                        c.save_entries(
+                            &ui,
+                            "github",
+                            "GitHub Token",
+                            vec![("GITHUB_TOKEN".into(), token.clone())],
+                            false,
+                        );
+                    } else if let Err(err) = updater::save_github_token(&token) {
                         c.push_log(&ui, format!("[WARN] Could not save GitHub token to .env: {err}"));
                     }
                     state.set_update_status_level("info".into());
@@ -939,6 +959,19 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_log_order(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.log_newest_first = !c.log_newest_first;
+                    ui.global::<AppState>().set_log_newest_first(c.log_newest_first);
+                    c.sync_log_models(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_copy_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().copy_logs(&ui);
@@ -1006,6 +1039,23 @@ impl AppController {
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
                     if ok {
+                        match section.as_str() {
+                            "gcp" => state.set_gcp_dirty(false),
+                            "aws" => state.set_aws_dirty(false),
+                            "windows" => state.set_windows_dirty(false),
+                            "own" => state.set_own_dirty(false),
+                            "streaming" => state.set_streaming_dirty(false),
+                            "safety" => state.set_safety_dirty(false),
+                            "all" => {
+                                state.set_gcp_dirty(false);
+                                state.set_aws_dirty(false);
+                                state.set_windows_dirty(false);
+                                state.set_own_dirty(false);
+                                state.set_streaming_dirty(false);
+                                state.set_safety_dirty(false);
+                            }
+                            _ => {}
+                        }
                         state.set_last_saved_section(section.into());
                     }
                     self.show_toast(ui, ok, message);
@@ -1653,6 +1703,23 @@ impl AppController {
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
+    fn save_safety_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let mut entries = vec![
+            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
+            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
+            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
+        ];
+        if self.provider == Provider::Gcp {
+            entries.push(("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()));
+            entries.push(("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()));
+        }
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.save_entries(ui, "safety", "Safety settings", entries, false);
+    }
+
     fn save_all_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
@@ -1741,8 +1808,7 @@ impl AppController {
             self.config.insert(k.clone(), v.clone());
         }
         let clean_gh = updater::sanitize_token(&state.get_github_token());
-        state.set_github_token(clean_gh.clone().into());
-        let _ = updater::save_github_token(&clean_gh);
+        state.set_github_token(clean_gh.into());
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
@@ -2950,7 +3016,15 @@ impl AppController {
                     "gcloud" => "Google.CloudSDK",
                     _ => "",
                 };
-                let detail = if d.installed {
+                let detail = if d.broken {
+                    if !d.error.is_empty() && !d.path.is_empty() {
+                        format!("{} ({})", d.error, d.path)
+                    } else if !d.error.is_empty() {
+                        d.error.clone()
+                    } else {
+                        format!("Broken executable ({})", d.path)
+                    }
+                } else if d.installed {
                     if d.path.is_empty() {
                         "Installed".to_string()
                     } else {
@@ -2964,6 +3038,7 @@ impl AppController {
                 DepRow {
                     name: d.name.clone().into(),
                     installed: d.installed,
+                    broken: d.broken,
                     detail: detail.into(),
                     winget_id: winget_id.into(),
                 }
@@ -3240,6 +3315,10 @@ impl AppController {
             })
             .map(to_row)
             .collect();
+        let mut filtered = filtered;
+        if self.log_newest_first {
+            filtered.reverse();
+        }
 
         let shown_count = filtered.len() as i32;
         let total_count = self.logs.len() as i32;
