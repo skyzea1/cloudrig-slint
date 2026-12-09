@@ -76,6 +76,11 @@ export global AppState {
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
     in-out property <string> error-hint: "";
+    in-out property <bool> toast-visible: false;
+    in-out property <bool> toast-ok: true;
+    in-out property <string> toast-text: "";
+    in-out property <string> last-saved-section: "";
+    in-out property <string> env-path: ".env";
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
@@ -125,6 +130,10 @@ export global AppState {
     in-out property <[string]> bootstrap-lines: [];
     in-out property <[LogRow]> recent-logs: [];
     in-out property <[LogRow]> all-logs: [];
+    in-out property <int> log-filter-index: 0; // 0=All, 1=Warn/Error, 2=UI, 3=Backend
+    in-out property <int> log-total-count: 0;
+    in-out property <int> log-shown-count: 0;
+    in-out property <int> log-error-count: 0;
 
     // Machine tab — Wizard, OS & Storage, Region/Zone & GPU, Provisioning
     in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Provisioning, 2=Region & GPU, 3=Review
@@ -228,6 +237,7 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback dismiss-toast();
 
     // Home actions
     callback start-and-play();
@@ -251,6 +261,11 @@ export global AppLogic {
     callback select-disk-type(int);
     callback toggle-spot(bool);
     callback save-all-settings();
+    callback save-gcp-settings();
+    callback save-aws-settings();
+    callback save-windows-settings();
+    callback save-own-pc-settings();
+    callback save-streaming-settings();
 
     // Safety actions
     callback toggle-auto-stop(bool);
@@ -278,6 +293,7 @@ export global AppLogic {
     callback select-game-bitrate(int);
 
     // Logs actions
+    callback select-log-filter(int);
     callback copy-logs();
     callback download-logs();
     callback clear-logs();

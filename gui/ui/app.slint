@@ -114,6 +114,7 @@ export component AppWindow inherits Window {
                     }
                     NavItem {
                         label: "Logs";
+                        badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
                         active: AppState.active-tab == 5;
                         clicked => { AppState.active-tab = 5; }
                     }
@@ -351,6 +352,45 @@ export component AppWindow inherits Window {
                     if AppState.active-tab == 4 : ConfigTab { }
                     if AppState.active-tab == 5 : LogsTab { }
                 }
+            }
+        }
+    }
+
+    // Floating Save / Feedback Toast Notification (bottom-right)
+    if AppState.toast-visible : Rectangle {
+        x: root.width - self.width - 24px;
+        y: root.height - self.height - 24px;
+        width: 380px;
+        background: AppState.toast-ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+        border-color: AppState.toast-ok ? Theme.accent-green : Theme.accent-red;
+        border-width: 1px;
+        border-radius: Theme.radius-md;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000088;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 10px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 10px;
+            alignment: space-between;
+
+            Text {
+                text: (AppState.toast-ok ? "✓ " : "✕ ") + AppState.toast-text;
+                color: AppState.toast-ok ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 700;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            ActionButton {
+                text: "×";
+                variant: "ghost";
+                compact: true;
+                clicked => { AppLogic.dismiss-toast(); }
             }
         }
     }

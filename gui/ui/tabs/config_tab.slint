@@ -3,13 +3,35 @@ import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
 import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
 
+component SettingLabel inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+
+    width: 220px;
+    spacing: 2px;
+    alignment: center;
+
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-size: Theme.font-sm;
+        font-weight: 600;
+    }
+    Text {
+        text: root.hint;
+        color: Theme.text-muted;
+        font-size: Theme.font-xs;
+        wrap: word-wrap;
+    }
+}
+
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
     // Sub-section segmented bar (fixed height so it never stretches vertically)
     HorizontalLayout {
-        alignment: start;
+        alignment: space-between;
         height: 40px;
 
         Rectangle {
@@ -40,6 +62,14 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
         }
+
+        Text {
+            text: "Config file: \{AppState.env-path}";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 
     // SECTION 0: Cloud & Streaming Settings
@@ -49,13 +79,36 @@ export component ConfigTab inherits VerticalLayout {
 
         // GCP Card
         Card {
-            Text { text: "Google Cloud (GCP)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-
-            GridLayout {
+            HorizontalLayout {
+                alignment: space-between;
                 spacing: Theme.space-sm;
 
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Google Cloud (GCP)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text {
+                        text: "Authentication, project ID, instance naming, and network tier for GCP Compute Engine Spot GPU VMs.";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all" : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+            }
+
+            GridLayout {
+                spacing: Theme.space-md;
+
                 Row {
-                    Text { text: "Service Account JSON"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    SettingLabel {
+                        title: "Service Account JSON";
+                        hint: "GCP key file with Compute Admin role (avoids needing gcloud CLI).";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         LineEdit {
@@ -72,15 +125,24 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "GCP Project ID"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "GCP Project ID";
+                        hint: "Target Google Cloud project with Compute Engine API enabled.";
+                    }
                     LineEdit { height: 34px; placeholder-text: "my-gcp-project-id"; text <=> AppState.gcp-project; }
                 }
                 Row {
-                    Text { text: "Instance Name"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Instance Name";
+                        hint: "VM name created and managed by CloudRig in GCP.";
+                    }
                     LineEdit { height: 34px; text <=> AppState.gcp-instance-name; }
                 }
                 Row {
-                    Text { text: "Network Tier"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Network Tier";
+                        hint: "STANDARD includes 200 GiB/mo free egress; PREMIUM lowers latency.";
+                    }
                     ComboBox {
                         height: 34px;
                         model: ["STANDARD (200 GiB/mo free)", "PREMIUM (Low latency)"];
@@ -88,58 +150,127 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
-                    Text { text: "Windows Custom Image"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Windows Custom Image";
+                        hint: "Optional pre-baked GCP image; leave blank for reinstall.sh.";
+                    }
                     LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for reinstall.sh)"; text <=> AppState.gcp-custom-image; }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
-                    Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "NVIDIA vWS (GRID)";
+                        hint: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
+                    }
                     CheckBox { height: 28px; text: "Enable vWS GPU license"; checked <=> AppState.gcp-vws-gpu; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    text: "Save GCP Settings";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-gcp-settings(); }
                 }
             }
         }
 
         // AWS Card
         Card {
-            Text { text: "Amazon Web Services (AWS)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-
-            GridLayout {
+            HorizontalLayout {
+                alignment: space-between;
                 spacing: Theme.space-sm;
 
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Amazon Web Services (AWS)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text {
+                        text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential setup.";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if AppState.last-saved-section == "aws" || AppState.last-saved-section == "all" : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+            }
+
+            GridLayout {
+                spacing: Theme.space-md;
+
                 Row {
-                    Text { text: "EC2 Instance Name"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    SettingLabel {
+                        title: "EC2 Instance Name";
+                        hint: "Name tag used to find and manage your EC2 gaming VM.";
+                    }
                     LineEdit { height: 34px; text <=> AppState.aws-instance-name; }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
-                    Text { text: "Windows Custom AMI"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Windows Custom AMI";
+                        hint: "Optional pre-baked AMI ID (ami-...); blank uses reinstall.sh.";
+                    }
                     LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for reinstall.sh)"; text <=> AppState.aws-windows-ami; }
                 }
             }
 
             HorizontalLayout {
-                alignment: start;
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
                 ActionButton {
                     text: "Run `aws configure` in Terminal";
                     compact: true;
                     clicked => { AppLogic.run-aws-configure(); }
+                }
+                ActionButton {
+                    text: "Save AWS Settings";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-aws-settings(); }
                 }
             }
         }
 
         // Windows 11 Pro (bin456789/reinstall) Card
         if AppState.vm-os-mode-index == 1 : Card {
-            Text { text: "Windows 11 Pro (bin456789/reinstall DD / ISO)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-            Text {
-                text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Windows 11 Pro (bin456789/reinstall DD / ISO)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text {
+                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if AppState.last-saved-section == "windows" || AppState.last-saved-section == "all" : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
             }
 
             GridLayout {
-                spacing: Theme.space-sm;
+                spacing: Theme.space-md;
 
                 Row {
-                    Text { text: "Win 11 DD Image URL"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    SettingLabel {
+                        title: "Win 11 DD Image URL";
+                        hint: "Direct raw/vhd/gz/xz/zst image URL; blank auto-installs official ISO.";
+                    }
                     LineEdit {
                         height: 34px;
                         placeholder-text: "https://.../win11pro.raw.gz (optional — empty = official Win 11 Pro ISO)";
@@ -147,7 +278,10 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Win 11 Admin Password"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Win 11 Admin Password";
+                        hint: "Windows Administrator & reinstall.sh SSH password (defaults to SUNSHINE_PASS).";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         LineEdit {
@@ -165,35 +299,106 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
             }
+
+            HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    text: "Save Windows Settings";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-windows-settings(); }
+                }
+            }
         }
 
         // Own PC Card
         Card {
-            Text { text: "Own PC / Home Server ($0.00/hr Streaming)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-
-            GridLayout {
+            HorizontalLayout {
+                alignment: space-between;
                 spacing: Theme.space-sm;
 
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Own PC / Home Server ($0.00/hr Streaming)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text {
+                        text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if AppState.last-saved-section == "own" || AppState.last-saved-section == "all" : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+            }
+
+            GridLayout {
+                spacing: Theme.space-md;
+
                 Row {
-                    Text { text: "Own PC Host / IP"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    SettingLabel {
+                        title: "Own PC Host / IP";
+                        hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
+                    }
                     LineEdit { height: 34px; placeholder-text: "192.168.1.50 or my-pc.ts.net"; text <=> AppState.own-host; }
                 }
                 Row {
-                    Text { text: "Wake-on-LAN MAC"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Wake-on-LAN MAC";
+                        hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
+                    }
                     LineEdit { height: 34px; placeholder-text: "AA:BB:CC:DD:EE:FF (optional)"; text <=> AppState.own-mac; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    text: "Save Own PC Settings";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-own-pc-settings(); }
                 }
             }
         }
 
         // Tailscale & Moonlight Card
         Card {
-            Text { text: "Tailscale & Moonlight Streaming"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-
-            GridLayout {
+            HorizontalLayout {
+                alignment: space-between;
                 spacing: Theme.space-sm;
 
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Tailscale & Moonlight Streaming"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text {
+                        text: "Private VPN mesh connection and Moonlight video stream quality (lower bitrate reduces cloud egress cost).";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all" : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+            }
+
+            GridLayout {
+                spacing: Theme.space-md;
+
                 Row {
-                    Text { text: "Tailscale Auth Key"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    SettingLabel {
+                        title: "Tailscale Auth Key";
+                        hint: "Reusable auth key so your cloud VM joins your tailnet automatically.";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         LineEdit {
@@ -211,11 +416,17 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Tailscale Hostname"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Tailscale Hostname";
+                        hint: "Device name your cloud VM advertises on your Tailscale network.";
+                    }
                     LineEdit { height: 34px; text <=> AppState.tailscale-hostname; }
                 }
                 Row {
-                    Text { text: "Resolution"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Resolution";
+                        hint: "Output stream resolution passed to Moonlight (or choose Custom).";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         ComboBox {
@@ -242,7 +453,10 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Frame Rate (FPS)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Frame Rate (FPS)";
+                        hint: "Target stream frame rate; match your monitor refresh rate.";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         ComboBox {
@@ -261,7 +475,10 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Bitrate (Mbps / kbps)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Bitrate (Mbps / kbps)";
+                        hint: "Higher = sharper video; 15-20 Mbps balances quality & egress cost.";
+                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         ComboBox {
@@ -297,7 +514,10 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Display Mode"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Display Mode";
+                        hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
+                    }
                     ComboBox {
                         height: 34px;
                         model: ["fullscreen", "borderless", "windowed"];
@@ -305,7 +525,10 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Video Codec"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Video Codec";
+                        hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
+                    }
                     ComboBox {
                         height: 34px;
                         model: ["auto", "H.264", "HEVC", "AV1"];
@@ -313,8 +536,22 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
                 Row {
-                    Text { text: "Performance Overlay"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    SettingLabel {
+                        title: "Performance Overlay";
+                        hint: "Displays live decode latency, FPS, and packet loss in Moonlight.";
+                    }
                     CheckBox { height: 28px; text: "Show FPS / latency / packet-loss HUD"; checked <=> AppState.game-perf-overlay; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    text: "Save Streaming Settings";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-streaming-settings(); }
                 }
             }
         }
@@ -350,7 +587,7 @@ export component ConfigTab inherits VerticalLayout {
             }
 
             Text {
-                text: "Use a fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint.";
+                text: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -391,10 +628,19 @@ export component ConfigTab inherits VerticalLayout {
         }
 
         HorizontalLayout {
-            alignment: start;
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            Text {
+                text: "Each card saves independently, or save everything at once:";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+
             ActionButton {
                 text: "Save All Settings";
-                variant: "primary";
+                variant: "secondary";
                 enabled: !AppState.busy;
                 clicked => { AppLogic.save-all-settings(); }
             }
@@ -430,9 +676,10 @@ export component ConfigTab inherits VerticalLayout {
             if AppState.provider-index == 0 : VerticalLayout {
                 spacing: Theme.space-sm;
                 Text {
-                    text: "Select your GCP Service Account JSON key (Compute Admin role):";
+                    text: "Select your GCP Service Account JSON key (Compute Admin role). Project ID will be detected automatically:";
                     color: Theme.text-secondary;
                     font-size: Theme.font-sm;
+                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     alignment: start;
@@ -474,6 +721,11 @@ export component ConfigTab inherits VerticalLayout {
                     placeholder-text: "tskey-auth-...";
                     input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
                     text <=> AppState.tailscale-auth-key;
+                }
+                ActionButton {
+                    text: AppState.show-tailscale-key ? "Hide" : "Show";
+                    compact: true;
+                    clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
                 }
                 ActionButton {
                     text: "Open Tailscale Keys Page";
