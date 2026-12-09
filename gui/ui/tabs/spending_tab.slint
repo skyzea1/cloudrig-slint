@@ -5,6 +5,7 @@ import { Card, ActionButton, MetricTile } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
+    alignment: start;
 
     // Monthly Cost & Streaming Egress Estimator Card
     Card {
@@ -28,6 +29,7 @@ export component SpendingTab inherits VerticalLayout {
 
             Slider {
                 width: 240px;
+                height: 24px;
                 minimum: 1.0;
                 maximum: 40.0;
                 value <=> AppState.hours-per-week;
@@ -110,7 +112,7 @@ export component SpendingTab inherits VerticalLayout {
         }
 
         if !AppState.has-aws-spend : Text {
-            text: "Click 'Refresh Live AWS Spend' to query your real AWS Cost Explorer unblended month-to-date spend.";
+            text: "Click 'Refresh Live AWS Spend' to query your AWS Cost Explorer unblended month-to-date spend.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
             wrap: word-wrap;

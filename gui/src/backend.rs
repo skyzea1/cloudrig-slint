@@ -205,6 +205,30 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
     None
 }
 
+/// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
+fn extract_clean_stderr(raw_stderr: &str) -> String {
+    let mut messages = Vec::new();
+    for line in raw_stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
+            if !ev.text.is_empty() {
+                let first_line = ev.text.lines().next().unwrap_or(&ev.text).trim();
+                messages.push(first_line.to_string());
+            }
+        } else if !trimmed.starts_with('{') {
+            messages.push(trimmed.to_string());
+        }
+    }
+    if messages.is_empty() {
+        raw_stderr.lines().next().unwrap_or("").trim().to_string()
+    } else {
+        messages.join(" — ")
+    }
+}
+
 pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
     let label = label.into();
     let bin = find_backend();
@@ -306,10 +330,11 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() && stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
+        let clean = extract_clean_stderr(&stderr);
+        return Err(if clean.is_empty() {
             format!("backend exited with {}", out.status)
         } else {
-            stderr
+            clean
         });
     }
     Ok(stdout)
@@ -329,7 +354,7 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] Status check failed: {e}"
+                "[WARN] Status check: {e}"
             )));
         }
     });
@@ -349,7 +374,7 @@ pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] GCP discovery failed: {e}"
+                "[WARN] GCP discovery: {e}"
             )));
         }
     });
@@ -369,7 +394,7 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] AWS discovery failed: {e}"
+                "[WARN] AWS discovery: {e}"
             )));
         }
     });
@@ -395,7 +420,7 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
             },
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Quota check failed: {e}"
+                    "[WARN] Quota check: {e}"
                 )));
             }
         }
@@ -421,7 +446,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
             },
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] AWS spend check failed: {e}"
+                    "[WARN] AWS spend check: {e}"
                 )));
             }
         }

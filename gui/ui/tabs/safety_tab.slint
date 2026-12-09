@@ -1,10 +1,11 @@
 import { CheckBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton } from "../components.slint";
+import { Card, Divider, StatusPill, ActionButton } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
+    alignment: start;
 
     // 3-Layer Cost Protection Card
     Card {
@@ -18,22 +19,29 @@ export component SafetyTab inherits VerticalLayout {
         // Layer 1
         VerticalLayout {
             spacing: 4px;
+            alignment: start;
+
             CheckBox {
-                text: "Layer 1 — Auto-Stop Cloud VM immediately when Moonlight closes";
+                height: 28px;
+                text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
             Text {
-                text: "When enabled, Start & Play waits for Moonlight to close and automatically stops your GCP/AWS VM so billing stops within seconds.";
+                text: "When enabled, Start & Play waits for Moonlight to exit and stops your GCP/AWS VM within seconds.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
         }
 
+        Divider { }
+
         // Layer 2
         VerticalLayout {
-            spacing: 6px;
+            spacing: 8px;
+            alignment: start;
+
             Text {
                 text: "Layer 2 — In-VM 3-Signal Idle Watchdog & Session Cap";
                 color: Theme.text-primary;
@@ -41,7 +49,7 @@ export component SafetyTab inherits VerticalLayout {
                 font-weight: 700;
             }
             Text {
-                text: "Tracks Tailscale outbound stream (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam unpacking/disk writes (plus 20-min boot grace).";
+                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period).";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -51,16 +59,20 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 80px; text <=> AppState.game-idle-min; }
+                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; }
 
-                Text { text: "Max Session Hard Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 80px; text <=> AppState.game-max-session-hours; }
+                Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; }
             }
         }
 
+        Divider { }
+
         // Layer 3
         VerticalLayout {
-            spacing: 6px;
+            spacing: 8px;
+            alignment: start;
+
             Text {
                 text: "Layer 3 — Cloud-Side Daily Forced Stop (GCP Instance Schedule)";
                 color: Theme.text-primary;
@@ -72,10 +84,10 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 130px; text <=> AppState.gcp-daily-stop-cron; }
+                LineEdit { width: 120px; height: 34px; text <=> AppState.gcp-daily-stop-cron; }
 
                 Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 170px; text <=> AppState.gcp-timezone; }
+                LineEdit { width: 170px; height: 34px; text <=> AppState.gcp-timezone; }
 
                 ActionButton {
                     text: "Arm GCP Daily Stop";
@@ -137,7 +149,7 @@ export component SafetyTab inherits VerticalLayout {
         }
 
         if !AppState.has-quota-report : Text {
-            text: "Click 'Check Live GPU Quotas' to verify your GCP/AWS Spot GPU quota before creating a VM.";
+            text: "Click 'Check Live GPU Quotas' to verify your GCP or AWS Spot GPU quota before launching a VM.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
             wrap: word-wrap;
@@ -175,7 +187,7 @@ export component SafetyTab inherits VerticalLayout {
                         Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; }
                         Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
                         Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; }
-                        Text { text: "Usage / Unit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
+                        Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
                         Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
                         Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
                     }
@@ -190,7 +202,7 @@ export component SafetyTab inherits VerticalLayout {
                             Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
                             Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
                             Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                            Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 130px; vertical-alignment: center; overflow: elide; }
+                            Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
                             Text {
                                 text: q.ok ? "OK" : "NEED QUOTA";
                                 color: q.ok ? Theme.accent-green : Theme.accent-red;

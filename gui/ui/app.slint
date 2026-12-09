@@ -30,11 +30,11 @@ export {
 }
 
 export component AppWindow inherits Window {
-    title: "CloudRig \{AppState.app-version} — GCP & AWS Spot Cloud Gaming";
-    preferred-width: 1120px;
-    preferred-height: 740px;
-    min-width: 900px;
-    min-height: 600px;
+    title: "CloudRig Slint \{AppState.app-version} — Spot Cloud Gaming";
+    preferred-width: 1140px;
+    preferred-height: 760px;
+    min-width: 920px;
+    min-height: 620px;
     background: Theme.bg-canvas;
 
     HorizontalLayout {
@@ -42,8 +42,6 @@ export component AppWindow inherits Window {
         Rectangle {
             width: 204px;
             background: Theme.bg-sidebar;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
 
             VerticalLayout {
                 padding: Theme.space-lg;
@@ -70,7 +68,7 @@ export component AppWindow inherits Window {
                             font-weight: 800;
                         }
                         Text {
-                            text: AppState.app-version;
+                            text: "Slint \{AppState.app-version}";
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
                         }
@@ -125,10 +123,11 @@ export component AppWindow inherits Window {
                     border-color: Theme.border-subtle;
                     border-width: 1px;
                     border-radius: Theme.radius-md;
+                    vertical-stretch: 0;
 
                     VerticalLayout {
                         padding: 10px;
-                        spacing: 4px;
+                        spacing: 3px;
                         Text {
                             text: "ACTIVE ENGINE";
                             color: Theme.text-muted;
@@ -152,6 +151,12 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Crisp 1px Sidebar Separator
+        Rectangle {
+            width: 1px;
+            background: Theme.border-subtle;
+        }
+
         // Main Right Area (Top Bar + Banner + Scrollable Content)
         VerticalLayout {
             horizontal-stretch: 1;
@@ -159,9 +164,8 @@ export component AppWindow inherits Window {
             // Top Action Bar
             Rectangle {
                 height: 58px;
+                vertical-stretch: 0;
                 background: Theme.bg-sidebar;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
 
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
@@ -244,12 +248,13 @@ export component AppWindow inherits Window {
                 }
             }
 
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
             // Live Status Banner Strip
             Rectangle {
                 height: 34px;
+                vertical-stretch: 0;
                 background: Theme.bg-card;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
 
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
@@ -286,7 +291,9 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Scrollable Main Content Viewport
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Scrollable Main Content Viewport (alignment: start prevents vertical stretching!)
             ScrollView {
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
@@ -294,6 +301,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding: Theme.space-lg;
                     spacing: Theme.space-md;
+                    alignment: start;
 
                     if AppState.active-tab == 0 : HomeTab { }
                     if AppState.active-tab == 1 : MachineTab { }
@@ -326,7 +334,7 @@ export component AppWindow inherits Window {
                 spacing: Theme.space-md;
 
                 Text {
-                    text: "Confirm Destroy Cloud VM";
+                    text: "Confirm Delete Cloud VM";
                     color: Theme.text-primary;
                     font-size: Theme.font-title;
                     font-weight: 700;
@@ -348,7 +356,7 @@ export component AppWindow inherits Window {
                         clicked => { AppState.confirm-destroy-open = false; }
                     }
                     ActionButton {
-                        text: "Yes, Destroy VM";
+                        text: "Yes, Delete VM";
                         variant: "danger";
                         clicked => {
                             AppState.confirm-destroy-open = false;

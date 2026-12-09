@@ -1,5 +1,14 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
+
+/// Deserializes JSON `null` as `T::default()` (Go encodes nil slices as `null`).
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -90,7 +99,7 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
-    #[serde(default, alias = "lines")]
+    #[serde(default, alias = "lines", deserialize_with = "deserialize_null_default")]
     pub last_lines: Vec<String>,
 }
 
@@ -136,17 +145,17 @@ pub struct GcpDiskInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GcpDiscovery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub zones: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub presets: Vec<GcpPreset>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<GcpDiskInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshots: Vec<SnapshotInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
 }
 
@@ -176,15 +185,15 @@ pub struct AwsDiskInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AwsDiscovery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub presets: Vec<AwsPreset>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<AwsDiskInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
 }
 
@@ -218,9 +227,9 @@ pub struct QuotaReport {
     pub all_ok: bool,
     #[serde(default)]
     pub console_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub quotas: Vec<QuotaItem>,
 }
 

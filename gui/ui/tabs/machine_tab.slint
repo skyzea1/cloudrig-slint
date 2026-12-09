@@ -5,6 +5,7 @@ import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.s
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
+    alignment: start;
 
     // Live GPU Catalog & Region Card
     Card {
@@ -51,23 +52,41 @@ export component MachineTab inherits VerticalLayout {
                 font-size: Theme.font-sm;
                 font-weight: 600;
                 vertical-alignment: center;
+                width: 90px;
             }
 
             ComboBox {
-                width: 360px;
+                width: 380px;
+                height: 34px;
                 model: AppState.region-options;
                 current-index <=> AppState.selected-region-index;
                 selected => { AppLogic.select-region(self.current-index); }
             }
         }
 
-        if AppState.gpu-presets.length == 0 : Text {
-            text: AppState.provider-index == 0
-                ? "Click Refresh Catalog after adding GCP credentials to load live zone GPUs & pricing."
-                : "Click Refresh Catalog after running `aws configure` to load live regional Spot GPUs.";
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
+        if AppState.gpu-presets.length == 0 : HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: space-between;
+
+            Text {
+                text: AppState.provider-index == 0
+                    ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Refresh Catalog."
+                    : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Refresh Catalog.";
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            ActionButton {
+                text: "Open Config";
+                compact: true;
+                clicked => {
+                    AppState.active-tab = 4;
+                    AppState.config-section = 0;
+                }
+            }
         }
 
         if AppState.gpu-presets.length > 0 : Rectangle {
@@ -88,7 +107,7 @@ export component MachineTab inherits VerticalLayout {
                     Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
                     Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
                     if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
-                    Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 72px; }
+                    Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 64px; }
                     Text { text: ""; width: 86px; }
                 }
 
@@ -140,7 +159,7 @@ export component MachineTab inherits VerticalLayout {
                             color: preset.live-price ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             font-weight: 600;
-                            width: 72px;
+                            width: 64px;
                             vertical-alignment: center;
                         }
                         HorizontalLayout {
@@ -167,31 +186,34 @@ export component MachineTab inherits VerticalLayout {
     // VM OS Mode & Disk Sizing Card
     Card {
         Text {
-            text: "VM OS Mode & Disk Sizing";
+            text: "VM Operating System & Storage";
             color: Theme.text-primary;
             font-size: Theme.font-subhead;
             font-weight: 700;
         }
 
         HorizontalLayout {
-            spacing: Theme.space-sm;
+            spacing: Theme.space-md;
             alignment: start;
 
             Text {
                 text: "OS Mode:";
                 color: Theme.text-secondary;
                 font-size: Theme.font-sm;
+                font-weight: 600;
                 vertical-alignment: center;
+                width: 90px;
             }
 
             Rectangle {
+                height: 38px;
                 background: Theme.bg-input;
                 border-color: Theme.border-subtle;
                 border-width: 1px;
                 border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
-                    padding: 3px;
+                    padding: 4px;
                     spacing: 4px;
                     SegmentedOption {
                         text: "Linux (Ubuntu + Steam)";
@@ -212,10 +234,10 @@ export component MachineTab inherits VerticalLayout {
             alignment: start;
 
             Text { text: "Boot Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 80px; text <=> AppState.gcp-disk-gb; }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; }
 
             Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 80px; text <=> AppState.gcp-games-disk-gb; }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; }
 
             Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
@@ -225,7 +247,7 @@ export component MachineTab inherits VerticalLayout {
             alignment: start;
 
             Text { text: "Root EBS Volume (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 80px; text <=> AppState.aws-disk-gb; }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; }
         }
 
         HorizontalLayout {

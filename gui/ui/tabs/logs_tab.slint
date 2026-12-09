@@ -4,6 +4,7 @@ import { Card, ActionButton } from "../components.slint";
 
 export component LogsTab inherits VerticalLayout {
     spacing: Theme.space-md;
+    alignment: start;
 
     HorizontalLayout {
         alignment: space-between;
@@ -32,6 +33,7 @@ export component LogsTab inherits VerticalLayout {
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
+                alignment: start;
 
                 if AppState.all-logs.length == 0 : Text {
                     text: "No log entries yet.";

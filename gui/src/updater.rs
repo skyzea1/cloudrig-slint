@@ -17,6 +17,23 @@ fn is_gui_exe_asset(name: &str) -> bool {
         || (low.starts_with("cloudrig-gui-") && low.ends_with(".exe"))
 }
 
+/// Cleans a user-pasted GitHub token (strips whitespace, quotes, newlines, and Bearer/token prefix).
+pub fn sanitize_token(raw: &str) -> String {
+    let mut s = raw
+        .replace(['\r', '\n'], "")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string();
+    for prefix in ["Bearer ", "bearer ", "token ", "Token "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+        }
+    }
+    s
+}
+
 #[derive(Debug, Deserialize)]
 struct GhAsset {
     name: String,
@@ -65,6 +82,11 @@ pub fn cleanup_old_binary() {
 }
 
 fn env_file_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CLOUDRIG_ENV") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p.trim());
+        }
+    }
     let cwd = PathBuf::from(".env");
     if cwd.exists() {
         return cwd;
@@ -83,11 +105,13 @@ fn env_file_path() -> PathBuf {
 /// Reads optional `GITHUB_TOKEN` from environment or local `.env` (for private repo updates).
 pub fn read_github_token() -> String {
     if let Ok(v) = std::env::var("GITHUB_TOKEN") {
-        if !v.trim().is_empty() {
-            return v.trim().to_string();
+        let clean = sanitize_token(&v);
+        if !clean.is_empty() {
+            return clean;
         }
     }
     for path in [
+        env_file_path(),
         PathBuf::from(".env"),
         std::env::current_exe()
             .ok()
@@ -98,7 +122,7 @@ pub fn read_github_token() -> String {
             for line in content.lines() {
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
-                    let val = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                    let val = sanitize_token(rest);
                     if !val.is_empty() {
                         return val;
                     }
@@ -109,30 +133,37 @@ pub fn read_github_token() -> String {
     String::new()
 }
 
-/// Saves or updates `GITHUB_TOKEN` in `.env` without disturbing other settings.
-pub fn save_github_token(token: &str) {
+/// Saves or updates `GITHUB_TOKEN` in `.env` atomically without disturbing other settings.
+pub fn save_github_token(token: &str) -> Result<(), String> {
+    let clean = sanitize_token(token);
     let path = env_file_path();
     let existing = fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
         if line.trim_start().starts_with("GITHUB_TOKEN=") {
-            if !token.trim().is_empty() {
-                lines.push(format!("GITHUB_TOKEN={}", token.trim()));
+            if !clean.is_empty() {
+                lines.push(format!("GITHUB_TOKEN={clean}"));
             }
             replaced = true;
         } else {
             lines.push(line.to_string());
         }
     }
-    if !replaced && !token.trim().is_empty() {
-        lines.push(format!("GITHUB_TOKEN={}", token.trim()));
+    if !replaced && !clean.is_empty() {
+        lines.push(format!("GITHUB_TOKEN={clean}"));
     }
     let mut out = lines.join("\n");
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    let _ = fs::write(path, out);
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp, &out).map_err(|e| format!("write temp .env: {e}"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, &out).map_err(|e| format!("write .env: {e}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 fn parse_semver(tag: &str) -> (u64, u64, u64) {
@@ -155,8 +186,9 @@ pub fn check_for_updates(
     token_override: String,
 ) {
     thread::spawn(move || {
-        let token = if !token_override.trim().is_empty() {
-            token_override.trim().to_string()
+        let cleaned_override = sanitize_token(&token_override);
+        let token = if !cleaned_override.is_empty() {
+            cleaned_override
         } else {
             read_github_token()
         };
@@ -173,6 +205,8 @@ pub fn check_for_updates(
             "\n%{http_code}",
             "-H",
             "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
             "-H",
             "User-Agent: CloudRig-Updater",
         ]);
@@ -217,20 +251,30 @@ pub fn check_for_updates(
                     }
                 } else if (code == "404" || code == "401") && token.is_empty() {
                     info.private_hint = Some(
-                        "Repo is private — add a read-only GitHub token (Contents: Read) in Config for 1-click updates."
+                        "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
                             .to_string(),
                     );
-                } else if code == "401" || code == "403" {
+                } else if code == "401" {
+                    info.error = Some(
+                        "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read."
+                            .to_string(),
+                    );
+                } else if code == "403" {
                     info.error = Some(format!(
-                        "GitHub token rejected (HTTP {code}) — ensure Contents: Read permission on {GITHUB_REPO}."
+                        "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
                     ));
                 } else if code == "404" {
                     info.error = Some(format!(
-                        "GitHub returned HTTP 404 — verify your token has access to private repo {GITHUB_REPO}."
+                        "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
                     ));
-                } else if !out.status.success() {
+                } else if code.is_empty() || code == "000" || !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    info.error = Some(format!("Update check failed: {}", err.trim()));
+                    let detail = err.trim();
+                    info.error = Some(if detail.is_empty() {
+                        "Could not reach GitHub API (check internet connection).".to_string()
+                    } else {
+                        format!("Update check failed: {detail}")
+                    });
                 } else {
                     info.error = Some(format!("GitHub API returned HTTP {code}"));
                 }
@@ -265,8 +309,9 @@ pub fn apply_update(
 
         let new_path = PathBuf::from(format!("{}.new", exe_path.display()));
         let old_path = PathBuf::from(format!("{}.old", exe_path.display()));
-        let token = if !token_override.trim().is_empty() {
-            token_override.trim().to_string()
+        let cleaned_override = sanitize_token(&token_override);
+        let token = if !cleaned_override.is_empty() {
+            cleaned_override
         } else {
             read_github_token()
         };
@@ -284,6 +329,8 @@ pub fn apply_update(
             "180",
             "-H",
             "Accept: application/octet-stream",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
             "-H",
             "User-Agent: CloudRig-Updater",
         ]);

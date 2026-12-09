@@ -5,9 +5,10 @@ import { Card, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../co
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
+    alignment: start;
 
     if AppState.setup-incomplete : CalloutBanner {
-        message: "First-time setup needed: add your Cloud credentials & Tailscale Auth Key.";
+        message: "Finish setup to get started: add your cloud credentials and Tailscale Auth Key.";
         action-label: "Open Setup Wizard";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
@@ -46,11 +47,11 @@ export component HomeTab inherits VerticalLayout {
                 StatusPill {
                     text: AppState.vm-state;
                     accent: AppState.vm-running ? Theme.accent-green
-                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED") ? Theme.accent-amber
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
                     bg: AppState.vm-running ? Theme.accent-green-soft
-                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED") ? Theme.accent-amber-soft
+                        : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
                         : Theme.bg-input;
                 }
             }
@@ -71,7 +72,7 @@ export component HomeTab inherits VerticalLayout {
                 value: AppState.vm-location;
             }
             MetricTile {
-                label: "GPU SHAPE";
+                label: "MACHINE TYPE";
                 value: AppState.vm-shape;
             }
             MetricTile {
@@ -109,25 +110,25 @@ export component HomeTab inherits VerticalLayout {
             alignment: start;
 
             ActionButton {
-                text: "Start & Play (Moonlight)";
+                text: "Start & Play";
                 variant: "success";
                 enabled: !AppState.busy && AppState.backend-ok;
                 clicked => { AppLogic.start-and-play(); }
             }
             ActionButton {
-                text: "Stop Box";
+                text: "Stop VM";
                 variant: "secondary";
                 enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
                 clicked => { AppLogic.stop-box(); }
             }
             ActionButton {
-                text: AppState.vm-missing ? "Create / Build Box" : "Provision / Start";
+                text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
                 variant: "secondary";
                 enabled: !AppState.busy && AppState.backend-ok;
                 clicked => { AppLogic.create-box(); }
             }
             ActionButton {
-                text: "Destroy Box";
+                text: "Delete VM";
                 variant: "danger";
                 enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
                 clicked => { AppState.confirm-destroy-open = true; }
@@ -135,7 +136,8 @@ export component HomeTab inherits VerticalLayout {
             Rectangle { horizontal-stretch: 1; }
             ActionButton {
                 text: "Refresh";
-                variant: "ghost";
+                variant: "secondary";
+                compact: true;
                 enabled: !AppState.busy && AppState.backend-ok;
                 clicked => { AppLogic.sync-cloud(); }
             }
@@ -158,7 +160,7 @@ export component HomeTab inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 StatusPill {
-                    text: "$0.00/hr — Zero Cloud Cost";
+                    text: "$0.00/hr — Local / Tailscale";
                     accent: Theme.accent-green;
                     bg: Theme.accent-green-soft;
                 }
@@ -192,7 +194,7 @@ export component HomeTab inherits VerticalLayout {
                 vertical-alignment: center;
             }
             ActionButton {
-                text: "Play Own PC (Moonlight)";
+                text: "Play Own PC";
                 variant: "primary";
                 compact: true;
                 enabled: !AppState.busy && AppState.backend-ok;
@@ -216,7 +218,7 @@ export component HomeTab inherits VerticalLayout {
             alignment: space-between;
 
             Text {
-                text: "Moonlight PIN Pairing & Bootstrap";
+                text: "Moonlight Pairing & VM Bootstrap";
                 color: Theme.text-primary;
                 font-size: Theme.font-subhead;
                 font-weight: 700;
@@ -243,6 +245,7 @@ export component HomeTab inherits VerticalLayout {
 
             LineEdit {
                 width: 110px;
+                height: 32px;
                 placeholder-text: "1234";
                 text <=> AppState.pair-pin;
             }
@@ -298,7 +301,7 @@ export component HomeTab inherits VerticalLayout {
 
             ActionButton {
                 text: "View Full Logs";
-                variant: "ghost";
+                variant: "secondary";
                 compact: true;
                 clicked => { AppState.active-tab = 5; }
             }
