@@ -35,7 +35,7 @@ export struct SnapshotRow {
 
 export struct LogRow {
     text: string,
-    level: string, // "ok" | "warn" | "error" | "info"
+    level: string, // "ok" | "warn" | "error" | "ui" | "info"
 }
 
 export struct ActiveVmRow {
@@ -200,8 +200,12 @@ export global AppState {
     in-out property <bool> show-tailscale-key: false;
     in-out property <string> tailscale-hostname: "cloudrig-box";
     in-out property <string> game-res: "1920x1080";
+    in-out property <int> game-res-index: 1; // 0=720p, 1=1080p, 2=1440p, 3=4K, 4=2560x1080, 5=3440x1440, 6=Custom
     in-out property <string> game-fps: "60";
+    in-out property <int> game-fps-index: 1; // 0=30, 1=60, 2=90, 3=120, 4=144, 5=Custom
     in-out property <string> game-bitrate-kbps: "20000";
+    in-out property <int> game-bitrate-index: 3; // 0=5M..8=150M, 9=Custom
+    in-out property <string> game-bitrate-mbps-label: "20.0 Mbps";
     in-out property <int> display-mode-index: 0; // 0=fullscreen, 1=borderless, 2=windowed
     in-out property <int> video-codec-index: 0;  // 0=auto, 1=H.264, 2=HEVC, 3=AV1
     in-out property <bool> game-perf-overlay: false;
@@ -266,7 +270,12 @@ export global AppLogic {
     callback save-and-sync-cloud();
     callback recheck-deps();
     callback install-dep(string, string);
+    callback select-game-res(int);
+    callback select-game-fps(int);
+    callback select-game-bitrate(int);
 
     // Logs actions
+    callback copy-logs();
+    callback download-logs();
     callback clear-logs();
 }

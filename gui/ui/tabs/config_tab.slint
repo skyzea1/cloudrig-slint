@@ -215,15 +215,85 @@ export component ConfigTab inherits VerticalLayout {
                     LineEdit { height: 34px; text <=> AppState.tailscale-hostname; }
                 }
                 Row {
-                    Text { text: "Resolution / FPS / Bitrate"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    Text { text: "Resolution"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
-                        alignment: start;
-                        LineEdit { width: 120px; height: 34px; text <=> AppState.game-res; }
-                        Text { text: "FPS:"; color: Theme.text-muted; font-size: Theme.font-sm; vertical-alignment: center; }
-                        LineEdit { width: 70px; height: 34px; text <=> AppState.game-fps; }
-                        Text { text: "Bitrate (kbps):"; color: Theme.text-muted; font-size: Theme.font-sm; vertical-alignment: center; }
-                        LineEdit { width: 96px; height: 34px; text <=> AppState.game-bitrate-kbps; }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            height: 34px;
+                            model: [
+                                "1280x720 (720p HD)",
+                                "1920x1080 (1080p Full HD)",
+                                "2560x1440 (1440p QHD)",
+                                "3840x2160 (4K UHD)",
+                                "2560x1080 (Ultrawide 21:9)",
+                                "3440x1440 (UWQHD 21:9)",
+                                "Custom"
+                            ];
+                            current-index <=> AppState.game-res-index;
+                            selected => { AppLogic.select-game-res(self.current-index); }
+                        }
+                        if AppState.game-res-index == 6 : LineEdit {
+                            width: 150px;
+                            height: 34px;
+                            placeholder-text: "e.g. 1920x1200";
+                            text <=> AppState.game-res;
+                        }
+                    }
+                }
+                Row {
+                    Text { text: "Frame Rate (FPS)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            height: 34px;
+                            model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
+                            current-index <=> AppState.game-fps-index;
+                            selected => { AppLogic.select-game-fps(self.current-index); }
+                        }
+                        if AppState.game-fps-index == 5 : LineEdit {
+                            width: 110px;
+                            height: 34px;
+                            placeholder-text: "e.g. 75";
+                            text <=> AppState.game-fps;
+                        }
+                    }
+                }
+                Row {
+                    Text { text: "Bitrate (Mbps / kbps)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            height: 34px;
+                            model: [
+                                "5 Mbps (5000 kbps)",
+                                "10 Mbps (10000 kbps)",
+                                "15 Mbps (15000 kbps)",
+                                "20 Mbps (20000 kbps)",
+                                "30 Mbps (30000 kbps)",
+                                "50 Mbps (50000 kbps)",
+                                "80 Mbps (80000 kbps)",
+                                "100 Mbps (100000 kbps)",
+                                "150 Mbps (150000 kbps)",
+                                "Custom"
+                            ];
+                            current-index <=> AppState.game-bitrate-index;
+                            selected => { AppLogic.select-game-bitrate(self.current-index); }
+                        }
+                        if AppState.game-bitrate-index == 9 : LineEdit {
+                            width: 120px;
+                            height: 34px;
+                            placeholder-text: "kbps (e.g. 25000)";
+                            text <=> AppState.game-bitrate-kbps;
+                        }
+                        if AppState.game-bitrate-index == 9 : Text {
+                            text: AppState.game-bitrate-mbps-label;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
                     }
                 }
                 Row {

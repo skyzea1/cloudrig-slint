@@ -8,17 +8,46 @@ export component LogsTab inherits VerticalLayout {
 
     HorizontalLayout {
         alignment: space-between;
-        Text {
-            text: "Live Backend Logs";
-            color: Theme.text-primary;
-            font-size: Theme.font-title;
-            font-weight: 700;
-            vertical-alignment: center;
+        spacing: Theme.space-md;
+
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: "Live System & Backend Logs";
+                color: Theme.text-primary;
+                font-size: Theme.font-title;
+                font-weight: 700;
+            }
+            Text {
+                text: "Captures frontend UI actions, state transitions, and backend CLI events for diagnostics.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
         }
-        ActionButton {
-            text: "Clear Logs";
-            compact: true;
-            clicked => { AppLogic.clear-logs(); }
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: end;
+
+            ActionButton {
+                text: "Copy";
+                compact: true;
+                enabled: AppState.all-logs.length > 0;
+                clicked => { AppLogic.copy-logs(); }
+            }
+            ActionButton {
+                text: "Download";
+                variant: "primary";
+                compact: true;
+                enabled: AppState.all-logs.length > 0;
+                clicked => { AppLogic.download-logs(); }
+            }
+            ActionButton {
+                text: "Clear Logs";
+                compact: true;
+                enabled: AppState.all-logs.length > 0;
+                clicked => { AppLogic.clear-logs(); }
+            }
         }
     }
 
@@ -51,6 +80,7 @@ export component LogsTab inherits VerticalLayout {
                     color: row.level == "error" ? Theme.accent-red
                         : row.level == "ok" ? Theme.accent-green
                         : row.level == "warn" ? Theme.accent-amber
+                        : row.level == "ui" ? Theme.accent-blue
                         : Theme.text-secondary;
                     font-size: Theme.font-xs;
                     font-family: "Consolas";

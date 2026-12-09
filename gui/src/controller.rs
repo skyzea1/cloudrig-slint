@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
@@ -137,6 +137,16 @@ impl AppController {
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
+            ctrl.push_ui_log(
+                ui,
+                if ctrl.backend_ok { "ui" } else { "error" },
+                format!(
+                    "CloudRig {} started (provider={}, backend={})",
+                    APP_VERSION,
+                    ctrl.provider.short_label(),
+                    if ctrl.backend_ok { "ready" } else { "missing" }
+                ),
+            );
         }
 
         Self::bind_callbacks(ui, &controller);
@@ -164,6 +174,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.currency = Currency::from_index(idx);
                     ui.global::<AppState>().set_currency_index(idx);
+                    c.push_ui_log(&ui, "ui", format!("Switched display currency to {}", if idx == 1 { "USD ($)" } else { "MYR (RM)" }));
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
@@ -404,6 +415,8 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.gpu_filter_index = idx;
                     ui.global::<AppState>().set_gpu_filter_index(idx);
+                    let lbl = match idx { 1 => "NVIDIA", 2 => "Google / Other", _ => "All" };
+                    c.push_ui_log(&ui, "ui", format!("GPU vendor filter set to {lbl}"));
                     c.sync_gpu_presets(&ui);
                 }
             });
@@ -417,6 +430,8 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.selected_gpu_type_index = idx;
                     ui.global::<AppState>().set_selected_gpu_type_index(idx);
+                    let fam = c.gpu_type_options.get(idx as usize).cloned().unwrap_or_else(|| "All GPUs".into());
+                    c.push_ui_log(&ui, "ui", format!("GPU type filter set to {fam}"));
                     c.sync_gpu_presets(&ui);
                 }
             });
@@ -455,6 +470,7 @@ impl AppController {
                     let val = if idx == 1 { "windows" } else { "linux" };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
+                    c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
                     c.sync_vm_specs(&ui);
                     c.save_entries(&ui, vec![("VM_OS_MODE".into(), val.into())]);
                 }
@@ -488,6 +504,7 @@ impl AppController {
                         }
                     };
                     c.config.insert(key.into(), val.into());
+                    c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
                     c.save_entries(&ui, vec![(key.into(), val.into())]);
@@ -508,6 +525,7 @@ impl AppController {
                     let val = if enabled { "1" } else { "0" };
                     c.config.insert(key.into(), val.into());
                     ui.global::<AppState>().set_use_spot(enabled);
+                    c.push_ui_log(&ui, "ui", format!("Provisioning model set to {}", if enabled { "Spot" } else { "On-Demand" }));
                     c.sync_hero_metrics(&ui);
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
@@ -775,11 +793,99 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_game_res(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    state.set_game_res_index(idx);
+                    if let Some(val) = Self::res_preset_from_index(idx) {
+                        state.set_game_res(val.into());
+                        c.config.insert("GAME_RES".into(), val.into());
+                        c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
+                    } else {
+                        c.push_ui_log(&ui, "ui", "Resolution set to Custom");
+                    }
+                    c.sync_vm_specs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_game_fps(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    state.set_game_fps_index(idx);
+                    if let Some(val) = Self::fps_preset_from_index(idx) {
+                        state.set_game_fps(val.into());
+                        c.config.insert("GAME_FPS".into(), val.into());
+                        c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
+                    } else {
+                        c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
+                    }
+                    c.sync_vm_specs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_game_bitrate(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    state.set_game_bitrate_index(idx);
+                    if let Some(val) = Self::bitrate_preset_from_index(idx) {
+                        state.set_game_bitrate_kbps(val.into());
+                        c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
+                        let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
+                        state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
+                        c.push_ui_log(&ui, "ui", format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"));
+                    } else {
+                        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
+                        state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
+                        c.push_ui_log(&ui, "ui", "Bitrate set to Custom");
+                    }
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_logs(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_logs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_download_logs(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().download_logs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_clear_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.logs.clear();
                     c.sync_log_models(&ui);
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Logs cleared.".into());
                 }
             });
         }
@@ -789,6 +895,7 @@ impl AppController {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 BackendEvent::ConfigLoaded(map) => {
+                    let key_count = map.len();
                     self.config = map;
                     self.selected_gpu_count_index = Self::gpu_count_index_from_code(self.config.get("GCP_GPU_COUNT").map(|s| s.as_str()).unwrap_or("1"));
                     self.push_config_to_ui(ui);
@@ -798,6 +905,7 @@ impl AppController {
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
+                    self.push_ui_log(ui, "ui", format!("Configuration loaded ({key_count} keys)."));
                 }
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
@@ -851,6 +959,16 @@ impl AppController {
                     self.sync_cost_estimator(ui);
                     self.sync_storage_models(ui);
                     self.sync_multi_vm_and_inventory(ui);
+                    if let Some(d) = &self.gcp_disc {
+                        let summary = format!(
+                            "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
+                            d.instances.len(),
+                            d.disks.len(),
+                            self.snapshots.len(),
+                            d.presets.len()
+                        );
+                        self.push_ui_log(ui, "ui", summary);
+                    }
                     let state = ui.global::<AppState>();
                     state.set_banner_ok(true);
                     state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
@@ -868,6 +986,15 @@ impl AppController {
                     self.sync_cost_estimator(ui);
                     self.sync_storage_models(ui);
                     self.sync_multi_vm_and_inventory(ui);
+                    if let Some(d) = &self.aws_disc {
+                        let summary = format!(
+                            "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
+                            d.instances.len(),
+                            d.disks.len(),
+                            d.presets.len()
+                        );
+                        self.push_ui_log(ui, "ui", summary);
+                    }
                     let state = ui.global::<AppState>();
                     state.set_banner_ok(true);
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
@@ -945,6 +1072,7 @@ impl AppController {
         }
         self.provider = provider;
         self.selected_vm_name = None;
+        self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
         self.running_since = None;
         self.quota_report = None;
@@ -968,6 +1096,11 @@ impl AppController {
         if !self.backend_ok {
             return;
         }
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Syncing {} cloud status, resources & live pricing...", self.provider.short_label()),
+        );
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text(
@@ -991,6 +1124,7 @@ impl AppController {
             return;
         }
         self.busy = true;
+        self.push_ui_log(ui, "ui", format!("Action started: {label} (cloudrig {})", args.join(" ")));
         let state = ui.global::<AppState>();
         state.set_busy(true);
         state.set_banner_ok(true);
@@ -1022,6 +1156,82 @@ impl AppController {
             info.latest_version.clone(),
             token,
         );
+    }
+
+    fn res_preset_from_index(idx: i32) -> Option<&'static str> {
+        match idx {
+            0 => Some("1280x720"),
+            1 => Some("1920x1080"),
+            2 => Some("2560x1440"),
+            3 => Some("3840x2160"),
+            4 => Some("2560x1080"),
+            5 => Some("3440x1440"),
+            _ => None,
+        }
+    }
+
+    fn res_index_from_value(val: &str) -> i32 {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1280x720" => 0,
+            "1920x1080" => 1,
+            "2560x1440" => 2,
+            "3840x2160" => 3,
+            "2560x1080" => 4,
+            "3440x1440" => 5,
+            _ => 6,
+        }
+    }
+
+    fn fps_preset_from_index(idx: i32) -> Option<&'static str> {
+        match idx {
+            0 => Some("30"),
+            1 => Some("60"),
+            2 => Some("90"),
+            3 => Some("120"),
+            4 => Some("144"),
+            _ => None,
+        }
+    }
+
+    fn fps_index_from_value(val: &str) -> i32 {
+        match val.trim() {
+            "30" => 0,
+            "60" => 1,
+            "90" => 2,
+            "120" => 3,
+            "144" => 4,
+            _ => 5,
+        }
+    }
+
+    fn bitrate_preset_from_index(idx: i32) -> Option<&'static str> {
+        match idx {
+            0 => Some("5000"),
+            1 => Some("10000"),
+            2 => Some("15000"),
+            3 => Some("20000"),
+            4 => Some("30000"),
+            5 => Some("50000"),
+            6 => Some("80000"),
+            7 => Some("100000"),
+            8 => Some("150000"),
+            _ => None,
+        }
+    }
+
+    fn bitrate_index_from_value(val: &str) -> i32 {
+        match val.trim() {
+            "5000" => 0,
+            "10000" => 1,
+            "15000" => 2,
+            "20000" => 3,
+            "30000" => 4,
+            "50000" => 5,
+            "80000" => 6,
+            "100000" => 7,
+            "150000" => 8,
+            _ => 9,
+        }
     }
 
     fn gpu_count_code_from_index(idx: i32) -> &'static str {
@@ -1066,6 +1276,7 @@ impl AppController {
         ui.global::<AppState>().set_selected_gpu_count_index(idx);
         let code = Self::gpu_count_code_from_index(idx).to_string();
         self.config.insert("GCP_GPU_COUNT".into(), code.clone());
+        self.push_ui_log(ui, "ui", format!("GPU count changed to {code}"));
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
@@ -1091,12 +1302,14 @@ impl AppController {
                     .cloned()
                     .unwrap_or_else(|| format!("{code}-a"));
                 self.config.insert("GCP_ZONE".into(), next_zone.clone());
+                self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (default zone {next_zone})"));
                 self.sync_zone_dropdown(ui, &code, &next_zone);
                 self.save_entries(ui, vec![("GCP_ZONE".into(), next_zone)]);
                 self.refresh_all(ui);
             }
             Provider::Aws => {
                 self.config.insert("AWS_REGION".into(), code.clone());
+                self.push_ui_log(ui, "ui", format!("AWS Region changed to {code}"));
                 ui.global::<AppState>().set_selected_region_index(idx);
                 self.save_entries(ui, vec![("AWS_REGION".into(), code)]);
                 self.refresh_all(ui);
@@ -1121,6 +1334,7 @@ impl AppController {
             code
         };
         self.config.insert("GCP_ZONE".into(), resolved.clone());
+        self.push_ui_log(ui, "ui", format!("GCP Zone changed to {resolved}"));
         ui.global::<AppState>().set_selected_zone_index(idx);
         self.save_entries(ui, vec![("GCP_ZONE".into(), resolved)]);
         self.refresh_all(ui);
@@ -1142,6 +1356,7 @@ impl AppController {
                 entries.push(("AWS_INSTANCE_TYPE".into(), machine_type));
             }
         }
+        self.push_ui_log(ui, "ui", format!("Selected machine preset: {entries:?}"));
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
@@ -1316,9 +1531,17 @@ impl AppController {
 
         state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
         state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
-        state.set_game_res(get("GAME_RES", "1920x1080").into());
-        state.set_game_fps(get("GAME_FPS", "60").into());
-        state.set_game_bitrate_kbps(get("GAME_BITRATE_KBPS", "20000").into());
+        let res_val = get("GAME_RES", "1920x1080");
+        state.set_game_res(res_val.clone().into());
+        state.set_game_res_index(Self::res_index_from_value(&res_val));
+        let fps_val = get("GAME_FPS", "60");
+        state.set_game_fps(fps_val.clone().into());
+        state.set_game_fps_index(Self::fps_index_from_value(&fps_val));
+        let br_val = get("GAME_BITRATE_KBPS", "20000");
+        state.set_game_bitrate_kbps(br_val.clone().into());
+        state.set_game_bitrate_index(Self::bitrate_index_from_value(&br_val));
+        let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
+        state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
 
         let dm = get("GAME_DISPLAY_MODE", "fullscreen").to_ascii_lowercase();
         state.set_display_mode_index(match dm.as_str() {
@@ -1980,12 +2203,14 @@ impl AppController {
             "STANDARD"
         };
         let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
+        state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
         let stream_text = format!(
-            "{} · {} @ {} FPS · {:.0} Mbps",
+            "{} · {} @ {} FPS · {:.1} Mbps ({:.0} kbps)",
             if self.provider == Provider::Gcp { tier } else { "EC2" },
             state.get_game_res(),
             state.get_game_fps(),
-            kbps / 1000.0
+            kbps / 1000.0,
+            kbps
         );
 
         state.set_spec_os_text(os_text.into());
@@ -2556,8 +2781,110 @@ impl AppController {
         ui.global::<AppState>().set_setup_incomplete(incomplete);
     }
 
+    fn utc_hms() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day_secs = secs % 86_400;
+        let h = day_secs / 3600;
+        let m = (day_secs % 3600) / 60;
+        let s = day_secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+
+    fn push_ui_log(&mut self, ui: &AppWindow, level: &str, message: impl AsRef<str>) {
+        let msg = message.as_ref();
+        let tag = match level {
+            "error" => "[ERROR] [UI]",
+            "warn" => "[WARN] [UI]",
+            "ok" => "[OK] [UI]",
+            _ => "[UI]",
+        };
+        let ts = Self::utc_hms();
+        self.push_log(ui, format!("[{ts}] {tag} {msg}"));
+    }
+
+    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
+        let state = ui.global::<AppState>();
+        let mut out = String::new();
+        out.push_str("=== CloudRig Diagnostics Log ===\n");
+        out.push_str(&format!("App Version : {}\n", APP_VERSION));
+        out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
+        out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
+        out.push_str(&format!("Location    : {}\n", state.get_vm_location()));
+        out.push_str(&format!("Machine     : {}\n", state.get_spec_machine_text()));
+        out.push_str(&format!("OS Mode     : {}\n", state.get_spec_os_text()));
+        out.push_str(&format!("Storage     : {}\n", state.get_spec_storage_text()));
+        out.push_str(&format!("Streaming   : {}\n", state.get_spec_stream_text()));
+        out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
+        out.push_str("================================\n\n");
+        for line in &self.logs {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn copy_logs(&mut self, ui: &AppWindow) {
+        if self.logs.is_empty() {
+            return;
+        }
+        let bundle = self.format_diagnostics_bundle(ui);
+        let state = ui.global::<AppState>();
+        match backend::copy_text_to_clipboard(&bundle) {
+            Ok(()) => {
+                state.set_banner_ok(true);
+                state.set_banner_text("Copied system & backend logs to clipboard.".into());
+                self.push_ui_log(ui, "ok", format!("Copied {} log lines to clipboard.", self.logs.len()));
+            }
+            Err(err) => {
+                state.set_banner_ok(false);
+                state.set_banner_text(format!("Failed to copy logs: {err}").into());
+                self.push_ui_log(ui, "error", format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
+    fn download_logs(&mut self, ui: &AppWindow) {
+        if self.logs.is_empty() {
+            return;
+        }
+        let default_name = format!(
+            "cloudrig-logs-{}.txt",
+            Self::utc_hms().replace(':', "")
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Log / Text File", &["txt", "log"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let bundle = self.format_diagnostics_bundle(ui);
+        let state = ui.global::<AppState>();
+        match std::fs::write(&path, bundle) {
+            Ok(()) => {
+                let p_str = path.display().to_string();
+                state.set_banner_ok(true);
+                state.set_banner_text(format!("Saved diagnostic logs to {p_str}").into());
+                self.push_ui_log(ui, "ok", format!("Exported {} log lines to {p_str}", self.logs.len()));
+            }
+            Err(err) => {
+                state.set_banner_ok(false);
+                state.set_banner_text(format!("Failed to save logs: {err}").into());
+                self.push_ui_log(ui, "error", format!("Log export failed: {err}"));
+            }
+        }
+    }
+
     fn push_log(&mut self, ui: &AppWindow, line: String) {
-        self.logs.push(line);
+        let formatted = if line.starts_with('[') && line.len() >= 10 && line.as_bytes()[3] == b':' && line.as_bytes()[6] == b':' {
+            line
+        } else {
+            format!("[{}] {}", Self::utc_hms(), line)
+        };
+        self.logs.push(formatted);
         if self.logs.len() > MAX_LOG_LINES {
             let excess = self.logs.len() - MAX_LOG_LINES;
             self.logs.drain(0..excess);
@@ -2567,12 +2894,14 @@ impl AppController {
 
     fn sync_log_models(&self, ui: &AppWindow) {
         let to_row = |line: &String| -> LogRow {
-            let level = if line.starts_with("[ERROR]") || line.starts_with("[ERR]") {
+            let level = if line.contains("[ERROR]") || line.contains("[ERR]") {
                 "error"
-            } else if line.starts_with("[OK]") {
+            } else if line.contains("[OK]") {
                 "ok"
-            } else if line.starts_with("[WARN]") {
+            } else if line.contains("[WARN]") {
                 "warn"
+            } else if line.contains("[UI]") {
+                "ui"
             } else {
                 "info"
             };

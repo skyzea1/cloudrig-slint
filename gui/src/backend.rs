@@ -3,7 +3,7 @@ use crate::state::{
     GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -80,6 +80,62 @@ pub fn backend_is_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("clip");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("failed to write to clipboard: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("clip.exe wait failed: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "clip.exe exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for (bin, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("pbcopy", &[][..]),
+        ] {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(st) = child.wait() {
+                    if st.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("no clipboard utility found (wl-copy, xclip, or pbcopy)".into())
+    }
 }
 
 pub fn open_url(url: &str) {
