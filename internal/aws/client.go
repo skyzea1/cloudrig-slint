@@ -1,0 +1,201 @@
+// Package aws provides AWS EC2 Spot GPU lifecycle commands using the local
+// AWS CLI so credentials and SigV4 signing work seamlessly on Windows.
+package aws
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-win/internal/gcp"
+)
+
+// InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
+type InstanceStatus struct {
+	Provider     string  `json:"provider"`
+	Exists       bool    `json:"exists"`
+	InstanceID   string  `json:"instance_id,omitempty"`
+	Name         string  `json:"name"`
+	Region       string  `json:"region"`
+	MachineType  string  `json:"machine_type"`
+	Spot         bool    `json:"spot"`
+	Status       string  `json:"status"`
+	ExternalIP   string  `json:"external_ip,omitempty"`
+	EstHourlyUSD float64 `json:"est_hourly_usd"`
+}
+
+// FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
+// Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
+func FindAWSCLI() string {
+	if runtime.GOOS == "windows" {
+		candidates := []string{
+			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
+		}
+		for _, c := range candidates {
+			if _, err := os.Stat(c); err == nil {
+				return c
+			}
+		}
+	}
+	return "aws"
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	full := append([]string{"--region", region, "--output", "json"}, args...)
+	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("aws %s failed: %s (%w)", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+	}
+	return out, nil
+}
+
+// GetStatus looks up the CloudRig EC2 instance by its Name tag.
+func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	region := env.Get("AWS_REGION")
+	name := env.Get("AWS_INSTANCE_NAME")
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+		"--filters",
+		"Name=tag:Name,Values="+name,
+		"Name=instance-state-name,Values=pending,running,stopping,stopped",
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Reservations []struct {
+			Instances []struct {
+				InstanceId        string `json:"InstanceId"`
+				InstanceType      string `json:"InstanceType"`
+				PublicIpAddress   string `json:"PublicIpAddress"`
+				InstanceLifecycle string `json:"InstanceLifecycle"`
+				State             struct {
+					Name string `json:"Name"`
+				} `json:"State"`
+			} `json:"Instances"`
+		} `json:"Reservations"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	for _, r := range resp.Reservations {
+		for _, inst := range r.Instances {
+			return &InstanceStatus{
+				Provider:     "aws",
+				Exists:       true,
+				InstanceID:   inst.InstanceId,
+				Name:         name,
+				Region:       region,
+				MachineType:  inst.InstanceType,
+				Spot:         inst.InstanceLifecycle == "spot",
+				Status:       strings.ToUpper(inst.State.Name),
+				ExternalIP:   inst.PublicIpAddress,
+				EstHourlyUSD: 0.25,
+			}, nil
+		}
+	}
+	return &InstanceStatus{
+		Provider: "aws",
+		Exists:   false,
+		Name:     name,
+		Region:   region,
+		Status:   "NOT_FOUND",
+	}, nil
+}
+
+// CreateInstance launches either an automated Ubuntu 22.04 GPU Spot VM or a
+// pre-baked Windows custom AMI Spot VM.
+func CreateInstance(ctx context.Context, env *config.Env) error {
+	region := env.Get("AWS_REGION")
+	name := env.Get("AWS_INSTANCE_NAME")
+	instType := env.Get("AWS_INSTANCE_TYPE")
+	diskGB := env.GetInt("AWS_DISK_GB", 80)
+	useSpot := env.Get("AWS_SPOT") != "0"
+	keyName := env.Get("AWS_KEY_NAME")
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+
+	var amiID string
+	var userDataB64 string
+
+	if isWindows {
+		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
+		if amiID == "" {
+			return fmt.Errorf("VM_OS_MODE=windows requires AWS_CUSTOM_AMI (your pre-baked ami-... ID in Cloud Config)")
+		}
+		ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+		userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+	} else {
+		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
+			"--query", "Parameter.Value", "--output", "text")
+		if err != nil {
+			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
+		}
+		amiID = strings.TrimSpace(string(amiRaw))
+
+		script, err := gcp.BuildStartupScript(env)
+		if err != nil {
+			return err
+		}
+		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+	}
+
+	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"gp3","DeleteOnTermination":true}}]`, diskGB)
+	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-win}]`, name)
+
+	args := []string{
+		"ec2", "run-instances",
+		"--image-id", amiID,
+		"--instance-type", instType,
+		"--block-device-mappings", blockDev,
+		"--user-data", userDataB64,
+		"--tag-specifications", tags,
+	}
+	if keyName != "" {
+		args = append(args, "--key-name", keyName)
+	}
+	if useSpot {
+		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
+	}
+
+	_, err := runAWS(ctx, region, args...)
+	return err
+}
+
+// StartInstance starts a stopped EC2 instance.
+func StartInstance(ctx context.Context, env *config.Env) error {
+	st, err := GetStatus(ctx, env)
+	if err != nil || !st.Exists {
+		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	}
+	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
+	return err
+}
+
+// StopInstance stops a running EC2 instance.
+func StopInstance(ctx context.Context, env *config.Env) error {
+	st, err := GetStatus(ctx, env)
+	if err != nil || !st.Exists {
+		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	}
+	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "stop-instances", "--instance-ids", st.InstanceID)
+	return err
+}
+
+// DeleteInstance terminates the EC2 instance.
+func DeleteInstance(ctx context.Context, env *config.Env) error {
+	st, err := GetStatus(ctx, env)
+	if err != nil || !st.Exists {
+		return fmt.Errorf("no AWS instance named %q found in %s", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_REGION"))
+	}
+	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
+	return err
+}

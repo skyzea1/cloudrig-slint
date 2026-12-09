@@ -1,0 +1,206 @@
+// Package config manages CloudRig's .env configuration registry, defaults,
+// validation, and persistence for both GCP and AWS.
+package config
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Setting describes one configurable key in .env.
+type Setting struct {
+	Key     string `json:"key"`
+	Kind    string `json:"kind"` // text | number | choice | secret | path
+	Default string `json:"default"`
+	Rule    string `json:"rule,omitempty"`
+	Label   string `json:"label"`
+	Group   string `json:"group"`
+	Note    string `json:"note"`
+}
+
+// Registry lists all CloudRig settings.
+var Registry = []Setting{
+	{Key: "CLOUD_PROVIDER", Kind: "choice", Default: "gcp", Rule: "gcp,aws", Label: "Active Provider", Group: "General", Note: "Which cloud backend to control by default (gcp or aws)."},
+	{Key: "VM_OS_MODE", Kind: "choice", Default: "linux", Rule: "linux,windows", Label: "VM OS Mode", Group: "General", Note: "linux = automated Ubuntu 22.04 gaming VM; windows = boot from your pre-baked Windows custom image/AMI."},
+	{Key: "GITHUB_TOKEN", Kind: "secret", Default: "", Label: "GitHub Token (Private Updates)", Group: "General", Note: "Optional read-only GitHub token (Contents: Read) for 1-click in-app updates from a private repo."},
+
+	// GCP settings (referenced from Cloudy Pad)
+	{Key: "GCP_PROJECT", Kind: "text", Default: "", Label: "GCP Project ID", Group: "GCP", Note: "Google Cloud project ID with Compute Engine API enabled."},
+	{Key: "GCP_ZONE", Kind: "text", Default: "asia-southeast1-b", Label: "GCP Zone", Group: "GCP", Note: "Compute Engine zone with GPU availability (e.g. asia-southeast1-b, us-central1-a)."},
+	{Key: "GCP_INSTANCE_NAME", Kind: "text", Default: "cloudrig-box", Label: "GCP Instance Name", Group: "GCP", Note: "Name of the Compute Engine VM."},
+	{Key: "GCP_MACHINE_TYPE", Kind: "text", Default: "n1-standard-4", Label: "GCP Machine Type", Group: "GCP", Note: "Gaming families: n1-standard-4 (+T4) or g2-standard-4 (built-in L4)."},
+	{Key: "GCP_GPU_TYPE", Kind: "choice", Default: "nvidia-tesla-t4", Rule: "nvidia-tesla-t4,nvidia-l4,nvidia-tesla-p4,nvidia-tesla-v100,nvidia-tesla-a100", Label: "GCP GPU", Group: "GCP", Note: "GPU accelerator: nvidia-tesla-t4 (N1), nvidia-l4 (G2 built-in), P4, V100, or A100."},
+	{Key: "GCP_CUSTOM_IMAGE", Kind: "text", Default: "", Label: "GCP Pre-Baked Image", Group: "GCP", Note: "Custom GCP image name or full path for Windows mode (e.g. win11-gaming-v1)."},
+	{Key: "GCP_VWS_GPU", Kind: "choice", Default: "0", Rule: "0,1", Label: "GCP NVIDIA vWS (GRID)", Group: "GCP", Note: "1 = attach NVIDIA RTX Virtual Workstation (vWS/GRID) GPU license for Windows graphics."},
+	{Key: "GCP_DISK_GB", Kind: "number", Default: "60", Rule: "40", Label: "GCP Boot Disk (GB)", Group: "GCP", Note: "OS boot disk size in GB."},
+	{Key: "GCP_GAMES_DISK_GB", Kind: "number", Default: "100", Rule: "0", Label: "GCP Games Disk (GB)", Group: "GCP", Note: "Separate persistent disk mounted at /home/gamer/Games (0 disables; survives VM destroy)."},
+	{Key: "GCP_DISK_TYPE", Kind: "choice", Default: "pd-balanced", Rule: "pd-balanced,pd-ssd,pd-standard", Label: "GCP Disk Type", Group: "GCP", Note: "pd-balanced (recommended), pd-ssd (fastest), or pd-standard (cheapest)."},
+	{Key: "GCP_NETWORK_TIER", Kind: "choice", Default: "STANDARD", Rule: "STANDARD,PREMIUM", Label: "GCP Network Tier", Group: "GCP", Note: "STANDARD includes 200 GiB/month free egress; PREMIUM lowers latency."},
+	{Key: "GCP_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "GCP Spot VM", Group: "GCP", Note: "1 = Spot VM (up to 60-90% cheaper), 0 = Standard On-Demand."},
+	{Key: "GCP_CREDENTIALS_FILE", Kind: "path", Default: "", Label: "GCP Service Account JSON", Group: "GCP", Note: "Optional path to service account key JSON. Leave empty to use gcloud CLI auth."},
+	{Key: "GCP_DAILY_STOP_CRON", Kind: "text", Default: "0 4 * * *", Label: "GCP Cloud-Side Daily Stop", Group: "Guards", Note: "GCP Instance Schedule cron for forced daily shutdown even if VM hangs (e.g. 0 4 * * *)."},
+	{Key: "GCP_TIMEZONE", Kind: "text", Default: "Asia/Kuala_Lumpur", Label: "GCP Schedule Timezone", Group: "Guards", Note: "IANA timezone for GCP daily stop schedule (e.g. Asia/Kuala_Lumpur, UTC)."},
+
+	// AWS settings (Ayis-compatible)
+	{Key: "AWS_REGION", Kind: "text", Default: "ap-southeast-1", Label: "AWS Region", Group: "AWS", Note: "AWS region for EC2 Spot GPU instances."},
+	{Key: "AWS_INSTANCE_NAME", Kind: "text", Default: "cloudrig-box", Label: "AWS Instance Name", Group: "AWS", Note: "Name tag for the EC2 instance."},
+	{Key: "AWS_INSTANCE_TYPE", Kind: "text", Default: "g4dn.xlarge", Label: "AWS Instance Type", Group: "AWS", Note: "EC2 GPU instance type (e.g. g4dn.xlarge, g6.xlarge)."},
+	{Key: "AWS_CUSTOM_AMI", Kind: "text", Default: "", Label: "AWS Pre-Baked AMI", Group: "AWS", Note: "Custom AMI ID (ami-...) for Windows mode."},
+	{Key: "AWS_DISK_GB", Kind: "number", Default: "80", Rule: "40", Label: "AWS Disk (GB)", Group: "AWS", Note: "Root EBS volume size in GB."},
+	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
+	{Key: "AWS_KEY_NAME", Kind: "text", Default: "", Label: "AWS EC2 Key Pair", Group: "AWS", Note: "Optional EC2 SSH key pair name."},
+
+	// Own PC / Home Server (zero cloud cost)
+	{Key: "OWN_HOST", Kind: "text", Default: "", Label: "Own PC Host / Tailscale Name", Group: "Own PC", Note: "Tailscale hostname or LAN IP of your own PC running Sunshine (zero cloud cost)."},
+	{Key: "OWN_MAC", Kind: "text", Default: "", Label: "Own PC MAC (Optional WoL)", Group: "Own PC", Note: "Optional MAC address of your home PC for Wake-on-LAN (e.g. AA:BB:CC:DD:EE:FF)."},
+
+	// Streaming & Guards
+	{Key: "TAILSCALE_AUTH_KEY", Kind: "secret", Default: "", Label: "Tailscale Auth Key", Group: "Streaming", Note: "Reusable or ephemeral Tailscale auth key so the cloud VM joins your tailnet automatically."},
+	{Key: "TAILSCALE_HOSTNAME", Kind: "text", Default: "cloudrig-box", Label: "Tailscale Hostname", Group: "Streaming", Note: "Hostname the cloud gaming VM advertises on your tailnet."},
+	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
+	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "cloudrig-pass", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI."},
+	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (e.g. 1920x1080)."},
+	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate."},
+	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
+	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
+	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
+	{Key: "GAME_PERF_OVERLAY", Kind: "choice", Default: "0", Rule: "0,1", Label: "Performance Overlay", Group: "Streaming", Note: "1 = show live FPS, bitrate, and decode latency overlay inside Moonlight."},
+	{Key: "GAME_AUTO_STOP_ON_EXIT", Kind: "choice", Default: "1", Rule: "1,0", Label: "Auto-Stop on Moonlight Exit", Group: "Guards", Note: "1 = automatically stop cloud VM as soon as you close Moonlight (Layer 1 billing guard)."},
+	{Key: "GAME_IDLE_MIN", Kind: "number", Default: "15", Rule: "5", Label: "Auto-Stop Idle (min)", Group: "Guards", Note: "Power off VM automatically after N idle minutes."},
+	{Key: "GAME_MAX_SESSION_HOURS", Kind: "number", Default: "6", Rule: "0", Label: "Max Session (hours)", Group: "Guards", Note: "Hard session cap before forced shutdown (0 disables)."},
+}
+
+// Env holds resolved key/value configuration.
+type Env struct {
+	Path   string
+	Values map[string]string
+}
+
+// DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
+func DefaultEnvPath() string {
+	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
+		return p
+	}
+	if _, err := os.Stat(".env"); err == nil {
+		return ".env"
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
+			candidate := filepath.Join(dir, ".env")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
+		}
+	}
+	return ".env"
+}
+
+// Load reads defaults, then .env, then process environment overrides.
+func Load(path string) *Env {
+	if path == "" {
+		path = DefaultEnvPath()
+	}
+	vals := make(map[string]string, len(Registry))
+	for _, s := range Registry {
+		vals[s.Key] = s.Default
+	}
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			vals[k] = v
+		}
+	}
+	for _, s := range Registry {
+		if ov, ok := os.LookupEnv(s.Key); ok && ov != "" {
+			vals[s.Key] = ov
+		}
+	}
+	return &Env{Path: path, Values: vals}
+}
+
+// Get returns a setting value or its default.
+func (e *Env) Get(key string) string {
+	return e.Values[key]
+}
+
+// GetInt returns an integer setting or fallback.
+func (e *Env) GetInt(key string, fallback int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(e.Values[key]))
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+// Set validates and updates a key in memory and writes .env to disk.
+func (e *Env) Set(key, value string) error {
+	if msg := Validate(key, value); msg != "" {
+		return fmt.Errorf("%s: %s", key, msg)
+	}
+	e.Values[key] = value
+	return e.Save()
+}
+
+// Save writes all known settings cleanly to .env.
+func (e *Env) Save() error {
+	var b strings.Builder
+	b.WriteString("# CloudRig configuration (auto-saved)\n")
+	keys := make([]string, 0, len(e.Values))
+	for k := range e.Values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%s\n", k, e.Values[k])
+	}
+	return os.WriteFile(e.Path, []byte(b.String()), 0600)
+}
+
+// Validate checks a value against Registry rules.
+func Validate(key, value string) string {
+	for _, s := range Registry {
+		if s.Key != key {
+			continue
+		}
+		switch s.Kind {
+		case "number":
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return "must be a whole number"
+			}
+			if s.Rule != "" {
+				minVal, _ := strconv.Atoi(s.Rule)
+				if n < minVal {
+					return fmt.Sprintf("must be at least %d", minVal)
+				}
+			}
+		case "choice":
+			allowed := strings.Split(s.Rule, ",")
+			for _, a := range allowed {
+				if value == a {
+					return ""
+				}
+			}
+			return fmt.Sprintf("must be one of: %s", s.Rule)
+		}
+		return ""
+	}
+	return ""
+}

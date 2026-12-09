@@ -1,0 +1,662 @@
+// Command cloudrig is the native Windows/cross-platform Go backend CLI for
+// CloudRig. It manages GCP Compute Engine Spot and AWS EC2 Spot GPU VMs (plus
+// zero-cost Own PC streaming) and emits JSON/NDJSON events for the Rust Slint
+// desktop frontend.
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/skyzea1/cloudrig-win/internal/aws"
+	"github.com/skyzea1/cloudrig-win/internal/config"
+	"github.com/skyzea1/cloudrig-win/internal/contract"
+	"github.com/skyzea1/cloudrig-win/internal/gcp"
+	"github.com/skyzea1/cloudrig-win/internal/output"
+	"github.com/skyzea1/cloudrig-win/internal/stream"
+)
+
+// version can be overridden at build time with -ldflags "-X main.version=v0.5.0".
+var version = "v0.5.0"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	rc := run(ctx, os.Args[1:])
+	stop()
+	os.Exit(rc)
+}
+
+func run(ctx context.Context, rawArgs []string) (rc int) {
+	jsonMode := os.Getenv("CLOUDRIG_JSON") == "1" || os.Getenv("AYIS_JSON") == "1"
+	var args []string
+	for _, a := range rawArgs {
+		switch a {
+		case "--json":
+			jsonMode = true
+		case "--version":
+			fmt.Printf("cloudrig %s\nevents %d\n", version, contract.EventsVersion)
+			return 0
+		case "--contract":
+			b, _ := contract.JSON()
+			fmt.Println(string(b))
+			return 0
+		default:
+			args = append(args, a)
+		}
+	}
+
+	out := &output.Out{Stdout: os.Stdout, Stderr: os.Stderr, JSON: jsonMode}
+	defer func() {
+		if ctx.Err() != nil {
+			rc = 130
+		}
+		out.End(rc)
+	}()
+
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		printHelp()
+		return 0
+	}
+
+	env := config.Load("")
+	cmd, rest := args[0], args[1:]
+
+	switch cmd {
+	case "gcp":
+		return handleGCP(ctx, env, rest, out)
+	case "aws":
+		return handleAWS(ctx, env, rest, out)
+	case "own":
+		return handleOwn(ctx, env, rest, out)
+	case "status":
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			return handleAWS(ctx, env, []string{"status"}, out)
+		}
+		return handleGCP(ctx, env, []string{"status"}, out)
+	case "open":
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			return handleAWS(ctx, env, []string{"open"}, out)
+		}
+		return handleGCP(ctx, env, []string{"open"}, out)
+	case "stop":
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			return handleAWS(ctx, env, []string{"stop"}, out)
+		}
+		return handleGCP(ctx, env, []string{"stop"}, out)
+	case "destroy":
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			return handleAWS(ctx, env, []string{"destroy"}, out)
+		}
+		return handleGCP(ctx, env, []string{"destroy"}, out)
+	case "pair":
+		return handlePair(ctx, env, rest, out)
+	case "logs", "bootstrap-log":
+		return handleLogs(ctx, env, out)
+	case "ssh":
+		host := resolveActiveHost(ctx, env)
+		if err := stream.OpenSSH(ctx, host); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		return 0
+	case "config":
+		return handleConfig(env, rest, out)
+	case "deps":
+		deps := stream.CheckDeps(ctx)
+		if out.JSON {
+			_ = out.PrintJSON(deps)
+		} else {
+			for _, d := range deps {
+				mark := "MISSING"
+				if d.Installed {
+					mark = "OK"
+				}
+				fmt.Printf("%-10s %-8s %s\n", d.Name, mark, d.Required)
+			}
+		}
+		return 0
+	default:
+		out.Die(fmt.Sprintf("unknown command %q (run `cloudrig help`)", cmd))
+		return 1
+	}
+}
+
+func launchMoonlightForEnv(env *config.Env, target string, waitForExit bool) error {
+	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
+	return stream.LaunchMoonlightWithOptions(stream.LaunchOptions{
+		Host:        target,
+		Resolution:  env.Get("GAME_RES"),
+		FPS:         env.GetInt("GAME_FPS", 60),
+		BitrateKbps: env.GetInt("GAME_BITRATE_KBPS", 20000),
+		DisplayMode: env.Get("GAME_DISPLAY_MODE"),
+		VideoCodec:  env.Get("GAME_VIDEO_CODEC"),
+		PerfOverlay: perfRaw == "1" || perfRaw == "true" || perfRaw == "yes",
+		WaitForExit: waitForExit,
+	})
+}
+
+func resolveActiveHost(ctx context.Context, env *config.Env) string {
+	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+		return ip
+	}
+	if env.Get("CLOUD_PROVIDER") == "aws" {
+		if st, err := aws.GetStatus(ctx, env); err == nil && st.ExternalIP != "" {
+			return st.ExternalIP
+		}
+		return ""
+	}
+	if c, err := gcp.NewClient(env); err == nil {
+		if st, err := c.GetStatus(ctx, env.Get("GCP_INSTANCE_NAME")); err == nil && st.ExternalIP != "" {
+			return st.ExternalIP
+		}
+	}
+	return ""
+}
+
+func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	rawHost := strings.TrimSpace(env.Get("OWN_HOST"))
+	if rawHost == "" {
+		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+		return 1
+	}
+	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
+	target := rawHost
+	via := "direct"
+	if resolved != "" {
+		target = resolved
+		via = "tailscale"
+	}
+
+	switch sub {
+	case "status":
+		st := map[string]any{
+			"provider":     "own",
+			"host":         rawHost,
+			"resolved_ip":  target,
+			"via":          via,
+			"mac":          strings.TrimSpace(env.Get("OWN_MAC")),
+			"est_hourly":   0.0,
+			"billing_note": "Zero cloud cost (home PC / LAN / Tailscale)",
+		}
+		if out.JSON {
+			_ = out.PrintJSON(st)
+		} else {
+			fmt.Printf("Own PC %s -> %s (%s) | $0.00/hr\n", rawHost, target, via)
+		}
+		return 0
+	case "open", "start":
+		out.Step("own-moonlight", fmt.Sprintf("Launching Moonlight -> %s (%s, zero cloud cost)", target, via))
+		if err := launchMoonlightForEnv(env, target, false); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("own-moonlight", "Moonlight launched for Own PC")
+		return 0
+	default:
+		out.Die("usage: cloudrig own [status|open]")
+		return 1
+	}
+}
+
+func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	if len(args) < 1 {
+		out.Die("usage: cloudrig pair <4-digit-PIN>")
+		return 1
+	}
+	host := resolveActiveHost(ctx, env)
+	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
+	if err := stream.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+		out.Fail(err)
+		return 1
+	}
+	out.OK("pair", "Moonlight paired with Sunshine!")
+	return 0
+}
+
+func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
+	host := resolveActiveHost(ctx, env)
+	bs, err := stream.FetchBootstrapLog(ctx, host)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if out.JSON {
+		_ = out.PrintJSON(bs)
+	} else {
+		state := "INSTALLING"
+		if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+	}
+	return 0
+}
+
+func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "discover":
+		disc := gcp.Discover(ctx, env)
+		if out.JSON {
+			_ = out.PrintJSON(disc)
+		} else {
+			fmt.Printf("GCP Projects: %d | Zones: %d | VMs: %d | Disks: %d | Snapshots: %d\n",
+				len(disc.Projects), len(disc.Zones), len(disc.Instances), len(disc.Disks), len(disc.Snapshots))
+		}
+		return 0
+	case "machines":
+		if out.JSON {
+			_ = out.PrintJSON(gcp.GamingPresets)
+		} else {
+			for _, p := range gcp.GamingPresets {
+				fmt.Printf("%-15s %-24s ~$%.2f/h  %s\n", p.MachineType, p.GPULabel, p.EstSpotHour, p.Description)
+			}
+		}
+		return 0
+	case "regions":
+		if out.JSON {
+			_ = out.PrintJSON(gcp.GamingRegions)
+		} else {
+			for _, r := range gcp.GamingRegions {
+				fmt.Printf("%-22s %-24s %s\n", r.Region, r.DefaultZone, r.Location)
+			}
+		}
+		return 0
+	case "quota":
+		if c, err := gcp.NewClient(env); err == nil {
+			if rep, qErr := c.CheckGPUQuotas(ctx); qErr == nil {
+				if out.JSON {
+					_ = out.PrintJSON(rep)
+				} else {
+					fmt.Printf("GCP GPU Quotas (project=%s, region=%s, ready=%v):\n", rep.Project, rep.Region, rep.AllOK)
+					for _, q := range rep.Quotas {
+						mark := "FAIL"
+						if q.OK {
+							mark = "OK  "
+						}
+						fmt.Printf("  [%s] %-30s %-16s limit=%.0f usage=%.0f (%s)\n", mark, q.Metric, q.Scope, q.Limit, q.Usage, q.Note)
+					}
+					fmt.Println("  Console:", rep.ConsoleURL)
+				}
+				return 0
+			}
+		}
+		info := map[string]any{
+			"provider": "gcp",
+			"quotas": []string{
+				"GPUS_ALL_REGIONS (minimum 1)",
+				"PREEMPTIBLE_NVIDIA_T4_GPUS (for n1-standard-* Spot)",
+				"PREEMPTIBLE_NVIDIA_L4_GPUS (for g2-standard-* Spot)",
+			},
+			"console_url": "https://console.cloud.google.com/iam-admin/quotas",
+		}
+		if out.JSON {
+			_ = out.PrintJSON(info)
+		} else {
+			fmt.Println("Request GPU quotas in Google Cloud Console:")
+			fmt.Println("  https://console.cloud.google.com/iam-admin/quotas")
+			fmt.Println("  - GPUS_ALL_REGIONS (limit >= 1)")
+			fmt.Println("  - PREEMPTIBLE_NVIDIA_T4_GPUS or PREEMPTIBLE_NVIDIA_L4_GPUS")
+		}
+		return 0
+	}
+
+	c, err := gcp.NewClient(env)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	name := env.Get("GCP_INSTANCE_NAME")
+
+	switch sub {
+	case "test":
+		out.Step("gcp-test", fmt.Sprintf("Testing GCP auth & zone %s in project %s...", c.Zone, c.Project))
+		if err := c.TestConnection(ctx); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, zone=%s)", c.Project, c.Zone))
+		return 0
+	case "status":
+		st, err := c.GetStatus(ctx, name)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if out.JSON {
+			_ = out.PrintJSON(st)
+		} else {
+			fmt.Printf("GCP %s (%s): %s | %s (%s) | IP: %s | ~$%.2f/h\n",
+				st.Name, st.Zone, st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
+		}
+		return 0
+	case "init", "create":
+		out.Step("gcp-create", fmt.Sprintf("Creating GCP Spot GPU VM %s (%s) in %s...", name, env.Get("GCP_MACHINE_TYPE"), c.Zone))
+		if err := c.CreateInstance(ctx, env); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("gcp-create", "GCP GPU VM created! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.")
+		return 0
+	case "start", "open":
+		st, err := c.GetStatus(ctx, name)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", name))
+			return 1
+		}
+		if st.Status != "RUNNING" {
+			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s...", name))
+			if err := c.StartInstance(ctx, name); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("gcp-start", "GCP VM is running")
+		}
+		if sub == "open" {
+			target := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME"))
+			if target == "" {
+				target = st.ExternalIP
+			}
+			autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
+			if autoStop {
+				out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
+			} else {
+				out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
+			}
+			if err := launchMoonlightForEnv(env, target, autoStop); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("moonlight", "Moonlight session ended")
+			if autoStop {
+				out.Step("auto-stop", fmt.Sprintf("Moonlight closed — auto-stopping GCP VM %s to halt GPU billing...", name))
+				if err := c.StopInstance(ctx, name); err != nil {
+					out.Fail(err)
+					return 1
+				}
+				out.OK("auto-stop", "GCP VM stopped (GPU billing halted)")
+			}
+		}
+		return 0
+	case "stop":
+		out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s (halts GPU billing)...", name))
+		if err := c.StopInstance(ctx, name); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("gcp-stop", "GCP VM stopped")
+		return 0
+	case "destroy", "delete":
+		out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s (persistent games disk is kept)...", name))
+		if err := c.DeleteInstance(ctx, name); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("gcp-destroy", "GCP VM deleted")
+		return 0
+	case "snapshot":
+		action := "list"
+		if len(args) > 1 {
+			action = args[1]
+		}
+		switch action {
+		case "list":
+			snaps, err := c.ListSnapshots(ctx)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if out.JSON {
+				_ = out.PrintJSON(snaps)
+			} else {
+				for _, s := range snaps {
+					fmt.Printf("%-32s %-8s %s GB (%d MB stored)\n", s.Name, s.Status, s.DiskSizeGB, s.StorageMB)
+				}
+			}
+			return 0
+		case "create":
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s...", gcp.GamesDiskName(name)))
+			snapName, err := c.CreateGamesSnapshot(ctx, name)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("gcp-snap", "Created snapshot: "+snapName)
+			return 0
+		case "delete":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig gcp snapshot delete <snapshot-name>")
+				return 1
+			}
+			out.Step("gcp-snap-del", "Deleting snapshot "+args[2]+"...")
+			if err := c.DeleteSnapshot(ctx, args[2]); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("gcp-snap-del", "Deleted snapshot "+args[2])
+			return 0
+		default:
+			out.Die("usage: cloudrig gcp snapshot [list|create|delete <name>]")
+			return 1
+		}
+	case "watchdog":
+		out.Step("gcp-watchdog", "Attaching GCP cloud-side daily stop schedule...")
+		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		return 0
+	default:
+		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|snapshot|watchdog|machines|regions|quota]")
+		return 1
+	}
+}
+
+func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "discover":
+		disc := aws.Discover(ctx, env)
+		if out.JSON {
+			_ = out.PrintJSON(disc)
+		} else {
+			fmt.Printf("AWS Regions: %d | GPU Presets: %d | Instances: %d | Volumes: %d\n",
+				len(disc.Regions), len(disc.Presets), len(disc.Instances), len(disc.Disks))
+		}
+		return 0
+	case "quota":
+		rep := aws.CheckGPUQuotas(ctx, env)
+		if out.JSON {
+			_ = out.PrintJSON(rep)
+		} else {
+			fmt.Printf("AWS EC2 GPU Quotas (region=%s, ready=%v):\n", rep.Region, rep.AllOK)
+			for _, q := range rep.Quotas {
+				mark := "FAIL"
+				if q.OK {
+					mark = "OK  "
+				}
+				fmt.Printf("  [%s] %-12s %-38s limit=%.0f %s (%s)\n", mark, q.Code, q.Name, q.Limit, q.Unit, q.Note)
+			}
+			fmt.Println("  Console:", rep.ConsoleURL)
+		}
+		return 0
+	case "spend":
+		rep := aws.GetMonthSpend(ctx, env)
+		if out.JSON {
+			_ = out.PrintJSON(rep)
+		} else if rep.Available {
+			fmt.Printf("AWS Month-to-Date Spend (%s .. %s): $%.2f (~RM %.2f)\n",
+				rep.PeriodStart, rep.PeriodEnd, rep.TotalUSD, rep.TotalMYR)
+		} else {
+			fmt.Println(rep.Note)
+		}
+		return 0
+	case "status":
+		st, err := aws.GetStatus(ctx, env)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if out.JSON {
+			_ = out.PrintJSON(st)
+		} else {
+			fmt.Printf("AWS %s (%s): %s | %s | IP: %s\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP)
+		}
+		return 0
+	case "init", "create":
+		out.Step("aws-create", fmt.Sprintf("Launching AWS Spot GPU VM %s (%s) in %s...", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
+		if err := aws.CreateInstance(ctx, env); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-create", "AWS EC2 GPU VM launched")
+		return 0
+	case "start", "open":
+		st, err := aws.GetStatus(ctx, env)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
+			return 1
+		}
+		if st.Status != "RUNNING" {
+			out.Step("aws-start", "Starting AWS EC2 VM...")
+			if err := aws.StartInstance(ctx, env); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-start", "AWS EC2 VM started")
+		}
+		if sub == "open" {
+			target := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME"))
+			if target == "" {
+				target = st.ExternalIP
+			}
+			autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
+			if autoStop {
+				out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
+			} else {
+				out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
+			}
+			if err := launchMoonlightForEnv(env, target, autoStop); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("moonlight", "Moonlight session ended")
+			if autoStop {
+				out.Step("auto-stop", "Moonlight closed — auto-stopping AWS EC2 VM to halt GPU billing...")
+				if err := aws.StopInstance(ctx, env); err != nil {
+					out.Fail(err)
+					return 1
+				}
+				out.OK("auto-stop", "AWS EC2 VM stopped (GPU billing halted)")
+			}
+		}
+		return 0
+	case "stop":
+		out.Step("aws-stop", "Stopping AWS EC2 VM...")
+		if err := aws.StopInstance(ctx, env); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-stop", "AWS EC2 VM stopped")
+		return 0
+	case "destroy", "delete":
+		out.Step("aws-destroy", "Terminating AWS EC2 VM...")
+		if err := aws.DeleteInstance(ctx, env); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-destroy", "AWS EC2 VM terminated")
+		return 0
+	default:
+		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|quota|spend]")
+		return 1
+	}
+}
+
+func handleConfig(env *config.Env, args []string, out *output.Out) int {
+	sub := "list"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "list":
+		if out.JSON {
+			_ = out.PrintJSON(env.Values)
+		} else {
+			for _, s := range config.Registry {
+				val := env.Get(s.Key)
+				if s.Kind == "secret" && val != "" {
+					val = "********"
+				}
+				fmt.Printf("%-24s = %s\n", s.Key, val)
+			}
+		}
+		return 0
+	case "get":
+		if len(args) < 2 {
+			out.Die("usage: cloudrig config get <KEY>")
+			return 1
+		}
+		fmt.Println(env.Get(strings.ToUpper(args[1])))
+		return 0
+	case "set":
+		var key, val string
+		if len(args) == 2 && strings.Contains(args[1], "=") {
+			k, v, _ := strings.Cut(args[1], "=")
+			key = strings.ToUpper(strings.TrimSpace(k))
+			val = v
+		} else if len(args) >= 3 {
+			key = strings.ToUpper(strings.TrimSpace(args[1]))
+			val = args[2]
+		} else {
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE>)")
+			return 1
+		}
+		if key == "" {
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE>)")
+			return 1
+		}
+		if err := env.Set(key, val); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("config-set", fmt.Sprintf("Saved %s", key))
+		return 0
+	default:
+		out.Die("usage: cloudrig config [list|get <KEY>|set <KEY> <VALUE>]")
+		return 1
+	}
+}
+
+func printHelp() {
+	fmt.Printf("cloudrig %s - Native Windows Cloud Gaming Controller (GCP + AWS Spot GPU + Own PC)\n\n", version)
+	for _, c := range contract.Registry {
+		fmt.Printf("  cloudrig %-10s %s\n", c.Path[0], c.Summary)
+	}
+}
