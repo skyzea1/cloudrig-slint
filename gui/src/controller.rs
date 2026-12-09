@@ -1617,7 +1617,7 @@ impl AppController {
         } else {
             "STANDARD"
         };
-        let entries = vec![
+        let entries: Vec<(String, String)> = vec![
             ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
             ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
             ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
@@ -1636,7 +1636,7 @@ impl AppController {
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = vec![
+        let entries: Vec<(String, String)> = vec![
             ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
             ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
         ];
@@ -1649,7 +1649,7 @@ impl AppController {
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = vec![
+        let entries: Vec<(String, String)> = vec![
             ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
             ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
         ];
@@ -1662,7 +1662,7 @@ impl AppController {
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = vec![
+        let entries: Vec<(String, String)> = vec![
             ("OWN_HOST".into(), state.get_own_host().trim().into()),
             ("OWN_MAC".into(), state.get_own_mac().trim().into()),
         ];
@@ -1685,7 +1685,7 @@ impl AppController {
             3 => "AV1",
             _ => "auto",
         };
-        let entries = vec![
+        let entries: Vec<(String, String)> = vec![
             ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
             ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
             ("GAME_RES".into(), state.get_game_res().trim().into()),
@@ -1705,7 +1705,7 @@ impl AppController {
 
     fn save_safety_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let mut entries = vec![
+        let mut entries: Vec<(String, String)> = vec![
             ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
             ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
             ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
