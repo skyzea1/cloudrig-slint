@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -808,6 +809,13 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 			fmt.Printf("%-24s = %s\n", s.Key, val)
 		}
 		return 0
+	case "path":
+		absPath, err := filepath.Abs(env.Path)
+		if err != nil {
+			absPath = env.Path
+		}
+		fmt.Println(absPath)
+		return 0
 	case "get":
 		if len(args) < 2 {
 			out.Die("usage: cloudrig config get <KEY>")
@@ -816,30 +824,58 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		fmt.Println(env.Get(strings.ToUpper(args[1])))
 		return 0
 	case "set":
-		var key, val string
-		if len(args) == 2 && strings.Contains(args[1], "=") {
-			k, v, _ := strings.Cut(args[1], "=")
-			key = strings.ToUpper(strings.TrimSpace(k))
-			val = v
-		} else if len(args) >= 3 {
-			key = strings.ToUpper(strings.TrimSpace(args[1]))
-			val = args[2]
-		} else {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE>)")
+		if len(args) < 2 {
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
 			return 1
 		}
+		absPath, err := filepath.Abs(env.Path)
+		if err != nil {
+			absPath = env.Path
+		}
+		// Batch mode: one or more KEY=VALUE arguments
+		allKV := true
+		for _, a := range args[1:] {
+			if !strings.Contains(a, "=") {
+				allKV = false
+				break
+			}
+		}
+		if allKV {
+			entries := make([][2]string, 0, len(args)-1)
+			for _, a := range args[1:] {
+				k, v, _ := strings.Cut(a, "=")
+				k = strings.ToUpper(strings.TrimSpace(k))
+				if k == "" {
+					out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+					return 1
+				}
+				entries = append(entries, [2]string{k, v})
+			}
+			if err := env.SetBatch(entries); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("config-set", fmt.Sprintf("Saved %d setting(s) to %s", len(entries), absPath))
+			return 0
+		}
+		if len(args) < 3 {
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			return 1
+		}
+		key := strings.ToUpper(strings.TrimSpace(args[1]))
+		val := args[2]
 		if key == "" {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE>)")
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
 			return 1
 		}
 		if err := env.Set(key, val); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("config-set", fmt.Sprintf("Saved %s", key))
+		out.OK("config-set", fmt.Sprintf("Saved %s to %s", key, absPath))
 		return 0
 	default:
-		out.Die("usage: cloudrig config [list|get <KEY>|set <KEY> <VALUE>]")
+		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>]")
 		return 1
 	}
 }

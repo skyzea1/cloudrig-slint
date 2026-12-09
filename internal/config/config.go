@@ -8,9 +8,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Setting describes one configurable key in .env.
@@ -166,6 +168,24 @@ func (e *Env) Set(key, value string) error {
 	return e.Save()
 }
 
+// SetBatch validates all key/value pairs and writes .env once atomically.
+func (e *Env) SetBatch(entries [][2]string) error {
+	for _, kv := range entries {
+		k := strings.ToUpper(strings.TrimSpace(kv[0]))
+		if k == "" {
+			return fmt.Errorf("empty config key")
+		}
+		if msg := Validate(k, kv[1]); msg != "" {
+			return fmt.Errorf("%s: %s", k, msg)
+		}
+	}
+	for _, kv := range entries {
+		k := strings.ToUpper(strings.TrimSpace(kv[0]))
+		e.Values[k] = kv[1]
+	}
+	return e.Save()
+}
+
 // Save writes all known settings cleanly and atomically to .env.
 func (e *Env) Save() error {
 	var b strings.Builder
@@ -194,9 +214,12 @@ func (e *Env) Save() error {
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp config file: %w", err)
+	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp config file: %w", err)
+		}
 	}
 	if _, err := tmp.WriteString(b.String()); err != nil {
 		_ = tmp.Close()
@@ -205,8 +228,19 @@ func (e *Env) Save() error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp config file: %w", err)
 	}
-	if err := os.Rename(tmpPath, e.Path); err != nil {
-		return fmt.Errorf("replace config file %q: %w", e.Path, err)
+	var renameErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if renameErr = os.Rename(tmpPath, e.Path); renameErr == nil {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if renameErr != nil {
+		// Fallback on Windows if rename over existing file is blocked by a scanner/lock.
+		if writeErr := os.WriteFile(e.Path, []byte(b.String()), 0o600); writeErr != nil {
+			return fmt.Errorf("replace config file %q: %w (direct write: %v)", e.Path, renameErr, writeErr)
+		}
+		_ = os.Remove(tmpPath)
 	}
 	cleanup = false
 	return nil
