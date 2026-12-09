@@ -1,0 +1,362 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    AppState,
+    AppLogic,
+    GpuPresetRow,
+    QuotaRow,
+    DepRow,
+    DiskRow,
+    SnapshotRow,
+    LogRow,
+} from "types.slint";
+import { ActionButton, NavItem, SegmentedOption } from "components.slint";
+import { HomeTab } from "tabs/home_tab.slint";
+import { MachineTab } from "tabs/machine_tab.slint";
+import { SafetyTab } from "tabs/safety_tab.slint";
+import { SpendingTab } from "tabs/spending_tab.slint";
+import { ConfigTab } from "tabs/config_tab.slint";
+import { LogsTab } from "tabs/logs_tab.slint";
+
+export {
+    AppState,
+    AppLogic,
+    GpuPresetRow,
+    QuotaRow,
+    DepRow,
+    DiskRow,
+    SnapshotRow,
+    LogRow,
+}
+
+export component AppWindow inherits Window {
+    title: "CloudRig \{AppState.app-version} — GCP & AWS Spot Cloud Gaming";
+    preferred-width: 1120px;
+    preferred-height: 740px;
+    min-width: 900px;
+    min-height: 600px;
+    background: Theme.bg-canvas;
+
+    HorizontalLayout {
+        // Left Navigation Sidebar
+        Rectangle {
+            width: 204px;
+            background: Theme.bg-sidebar;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                // Brand Header
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Image {
+                        source: @image-url("assets/logo.svg");
+                        width: 34px;
+                        height: 34px;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "CloudRig";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-title;
+                            font-weight: 800;
+                        }
+                        Text {
+                            text: AppState.app-version;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                        }
+                    }
+                }
+
+                // Divider
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                // Navigation Items
+                VerticalLayout {
+                    spacing: 4px;
+                    NavItem {
+                        label: "Home";
+                        badge: AppState.vm-running ? "LIVE" : "";
+                        active: AppState.active-tab == 0;
+                        clicked => { AppState.active-tab = 0; }
+                    }
+                    NavItem {
+                        label: "Machine";
+                        active: AppState.active-tab == 1;
+                        clicked => { AppState.active-tab = 1; }
+                    }
+                    NavItem {
+                        label: "Safety";
+                        active: AppState.active-tab == 2;
+                        clicked => { AppState.active-tab = 2; }
+                    }
+                    NavItem {
+                        label: "Spending";
+                        active: AppState.active-tab == 3;
+                        clicked => { AppState.active-tab = 3; }
+                    }
+                    NavItem {
+                        label: "Config";
+                        badge: AppState.setup-incomplete ? "!" : "";
+                        active: AppState.active-tab == 4;
+                        clicked => { AppState.active-tab = 4; }
+                    }
+                    NavItem {
+                        label: "Logs";
+                        active: AppState.active-tab == 5;
+                        clicked => { AppState.active-tab = 5; }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                // Footer Provider Hint
+                Rectangle {
+                    background: Theme.bg-card;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-md;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: "ACTIVE ENGINE";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            letter-spacing: 0.6px;
+                        }
+                        Text {
+                            text: AppState.provider-index == 0 ? "GCP Spot GPU" : "AWS Spot GPU";
+                            color: Theme.accent-sky;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Rust (Slint) + Go";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main Right Area (Top Bar + Banner + Scrollable Content)
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Top Action Bar
+            Rectangle {
+                height: 58px;
+                background: Theme.bg-sidebar;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-lg;
+                    padding-right: Theme.space-lg;
+                    padding-top: 11px;
+                    padding-bottom: 11px;
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    // Provider Switcher
+                    Rectangle {
+                        background: Theme.bg-input;
+                        border-color: Theme.border-subtle;
+                        border-width: 1px;
+                        border-radius: Theme.radius-sm;
+                        height: 36px;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 4px;
+                            SegmentedOption {
+                                text: "GCP Spot GPU";
+                                active: AppState.provider-index == 0;
+                                clicked => { AppLogic.select-provider(0); }
+                            }
+                            SegmentedOption {
+                                text: "AWS Spot GPU";
+                                active: AppState.provider-index == 1;
+                                clicked => { AppLogic.select-provider(1); }
+                            }
+                        }
+                    }
+
+                    // Right Controls: Update, Currency, Sync Cloud
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        alignment: end;
+
+                        if AppState.update-available : ActionButton {
+                            text: "Update to \{AppState.latest-version}";
+                            variant: "success";
+                            height: 36px;
+                            compact: true;
+                            enabled: !AppState.updating;
+                            clicked => { AppLogic.start-update(); }
+                        }
+
+                        Rectangle {
+                            background: Theme.bg-input;
+                            border-color: Theme.border-subtle;
+                            border-width: 1px;
+                            border-radius: Theme.radius-sm;
+                            height: 36px;
+
+                            HorizontalLayout {
+                                padding: 3px;
+                                spacing: 2px;
+                                SegmentedOption {
+                                    text: "RM";
+                                    active: AppState.currency-index == 0;
+                                    clicked => { AppLogic.select-currency(0); }
+                                }
+                                SegmentedOption {
+                                    text: "USD";
+                                    active: AppState.currency-index == 1;
+                                    clicked => { AppLogic.select-currency(1); }
+                                }
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Sync Cloud";
+                            variant: "primary";
+                            height: 36px;
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => { AppLogic.sync-cloud(); }
+                        }
+                    }
+                }
+            }
+
+            // Live Status Banner Strip
+            Rectangle {
+                height: 34px;
+                background: Theme.bg-card;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-lg;
+                    padding-right: Theme.space-lg;
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: 13px;
+                        border-radius: 4px;
+                        background: (AppState.busy || AppState.updating || AppState.checking-quota || AppState.checking-spend)
+                            ? Theme.accent-sky
+                            : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                    }
+
+                    Text {
+                        text: AppState.banner-text;
+                        color: AppState.banner-ok ? Theme.text-secondary : Theme.accent-red;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    if AppState.busy || AppState.updating || AppState.checking-quota || AppState.checking-spend : Text {
+                        text: "Working...";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Scrollable Main Content Viewport
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-md;
+
+                    if AppState.active-tab == 0 : HomeTab { }
+                    if AppState.active-tab == 1 : MachineTab { }
+                    if AppState.active-tab == 2 : SafetyTab { }
+                    if AppState.active-tab == 3 : SpendingTab { }
+                    if AppState.active-tab == 4 : ConfigTab { }
+                    if AppState.active-tab == 5 : LogsTab { }
+                }
+            }
+        }
+    }
+
+    // Confirm Destroy Cloud VM Modal Overlay
+    if AppState.confirm-destroy-open : Rectangle {
+        x: 0;
+        y: 0;
+        background: #00000099;
+
+        TouchArea { } // swallow background clicks
+
+        Rectangle {
+            width: 440px;
+            background: Theme.bg-card;
+            border-color: Theme.accent-red;
+            border-width: 1px;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-md;
+
+                Text {
+                    text: "Confirm Destroy Cloud VM";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: "This permanently deletes your \{AppState.provider-short} cloud VM. Persistent games disks and snapshots remain unless deleted separately.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-body;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: end;
+
+                    ActionButton {
+                        text: "Cancel";
+                        clicked => { AppState.confirm-destroy-open = false; }
+                    }
+                    ActionButton {
+                        text: "Yes, Destroy VM";
+                        variant: "danger";
+                        clicked => {
+                            AppState.confirm-destroy-open = false;
+                            AppLogic.confirm-destroy-box();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

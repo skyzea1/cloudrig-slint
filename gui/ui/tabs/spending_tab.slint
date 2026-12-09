@@ -1,0 +1,195 @@
+import { Slider } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../types.slint";
+import { Card, ActionButton, MetricTile } from "../components.slint";
+
+export component SpendingTab inherits VerticalLayout {
+    spacing: Theme.space-md;
+
+    // Monthly Cost & Streaming Egress Estimator Card
+    Card {
+        Text {
+            text: "Monthly Cost & Streaming Egress Estimator";
+            color: Theme.text-primary;
+            font-size: Theme.font-title;
+            font-weight: 700;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Gaming hours / week:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+            }
+
+            Slider {
+                width: 240px;
+                minimum: 1.0;
+                maximum: 40.0;
+                value <=> AppState.hours-per-week;
+                changed(v) => { AppLogic.set-hours-per-week(v); }
+            }
+
+            Text {
+                text: "\{Math.round(AppState.hours-per-week)} hrs/wk \{AppState.monthly-hours-label}";
+                color: Theme.text-primary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+
+            MetricTile {
+                label: "GPU COMPUTE";
+                value: AppState.monthly-compute-text;
+                subtext: AppState.monthly-compute-sub;
+            }
+            MetricTile {
+                label: "PERSISTENT DISK";
+                value: AppState.monthly-disk-text;
+                subtext: AppState.monthly-disk-sub;
+            }
+            MetricTile {
+                label: "STREAM EGRESS";
+                value: AppState.monthly-egress-text;
+                subtext: AppState.monthly-egress-sub;
+                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+            }
+            MetricTile {
+                label: "EST. MONTHLY TOTAL";
+                value: AppState.monthly-total-text;
+                subtext: AppState.fx-rate-sub;
+                value-color: Theme.accent-sky;
+            }
+        }
+
+        Text {
+            text: AppState.egress-tip;
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+        }
+    }
+
+    // AWS Live Month-to-Date Spend Card
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            Text {
+                text: "AWS Live Month-to-Date Spend (Cost Explorer)";
+                color: Theme.text-primary;
+                font-size: Theme.font-subhead;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                ActionButton {
+                    text: "Refresh Live AWS Spend";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.checking-spend && AppState.backend-ok;
+                    clicked => { AppLogic.refresh-aws-spend(); }
+                }
+                if AppState.aws-billing-url != "" : ActionButton {
+                    text: "Open AWS Billing";
+                    compact: true;
+                    clicked => { AppLogic.open-aws-billing(); }
+                }
+            }
+        }
+
+        if !AppState.has-aws-spend : Text {
+            text: "Click 'Refresh Live AWS Spend' to query your real AWS Cost Explorer unblended month-to-date spend.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: AppState.aws-spend-total;
+                color: Theme.accent-green;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                text: AppState.aws-spend-period;
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+            }
+        }
+
+        if AppState.has-aws-spend && !AppState.aws-spend-available : Text {
+            text: AppState.aws-spend-note;
+            color: Theme.accent-amber;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+    }
+
+    // Persistent Disks & GCP Snapshots Card
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            Text {
+                text: "Persistent Disks & GCP Snapshots";
+                color: Theme.text-primary;
+                font-size: Theme.font-subhead;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            if AppState.provider-index == 0 : ActionButton {
+                text: "Create Snapshot Now";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.create-gcp-snapshot(); }
+            }
+        }
+
+        if AppState.disk-rows.length == 0 : Text {
+            text: AppState.provider-index == 0 ? "No GCP disks discovered yet." : "No AWS EBS volumes discovered yet.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+        }
+
+        for d in AppState.disk-rows : Text {
+            text: d.summary;
+            color: Theme.text-secondary;
+            font-size: Theme.font-sm;
+        }
+
+        if AppState.provider-index == 0 && AppState.snapshot-rows.length > 0 : VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Snapshots:";
+                color: Theme.text-primary;
+                font-size: Theme.font-sm;
+                font-weight: 700;
+            }
+            for s in AppState.snapshot-rows : Text {
+                text: s.summary;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+        }
+    }
+}

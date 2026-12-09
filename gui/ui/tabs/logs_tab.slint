@@ -1,0 +1,56 @@
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../types.slint";
+import { Card, ActionButton } from "../components.slint";
+
+export component LogsTab inherits VerticalLayout {
+    spacing: Theme.space-md;
+
+    HorizontalLayout {
+        alignment: space-between;
+        Text {
+            text: "Live Backend Logs";
+            color: Theme.text-primary;
+            font-size: Theme.font-title;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        ActionButton {
+            text: "Clear Logs";
+            compact: true;
+            clicked => { AppLogic.clear-logs(); }
+        }
+    }
+
+    Card {
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            min-height: 440px;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+
+                if AppState.all-logs.length == 0 : Text {
+                    text: "No log entries yet.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-family: "Consolas";
+                }
+
+                for row in AppState.all-logs : Text {
+                    text: row.text;
+                    color: row.level == "error" ? Theme.accent-red
+                        : row.level == "ok" ? Theme.accent-green
+                        : row.level == "warn" ? Theme.accent-amber
+                        : Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    font-family: "Consolas";
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

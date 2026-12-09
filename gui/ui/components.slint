@@ -1,0 +1,271 @@
+import { Theme } from "theme.slint";
+
+export component Card inherits Rectangle {
+    background: Theme.bg-card;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-lg;
+
+    VerticalLayout {
+        padding: Theme.space-lg;
+        spacing: Theme.space-md;
+        @children
+    }
+}
+
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <color> accent: Theme.accent-sky;
+    in property <color> bg: Theme.accent-sky-soft;
+
+    background: root.bg;
+    border-color: root.accent;
+    border-width: 1px;
+    border-radius: Theme.radius-pill;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: root.accent;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    property <color> base-bg:
+        root.variant == "success" ? Theme.accent-green
+        : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "danger" ? Theme.accent-red-soft
+        : root.variant == "ghost" ? transparent
+        : Theme.bg-card-alt;
+
+    property <color> hover-bg:
+        root.variant == "success" ? #4ADE80
+        : root.variant == "primary" ? #7DD3FC
+        : root.variant == "danger" ? #4D1B22
+        : root.variant == "ghost" ? Theme.bg-hover
+        : Theme.bg-hover;
+
+    property <color> border-col:
+        root.variant == "success" ? Theme.accent-green
+        : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "ghost" ? transparent
+        : Theme.border-strong;
+
+    property <color> label-col:
+        (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
+        : root.variant == "danger" ? Theme.accent-red
+        : Theme.text-primary;
+
+    background: !root.enabled ? Theme.bg-input
+        : ta.pressed ? root.base-bg.darker(0.15)
+        : ta.has-hover ? root.hover-bg
+        : root.base-bg;
+    border-color: !root.enabled ? Theme.border-subtle : root.border-col;
+    border-width: root.variant == "ghost" ? 0px : 1px;
+    height: root.compact ? 32px : 38px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.48;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 10px : 14px;
+        padding-right: root.compact ? 10px : 14px;
+        padding-top: root.compact ? 5px : 8px;
+        padding-bottom: root.compact ? 5px : 8px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: !root.enabled ? Theme.text-muted : root.label-col;
+            font-size: root.compact ? Theme.font-xs : Theme.font-sm;
+            font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "danger") ? 700 : 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component SegmentedOption inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+
+    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    border-color: root.active ? Theme.accent-sky : transparent;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: root.active ? Theme.accent-sky : Theme.text-muted;
+            font-size: Theme.font-sm;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> badge: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 0px;
+        padding-right: 12px;
+        spacing: 10px;
+        alignment: start;
+
+        // Active accent bar on the left edge
+        Rectangle {
+            width: 3px;
+            height: 20px;
+            y: 9px;
+            border-radius: 2px;
+            background: root.active ? Theme.accent-sky : transparent;
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-primary : Theme.text-muted;
+            font-size: Theme.font-body;
+            font-weight: root.active ? 700 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        if root.badge != "" : Text {
+            text: root.badge;
+            color: Theme.accent-sky;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MetricTile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> subtext: "";
+    in property <color> value-color: Theme.text-primary;
+
+    background: Theme.bg-input;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+
+        Text {
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+        }
+
+        Text {
+            text: root.value;
+            color: root.value-color;
+            font-size: Theme.font-kpi;
+            font-weight: 700;
+            overflow: elide;
+        }
+
+        if root.subtext != "" : Text {
+            text: root.subtext;
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            overflow: elide;
+        }
+    }
+}
+
+export component CalloutBanner inherits Rectangle {
+    in property <string> message;
+    in property <string> action-label: "";
+    in property <color> accent: Theme.accent-amber;
+    in property <color> bg: Theme.accent-amber-soft;
+    callback action-clicked();
+
+    background: root.bg;
+    border-color: root.accent;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+        alignment: space-between;
+
+        Text {
+            text: root.message;
+            color: root.accent;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        if root.action-label != "" : ActionButton {
+            text: root.action-label;
+            compact: true;
+            clicked => { root.action-clicked(); }
+        }
+    }
+}

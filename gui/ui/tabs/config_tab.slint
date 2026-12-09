@@ -1,0 +1,458 @@
+import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../types.slint";
+import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
+
+export component ConfigTab inherits VerticalLayout {
+    spacing: Theme.space-md;
+
+    // Sub-section segmented bar
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            background: Theme.bg-card;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+
+                SegmentedOption {
+                    text: "Cloud & Streaming Settings";
+                    active: AppState.config-section == 0;
+                    clicked => { AppState.config-section = 0; }
+                }
+                SegmentedOption {
+                    text: "Setup Wizard";
+                    active: AppState.config-section == 1;
+                    clicked => { AppState.config-section = 1; }
+                }
+                SegmentedOption {
+                    text: "Tools & Updates";
+                    active: AppState.config-section == 2;
+                    clicked => { AppState.config-section = 2; }
+                }
+            }
+        }
+    }
+
+    // SECTION 0: Cloud & Streaming Settings
+    if AppState.config-section == 0 : VerticalLayout {
+        spacing: Theme.space-md;
+
+        // GCP Card
+        Card {
+            Text { text: "Google Cloud (GCP)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+
+                Row {
+                    Text { text: "Service Account JSON"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "C:\\path\\to\\service-account.json";
+                            text <=> AppState.gcp-credentials-file;
+                        }
+                        ActionButton {
+                            text: "Browse...";
+                            compact: true;
+                            clicked => { AppLogic.browse-gcp-credentials(); }
+                        }
+                    }
+                }
+                Row {
+                    Text { text: "GCP Project ID"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { text <=> AppState.gcp-project; }
+                }
+                Row {
+                    Text { text: "Instance Name"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { text <=> AppState.gcp-instance-name; }
+                }
+                Row {
+                    Text { text: "Network Tier"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    ComboBox {
+                        model: ["STANDARD (200 GiB/mo free)", "PREMIUM (Low latency)"];
+                        current-index <=> AppState.gcp-network-tier-index;
+                    }
+                }
+                if AppState.vm-os-mode-index == 1 : Row {
+                    Text { text: "Windows Custom Image"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { text <=> AppState.gcp-custom-image; }
+                }
+                if AppState.vm-os-mode-index == 1 : Row {
+                    Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    CheckBox { text: "Enable vWS GPU license"; checked <=> AppState.gcp-vws-gpu; }
+                }
+            }
+        }
+
+        // AWS Card
+        Card {
+            Text { text: "Amazon Web Services (AWS)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+
+                Row {
+                    Text { text: "EC2 Instance Name"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    LineEdit { text <=> AppState.aws-instance-name; }
+                }
+                if AppState.vm-os-mode-index == 1 : Row {
+                    Text { text: "Windows Custom AMI"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { text <=> AppState.aws-windows-ami; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    text: "Run `aws configure` in Terminal";
+                    compact: true;
+                    clicked => { AppLogic.run-aws-configure(); }
+                }
+            }
+        }
+
+        // Own PC Card
+        Card {
+            Text { text: "Own PC / Home Server ($0.00/hr Streaming)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+
+                Row {
+                    Text { text: "Own PC Host / IP"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    LineEdit { placeholder-text: "192.168.1.50 or my-pc.ts.net"; text <=> AppState.own-host; }
+                }
+                Row {
+                    Text { text: "Wake-on-LAN MAC"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { placeholder-text: "AA:BB:CC:DD:EE:FF (optional)"; text <=> AppState.own-mac; }
+                }
+            }
+        }
+
+        // Tailscale & Moonlight Card
+        Card {
+            Text { text: "Tailscale & Moonlight Streaming"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+
+                Row {
+                    Text { text: "Tailscale Auth Key"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "tskey-auth-...";
+                            input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                            text <=> AppState.tailscale-auth-key;
+                        }
+                        ActionButton {
+                            text: AppState.show-tailscale-key ? "Hide" : "Show";
+                            compact: true;
+                            clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
+                        }
+                    }
+                }
+                Row {
+                    Text { text: "Tailscale Hostname"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    LineEdit { text <=> AppState.tailscale-hostname; }
+                }
+                Row {
+                    Text { text: "Resolution / FPS / Bitrate"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        LineEdit { width: 115px; text <=> AppState.game-res; }
+                        Text { text: "FPS:"; color: Theme.text-muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                        LineEdit { width: 65px; text <=> AppState.game-fps; }
+                        Text { text: "kbps:"; color: Theme.text-muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                        LineEdit { width: 90px; text <=> AppState.game-bitrate-kbps; }
+                    }
+                }
+                Row {
+                    Text { text: "Display Mode"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    ComboBox {
+                        model: ["fullscreen", "borderless", "windowed"];
+                        current-index <=> AppState.display-mode-index;
+                    }
+                }
+                Row {
+                    Text { text: "Video Codec"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    ComboBox {
+                        model: ["auto", "H.264", "HEVC", "AV1"];
+                        current-index <=> AppState.video-codec-index;
+                    }
+                }
+                Row {
+                    Text { text: "Performance Overlay"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    CheckBox { text: "Show FPS / latency / packet-loss HUD"; checked <=> AppState.game-perf-overlay; }
+                }
+            }
+        }
+
+        // GitHub Token Card
+        Card {
+            Text { text: "GitHub Token (Private Repo 1-Click Updates)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "github_pat_... (optional)";
+                    input-type: AppState.show-github-token ? InputType.text : InputType.password;
+                    text <=> AppState.github-token;
+                }
+                ActionButton {
+                    text: AppState.show-github-token ? "Hide" : "Show";
+                    compact: true;
+                    clicked => { AppState.show-github-token = !AppState.show-github-token; }
+                }
+                ActionButton {
+                    text: "Save & Check Now";
+                    compact: true;
+                    enabled: !AppState.updating;
+                    clicked => { AppLogic.save-and-check-updates(); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                text: "Save All Settings";
+                variant: "primary";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.save-all-settings(); }
+            }
+        }
+    }
+
+    // SECTION 1: Setup Wizard
+    if AppState.config-section == 1 : VerticalLayout {
+        spacing: Theme.space-md;
+
+        Card {
+            Text { text: "Step 1 — Install Local Tools"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+            Text {
+                text: "Moonlight & Tailscale are required on your Windows PC. Use 1-click install in Tools & Updates.";
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    text: "Go to Tools & Updates";
+                    compact: true;
+                    clicked => { AppState.config-section = 2; }
+                }
+            }
+        }
+
+        Card {
+            Text { text: "Step 2 — Connect Cloud Account"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+
+            if AppState.provider-index == 0 : VerticalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Select your GCP Service Account JSON key (Compute Admin role):";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Browse GCP Service Account JSON...";
+                        variant: "primary";
+                        compact: true;
+                        clicked => { AppLogic.browse-gcp-credentials(); }
+                    }
+                }
+            }
+
+            if AppState.provider-index == 1 : VerticalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Configure your AWS IAM access key via AWS CLI:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Run `aws configure`";
+                        variant: "primary";
+                        compact: true;
+                        clicked => { AppLogic.run-aws-configure(); }
+                    }
+                }
+            }
+        }
+
+        Card {
+            Text { text: "Step 3 — Paste Tailscale Auth Key"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "tskey-auth-...";
+                    input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                    text <=> AppState.tailscale-auth-key;
+                }
+                ActionButton {
+                    text: "Open Tailscale Keys Page";
+                    compact: true;
+                    clicked => { AppLogic.open-tailscale-keys(); }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    text: "Save & Sync Cloud";
+                    variant: "success";
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-and-sync-cloud(); }
+                }
+            }
+        }
+    }
+
+    // SECTION 2: Tools & Updates
+    if AppState.config-section == 2 : VerticalLayout {
+        spacing: Theme.space-md;
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "CloudRig Updates (Current: \{AppState.app-version})";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    ActionButton {
+                        text: "Check for Updates";
+                        compact: true;
+                        enabled: !AppState.updating;
+                        clicked => { AppLogic.check-updates(); }
+                    }
+                    ActionButton {
+                        text: "Open Releases";
+                        compact: true;
+                        clicked => { AppLogic.open-releases(); }
+                    }
+                }
+            }
+
+            Text {
+                text: AppState.update-status-text;
+                color: AppState.update-status-level == "ok" ? Theme.accent-green
+                    : AppState.update-status-level == "error" ? Theme.accent-red
+                    : AppState.update-status-level == "warn" ? Theme.accent-amber
+                    : Theme.text-muted;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+
+            if AppState.release-notes != "" : Text {
+                text: AppState.release-notes;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+
+            if AppState.update-available : HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    text: "Download, Update & Restart";
+                    variant: "success";
+                    enabled: !AppState.updating;
+                    clicked => { AppLogic.start-update(); }
+                }
+            }
+        }
+
+        Card {
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Windows Dependencies";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    text: "Recheck";
+                    compact: true;
+                    enabled: AppState.backend-ok;
+                    clicked => { AppLogic.recheck-deps(); }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-md;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: 8px;
+                        Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
+                        Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
+                        Text { text: "Version / Hint"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
+                        Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
+                    }
+
+                    for d[idx] in AppState.dep-rows : Rectangle {
+                        background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
+                        border-radius: Theme.radius-sm;
+
+                        HorizontalLayout {
+                            padding: 6px;
+                            spacing: 8px;
+                            Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
+                            HorizontalLayout {
+                                width: 90px;
+                                alignment: start;
+                                StatusPill {
+                                    text: d.installed ? "Installed" : "Missing";
+                                    accent: d.installed ? Theme.accent-green : Theme.accent-amber;
+                                    bg: d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                                }
+                            }
+                            Text { text: d.detail; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                            HorizontalLayout {
+                                width: 120px;
+                                alignment: end;
+                                if !d.installed && d.winget-id != "" : ActionButton {
+                                    text: "Install (winget)";
+                                    compact: true;
+                                    enabled: !AppState.busy;
+                                    clicked => { AppLogic.install-dep(d.winget-id, d.name); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

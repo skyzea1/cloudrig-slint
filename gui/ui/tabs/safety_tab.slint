@@ -1,0 +1,209 @@
+import { CheckBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../types.slint";
+import { Card, StatusPill, ActionButton } from "../components.slint";
+
+export component SafetyTab inherits VerticalLayout {
+    spacing: Theme.space-md;
+
+    // 3-Layer Cost Protection Card
+    Card {
+        Text {
+            text: "3-Layer Cost Protection (Zero Surprise Bills)";
+            color: Theme.text-primary;
+            font-size: Theme.font-title;
+            font-weight: 700;
+        }
+
+        // Layer 1
+        VerticalLayout {
+            spacing: 4px;
+            CheckBox {
+                text: "Layer 1 — Auto-Stop Cloud VM immediately when Moonlight closes";
+                checked <=> AppState.auto-stop-on-exit;
+                toggled => { AppLogic.toggle-auto-stop(self.checked); }
+            }
+            Text {
+                text: "When enabled, Start & Play waits for Moonlight to close and automatically stops your GCP/AWS VM so billing stops within seconds.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        // Layer 2
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: "Layer 2 — In-VM 3-Signal Idle Watchdog & Session Cap";
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 700;
+            }
+            Text {
+                text: "Tracks Tailscale outbound stream (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam unpacking/disk writes (plus 20-min boot grace).";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit { width: 80px; text <=> AppState.game-idle-min; }
+
+                Text { text: "Max Session Hard Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit { width: 80px; text <=> AppState.game-max-session-hours; }
+            }
+        }
+
+        // Layer 3
+        VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: "Layer 3 — Cloud-Side Daily Forced Stop (GCP Instance Schedule)";
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit { width: 130px; text <=> AppState.gcp-daily-stop-cron; }
+
+                Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit { width: 170px; text <=> AppState.gcp-timezone; }
+
+                ActionButton {
+                    text: "Arm GCP Daily Stop";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.arm-gcp-daily-stop(); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                text: "Save Safety Settings";
+                variant: "primary";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.save-all-settings(); }
+            }
+        }
+    }
+
+    // Live GPU Quota Checker Card
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Live \{AppState.provider-short} GPU Quota Checker";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                if AppState.has-quota-report : StatusPill {
+                    text: AppState.quota-all-ok ? "ALL OK" : "ACTION NEEDED";
+                    accent: AppState.quota-all-ok ? Theme.accent-green : Theme.accent-red;
+                    bg: AppState.quota-all-ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                ActionButton {
+                    text: "Check Live GPU Quotas";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.checking-quota && AppState.backend-ok;
+                    clicked => { AppLogic.check-quotas(); }
+                }
+                if AppState.quota-console-url != "" : ActionButton {
+                    text: "Open Quotas Console";
+                    compact: true;
+                    clicked => { AppLogic.open-quotas-console(); }
+                }
+            }
+        }
+
+        if !AppState.has-quota-report : Text {
+            text: "Click 'Check Live GPU Quotas' to verify your GCP/AWS Spot GPU quota before creating a VM.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.has-quota-report : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            for w in AppState.quota-warnings : Text {
+                text: "Warning: \{w}";
+                color: Theme.accent-amber;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+
+            if AppState.quota-rows.length == 0 : Text {
+                text: "No quota metrics returned.";
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+            }
+
+            if AppState.quota-rows.length > 0 : Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-md;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: 8px;
+                        Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; }
+                        Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
+                        Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; }
+                        Text { text: "Usage / Unit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
+                        Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
+                        Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
+                    }
+
+                    for q[idx] in AppState.quota-rows : Rectangle {
+                        background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
+                        border-radius: Theme.radius-sm;
+
+                        HorizontalLayout {
+                            padding: 6px;
+                            spacing: 8px;
+                            Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
+                            Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
+                            Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
+                            Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 130px; vertical-alignment: center; overflow: elide; }
+                            Text {
+                                text: q.ok ? "OK" : "NEED QUOTA";
+                                color: q.ok ? Theme.accent-green : Theme.accent-red;
+                                font-size: Theme.font-xs;
+                                font-weight: 700;
+                                width: 90px;
+                                vertical-alignment: center;
+                            }
+                            Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
