@@ -363,14 +363,15 @@ export component AppWindow inherits Window {
         x: root.width - self.width - 24px;
         y: root.height - self.height - 24px;
         width: 380px;
-        background: AppState.toast-ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+        height: max(48px, toast-content.preferred-height);
+        background: AppState.toast-ok ? #0f291e : #2b1215;
         border-color: AppState.toast-ok ? Theme.accent-green : Theme.accent-red;
         border-width: 1px;
         border-radius: Theme.radius-md;
         drop-shadow-blur: 14px;
         drop-shadow-color: #00000088;
 
-        HorizontalLayout {
+        toast-content := HorizontalLayout {
             padding-left: 14px;
             padding-right: 10px;
             padding-top: 10px;
@@ -388,11 +389,15 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
             }
 
-            ActionButton {
-                text: "×";
-                variant: "ghost";
-                compact: true;
-                clicked => { AppLogic.dismiss-toast(); }
+            VerticalLayout {
+                alignment: center;
+                ActionButton {
+                    text: "×";
+                    variant: "ghost";
+                    height: 28px;
+                    compact: true;
+                    clicked => { AppLogic.dismiss-toast(); }
+                }
             }
         }
     }
