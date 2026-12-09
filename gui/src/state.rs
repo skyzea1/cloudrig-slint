@@ -332,6 +332,14 @@ pub struct NdjsonEvent {
 #[derive(Debug)]
 pub enum BackendEvent {
     ConfigLoaded(BTreeMap<String, String>),
+    ConfigPathLoaded(String),
+    SettingsSaved {
+        section: String,
+        ok: bool,
+        message: String,
+        detail: String,
+        refresh_cloud: bool,
+    },
     StatusLoaded(BoxStatus),
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),

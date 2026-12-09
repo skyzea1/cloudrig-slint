@@ -313,10 +313,6 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
     let label = label.into();
     let bin = find_backend();
     thread::spawn(move || {
-        let _ = tx.send(BackendEvent::LogLine(format!(
-            "> cloudrig {}",
-            args.join(" ")
-        )));
 
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json")
@@ -434,7 +430,7 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] Status check: {e}"
+                "[WARN] [BACKEND] {e}"
             )));
         }
     });
@@ -454,7 +450,7 @@ pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] GCP discovery: {e}"
+                "[WARN] [BACKEND] {e}"
             )));
         }
     });
@@ -474,7 +470,7 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] AWS discovery: {e}"
+                "[WARN] [BACKEND] {e}"
             )));
         }
     });
@@ -500,7 +496,7 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
             },
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Quota check: {e}"
+                    "[WARN] [BACKEND] Quota check: {e}"
                 )));
             }
         }
@@ -526,7 +522,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
             },
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] AWS spend check: {e}"
+                    "[WARN] [BACKEND] AWS spend check: {e}"
                 )));
             }
         }
@@ -565,38 +561,110 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
 
 pub fn fetch_config(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        if let Ok(raw) = run_json_cmd(&["config", "list", "--json"]) {
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-                let _ = tx.send(BackendEvent::ConfigLoaded(map));
+        if let Ok(path) = run_json_cmd(&["config", "path"]) {
+            let trimmed = path.trim().to_string();
+            if !trimmed.is_empty() {
+                let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
+            }
+        }
+        match run_json_cmd(&["config", "list", "--json"]) {
+            Ok(raw) => match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                Ok(map) => {
+                    let _ = tx.send(BackendEvent::ConfigLoaded(map));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] [BACKEND] Failed to parse config JSON: {e}"
+                    )));
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[ERROR] [BACKEND] Failed to load config: {e}"
+                )));
             }
         }
     });
 }
 
-pub fn save_config_batch(tx: Sender<BackendEvent>, entries: Vec<(String, String)>) {
+fn is_secret_key(k: &str) -> bool {
+    let up = k.to_ascii_uppercase();
+    up.contains("KEY") || up.contains("TOKEN") || up.contains("PASS") || up.contains("SECRET")
+}
+
+pub fn save_config_batch(
+    tx: Sender<BackendEvent>,
+    section: String,
+    section_label: String,
+    entries: Vec<(String, String)>,
+    refresh_cloud: bool,
+) {
     let bin = find_backend();
     thread::spawn(move || {
-        let mut all_ok = true;
-        for (k, v) in entries {
-            let ok = hidden_command(&bin)
-                .args(["config", "set", &k, &v])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                all_ok = false;
+        let key_summary: Vec<String> = entries
+            .iter()
+            .map(|(k, v)| {
+                if is_secret_key(k) {
+                    if v.is_empty() {
+                        format!("{k}=(empty)")
+                    } else {
+                        format!("{k}=***")
+                    }
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect();
+
+        let mut args: Vec<String> = Vec::with_capacity(entries.len() + 3);
+        args.push("config".into());
+        args.push("set".into());
+        args.push("--json".into());
+        for (k, v) in &entries {
+            args.push(format!("{k}={v}"));
+        }
+
+        match hidden_command(&bin).args(&args).output() {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let clean = extract_clean_stderr(&stderr);
+                if out.status.success() {
+                    let detail = if clean.is_empty() {
+                        format!("Saved {} key(s) [{}]", entries.len(), key_summary.join(", "))
+                    } else {
+                        format!("{clean} [{}]", key_summary.join(", "))
+                    };
+                    let _ = tx.send(BackendEvent::SettingsSaved {
+                        section,
+                        ok: true,
+                        message: format!("{section_label} saved to .env"),
+                        detail,
+                        refresh_cloud,
+                    });
+                } else {
+                    let reason = if clean.is_empty() {
+                        format!("exit status {}", out.status)
+                    } else {
+                        clean
+                    };
+                    let _ = tx.send(BackendEvent::SettingsSaved {
+                        section,
+                        ok: false,
+                        message: format!("Failed to save {section_label}: {reason}"),
+                        detail: format!("Save failed ({reason}) for keys: {}", key_summary.join(", ")),
+                        refresh_cloud: false,
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::SettingsSaved {
+                    section,
+                    ok: false,
+                    message: format!("Failed to run backend for {section_label}: {e}"),
+                    detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
+                    refresh_cloud: false,
+                });
             }
         }
-        let _ = tx.send(BackendEvent::ActionFinished {
-            ok: all_ok,
-            message: if all_ok {
-                "Settings saved to .env".to_string()
-            } else {
-                "Some settings could not be saved.".to_string()
-            },
-            error_hint: None,
-        });
     });
 }

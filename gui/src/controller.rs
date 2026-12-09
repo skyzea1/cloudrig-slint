@@ -14,10 +14,10 @@ use crate::{
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
@@ -54,6 +54,10 @@ pub struct AppController {
     zone_codes: Vec<String>,
     hours_per_week: f32,
     running_since: Option<Instant>,
+    env_path: String,
+    log_filter_index: i32,
+    toast_expires_at: Option<Instant>,
+    recent_log_dedup: HashMap<String, Instant>,
     logs: Vec<String>,
 
     tx: Sender<BackendEvent>,
@@ -93,6 +97,10 @@ impl AppController {
             zone_codes: Vec::new(),
             hours_per_week: 10.0,
             running_since: None,
+            env_path: ".env".into(),
+            log_filter_index: 0,
+            toast_expires_at: None,
+            recent_log_dedup: HashMap::new(),
             logs: Vec::new(),
             tx,
             rx,
@@ -139,10 +147,11 @@ impl AppController {
             ctrl.sync_cost_estimator(ui);
             let startup_level = if ctrl.backend_ok { "ui" } else { "error" };
             let startup_msg = format!(
-                "CloudRig {} started (provider={}, backend={})",
+                "CloudRig {} started (provider={}, backend={}, bin={})",
                 APP_VERSION,
                 ctrl.provider.short_label(),
-                if ctrl.backend_ok { "ready" } else { "missing" }
+                if ctrl.backend_ok { "ready" } else { "missing" },
+                backend::find_backend().display()
             );
             ctrl.push_ui_log(ui, startup_level, startup_msg);
         }
@@ -239,6 +248,17 @@ impl AppController {
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppState>().set_error_hint(SharedString::default());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_dismiss_toast(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().toast_expires_at = None;
+                    ui.global::<AppState>().set_toast_visible(false);
                 }
             });
         }
@@ -470,7 +490,7 @@ impl AppController {
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
                     c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
                     c.sync_vm_specs(&ui);
-                    c.save_entries(&ui, vec![("VM_OS_MODE".into(), val.into())]);
+                    c.save_entries(&ui, "machine", "VM OS Mode", vec![("VM_OS_MODE".into(), val.into())], false);
                 }
             });
         }
@@ -505,7 +525,7 @@ impl AppController {
                     c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(&ui, vec![(key.into(), val.into())]);
+                    c.save_entries(&ui, "machine", "Disk Type", vec![(key.into(), val.into())], false);
                 }
             });
         }
@@ -527,7 +547,7 @@ impl AppController {
                     c.sync_hero_metrics(&ui);
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(&ui, vec![(key.into(), val.into())]);
+                    c.save_entries(&ui, "machine", "Provisioning Mode", vec![(key.into(), val.into())], false);
                 }
             });
         }
@@ -542,6 +562,56 @@ impl AppController {
             });
         }
 
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_gcp_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_gcp_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_aws_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_aws_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_windows_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_windows_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_own_pc_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_own_pc_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_streaming_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_streaming_settings(&ui);
+                }
+            });
+        }
+
         // Safety actions
         {
             let weak = ui.as_weak();
@@ -552,7 +622,7 @@ impl AppController {
                     let val = if enabled { "1" } else { "0" };
                     c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
                     ui.global::<AppState>().set_auto_stop_on_exit(enabled);
-                    c.save_entries(&ui, vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())]);
+                    c.save_entries(&ui, "safety", "Auto-Stop setting", vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())], false);
                 }
             });
         }
@@ -708,7 +778,7 @@ impl AppController {
                                 }
                             }
                         }
-                        c.save_all_settings(&ui);
+                        c.save_gcp_settings(&ui);
                     }
                 }
             });
@@ -856,6 +926,19 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_log_filter(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.log_filter_index = idx;
+                    ui.global::<AppState>().set_log_filter_index(idx);
+                    c.sync_log_models(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_copy_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().copy_logs(&ui);
@@ -892,6 +975,10 @@ impl AppController {
     pub fn poll_events(&mut self, ui: &AppWindow) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                BackendEvent::ConfigPathLoaded(path) => {
+                    self.env_path = path.clone();
+                    ui.global::<AppState>().set_env_path(path.into());
+                }
                 BackendEvent::ConfigLoaded(map) => {
                     let key_count = map.len();
                     self.config = map;
@@ -903,7 +990,35 @@ impl AppController {
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
-                    self.push_ui_log(ui, "ui", format!("Configuration loaded ({key_count} keys)."));
+                    let env_path = self.env_path.clone();
+                    self.push_ui_log(ui, "ui", format!("Configuration loaded ({key_count} keys from {env_path})."));
+                }
+                BackendEvent::SettingsSaved {
+                    section,
+                    ok,
+                    message,
+                    detail,
+                    refresh_cloud,
+                } => {
+                    self.busy = false;
+                    let state = ui.global::<AppState>();
+                    state.set_busy(false);
+                    state.set_banner_ok(ok);
+                    state.set_banner_text(message.clone().into());
+                    if ok {
+                        state.set_last_saved_section(section.into());
+                    }
+                    self.show_toast(ui, ok, message);
+                    self.push_log(
+                        ui,
+                        format!(
+                            "{} [CONFIG] {detail}",
+                            if ok { "[OK]" } else { "[ERROR]" }
+                        ),
+                    );
+                    if ok && refresh_cloud {
+                        self.refresh_all(ui);
+                    }
                 }
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
@@ -944,7 +1059,7 @@ impl AppController {
                 BackendEvent::GcpDiscovered(disc) => {
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
-                        self.push_log(ui, format!("[WARN] {clean}"));
+                        self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
                     }
                     if !disc.snapshots.is_empty() {
                         self.snapshots = disc.snapshots.clone();
@@ -974,7 +1089,7 @@ impl AppController {
                 BackendEvent::AwsDiscovered(disc) => {
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
-                        self.push_log(ui, format!("[WARN] {clean}"));
+                        self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
                     }
                     self.aws_disc = Some(disc);
                     self.sync_region_model(ui);
@@ -1084,6 +1199,14 @@ impl AppController {
                     backend::fetch_status(self.tx.clone(), self.provider);
                     backend::fetch_deps(self.tx.clone());
                 }
+            }
+        }
+
+        // Auto-dismiss save/feedback toast after timeout
+        if let Some(exp) = self.toast_expires_at {
+            if Instant::now() >= exp {
+                self.toast_expires_at = None;
+                ui.global::<AppState>().set_toast_visible(false);
             }
         }
 
@@ -1321,7 +1444,7 @@ impl AppController {
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, vec![("GCP_GPU_COUNT".into(), code)]);
+        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), code)], false);
     }
 
     fn select_region(&mut self, ui: &AppWindow, idx: i32) {
@@ -1344,14 +1467,14 @@ impl AppController {
                 self.config.insert("GCP_ZONE".into(), next_zone.clone());
                 self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (default zone {next_zone})"));
                 self.sync_zone_dropdown(ui, &code, &next_zone);
-                self.save_entries(ui, vec![("GCP_ZONE".into(), next_zone)]);
+                self.save_entries(ui, "machine", "GCP Zone", vec![("GCP_ZONE".into(), next_zone)], false);
                 self.refresh_all(ui);
             }
             Provider::Aws => {
                 self.config.insert("AWS_REGION".into(), code.clone());
                 self.push_ui_log(ui, "ui", format!("AWS Region changed to {code}"));
                 ui.global::<AppState>().set_selected_region_index(idx);
-                self.save_entries(ui, vec![("AWS_REGION".into(), code)]);
+                self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], false);
                 self.refresh_all(ui);
             }
         }
@@ -1376,7 +1499,7 @@ impl AppController {
         self.config.insert("GCP_ZONE".into(), resolved.clone());
         self.push_ui_log(ui, "ui", format!("GCP Zone changed to {resolved}"));
         ui.global::<AppState>().set_selected_zone_index(idx);
-        self.save_entries(ui, vec![("GCP_ZONE".into(), resolved)]);
+        self.save_entries(ui, "machine", "GCP Zone", vec![("GCP_ZONE".into(), resolved)], false);
         self.refresh_all(ui);
     }
 
@@ -1401,10 +1524,25 @@ impl AppController {
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, entries);
+        self.save_entries(ui, "machine", "Machine Preset", entries, false);
     }
 
-    fn save_entries(&mut self, ui: &AppWindow, entries: Vec<(String, String)>) {
+    fn show_toast(&mut self, ui: &AppWindow, ok: bool, message: impl Into<String>) {
+        let state = ui.global::<AppState>();
+        state.set_toast_ok(ok);
+        state.set_toast_text(message.into().into());
+        state.set_toast_visible(true);
+        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn save_entries(
+        &mut self,
+        ui: &AppWindow,
+        section: &str,
+        section_label: &str,
+        entries: Vec<(String, String)>,
+        refresh_cloud: bool,
+    ) {
         if !self.backend_ok || entries.is_empty() {
             return;
         }
@@ -1412,8 +1550,107 @@ impl AppController {
         let state = ui.global::<AppState>();
         state.set_busy(true);
         state.set_banner_ok(true);
-        state.set_banner_text("Saving settings to .env...".into());
-        backend::save_config_batch(self.tx.clone(), entries);
+        state.set_banner_text(format!("Saving {section_label} to .env...").into());
+        backend::save_config_batch(
+            self.tx.clone(),
+            section.to_string(),
+            section_label.to_string(),
+            entries,
+            refresh_cloud,
+        );
+    }
+
+    fn save_gcp_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let net_tier = if state.get_gcp_network_tier_index() == 1 {
+            "PREMIUM"
+        } else {
+            "STANDARD"
+        };
+        let entries = vec![
+            ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
+            ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
+            ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
+            ("GCP_NETWORK_TIER".into(), net_tier.into()),
+            ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
+            ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
+        ];
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.update_setup_incomplete(ui);
+        self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, "gcp", "GCP settings", entries, self.provider == Provider::Gcp);
+    }
+
+    fn save_aws_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let entries = vec![
+            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
+            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
+        ];
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.sync_vm_specs(ui);
+        self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
+    }
+
+    fn save_windows_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let entries = vec![
+            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
+            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
+        ];
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.sync_vm_specs(ui);
+        self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
+    }
+
+    fn save_own_pc_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let entries = vec![
+            ("OWN_HOST".into(), state.get_own_host().trim().into()),
+            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
+        ];
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.save_entries(ui, "own", "Own PC settings", entries, false);
+    }
+
+    fn save_streaming_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let display_mode = match state.get_display_mode_index() {
+            1 => "borderless",
+            2 => "windowed",
+            _ => "fullscreen",
+        };
+        let codec = match state.get_video_codec_index() {
+            1 => "H.264",
+            2 => "HEVC",
+            3 => "AV1",
+            _ => "auto",
+        };
+        let entries = vec![
+            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
+            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
+            ("GAME_RES".into(), state.get_game_res().trim().into()),
+            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
+            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
+            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
+            ("GAME_VIDEO_CODEC".into(), codec.into()),
+            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
+        ];
+        for (k, v) in &entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+        self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
@@ -1509,7 +1746,7 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, entries);
+        self.save_entries(ui, "all", "All settings", entries, true);
     }
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
@@ -2845,22 +3082,31 @@ impl AppController {
         self.push_log(ui, format!("[{ts}] {tag} {msg}"));
     }
 
+    fn ascii_safe(s: &str) -> String {
+        s.replace('—', "-")
+            .replace('–', "-")
+            .replace('·', "|")
+            .replace('•', "*")
+    }
+
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
         let state = ui.global::<AppState>();
         let mut out = String::new();
         out.push_str("=== CloudRig Diagnostics Log ===\n");
         out.push_str(&format!("App Version : {}\n", APP_VERSION));
+        out.push_str(&format!("Config File : {}\n", self.env_path));
+        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
         out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
         out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!("Location    : {}\n", state.get_vm_location()));
-        out.push_str(&format!("Machine     : {}\n", state.get_spec_machine_text()));
-        out.push_str(&format!("OS Mode     : {}\n", state.get_spec_os_text()));
-        out.push_str(&format!("Storage     : {}\n", state.get_spec_storage_text()));
-        out.push_str(&format!("Streaming   : {}\n", state.get_spec_stream_text()));
+        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
+        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
+        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
+        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
+        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
         out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
         out.push_str("================================\n\n");
         for line in &self.logs {
-            out.push_str(line);
+            out.push_str(&Self::ascii_safe(line));
             out.push('\n');
         }
         out
@@ -2919,10 +3165,36 @@ impl AppController {
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
-        let formatted = if line.starts_with('[') && line.len() >= 10 && line.as_bytes()[3] == b':' && line.as_bytes()[6] == b':' {
+        let has_ts = line.starts_with('[')
+            && line.len() >= 10
+            && line.as_bytes()[3] == b':'
+            && line.as_bytes()[6] == b':';
+        let body = if has_ts {
+            line[10..].trim().to_string()
+        } else {
+            line.trim().to_string()
+        };
+        if body.is_empty() {
+            return;
+        }
+
+        // Deduplicate identical messages arriving within 5 seconds (e.g., overlapping status + discovery warnings)
+        let now = Instant::now();
+        if let Some(&prev) = self.recent_log_dedup.get(&body) {
+            if now.duration_since(prev) < Duration::from_secs(5) {
+                return;
+            }
+        }
+        self.recent_log_dedup.insert(body.clone(), now);
+        if self.recent_log_dedup.len() > 200 {
+            self.recent_log_dedup
+                .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(15));
+        }
+
+        let formatted = if has_ts {
             line
         } else {
-            format!("[{}] {}", Self::utc_hms(), line)
+            format!("[{}] {}", Self::utc_hms(), body)
         };
         self.logs.push(formatted);
         if self.logs.len() > MAX_LOG_LINES {
@@ -2940,7 +3212,7 @@ impl AppController {
                 "ok"
             } else if line.contains("[WARN]") {
                 "warn"
-            } else if line.contains("[UI]") {
+            } else if line.contains("[UI]") || line.contains("[CONFIG]") {
                 "ui"
             } else {
                 "info"
@@ -2951,12 +3223,34 @@ impl AppController {
             }
         };
 
-        let all: Vec<LogRow> = self.logs.iter().map(to_row).collect();
+        let error_count = self
+            .logs
+            .iter()
+            .filter(|l| l.contains("[ERROR]") || l.contains("[ERR]"))
+            .count() as i32;
+
+        let filtered: Vec<LogRow> = self
+            .logs
+            .iter()
+            .filter(|line| match self.log_filter_index {
+                1 => line.contains("[ERROR]") || line.contains("[ERR]") || line.contains("[WARN]"),
+                2 => line.contains("[UI]") || line.contains("[CONFIG]"),
+                3 => !line.contains("[UI]") && !line.contains("[CONFIG]"),
+                _ => true,
+            })
+            .map(to_row)
+            .collect();
+
+        let shown_count = filtered.len() as i32;
+        let total_count = self.logs.len() as i32;
         let start = self.logs.len().saturating_sub(RECENT_LOG_COUNT);
         let recent: Vec<LogRow> = self.logs[start..].iter().map(to_row).collect();
 
         let state = ui.global::<AppState>();
-        state.set_all_logs(ModelRc::new(VecModel::from(all)));
+        state.set_log_total_count(total_count);
+        state.set_log_shown_count(shown_count);
+        state.set_log_error_count(error_count);
+        state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
     }
 }
