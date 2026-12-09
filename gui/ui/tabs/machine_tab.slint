@@ -44,23 +44,71 @@ export component MachineTab inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: Theme.space-md;
-            alignment: start;
+            alignment: space-between;
 
-            Text {
-                text: AppState.provider-index == 0 ? "GCP Zone:" : "AWS Region:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 90px;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                Text {
+                    text: AppState.provider-index == 0 ? "GCP Zone:" : "AWS Region:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    width: 90px;
+                }
+
+                ComboBox {
+                    width: 340px;
+                    height: 34px;
+                    model: AppState.region-options;
+                    current-index <=> AppState.selected-region-index;
+                    selected => { AppLogic.select-region(self.current-index); }
+                }
             }
 
-            ComboBox {
-                width: 380px;
-                height: 34px;
-                model: AppState.region-options;
-                current-index <=> AppState.selected-region-index;
-                selected => { AppLogic.select-region(self.current-index); }
+            // GPU Category Filter
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                Text {
+                    text: "GPU Filter:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    height: 36px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-input;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 3px;
+                        SegmentedOption {
+                            text: "All";
+                            active: AppState.gpu-filter-index == 0;
+                            clicked => { AppLogic.select-gpu-filter(0); }
+                        }
+                        SegmentedOption {
+                            text: "NVIDIA";
+                            active: AppState.gpu-filter-index == 1;
+                            clicked => { AppLogic.select-gpu-filter(1); }
+                        }
+                        SegmentedOption {
+                            text: "Google / Other";
+                            active: AppState.gpu-filter-index == 2;
+                            clicked => { AppLogic.select-gpu-filter(2); }
+                        }
+                    }
+                }
             }
         }
 
@@ -69,9 +117,11 @@ export component MachineTab inherits VerticalLayout {
             alignment: space-between;
 
             Text {
-                text: AppState.provider-index == 0
-                    ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Refresh Catalog."
-                    : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Refresh Catalog.";
+                text: AppState.gpu-filter-index != 0
+                    ? "No GPUs match the selected category filter in this zone/region. Switch filter back to All or pick another zone."
+                    : (AppState.provider-index == 0
+                        ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Refresh Catalog."
+                        : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Refresh Catalog.");
                 color: Theme.text-muted;
                 font-size: Theme.font-sm;
                 wrap: word-wrap;
@@ -221,7 +271,7 @@ export component MachineTab inherits VerticalLayout {
                         clicked => { AppLogic.select-vm-os-mode(0); }
                     }
                     SegmentedOption {
-                        text: "Windows (Custom Image / AMI)";
+                        text: "Windows (Server 2022 / Custom)";
                         active: AppState.vm-os-mode-index == 1;
                         clicked => { AppLogic.select-vm-os-mode(1); }
                     }

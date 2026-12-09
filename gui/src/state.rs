@@ -132,15 +132,61 @@ pub struct GcpPreset {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct CloudVmInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub machine_type: String,
+    #[serde(default)]
+    pub gpu_type: String,
+    #[serde(default)]
+    pub external_ip: String,
+    #[serde(default)]
+    pub spot: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FirewallInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub ports: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ScheduleInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub schedule: String,
+    #[serde(default)]
+    pub time_zone: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct GcpDiskInfo {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub zone: String,
     #[serde(default)]
     pub size_gb: String,
     #[serde(default)]
     pub r#type: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub in_use: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -150,9 +196,15 @@ pub struct GcpDiscovery {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub presets: Vec<GcpPreset>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub instances: Vec<CloudVmInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<GcpDiskInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshots: Vec<SnapshotInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub firewalls: Vec<FirewallInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub schedules: Vec<ScheduleInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -189,6 +241,8 @@ pub struct AwsDiscovery {
     pub regions: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub presets: Vec<AwsPreset>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub instances: Vec<CloudVmInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<AwsDiskInfo>,
     #[serde(default)]

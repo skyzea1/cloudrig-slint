@@ -38,6 +38,24 @@ export struct LogRow {
     level: string, // "ok" | "warn" | "error" | "info"
 }
 
+export struct ActiveVmRow {
+    name: string,
+    location: string,
+    instance-id: string,
+    machine-type: string,
+    status: string,
+    running: bool,
+    ip: string,
+}
+
+export struct ResourceRow {
+    kind: string,   // "Disk" | "Snapshot" | "Firewall" | "Schedule"
+    name: string,
+    detail: string,
+    status: string,
+    warn: bool,
+}
+
 export global AppState {
     // App meta & navigation
     in-out property <string> app-version: "v0.5.5";
@@ -59,6 +77,7 @@ export global AppState {
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
+    in-out property <bool> destroy-include-resources: false;
 
     // Top-bar update badge
     in-out property <bool> update-available: false;
@@ -79,6 +98,15 @@ export global AppState {
     in-out property <string> vm-public-ip: "";
     in-out property <string> vm-tailscale-ip: "";
 
+    // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
+    in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
+    in-out property <string> spec-machine-text: "n1-standard-4 · NVIDIA T4";
+    in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games";
+    in-out property <string> spec-stream-text: "STANDARD · 1920x1080 @ 60 FPS · 20 Mbps";
+    in-out property <int> active-vm-count: 0;
+    in-out property <[ActiveVmRow]> active-vms: [];
+    in-out property <[ResourceRow]> resource-inventory: [];
+
     // Home — Own PC & Pairing / Bootstrap
     in-out property <string> own-host: "";
     in-out property <string> own-mac: "";
@@ -91,6 +119,7 @@ export global AppState {
     // Machine tab
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
+    in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows
     in-out property <string> gcp-disk-gb: "60";
@@ -174,13 +203,15 @@ export global AppLogic {
     callback start-and-play();
     callback stop-box();
     callback create-box();
-    callback confirm-destroy-box();
+    callback confirm-destroy-box(bool);
+    callback stop-specific-vm(string, string, string);
     callback play-own-pc();
     callback pair-sunshine(string);
     callback check-bootstrap();
 
     // Machine actions
     callback select-region(int);
+    callback select-gpu-filter(int);
     callback select-gpu-preset(string, string);
     callback select-vm-os-mode(int);
     callback save-all-settings();

@@ -196,6 +196,12 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
+        return Some(
+            "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
+                .to_string(),
+        );
+    }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
         return Some(
             "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
@@ -203,6 +209,25 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
         );
     }
     None
+}
+
+/// Simplifies noisy Python/CLI tracebacks into a single concise diagnostic line.
+pub fn clean_log_message(raw: &str) -> String {
+    if raw.contains("ModuleNotFoundError: No module named 'awscli'") {
+        return "AWS CLI is broken (missing Python awscli module). Install AWS CLI v2 in Config -> Tools & Updates."
+            .to_string();
+    }
+    if let Some(idx) = raw.find("Traceback (most recent call last):") {
+        let prefix = raw[..idx].trim().trim_end_matches(':');
+        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if !prefix.is_empty() && !last.is_empty() {
+            return format!("{prefix}: {last}");
+        }
+        if !last.is_empty() {
+            return last.to_string();
+        }
+    }
+    raw.lines().next().unwrap_or(raw).trim().to_string()
 }
 
 /// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
@@ -215,15 +240,14 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
         }
         if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
             if !ev.text.is_empty() {
-                let first_line = ev.text.lines().next().unwrap_or(&ev.text).trim();
-                messages.push(first_line.to_string());
+                messages.push(clean_log_message(&ev.text));
             }
         } else if !trimmed.starts_with('{') {
-            messages.push(trimmed.to_string());
+            messages.push(clean_log_message(trimmed));
         }
     }
     if messages.is_empty() {
-        raw_stderr.lines().next().unwrap_or("").trim().to_string()
+        clean_log_message(raw_stderr)
     } else {
         messages.join(" — ")
     }

@@ -29,10 +29,14 @@ export component LogsTab inherits VerticalLayout {
             border-width: 1px;
             border-radius: Theme.radius-sm;
             min-height: 440px;
+            clip: true;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 18px;
+                spacing: 6px;
                 alignment: start;
 
                 if AppState.all-logs.length == 0 : Text {
@@ -51,6 +55,7 @@ export component LogsTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     font-family: "Consolas";
                     wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
             }
         }

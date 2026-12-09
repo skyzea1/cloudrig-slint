@@ -87,6 +87,53 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
+        // Pre-Launch VM Specification Summary
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "VM CONFIGURATION SUMMARY (VERIFY BEFORE LAUNCH)";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        letter-spacing: 0.6px;
+                        vertical-alignment: center;
+                    }
+                    ActionButton {
+                        text: "Edit Specs";
+                        compact: true;
+                        clicked => { AppState.active-tab = 1; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-lg;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text { text: "OS: \{AppState.spec-os-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
+                        Text { text: "Hardware: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text { text: "Storage: \{AppState.spec-storage-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
+                        Text { text: "Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+
         if AppState.vm-public-ip != "" || AppState.vm-tailscale-ip != "" : HorizontalLayout {
             spacing: Theme.space-lg;
             alignment: start;
@@ -332,7 +379,184 @@ export component HomeTab inherits VerticalLayout {
                         : Theme.text-muted;
                     font-size: Theme.font-xs;
                     font-family: "Consolas";
-                    overflow: elide;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+
+    // Multi-VM Tracker Card (All Active & Existing VMs across zones/regions)
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Cloud VMs (\{AppState.provider-short})";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                StatusPill {
+                    text: "\{AppState.active-vm-count} Running";
+                    accent: AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted;
+                    bg: AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input;
+                }
+            }
+
+            ActionButton {
+                text: "Refresh VMs";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.sync-cloud(); }
+            }
+        }
+
+        if AppState.active-vms.length == 0 : Text {
+            text: "No cloud VMs found in your \{AppState.provider-short} account. Click Create Cloud VM above or Sync Cloud to refresh.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        for vm in AppState.active-vms : Rectangle {
+            background: Theme.bg-input;
+            border-color: vm.running ? Theme.accent-green : Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: vm.status;
+                        accent: vm.running ? Theme.accent-green : Theme.accent-amber;
+                        bg: vm.running ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "\{vm.name}  (\{vm.machine-type})";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if vm.running : ActionButton {
+                    text: "Stop";
+                    variant: "danger";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
+                }
+            }
+        }
+    }
+
+    // Cloud Resource Inventory Card (Non-deleted disks, snapshots, firewalls, schedules)
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Cloud Resource Inventory (Non-Deleted)";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                StatusPill {
+                    text: "\{AppState.resource-inventory.length} Items";
+                    accent: AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted;
+                    bg: AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input;
+                }
+            }
+
+            ActionButton {
+                text: "Sync Inventory";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.sync-cloud(); }
+            }
+        }
+
+        if AppState.resource-inventory.length == 0 : Text {
+            text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        for item in AppState.resource-inventory : Rectangle {
+            background: Theme.bg-input;
+            border-color: item.warn ? Theme.accent-amber : Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 8px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: item.kind;
+                        accent: Theme.accent-sky;
+                        bg: Theme.accent-sky-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: item.name;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.detail;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                StatusPill {
+                    text: item.status;
+                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
+                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
                 }
             }
         }
