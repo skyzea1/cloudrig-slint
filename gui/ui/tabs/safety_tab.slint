@@ -9,11 +9,31 @@ export component SafetyTab inherits VerticalLayout {
 
     // 3-Layer Cost Protection Card
     Card {
-        Text {
-            text: "3-Layer Cost Protection (Zero Surprise Bills)";
-            color: Theme.text-primary;
-            font-size: Theme.font-title;
-            font-weight: 700;
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            Text {
+                text: "3-Layer Cost Protection (Zero Surprise Bills)";
+                color: Theme.text-primary;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                if AppState.safety-dirty : StatusPill {
+                    text: "● Unsaved";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                if !AppState.safety-dirty && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
+                    text: "✓ Saved";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
+            }
         }
 
         // Layer 1
@@ -59,17 +79,17 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; }
+                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; edited => { AppState.safety-dirty = true; } }
 
                 Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; }
+                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; edited => { AppState.safety-dirty = true; } }
             }
         }
 
-        Divider { }
+        if AppState.provider-index == 0 : Divider { }
 
-        // Layer 3
-        VerticalLayout {
+        // Layer 3 (GCP-only)
+        if AppState.provider-index == 0 : VerticalLayout {
             spacing: 8px;
             alignment: start;
 
@@ -84,10 +104,10 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 120px; height: 34px; text <=> AppState.gcp-daily-stop-cron; }
+                LineEdit { width: 120px; height: 34px; text <=> AppState.gcp-daily-stop-cron; edited => { AppState.safety-dirty = true; } }
 
                 Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 170px; height: 34px; text <=> AppState.gcp-timezone; }
+                LineEdit { width: 170px; height: 34px; text <=> AppState.gcp-timezone; edited => { AppState.safety-dirty = true; } }
 
                 ActionButton {
                     text: "Arm GCP Daily Stop";
@@ -104,7 +124,7 @@ export component SafetyTab inherits VerticalLayout {
                 text: "Save Safety Settings";
                 variant: "primary";
                 enabled: !AppState.busy;
-                clicked => { AppLogic.save-all-settings(); }
+                clicked => { AppLogic.save-safety-settings(); }
             }
         }
     }

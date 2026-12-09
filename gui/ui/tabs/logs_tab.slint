@@ -103,6 +103,12 @@ export component LogsTab inherits VerticalLayout {
                 bg: Theme.accent-red-soft;
             }
 
+            ActionButton {
+                text: AppState.log-newest-first ? "Order: Newest First" : "Order: Oldest First";
+                compact: true;
+                clicked => { AppLogic.toggle-log-order(); }
+            }
+
             Text {
                 text: "Showing \{AppState.log-shown-count} of \{AppState.log-total-count} entries";
                 color: Theme.text-muted;

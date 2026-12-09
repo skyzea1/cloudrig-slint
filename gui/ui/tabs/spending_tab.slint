@@ -107,8 +107,8 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // AWS Live Month-to-Date Spend Card
-    Card {
+    // AWS Live Month-to-Date Spend Card (provider-scoped)
+    if AppState.provider-index == 1 : Card {
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -179,7 +179,7 @@ export component SpendingTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             Text {
-                text: "Persistent Disks & GCP Snapshots";
+                text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
                 color: Theme.text-primary;
                 font-size: Theme.font-subhead;
                 font-weight: 700;
