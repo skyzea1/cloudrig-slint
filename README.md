@@ -1,6 +1,6 @@
 # CloudRig (Slint Edition) for Windows
 
-Native Windows x64 cloud gaming controller built in **Go** (CLI backend) + **Rust `Slint`** (single-file declarative native GUI)—no WSL, no Docker, and no Electron.
+Native Windows x64 cloud gaming controller built in **Go 1.23** (CLI backend) + **Rust `Slint 1.19`** (single-file declarative native GUI)—no WSL, no Docker, and no Electron.
 
 Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (AWS)**, or stream from your **Own PC / Home Server (`$0.00/hr`)** over **Tailscale + Sunshine + Moonlight**, with automatic 3-layer billing protection.
 
@@ -8,10 +8,10 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ## Key Features
 
-- **Single-File Native Windows Slint App:** `cloudrig-gui.exe` bundles `cloudrig.exe` internally and renders a hardware-accelerated dark slate UI powered by **Slint 1.19** (`fluent-dark`) with clean sidebar navigation, live KPI tiles, status pills, and smooth hover/press transitions.
-- **100% Softcoded Live GPU & Pricing Discovery:** Queries live GCP zones/accelerators/machine types and live AWS regional GPU offerings + Spot prices with real-time **USD / MYR (RM)** exchange rate conversion.
+- **Single-File Native Windows Slint App:** `cloudrig-gui.exe` bundles `cloudrig.exe` internally and renders a hardware-accelerated dark slate UI powered by **Slint 1.19** (`fluent-dark`) with sidebar navigation, live KPI tiles, status pills, and smooth hover/press transitions.
+- **Fast Concurrent Cloud Discovery:** Queries live GCP zones/accelerators/machine types/billing SKUs/VMs/disks/snapshots and live AWS regional GPU offerings + Spot prices in parallel, with cached GCP OAuth2 tokens and real-time **USD / MYR (RM)** exchange rate conversion.
 - **3-Layer Cost Protection (Zero Surprise Bills):**
-  - **Layer 1 (Client):** Auto-stops your cloud VM immediately when you close Moonlight (`GAME_AUTO_STOP_ON_EXIT=1`).
+  - **Layer 1 (Client):** Auto-stops your cloud VM immediately when you close Moonlight (`GAME_AUTO_STOP_ON_EXIT=1`), with context-aware cancellation.
   - **Layer 2 (In-VM 3-Signal Watchdog):** Tracks Tailscale outbound stream traffic (`>= 200 KB/min`), WAN game downloads (`>= 10 MB/min`), and Steam unpacking/disk writes (with a 20-minute boot grace period and hard `GAME_MAX_SESSION_HOURS` cap).
   - **Layer 3 (Cloud-Side Schedule):** GCP Instance Schedule daily forced stop (`GCP_DAILY_STOP_CRON`, default `0 4 * * *` in `Asia/Kuala_Lumpur`).
 - **Live GPU Quota Checker:** Verify GCP & AWS Spot GPU quotas directly from the **Safety** tab before launching a VM, with pass/fail indicators and direct Cloud Quotas Console links.
@@ -20,6 +20,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 - **Linux & Windows VM Modes:**
   - **Linux (Default):** Automated Ubuntu 22.04 headless Xorg (`1920x1080`, NVIDIA KMS disabled for flicker-free Sunshine X11 capture, `packet_size = 1024` for Tailscale MTU) + Steam + Sunshine.
   - **Windows:** Boot from your own pre-baked GCP custom image (with optional NVIDIA vWS/GRID) or AWS Windows AMI.
+- **Hardened Backend Security:** Atomic `.env` writes with newline-injection validation, PowerShell single-quote escaping on Windows boot scripts, bounded HTTP response reads, and private/Tailscale-only TLS bypass for Sunshine pairing.
 - **Spending & Egress Estimator:** Interactive monthly cost calculator (Compute + Persistent Disk + Streaming Egress against GCP's 200 GiB/mo Standard Tier free allowance and AWS `$0.09/GB`) plus live **AWS Cost Explorer** month-to-date spend.
 - **In-App 1-Click Updater:** Checks GitHub Releases on `skyzea1/cloudrig-slint` (supports private repos via `GITHUB_TOKEN`), downloads, replaces the `.exe`, and restarts automatically.
 
@@ -37,15 +38,102 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ---
 
+## 3-Layer Cost Protection
+
+| Layer | Where It Runs | What It Does | Key Setting(s) |
+| :--- | :--- | :--- | :--- |
+| **Layer 1** | Windows PC (CloudRig) | Waits for Moonlight to exit, then stops your cloud VM immediately. | `GAME_AUTO_STOP_ON_EXIT=1` |
+| **Layer 2** | Inside Cloud VM | 3-signal idle watchdog (stream + downloads + Steam unpacking) + hard session cap. | `GAME_IDLE_MIN=15`, `GAME_MAX_SESSION_HOURS=6` |
+| **Layer 3** | Google Cloud | Cloud-side daily forced stop even if the VM OS hangs. | `GCP_DAILY_STOP_CRON="0 4 * * *"`, `GCP_TIMEZONE=Asia/Kuala_Lumpur` |
+
+---
+
+## CLI Usage (`cloudrig.exe`)
+
+All GUI actions wrap the Go CLI backend, which you can also run directly from Windows Terminal:
+
+```powershell
+# GCP Spot GPU
+cloudrig gcp status [--json]
+cloudrig gcp discover [--json]
+cloudrig gcp quota [--json]
+cloudrig gcp test
+cloudrig gcp init
+cloudrig gcp start
+cloudrig gcp open                     # starts VM, launches Moonlight, auto-stops on exit
+cloudrig gcp stop
+cloudrig gcp destroy
+cloudrig gcp snapshot [list|create|delete <name>]
+cloudrig gcp watchdog                 # arms GCP cloud-side daily stop schedule
+
+# AWS Spot GPU
+cloudrig aws status [--json]
+cloudrig aws discover [--json]
+cloudrig aws quota [--json]
+cloudrig aws spend [--json]
+cloudrig aws init
+cloudrig aws start
+cloudrig aws open
+cloudrig aws stop
+cloudrig aws destroy
+
+# Own PC / Home Server ($0.00/hr)
+cloudrig own status [--json]
+cloudrig own open
+
+# Active Provider Shortcuts, Pairing & Diagnostics
+cloudrig status [--json]
+cloudrig open
+cloudrig stop
+cloudrig destroy
+cloudrig pair <4-digit-pin>           # submits Moonlight PIN to Sunshine over Tailscale/LAN
+cloudrig logs [--json]                # tails /var/log/cloudrig-bootstrap.log over SSH
+cloudrig ssh
+
+# Config & Local Tools
+cloudrig config list [--json]
+cloudrig config get <KEY>
+cloudrig config set <KEY> <VALUE>
+cloudrig deps [--json]
+cloudrig --version
+cloudrig --contract
+```
+
+---
+
 ## Architecture
 
-- **Go Backend (`cmd/`, `internal/`, `lib/`):** Handles GCP/AWS API calls, Spot pricing & quota discovery, Tailscale/Moonlight/Sunshine orchestration, `.env` config, and embedded bootstrap scripts.
+- **Go Backend (`cmd/cloudrig/`, `internal/`, `lib/`):**
+  - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens) and AWS CLI v2 wrapper with concurrent discovery, quota checks, persistent games disk/snapshots, and Cost Explorer spend.
+  - `internal/fx` — Shared live USD→MYR exchange rate client.
+  - `internal/stream` — Native Moonlight launcher, Tailscale IP resolution, private/Tailscale-restricted Sunshine PIN pairing, and SSH bootstrap log inspection.
+  - `internal/config`, `internal/contract`, `internal/output` — Atomic `.env` persistence, CLI/GUI contract registry, and NDJSON stderr event streaming.
 - **Rust + Slint Frontend (`gui/`):**
-  - `gui/ui/` — Declarative Slint UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and modular `tabs/*.slint`).
-  - `gui/src/` — Idiomatic Rust host (`main.rs`, `controller.rs`, `backend.rs`, `state.rs`, `regions.rs`, `updater.rs`) using `mpsc` channels + a 100ms Slint UI-thread timer.
+  - `gui/ui/` — Declarative Slint 1.19 UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular `tabs/*.slint` views).
+  - `gui/src/` — Rust host (`main.rs`, `controller.rs`, `backend.rs`, `state.rs`, `regions.rs`, `updater.rs`) bridging background Go CLI workers to Slint via `mpsc` channels and a 100ms UI-thread timer.
+
+---
+
+## Building from Source (Windows)
+
+GitHub Actions automatically builds, tests, and publishes Windows x64 releases via `.github/workflows/windows-build.yml`. To build locally on Windows (requires **Go 1.23+** and **Rust stable**):
+
+```powershell
+# 1. Vet, test, and build the Go backend
+go vet ./...
+go test -v ./...
+New-Item -ItemType Directory -Force -Path dist, gui/assets | Out-Null
+go build -ldflags="-s -w" -o dist/cloudrig.exe ./cmd/cloudrig
+Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
+
+# 2. Build the single-file Rust Slint GUI (embeds cloudrig.exe)
+Set-Location gui
+cargo build --release
+Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-gui.exe -Force
+```
 
 ---
 
 ## Changelog & Releases
 
-See [CHANGELOG.md](CHANGELOG.md) for a full version-by-version summary, or browse compiled binaries on [GitHub Releases](https://github.com/skyzea1/cloudrig-slint/releases).
+See [CHANGELOG.md](CHANGELOG.md) for a full version-by-version summary, or download compiled binaries on [GitHub Releases](https://github.com/skyzea1/cloudrig-slint/releases).

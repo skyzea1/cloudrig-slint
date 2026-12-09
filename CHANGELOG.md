@@ -1,9 +1,23 @@
 # Changelog
 
-All notable changes to **CloudRig for Windows** are documented in this file.
+All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
 ## [v0.5.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.0) — 2026-12-09
-- **Rust Slint Rewrite (`cloudrig-slint`):** Rebuilt the native Windows GUI from `egui` to **Slint 1.19** (`fluent-dark`) with a modular declarative UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 tab views), dark obsidian slate palette, sidebar navigation, live KPI cards, and an idiomatic `mpsc` + Slint timer Rust host controller while keeping the Go CLI backend intact.
+- **Rust (`Slint 1.19`) Native Windows GUI Rewrite:**
+  - Replaced the legacy `egui` frontend with a hardware-accelerated declarative **Slint 1.19** (`fluent-dark`) desktop UI split across `theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular tab views (`Home`, `Machine`, `Safety`, `Spending`, `Config`, `Logs`).
+  - Built an idiomatic Rust host (`main.rs`, `controller.rs`, `backend.rs`, `state.rs`, `regions.rs`, `updater.rs`) using `AppState`/`AppLogic` globals, `VecModel` reactive lists, background Go CLI workers, and single-file `cloudrig.exe` embedding.
+- **Go Backend Performance & Concurrency:**
+  - Added mutex-protected OAuth2 access token caching with expiry on `gcp.Client` to eliminate redundant JWT signing and token exchanges across requests.
+  - Parallelized GCP discovery (FX rate, zones, accelerators, machine types, billing SKUs, instances, disks, snapshots), AWS discovery (FX rate, GPU presets, instances, volumes), and AWS quota checks with `sync.WaitGroup`.
+  - Extracted the duplicated USD→MYR exchange rate fetcher into a shared `internal/fx` package and removed duplicate `regionFromZone` and Moonlight open/auto-stop logic.
+- **Security, Reliability & Go 1.23 Modernization:**
+  - Escaped single quotes and stripped control/newline characters in `BuildWindowsBootScript` to prevent PowerShell injection.
+  - Made `.env` persistence atomic (temp file with `0600` + `os.Rename`) and rejected newline injection in `config.Validate` / `config.Save`.
+  - Restricted Sunshine's self-signed TLS bypass (`InsecureSkipVerify`) in `stream.PairSunshine` to loopback, private LAN, and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `.ts.net`, single-label MagicDNS) hosts.
+  - Bounded HTTP response reads with `io.LimitReader`, replaced `http.DefaultClient` with timed HTTP clients, replaced `time.After` polling loops with `time.NewTicker`, added context-aware Moonlight launching (`LaunchMoonlightWithContext`), preserved wrapped errors (`%w`), and surfaced `gcp quota` lookup warnings.
+  - Updated Go module path and labels to `github.com/skyzea1/cloudrig-slint`, adopted Go 1.23 stdlib idioms (`slices`, `maps.Keys`, `cmp.Or`, `max`, `strconv`), and added unit tests for `internal/fx`, `internal/gcp`, `internal/stream`, and `internal/config`.
+- **CI/CD & Releases:**
+  - Added `.github/workflows/windows-build.yml` running `go vet`, `go test -v ./...`, Go/Rust release builds on `windows-latest`, and automated GitHub Release publishing (`cloudrig-gui-v0.5.0.exe`, `cloudrig-v0.5.0.exe`, `cloudrig-slint-x64-v0.5.0.zip`).
 
 ## [v0.4.8](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.8) — 2026-12-09
 - **Release Automation:** Updated `.github/workflows/windows-build.yml` to automatically generate categorized release notes (**New Features**, **Fixes**, **Other Changes**, **Downloads**, and **Full Changelog**) for every release instead of only a compare link.
@@ -31,5 +45,27 @@ All notable changes to **CloudRig for Windows** are documented in this file.
   - Enhanced Moonlight launcher with `--capture-system-keys always`, `--display-mode`, `--video-codec`, `--performance-overlay`, and `WaitForExit`.
   - Redesigned the GUI with an Ayis-inspired 6-tab layout (`Home`, `Machine`, `Safety`, `Spending`, `Config`, `Logs`), RM/USD currency toggle, and 100% softcoded live GCP/AWS GPU & pricing discovery.
 
+## [v0.4.4](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.4) — 2026-12-09
+- Persisted `GITHUB_TOKEN` cleanly across restarts and surfaced clear update-check results.
+- Added human-readable region/country labels for GCP zones and AWS regions.
+- Added live GCP zone GPU accelerator discovery.
+
+## [v0.4.3](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.3) — 2026-12-09
+- Versioned release asset filenames (`cloudrig-gui-vX.Y.Z.exe`, `cloudrig-vX.Y.Z.exe`, `cloudrig-win-x64-vX.Y.Z.zip`) and matched versioned `.exe` assets in the in-app updater.
+
+## [v0.4.2](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.2) — 2026-12-09
+- Supported `KEY=VALUE` syntax in `cloudrig config set` and added `bootstrap-log` command alias.
+
+## [v0.4.1](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.1) — 2026-12-09
+- Added **VM OS Mode** (`linux` vs `windows`) switcher with pre-baked GCP custom image (plus optional NVIDIA vWS/GRID) and AWS Windows AMI support.
+- Added `windows-bootstrap.ps1` and fixed Ubuntu NVIDIA desktop driver installation.
+
 ## [v0.4.0](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.4.0) — 2026-12-09
 - Bundled `cloudrig.exe` directly inside `cloudrig-gui.exe` for a true single-file Windows portable executable.
+- Added custom CloudRig logo/icon, 3-step **Setup Wizard**, state-aware dashboard controls, and 1-click **In-App Updater**.
+
+## [v0.3.1](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.3.1) — 2026-12-09
+- Added GCP persistent games disk & snapshot management, cloud-side daily stop schedule, Moonlight 4-digit PIN pairing, and live SSH bootstrap log tailing.
+
+## [v0.3.0](https://github.com/skyzea1/cloudrig-win/releases/tag/v0.3.0) — 2026-12-08
+- Initial versioned Windows release with Go CLI backend (GCP & AWS Spot GPU provisioning + Moonlight launcher), native Rust `egui` dark-mode GUI, cloud auto-discovery dropdowns, and NDJSON event streaming.
