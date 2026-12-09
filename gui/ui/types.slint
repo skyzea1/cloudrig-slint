@@ -124,13 +124,16 @@ export global AppState {
     in-out property <[LogRow]> all-logs: [];
 
     // Machine tab — Wizard, OS & Storage, Region & GPU, Provisioning
-    in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Region & GPU, 2=Provisioning, 3=Review
+    in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Provisioning, 2=Region & GPU, 3=Review
     in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
     in-out property <[GpuPresetRow]> gpu-presets: [];
-    in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows
+    in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (reinstall.sh)
+    in-out property <string> win-dd-image-url: "";
+    in-out property <string> win-password: "";
+    in-out property <bool> show-win-password: false;
     in-out property <int> gcp-disk-type-index: 0; // 0=pd-balanced, 1=pd-ssd, 2=pd-standard
     in-out property <int> aws-disk-type-index: 0; // 0=gp3, 1=gp2, 2=io2
     in-out property <bool> use-spot: true;

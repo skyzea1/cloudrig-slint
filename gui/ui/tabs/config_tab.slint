@@ -89,7 +89,7 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
                     Text { text: "Windows Custom Image"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                    LineEdit { height: 34px; text <=> AppState.gcp-custom-image; }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for reinstall.sh)"; text <=> AppState.gcp-custom-image; }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
                     Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
@@ -111,7 +111,7 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
                     Text { text: "Windows Custom AMI"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                    LineEdit { height: 34px; text <=> AppState.aws-windows-ami; }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for reinstall.sh)"; text <=> AppState.aws-windows-ami; }
                 }
             }
 
@@ -121,6 +121,48 @@ export component ConfigTab inherits VerticalLayout {
                     text: "Run `aws configure` in Terminal";
                     compact: true;
                     clicked => { AppLogic.run-aws-configure(); }
+                }
+            }
+        }
+
+        // Windows 11 Pro (bin456789/reinstall) Card
+        if AppState.vm-os-mode-index == 1 : Card {
+            Text { text: "Windows 11 Pro (bin456789/reinstall DD / ISO)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+            Text {
+                text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+
+                Row {
+                    Text { text: "Win 11 DD Image URL"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; width: 170px; }
+                    LineEdit {
+                        height: 34px;
+                        placeholder-text: "https://.../win11pro.raw.gz (optional — empty = official Win 11 Pro ISO)";
+                        text <=> AppState.win-dd-image-url;
+                    }
+                }
+                Row {
+                    Text { text: "Win 11 Admin Password"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            height: 34px;
+                            placeholder-text: "Defaults to SUNSHINE_PASS if empty";
+                            input-type: AppState.show-win-password ? InputType.text : InputType.password;
+                            text <=> AppState.win-password;
+                        }
+                        ActionButton {
+                            text: AppState.show-win-password ? "Hide" : "Show";
+                            compact: true;
+                            clicked => { AppState.show-win-password = !AppState.show-win-password; }
+                        }
+                    }
                 }
             }
         }

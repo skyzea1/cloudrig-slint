@@ -302,6 +302,73 @@ func escapePowerShellSingleQuoted(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }
 
+func shellSingleQuote(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// BuildWindowsReinstallScript returns a Linux startup script that converts the
+// freshly booted Ubuntu 22.04 VM into Windows 11 Pro using bin456789/reinstall
+// (avoiding cloud Windows Server license fees).
+//
+// If WIN_DD_IMAGE_URL is configured, it runs Feature 2 (`reinstall.sh dd --img=...`).
+// Otherwise, it runs unattended official Windows 11 Pro ISO installation
+// (`reinstall.sh windows --image-name="Windows 11 Pro" --lang=en-us`).
+func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
+	ddURL := strings.TrimSpace(env.Get("WIN_DD_IMAGE_URL"))
+	isoURL := strings.TrimSpace(env.Get("WIN_ISO_URL"))
+	winPass := cmp.Or(
+		strings.TrimSpace(env.Get("WIN_PASSWORD")),
+		strings.TrimSpace(env.Get("SUNSHINE_PASS")),
+		"CloudRig2026!",
+	)
+
+	var b strings.Builder
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("set -euxo pipefail\n")
+	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
+	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
+	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
+	b.WriteString("cd /root\n")
+	b.WriteString("curl -fsSLO https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -O reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh\n")
+	b.WriteString("chmod +x /root/reinstall.sh\n")
+
+	if ddURL != "" {
+		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
+		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping --no-lockout-threshold\n",
+			shellSingleQuote(ddURL),
+			shellSingleQuote(winPass),
+		)
+	} else {
+		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
+		args := []string{
+			"windows",
+			`--image-name='Windows 11 Pro'`,
+			"--lang=en-us",
+			"--password=" + shellSingleQuote(winPass),
+			"--allow-ping",
+			"--no-lockout-threshold",
+		}
+		if isoURL != "" {
+			args = append(args, "--iso="+shellSingleQuote(isoURL))
+		}
+		if isGCP {
+			// Avoids UEFI WinPE reboot loops on GCP with modern Windows 11 ISOs
+			args = append(args, "--force-boot-mode", "bios")
+		}
+		fmt.Fprintf(&b, "bash /root/reinstall.sh %s\n", strings.Join(args, " "))
+	}
+
+	b.WriteString("sync\n")
+	b.WriteString("reboot\n")
+	return b.String()
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
@@ -316,51 +383,117 @@ func BuildWindowsBootScript(env *config.Env) string {
 	return b.String()
 }
 
-// BuildWindowsBootstrapScript returns a full automated PowerShell bootstrap
-// script for fresh Windows Server 2022 cloud VMs (installs Tailscale, Sunshine,
-// Windows Firewall rules, and Steam without requiring a pre-baked custom image).
+// BuildWindowsBootstrapScript returns a complete automated PowerShell gaming
+// bootstrap script for Windows 11 Pro cloud VMs:
+//   - High Performance power plan (disables sleep/monitor timeout/hibernation)
+//   - Windows Firewall rules for Sunshine/Moonlight + RDP
+//   - NVIDIA GPU / GRID Driver (DCH Win11 64-bit)
+//   - Virtual Display Driver (headless monitor for Moonlight/Sunshine)
+//   - Visual C++ 2015-2022 x64 & DirectX End-User Runtimes
+//   - VB-Audio Virtual Cable (headless game audio)
+//   - Tailscale VPN auto-join
+//   - Sunshine game streaming server (NVIDIA NVENC configured)
+//   - Steam client
 func BuildWindowsBootstrapScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
 	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
 	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Continue'\n")
 	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue\n")
 	b.WriteString("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n")
-	b.WriteString("# 1. Open Windows Firewall for Sunshine/Moonlight streaming\n")
+	b.WriteString("$tmpDir = 'C:\\Windows\\Temp\\cloudrig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null\n")
+
+	b.WriteString("# 1. High Performance power plan & disable sleep/hibernation\n")
+	b.WriteString("powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null\n")
+	b.WriteString("powercfg /change monitor-timeout-ac 0 2>$null\n")
+	b.WriteString("powercfg /change standby-timeout-ac 0 2>$null\n")
+	b.WriteString("powercfg /h off 2>$null\n")
+
+	b.WriteString("# 2. Open Windows Firewall for Sunshine/Moonlight & RDP\n")
 	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort 47984-47990 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
 	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort 47998-48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
-	b.WriteString("# 2. Install Tailscale if missing\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+
+	b.WriteString("# 3. Install NVIDIA GPU / GRID Driver for Windows 11 if missing\n")
+	b.WriteString("if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {\n")
+	b.WriteString("  $nvExe = Join-Path $tmpDir 'nvidia-grid-win11.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://storage.googleapis.com/nvidia-drivers-us-public/GRID/vGPU17.4/553.24_grid_win10_win11_server2022_dch_64bit_international.exe' -OutFile $nvExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $nvExe -Wait -ArgumentList '-s -noreboot'\n")
+	b.WriteString("}\n")
+
+	b.WriteString("# 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine)\n")
+	b.WriteString("if (-not (Test-Path 'C:\\IddSampleDriver')) {\n")
+	b.WriteString("  $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/Virtual.Display.Driver-v24.12.24-setup-x64.exe' -OutFile $vddExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $vddExe -Wait -ArgumentList '/VERYSILENT /NORESTART'\n")
+	b.WriteString("}\n")
+
+	b.WriteString("# 5. Install Gaming Runtimes (Visual C++ 2015-2022 x64 & DirectX)\n")
+	b.WriteString("$vcExe = Join-Path $tmpDir 'vc_redist.x64.exe'\n")
+	b.WriteString("Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcExe -UseBasicParsing\n")
+	b.WriteString("Start-Process $vcExe -Wait -ArgumentList '/install /quiet /norestart'\n")
+	b.WriteString("$dxExe = Join-Path $tmpDir 'dxwebsetup.exe'\n")
+	b.WriteString("Invoke-WebRequest -Uri 'https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe' -OutFile $dxExe -UseBasicParsing\n")
+	b.WriteString("Start-Process $dxExe -Wait -ArgumentList '/Q'\n")
+
+	b.WriteString("# 6. Install VB-Audio Virtual Cable (headless game audio)\n")
+	b.WriteString("$vbZip = Join-Path $tmpDir 'vbcable.zip'\n")
+	b.WriteString("$vbDir = Join-Path $tmpDir 'vbcable'\n")
+	b.WriteString("if (-not (Test-Path $vbDir)) {\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip' -OutFile $vbZip -UseBasicParsing\n")
+	b.WriteString("  Expand-Archive -Path $vbZip -DestinationPath $vbDir -Force\n")
+	b.WriteString("  $vbSetup = Join-Path $vbDir 'VBCABLE_Setup_x64.exe'\n")
+	b.WriteString("  if (Test-Path $vbSetup) { Start-Process $vbSetup -Wait -ArgumentList '-i -h' }\n")
+	b.WriteString("}\n")
+
+	b.WriteString("# 7. Install Tailscale if missing\n")
 	b.WriteString("if (-not (Test-Path 'C:\\Program Files\\Tailscale\\tailscale.exe')) {\n")
-	b.WriteString("  Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile 'C:\\Windows\\Temp\\tailscale.msi' -UseBasicParsing\n")
-	b.WriteString("  Start-Process msiexec.exe -Wait -ArgumentList '/i C:\\Windows\\Temp\\tailscale.msi /qn /norestart'\n")
+	b.WriteString("  $tsMsi = Join-Path $tmpDir 'tailscale.msi'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $tsMsi -UseBasicParsing\n")
+	b.WriteString("  Start-Process msiexec.exe -Wait -ArgumentList \"/i `\"$tsMsi`\" /qn /norestart\"\n")
 	b.WriteString("}\n")
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
 	}
-	b.WriteString("# 3. Install Sunshine if missing\n")
+
+	b.WriteString("# 8. Install Sunshine game streaming server\n")
 	b.WriteString("if (-not (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe')) {\n")
-	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-windows-installer.exe' -OutFile 'C:\\Windows\\Temp\\sunshine-installer.exe' -UseBasicParsing\n")
-	b.WriteString("  Start-Process 'C:\\Windows\\Temp\\sunshine-installer.exe' -Wait -ArgumentList '/S'\n")
+	b.WriteString("  $sunExe = Join-Path $tmpDir 'sunshine-installer.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-windows-installer.exe' -OutFile $sunExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $sunExe -Wait -ArgumentList '/S'\n")
 	b.WriteString("}\n")
 	b.WriteString("$sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("if (Test-Path $sunConfDir) {\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("}\n")
 	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
 	b.WriteString("}\n")
 	b.WriteString("Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+
+	b.WriteString("# 9. Install Steam client\n")
+	b.WriteString("if (-not (Test-Path 'C:\\Program Files (x86)\\Steam\\steam.exe')) {\n")
+	b.WriteString("  $steamExe = Join-Path $tmpDir 'SteamSetup.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe' -OutFile $steamExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $steamExe -Wait -ArgumentList '/S'\n")
+	b.WriteString("}\n")
+
 	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
 	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")
 	return b.String()
 }
 
-// CreateInstance creates a new GCP Spot (or Standard) GPU VM modeled after
-// Cloudy Pad's GCP configuration, supporting both automated Ubuntu 22.04 and
-// pre-baked custom Windows gaming images.
+// CreateInstance creates a new GCP Spot (or Standard) GPU VM, supporting:
+//   - Linux mode: automated Ubuntu 22.04 + NVIDIA + Sunshine + Steam
+//   - Windows mode (default): boots Ubuntu 22.04 (no Windows Server license fee)
+//     and runs bin456789/reinstall (Feature 2 DD image or official Windows 11 Pro ISO)
+//     with full Windows 11 Pro gaming drivers bootstrap metadata
+//   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
 func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	name := env.Get("GCP_INSTANCE_NAME")
 	mt := env.Get("GCP_MACHINE_TYPE")
@@ -378,11 +511,18 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		customImg := strings.TrimSpace(env.Get("GCP_CUSTOM_IMAGE"))
 		if customImg == "" {
-			sourceImage = "projects/windows-cloud/global/images/family/windows-2022"
-			metadataItems = append(metadataItems, map[string]string{
-				"key":   "windows-startup-script-ps1",
-				"value": BuildWindowsBootstrapScript(env),
-			})
+			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
+			sourceImage = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
+			metadataItems = append(metadataItems,
+				map[string]string{
+					"key":   "startup-script",
+					"value": BuildWindowsReinstallScript(env, true),
+				},
+				map[string]string{
+					"key":   "windows-startup-script-ps1",
+					"value": BuildWindowsBootstrapScript(env),
+				},
+			)
 		} else {
 			if strings.Contains(customImg, "/") {
 				sourceImage = customImg

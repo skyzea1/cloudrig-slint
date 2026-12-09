@@ -162,7 +162,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             StatusPill {
-                text: AppState.vm-os-mode-index == 1 ? "Windows" : "Linux";
+                text: AppState.vm-os-mode-index == 1 ? "Windows 11 Pro" : "Linux";
                 accent: Theme.accent-sky;
                 bg: Theme.accent-sky-soft;
             }
@@ -199,11 +199,44 @@ export component MachineTab inherits VerticalLayout {
                         clicked => { AppLogic.select-vm-os-mode(0); }
                     }
                     SegmentedOption {
-                        text: "Windows (Server 2022 / Custom)";
+                        text: "Windows 11 Pro (reinstall.sh DD/ISO)";
                         active: AppState.vm-os-mode-index == 1;
                         clicked => { AppLogic.select-vm-os-mode(1); }
                     }
                 }
+            }
+        }
+
+        // Windows 11 Pro (bin456789/reinstall) DD Raw Image URL & Driver Info
+        if AppState.vm-os-mode-index == 1 : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                Text {
+                    text: "DD Image URL:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    width: 110px;
+                }
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    height: 34px;
+                    placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro ISO)";
+                    text <=> AppState.win-dd-image-url;
+                }
+            }
+
+            Text {
+                text: "Boots free Ubuntu 22.04 (zero cloud Windows Server license fee) and runs bin456789/reinstall (Feature 2 DD or official Windows 11 Pro ISO) with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 

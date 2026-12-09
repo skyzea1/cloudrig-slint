@@ -111,8 +111,11 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}, nil
 }
 
-// CreateInstance launches either an automated Ubuntu 22.04 GPU Spot VM or a
-// pre-baked Windows custom AMI Spot VM.
+// CreateInstance launches either:
+//   - Linux mode: automated Ubuntu 22.04 GPU Spot VM
+//   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
+//     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
+//   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
@@ -128,15 +131,16 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
+			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
 			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
-				"--name", "/aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base",
+				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 				"--query", "Parameter.Value", "--output", "text")
 			if err != nil {
-				return fmt.Errorf("resolve Windows Server 2022 AMI: %w", err)
+				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			ps := "<powershell>\n" + gcp.BuildWindowsBootstrapScript(env) + "</powershell>\n"
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+			script := gcp.BuildWindowsReinstallScript(env, false)
+			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 		} else {
 			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))

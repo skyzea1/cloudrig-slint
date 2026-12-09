@@ -27,7 +27,10 @@ type Setting struct {
 // Registry lists all CloudRig settings.
 var Registry = []Setting{
 	{Key: "CLOUD_PROVIDER", Kind: "choice", Default: "gcp", Rule: "gcp,aws", Label: "Active Provider", Group: "General", Note: "Which cloud backend to control by default (gcp or aws)."},
-	{Key: "VM_OS_MODE", Kind: "choice", Default: "linux", Rule: "linux,windows", Label: "VM OS Mode", Group: "General", Note: "linux = automated Ubuntu 22.04 gaming VM; windows = boot from your pre-baked Windows custom image/AMI."},
+	{Key: "VM_OS_MODE", Kind: "choice", Default: "linux", Rule: "linux,windows", Label: "VM OS Mode", Group: "General", Note: "linux = automated Ubuntu 22.04 gaming VM; windows = Windows 11 Pro via bin456789/reinstall (DD raw image or official ISO from Linux, no Windows Server license fee) + gaming drivers."},
+	{Key: "WIN_DD_IMAGE_URL", Kind: "text", Default: "", Label: "Win 11 DD Image URL", Group: "General", Note: "Optional raw/vhd/gz/xz/zst Windows 11 Pro image URL for bin456789/reinstall Feature 2 (dd). Leave empty to auto-install official Windows 11 Pro ISO."},
+	{Key: "WIN_ISO_URL", Kind: "text", Default: "", Label: "Win 11 ISO URL", Group: "General", Note: "Optional custom Windows 11 Pro ISO URL for bin456789/reinstall. Leave empty to auto-fetch official en-us Windows 11 Pro ISO."},
+	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Defaults to SUNSHINE_PASS if empty."},
 	{Key: "GITHUB_TOKEN", Kind: "secret", Default: "", Label: "GitHub Token (Private Updates)", Group: "General", Note: "Optional read-only GitHub token (Contents: Read) for 1-click in-app updates from a private repo."},
 
 	// GCP settings (referenced from Cloudy Pad)
@@ -36,7 +39,7 @@ var Registry = []Setting{
 	{Key: "GCP_INSTANCE_NAME", Kind: "text", Default: "cloudrig-box", Label: "GCP Instance Name", Group: "GCP", Note: "Name of the Compute Engine VM."},
 	{Key: "GCP_MACHINE_TYPE", Kind: "text", Default: "n1-standard-4", Label: "GCP Machine Type", Group: "GCP", Note: "Gaming families: n1-standard-4 (+T4) or g2-standard-4 (built-in L4)."},
 	{Key: "GCP_GPU_TYPE", Kind: "choice", Default: "nvidia-tesla-t4", Rule: "nvidia-tesla-t4,nvidia-l4,nvidia-tesla-p4,nvidia-tesla-v100,nvidia-tesla-a100", Label: "GCP GPU", Group: "GCP", Note: "GPU accelerator: nvidia-tesla-t4 (N1), nvidia-l4 (G2 built-in), P4, V100, or A100."},
-	{Key: "GCP_CUSTOM_IMAGE", Kind: "text", Default: "", Label: "GCP Pre-Baked Image", Group: "GCP", Note: "Custom GCP image name or full path for Windows mode (e.g. win11-gaming-v1)."},
+	{Key: "GCP_CUSTOM_IMAGE", Kind: "text", Default: "", Label: "GCP Pre-Baked Image", Group: "GCP", Note: "Optional pre-baked GCP custom Windows image name or full path (bypasses reinstall.sh DD/ISO when set)."},
 	{Key: "GCP_VWS_GPU", Kind: "choice", Default: "0", Rule: "0,1", Label: "GCP NVIDIA vWS (GRID)", Group: "GCP", Note: "1 = attach NVIDIA RTX Virtual Workstation (vWS/GRID) GPU license for Windows graphics."},
 	{Key: "GCP_DISK_GB", Kind: "number", Default: "60", Rule: "40", Label: "GCP Boot Disk (GB)", Group: "GCP", Note: "OS boot disk size in GB."},
 	{Key: "GCP_GAMES_DISK_GB", Kind: "number", Default: "100", Rule: "0", Label: "GCP Games Disk (GB)", Group: "GCP", Note: "Separate persistent disk mounted at /home/gamer/Games (0 disables; survives VM destroy)."},
@@ -51,7 +54,7 @@ var Registry = []Setting{
 	{Key: "AWS_REGION", Kind: "text", Default: "ap-southeast-1", Label: "AWS Region", Group: "AWS", Note: "AWS region for EC2 Spot GPU instances."},
 	{Key: "AWS_INSTANCE_NAME", Kind: "text", Default: "cloudrig-box", Label: "AWS Instance Name", Group: "AWS", Note: "Name tag for the EC2 instance."},
 	{Key: "AWS_INSTANCE_TYPE", Kind: "text", Default: "g4dn.xlarge", Label: "AWS Instance Type", Group: "AWS", Note: "EC2 GPU instance type (e.g. g4dn.xlarge, g6.xlarge)."},
-	{Key: "AWS_CUSTOM_AMI", Kind: "text", Default: "", Label: "AWS Pre-Baked AMI", Group: "AWS", Note: "Custom AMI ID (ami-...) for Windows mode."},
+	{Key: "AWS_CUSTOM_AMI", Kind: "text", Default: "", Label: "AWS Pre-Baked AMI", Group: "AWS", Note: "Optional pre-baked custom AMI ID (ami-...) for Windows mode (bypasses reinstall.sh DD/ISO when set)."},
 	{Key: "AWS_DISK_GB", Kind: "number", Default: "80", Rule: "40", Label: "AWS Disk (GB)", Group: "AWS", Note: "Root EBS volume size in GB."},
 	{Key: "AWS_DISK_TYPE", Kind: "choice", Default: "gp3", Rule: "gp3,gp2,io2", Label: "AWS Disk Type", Group: "AWS", Note: "gp3 (General Purpose SSD, recommended), gp2 (SSD), or io2 (Provisioned IOPS SSD)."},
 	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
