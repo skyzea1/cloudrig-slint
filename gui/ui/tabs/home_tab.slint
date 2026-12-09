@@ -76,7 +76,7 @@ export component HomeTab inherits VerticalLayout {
                 value: AppState.vm-shape;
             }
             MetricTile {
-                label: "EST. SPOT RATE";
+                label: "EST. HOURLY RATE";
                 value: AppState.vm-spot-rate;
                 value-color: Theme.accent-sky;
             }
@@ -87,7 +87,7 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // Pre-Launch VM Specification Summary
+        // Pre-Launch VM Specification Summary (OS & Storage on top, GPU/Hardware & Stream below)
         Rectangle {
             background: Theme.bg-input;
             border-color: Theme.border-subtle;
@@ -110,26 +110,27 @@ export component HomeTab inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     ActionButton {
-                        text: "Edit Specs";
+                        text: "Configure VM Wizard";
                         compact: true;
-                        clicked => { AppState.active-tab = 1; }
+                        clicked => {
+                            AppState.machine-wizard-step = 0;
+                            AppState.active-tab = 1;
+                        }
                     }
                 }
 
+                // Top Row: OS & Storage (including Disk Type)
                 HorizontalLayout {
                     spacing: Theme.space-lg;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 3px;
-                        Text { text: "OS: \{AppState.spec-os-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-                        Text { text: "Hardware: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-                    }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 3px;
-                        Text { text: "Storage: \{AppState.spec-storage-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-                        Text { text: "Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-                    }
+                    Text { text: "OS: \{AppState.spec-os-text}"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                    Text { text: "Storage: \{AppState.spec-storage-text}"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                }
+
+                // Bottom Row: GPU / Hardware & Stream
+                HorizontalLayout {
+                    spacing: Theme.space-lg;
+                    Text { text: "GPU / Machine: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; horizontal-stretch: 1; wrap: word-wrap; }
+                    Text { text: "Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; horizontal-stretch: 1; wrap: word-wrap; }
                 }
             }
         }
@@ -386,7 +387,7 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    // Multi-VM Tracker Card (All Active & Existing VMs across zones/regions)
+    // Multi-VM Tracker Card (Selectable VMs + Live Per-VM Pricing Estimation)
     Card {
         HorizontalLayout {
             alignment: space-between;
@@ -424,8 +425,8 @@ export component HomeTab inherits VerticalLayout {
         }
 
         for vm in AppState.active-vms : Rectangle {
-            background: Theme.bg-input;
-            border-color: vm.running ? Theme.accent-green : Theme.border-subtle;
+            background: vm.selected ? Theme.accent-sky-soft : Theme.bg-input;
+            border-color: vm.selected ? Theme.accent-sky : (vm.running ? Theme.accent-green : Theme.border-subtle);
             border-width: 1px;
             border-radius: Theme.radius-sm;
             vertical-stretch: 0;
@@ -464,12 +465,98 @@ export component HomeTab inherits VerticalLayout {
                     }
                 }
 
-                if vm.running : ActionButton {
-                    text: "Stop";
-                    variant: "danger";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: end;
+
+                    Text {
+                        text: vm.hourly-rate;
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    if vm.selected : StatusPill {
+                        text: "Selected";
+                        accent: Theme.accent-sky;
+                        bg: Theme.bg-card;
+                    }
+                    if !vm.selected : ActionButton {
+                        text: "Estimate";
+                        compact: true;
+                        clicked => { AppLogic.select-active-vm(vm.name); }
+                    }
+
+                    if vm.running : ActionButton {
+                        text: "Stop";
+                        variant: "danger";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
+                    }
+                }
+            }
+        }
+
+        // Selected VM Pricing Estimation Panel
+        if AppState.selected-vm-name != "" : Rectangle {
+            background: Theme.bg-card-alt;
+            border-color: Theme.accent-sky;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-sm;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: "Selected VM Cost Estimate — \{AppState.selected-vm-name}";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: AppState.selected-vm-summary;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    ActionButton {
+                        text: "Full Estimator";
+                        variant: "primary";
+                        compact: true;
+                        clicked => { AppState.active-tab = 3; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    MetricTile {
+                        label: "HOURLY RATE";
+                        value: AppState.selected-vm-hourly-text;
+                        value-color: Theme.accent-sky;
+                    }
+                    MetricTile {
+                        label: "CURRENT USAGE";
+                        value: AppState.selected-vm-usage-note;
+                    }
+                    MetricTile {
+                        label: "EST. MONTHLY TOTAL";
+                        value: AppState.selected-vm-monthly-text;
+                        subtext: AppState.monthly-hours-label;
+                        value-color: Theme.accent-green;
+                    }
                 }
             }
         }

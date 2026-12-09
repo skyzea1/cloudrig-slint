@@ -1,24 +1,475 @@
-import { ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
+import { Card, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
-    // Live GPU Catalog & Region Card
+    // GCP-Style Step-by-Step VM Setup Wizard Header & Live Monthly Estimate Strip
     Card {
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "\{AppState.provider-short} VM Configuration Wizard";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Configure OS & Storage first, then Provisioning, then choose your Region & GPU.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
+            }
+
+            // View Mode Toggle: Step-by-Step vs Show All
+            Rectangle {
+                height: 36px;
+                vertical-stretch: 0;
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 3px;
+                    SegmentedOption {
+                        text: "Step-by-Step";
+                        active: !AppState.machine-show-all;
+                        clicked => { AppState.machine-show-all = false; }
+                    }
+                    SegmentedOption {
+                        text: "Show All";
+                        active: AppState.machine-show-all;
+                        clicked => { AppState.machine-show-all = true; }
+                    }
+                }
+            }
+        }
+
+        // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
+        if !AppState.machine-show-all : Rectangle {
+            height: 40px;
+            vertical-stretch: 0;
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "1. OS & Storage";
+                    active: AppState.machine-wizard-step == 0;
+                    clicked => { AppState.machine-wizard-step = 0; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "2. Provisioning & Network";
+                    active: AppState.machine-wizard-step == 1;
+                    clicked => { AppState.machine-wizard-step = 1; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "3. Region & GPU";
+                    active: AppState.machine-wizard-step == 2;
+                    clicked => { AppState.machine-wizard-step = 2; }
+                }
+                SegmentedOption {
+                    horizontal-stretch: 1;
+                    text: "4. Review & Estimate";
+                    active: AppState.machine-wizard-step == 3;
+                    clicked => { AppState.machine-wizard-step = 3; }
+                }
+            }
+        }
+
+        // Compact Live Monthly Estimate Strip (always visible like GCP's estimate sidebar)
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-lg;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-lg;
+                    Text {
+                        text: "Compute: \{AppState.monthly-compute-text} (\{AppState.monthly-compute-sub})";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Disk: \{AppState.monthly-disk-text} (\{AppState.monthly-disk-sub})";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "Egress: \{AppState.monthly-egress-text}";
+                        color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "Est. Monthly: \{AppState.monthly-total-text}";
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // STAGE 1 (TOP): OS, System & Storage Settings (with Disk Type selector)
+    if AppState.machine-show-all || AppState.machine-wizard-step == 0 : Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "1. Operating System & Storage";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Choose your gaming OS image, persistent disk type, and storage capacity.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
+            }
+
+            StatusPill {
+                text: AppState.vm-os-mode-index == 1 ? "Windows" : "Linux";
+                accent: Theme.accent-sky;
+                bg: Theme.accent-sky-soft;
+            }
+        }
+
+        // OS Mode Selector
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
             Text {
-                text: "\{AppState.provider-short} Live GPU Catalog & Region";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
+                text: "OS Mode:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
                 vertical-alignment: center;
+                width: 110px;
+            }
+
+            Rectangle {
+                height: 38px;
+                vertical-stretch: 0;
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+                    SegmentedOption {
+                        text: "Linux (Ubuntu 22.04 + Steam)";
+                        active: AppState.vm-os-mode-index == 0;
+                        clicked => { AppLogic.select-vm-os-mode(0); }
+                    }
+                    SegmentedOption {
+                        text: "Windows (Server 2022 / Custom)";
+                        active: AppState.vm-os-mode-index == 1;
+                        clicked => { AppLogic.select-vm-os-mode(1); }
+                    }
+                }
+            }
+        }
+
+        // Disk Type Selector (GCP: pd-balanced / pd-ssd / pd-standard; AWS: gp3 / gp2 / io2)
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Disk Type:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+
+            if AppState.provider-index == 0 : ComboBox {
+                width: 340px;
+                height: 34px;
+                model: [
+                    "Balanced Persistent Disk (pd-balanced · $0.10/GB)",
+                    "SSD Persistent Disk (pd-ssd · $0.17/GB)",
+                    "Standard Persistent Disk (pd-standard · $0.04/GB)"
+                ];
+                current-index <=> AppState.gcp-disk-type-index;
+                selected => { AppLogic.select-disk-type(self.current-index); }
+            }
+
+            if AppState.provider-index == 1 : ComboBox {
+                width: 340px;
+                height: 34px;
+                model: [
+                    "General Purpose SSD (gp3 · $0.08/GB)",
+                    "General Purpose SSD (gp2 · $0.10/GB)",
+                    "Provisioned IOPS SSD (io2 · $0.125/GB)"
+                ];
+                current-index <=> AppState.aws-disk-type-index;
+                selected => { AppLogic.select-disk-type(self.current-index); }
+            }
+        }
+
+        // Disk Capacity Inputs
+        if AppState.provider-index == 0 : HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Boot Disk (GB):";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; }
+
+            Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; }
+
+            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+        }
+
+        if AppState.provider-index == 1 : HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Root EBS (GB):";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; }
+        }
+
+        // Wizard Step Footer
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            ActionButton {
+                text: "Save OS & Storage";
+                compact: true;
+                enabled: !AppState.busy;
+                clicked => { AppLogic.save-all-settings(); }
+            }
+
+            if !AppState.machine-show-all : ActionButton {
+                text: "Next: Provisioning & Network →";
+                variant: "primary";
+                clicked => { AppState.machine-wizard-step = 1; }
+            }
+        }
+    }
+
+    // STAGE 2: Provisioning Model & Network Settings
+    if AppState.machine-show-all || AppState.machine-wizard-step == 1 : Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "2. Provisioning & Network";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Spot VMs save 60–90% over On-Demand. Auto-Stop halts billing when you exit Moonlight.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
+            }
+
+            StatusPill {
+                text: AppState.use-spot ? "Spot Pricing" : "On-Demand";
+                accent: AppState.use-spot ? Theme.accent-green : Theme.accent-amber;
+                bg: AppState.use-spot ? Theme.accent-green-soft : Theme.accent-amber-soft;
+            }
+        }
+
+        // Provisioning Model (Spot vs On-Demand)
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Provisioning:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+
+            Rectangle {
+                height: 38px;
+                vertical-stretch: 0;
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+                    SegmentedOption {
+                        text: "Spot VM (60–90% cheaper)";
+                        active: AppState.use-spot;
+                        clicked => { AppLogic.toggle-spot(true); }
+                    }
+                    SegmentedOption {
+                        text: "Standard On-Demand";
+                        active: !AppState.use-spot;
+                        clicked => { AppLogic.toggle-spot(false); }
+                    }
+                }
+            }
+        }
+
+        // GCP Network Tier
+        if AppState.provider-index == 0 : HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Network Tier:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+
+            Rectangle {
+                height: 38px;
+                vertical-stretch: 0;
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+                    SegmentedOption {
+                        text: "STANDARD (200 GiB/mo free)";
+                        active: AppState.gcp-network-tier-index == 0;
+                        clicked => {
+                            AppState.gcp-network-tier-index = 0;
+                            AppLogic.save-all-settings();
+                        }
+                    }
+                    SegmentedOption {
+                        text: "PREMIUM (Lowest latency)";
+                        active: AppState.gcp-network-tier-index == 1;
+                        clicked => {
+                            AppState.gcp-network-tier-index = 1;
+                            AppLogic.save-all-settings();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Billing Guard Quick Toggle
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: start;
+
+            Text {
+                text: "Billing Guard:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                width: 110px;
+            }
+
+            CheckBox {
+                text: "Auto-Stop VM when Moonlight exits (recommended)";
+                checked <=> AppState.auto-stop-on-exit;
+                toggled => { AppLogic.toggle-auto-stop(self.checked); }
+            }
+        }
+
+        if !AppState.machine-show-all : HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            ActionButton {
+                text: "← Back: OS & Storage";
+                clicked => { AppState.machine-wizard-step = 0; }
+            }
+            ActionButton {
+                text: "Next: Region & GPU →";
+                variant: "primary";
+                clicked => { AppState.machine-wizard-step = 2; }
+            }
+        }
+    }
+
+    // STAGE 3 (BOTTOM): Live GPU Catalog & Region Selection
+    if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "3. \{AppState.provider-short} Region & Live GPU Catalog";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Pick the closest zone/region and select your GPU machine shape.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
             }
 
             HorizontalLayout {
@@ -231,82 +682,110 @@ export component MachineTab inherits VerticalLayout {
                 }
             }
         }
+
+        if !AppState.machine-show-all : HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            ActionButton {
+                text: "← Back: Provisioning";
+                clicked => { AppState.machine-wizard-step = 1; }
+            }
+            ActionButton {
+                text: "Next: Review & Estimate →";
+                variant: "primary";
+                clicked => { AppState.machine-wizard-step = 3; }
+            }
+        }
     }
 
-    // VM OS Mode & Disk Sizing Card
-    Card {
+    // STAGE 4: Review & Monthly Estimate (GCP-style Summary & Create)
+    if AppState.machine-show-all || AppState.machine-wizard-step == 3 : Card {
         Text {
-            text: "VM Operating System & Storage";
+            text: "4. Review Configuration & Monthly Estimate";
             color: Theme.text-primary;
             font-size: Theme.font-subhead;
             font-weight: 700;
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
 
-            Text {
-                text: "OS Mode:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 90px;
-            }
-
-            Rectangle {
-                height: 38px;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
 
                 HorizontalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    SegmentedOption {
-                        text: "Linux (Ubuntu + Steam)";
-                        active: AppState.vm-os-mode-index == 0;
-                        clicked => { AppLogic.select-vm-os-mode(0); }
-                    }
-                    SegmentedOption {
-                        text: "Windows (Server 2022 / Custom)";
-                        active: AppState.vm-os-mode-index == 1;
-                        clicked => { AppLogic.select-vm-os-mode(1); }
-                    }
+                    spacing: Theme.space-lg;
+                    Text { text: "OS: \{AppState.spec-os-text}"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                    Text { text: "Storage: \{AppState.spec-storage-text}"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-lg;
+                    Text { text: "Hardware / GPU: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-sm; horizontal-stretch: 1; wrap: word-wrap; }
+                    Text { text: "Network & Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-sm; horizontal-stretch: 1; wrap: word-wrap; }
                 }
             }
         }
 
-        if AppState.provider-index == 0 : HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
+        HorizontalLayout {
+            spacing: Theme.space-sm;
 
-            Text { text: "Boot Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; }
-
-            Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; }
-
-            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
-        }
-
-        if AppState.provider-index == 1 : HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-
-            Text { text: "Root EBS Volume (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; }
+            MetricTile {
+                label: "GPU COMPUTE";
+                value: AppState.monthly-compute-text;
+                subtext: AppState.monthly-compute-sub;
+            }
+            MetricTile {
+                label: "PERSISTENT DISK";
+                value: AppState.monthly-disk-text;
+                subtext: AppState.monthly-disk-sub;
+            }
+            MetricTile {
+                label: "STREAM EGRESS";
+                value: AppState.monthly-egress-text;
+                subtext: AppState.monthly-egress-sub;
+                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+            }
+            MetricTile {
+                label: "EST. MONTHLY TOTAL";
+                value: AppState.monthly-total-text;
+                subtext: AppState.fx-rate-sub;
+                value-color: Theme.accent-sky;
+            }
         }
 
         HorizontalLayout {
-            alignment: start;
-            ActionButton {
-                text: "Save Machine Settings";
-                variant: "primary";
-                enabled: !AppState.busy;
-                clicked => { AppLogic.save-all-settings(); }
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            if !AppState.machine-show-all : ActionButton {
+                text: "← Back: Region & GPU";
+                clicked => { AppState.machine-wizard-step = 2; }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                ActionButton {
+                    text: "Save Machine Settings";
+                    variant: "primary";
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-all-settings(); }
+                }
+                ActionButton {
+                    text: "Create Cloud VM";
+                    variant: "success";
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => {
+                        AppLogic.save-all-settings();
+                        AppState.active-tab = 0;
+                        AppLogic.create-box();
+                    }
+                }
             }
         }
     }

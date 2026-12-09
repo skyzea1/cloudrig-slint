@@ -157,7 +157,11 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 	}
 
-	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"gp3","DeleteOnTermination":true}}]`, diskGB)
+	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
+	if diskType == "" {
+		diskType = "gp3"
+	}
+	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"%s","DeleteOnTermination":true}}]`, diskGB, diskType)
 	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name)
 
 	args := []string{

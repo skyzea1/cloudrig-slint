@@ -46,6 +46,8 @@ export struct ActiveVmRow {
     status: string,
     running: bool,
     ip: string,
+    hourly-rate: string,
+    selected: bool,
 }
 
 export struct ResourceRow {
@@ -58,7 +60,7 @@ export struct ResourceRow {
 
 export global AppState {
     // App meta & navigation
-    in-out property <string> app-version: "v0.5.5";
+    in-out property <string> app-version: "v0.5.6";
     in-out property <int> active-tab: 0;          // 0=Home, 1=Machine, 2=Safety, 3=Spending, 4=Config, 5=Logs
     in-out property <int> config-section: 0;      // 0=Settings, 1=Setup Wizard, 2=Tools & Updates
     in-out property <int> provider-index: 0;      // 0=GCP, 1=AWS
@@ -101,10 +103,15 @@ export global AppState {
     // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
     in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
     in-out property <string> spec-machine-text: "n1-standard-4 · NVIDIA T4";
-    in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games";
+    in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games (pd-balanced)";
     in-out property <string> spec-stream-text: "STANDARD · 1920x1080 @ 60 FPS · 20 Mbps";
     in-out property <int> active-vm-count: 0;
     in-out property <[ActiveVmRow]> active-vms: [];
+    in-out property <string> selected-vm-name: "";
+    in-out property <string> selected-vm-summary: "";
+    in-out property <string> selected-vm-hourly-text: "";
+    in-out property <string> selected-vm-monthly-text: "";
+    in-out property <string> selected-vm-usage-note: "";
     in-out property <[ResourceRow]> resource-inventory: [];
 
     // Home — Own PC & Pairing / Bootstrap
@@ -116,12 +123,17 @@ export global AppState {
     in-out property <[LogRow]> recent-logs: [];
     in-out property <[LogRow]> all-logs: [];
 
-    // Machine tab
+    // Machine tab — Wizard, OS & Storage, Region & GPU, Provisioning
+    in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Region & GPU, 2=Provisioning, 3=Review
+    in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows
+    in-out property <int> gcp-disk-type-index: 0; // 0=pd-balanced, 1=pd-ssd, 2=pd-standard
+    in-out property <int> aws-disk-type-index: 0; // 0=gp3, 1=gp2, 2=io2
+    in-out property <bool> use-spot: true;
     in-out property <string> gcp-disk-gb: "60";
     in-out property <string> gcp-games-disk-gb: "100";
     in-out property <string> aws-disk-gb: "80";
@@ -139,12 +151,14 @@ export global AppState {
     in-out property <[QuotaRow]> quota-rows: [];
 
     // Spending tab
+    in-out property <[string]> estimator-vm-options: ["Configured VM"];
+    in-out property <int> selected-estimator-vm-index: 0;
     in-out property <float> hours-per-week: 10.0;
     in-out property <string> monthly-hours-label: "(43 hrs/month)";
     in-out property <string> monthly-compute-text: "RM 30.80";
     in-out property <string> monthly-compute-sub: "RM 0.71/hr Spot";
     in-out property <string> monthly-disk-text: "RM 56.96";
-    in-out property <string> monthly-disk-sub: "160 GB stored";
+    in-out property <string> monthly-disk-sub: "160 GB pd-balanced";
     in-out property <string> monthly-egress-text: "RM 0.00";
     in-out property <bool> monthly-egress-free: true;
     in-out property <string> monthly-egress-sub: "9.0 GB/hr (389 GB/mo @ 20 Mbps)";
@@ -205,6 +219,7 @@ export global AppLogic {
     callback create-box();
     callback confirm-destroy-box(bool);
     callback stop-specific-vm(string, string, string);
+    callback select-active-vm(string);
     callback play-own-pc();
     callback pair-sunshine(string);
     callback check-bootstrap();
@@ -214,6 +229,8 @@ export global AppLogic {
     callback select-gpu-filter(int);
     callback select-gpu-preset(string, string);
     callback select-vm-os-mode(int);
+    callback select-disk-type(int);
+    callback toggle-spot(bool);
     callback save-all-settings();
 
     // Safety actions
@@ -223,6 +240,7 @@ export global AppLogic {
     callback open-quotas-console();
 
     // Spending actions
+    callback select-estimator-vm(int);
     callback set-hours-per-week(float);
     callback refresh-aws-spend();
     callback open-aws-billing();
