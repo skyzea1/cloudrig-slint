@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -23,19 +24,38 @@ func GamesDiskName(instanceName string) string {
 	return instanceName + "-games"
 }
 
+type gceDiskResp struct {
+	Name   string `json:"name"`
+	SizeGb string `json:"sizeGb"`
+	Status string `json:"status"`
+	Type   string `json:"type"`
+}
+
 // EnsureGamesDisk creates the persistent secondary games disk if it does not
 // already exist in the zone. It survives VM deletion (autoDelete: false).
+// If the disk already exists and sizeGB is larger than its current size, it is
+// automatically resized upward before being attached.
 func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, error) {
 	diskName := GamesDiskName(instanceName)
 	getURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s", computeBaseURL, c.Project, c.Zone, diskName)
-	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, nil)
+	var existing gceDiskResp
+	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
 	if err != nil {
 		return "", err
 	}
 	if code == http.StatusOK {
+		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
+		if sizeGB > curGB && curGB > 0 {
+			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
+				return "", fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)
+			}
+		}
 		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
 	}
 
+	if strings.TrimSpace(diskType) == "" {
+		diskType = "pd-balanced"
+	}
 	payload := map[string]any{
 		"name":   diskName,
 		"sizeGb": strconv.Itoa(sizeGB),
@@ -44,6 +64,73 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 			"managed-by": managedByLabelValue,
 			"role":       "games-library",
 		},
+	}
+	createURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
+		return "", err
+	}
+	if err := c.waitOp(ctx, op.Name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+}
+
+// ResizeDisk increases the size of a GCP persistent disk in the client's zone.
+// Works both online (while attached to a running VM) and offline. GCP disks can
+// only be grown, never shrunk.
+func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int) error {
+	if newSizeGB <= 0 {
+		return fmt.Errorf("new disk size must be positive (got %d GB)", newSizeGB)
+	}
+	getURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s", computeBaseURL, c.Project, c.Zone, diskName)
+	var existing gceDiskResp
+	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
+	}
+	curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
+	if curGB > 0 && newSizeGB <= curGB {
+		return fmt.Errorf("disk %q is already %d GB; GCP persistent disks can only be increased in size (requested %d GB)", diskName, curGB, newSizeGB)
+	}
+
+	resizeURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s/resize", computeBaseURL, c.Project, c.Zone, diskName)
+	payload := map[string]any{
+		"sizeGb": strconv.Itoa(newSizeGB),
+	}
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, resizeURL, payload, &op); err != nil {
+		return err
+	}
+	return c.waitOp(ctx, op.Name)
+}
+
+// RestoreGamesDiskFromSnapshot creates the persistent games disk in the client's
+// current zone from a global GCP snapshot (enabling cross-zone / cross-region VM
+// transitions and optional size upgrades during restore).
+func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, error) {
+	diskName := GamesDiskName(instanceName)
+	snapName = strings.TrimSpace(snapName)
+	if snapName == "" {
+		return "", fmt.Errorf("snapshot name is required")
+	}
+	if strings.TrimSpace(diskType) == "" {
+		diskType = "pd-balanced"
+	}
+	payload := map[string]any{
+		"name":           diskName,
+		"sourceSnapshot": fmt.Sprintf("global/snapshots/%s", snapName),
+		"type":           fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
+		"labels": map[string]string{
+			"managed-by": managedByLabelValue,
+			"role":       "games-library",
+		},
+	}
+	if sizeGB > 0 {
+		payload["sizeGb"] = strconv.Itoa(sizeGB)
 	}
 	createURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
 	var op gceOperation

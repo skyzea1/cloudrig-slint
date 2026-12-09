@@ -19,7 +19,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 - **Moonlight Streaming Controls:** Configure resolution, FPS, bitrate, Display Mode (`fullscreen`, `borderless`, `windowed`), Video Codec (`auto`, `H.264`, `HEVC`, `AV1`), and Performance Overlay HUD (`GAME_PERF_OVERLAY`) plus automatic `--capture-system-keys always`.
 - **Linux & Windows VM Modes:**
   - **Linux (Default):** Automated Ubuntu 22.04 headless Xorg (`1920x1080`, NVIDIA KMS disabled for flicker-free Sunshine X11 capture, `packet_size = 1024` for Tailscale MTU) + Steam + Sunshine.
-  - **Windows:** Boot from your own pre-baked GCP custom image (with optional NVIDIA vWS/GRID) or AWS Windows AMI.
+  - **Windows 11 Pro:** Automated conversion from free Ubuntu 22.04 via `bin456789/reinstall` (Feature 2 DD image or official ISO) + gaming drivers (NVIDIA GRID, Virtual Display Driver, VB-Audio, VC++/DirectX, Tailscale, Sunshine, Steam), or boot from your own pre-baked GCP custom image / AWS AMI.
 - **Hardened Backend Security:** Atomic `.env` writes with newline-injection validation, PowerShell single-quote escaping on Windows boot scripts, bounded HTTP response reads, and private/Tailscale-only TLS bypass for Sunshine pairing.
 - **Spending & Egress Estimator:** Interactive monthly cost calculator (Compute + Persistent Disk + Streaming Egress against GCP's 200 GiB/mo Standard Tier free allowance and AWS `$0.09/GB`) plus live **AWS Cost Explorer** month-to-date spend.
 - **In-App 1-Click Updater:** Checks GitHub Releases on `skyzea1/cloudrig-slint` (supports private repos via `GITHUB_TOKEN`), downloads, replaces the `.exe`, and restarts automatically.
@@ -63,6 +63,8 @@ cloudrig gcp start
 cloudrig gcp open                     # starts VM, launches Moonlight, auto-stops on exit
 cloudrig gcp stop
 cloudrig gcp destroy
+cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>]
+cloudrig gcp disk restore <snapshot-name> [--size <gb>]
 cloudrig gcp snapshot [list|create|delete <name>]
 cloudrig gcp watchdog                 # arms GCP cloud-side daily stop schedule
 
@@ -98,6 +100,22 @@ cloudrig deps [--json]
 cloudrig --version
 cloudrig --contract
 ```
+
+---
+
+## VM Transitions & Disk Upgrades
+
+CloudRig separates the ephemeral OS boot disk (`autoDelete: true`) from your persistent GCP games disk (`<GCP_INSTANCE_NAME>-games`, `autoDelete: false`).
+
+- **Same-zone VM transitions (GPU/machine/OS change):** Delete the VM *without* checking *"Include disks and related resources"* (`cloudrig gcp destroy`), update your configuration in **Machine**, and click **Create / Build Box** — your existing games disk is re-attached automatically.
+- **Cross-zone / cross-region transitions:** Take a global snapshot (`cloudrig gcp snapshot create`), switch to the target zone, restore the disk (`cloudrig gcp disk restore <snapshot-name> [--size <gb>]`), and create the new VM.
+- **Disk size upgrades:** Run `cloudrig gcp disk resize <size-gb>` (live or stopped) or increase `GCP_GAMES_DISK_GB` before rebuilding; CloudRig automatically grows the disk and expands the guest filesystem on boot (`resize2fs` on Linux, `Resize-Partition` on Windows).
+
+See [docs/VM_TRANSITIONS_AND_STORAGE.md](docs/VM_TRANSITIONS_AND_STORAGE.md) for the complete step-by-step guide.
+
+## Diagnostic Logs
+
+The **Logs** tab captures both **frontend UI actions/state changes (`[UI]`)** and **backend CLI events** with UTC timestamps. Use the **Copy** or **Download** buttons to export a full diagnostic bundle (app version, active provider, VM specs, and log history) for troubleshooting.
 
 ---
 
