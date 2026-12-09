@@ -22,7 +22,7 @@ export component MachineTab inherits VerticalLayout {
                     font-weight: 700;
                 }
                 Text {
-                    text: "Configure OS & Storage first, then Provisioning, then choose your Region & GPU.";
+                    text: "Configure OS & Storage first, then Provisioning, then choose your Region, Zone & GPU.";
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
                 }
@@ -484,7 +484,7 @@ export component MachineTab inherits VerticalLayout {
         }
     }
 
-    // STAGE 3 (BOTTOM): Live GPU Catalog & Region Selection
+    // STAGE 3 (BOTTOM): GCP-Style Region & Zone Selection + GPU Type / Count Filtering
     if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Card {
         HorizontalLayout {
             alignment: space-between;
@@ -493,13 +493,13 @@ export component MachineTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: 2px;
                 Text {
-                    text: "3. \{AppState.provider-short} Region & Live GPU Catalog";
+                    text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
                     color: Theme.text-primary;
                     font-size: Theme.font-subhead;
                     font-weight: 700;
                 }
                 Text {
-                    text: "Pick the closest zone/region and select your GPU machine shape.";
+                    text: "Pick your Region & Zone, filter by GPU type and count, then select your machine shape.";
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
                 }
@@ -526,45 +526,99 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
+        // Row 1: Region & Zone Dropdowns (mirrors GCP Dashboard layout)
         HorizontalLayout {
             spacing: Theme.space-md;
-            alignment: space-between;
+            alignment: start;
 
-            HorizontalLayout {
-                spacing: Theme.space-md;
-                alignment: start;
-
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
                 Text {
-                    text: AppState.provider-index == 0 ? "GCP Zone:" : "AWS Region:";
+                    text: AppState.provider-index == 0 ? "Region *" : "AWS Region *";
                     color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
+                    font-size: Theme.font-xs;
                     font-weight: 600;
-                    vertical-alignment: center;
-                    width: 90px;
                 }
-
                 ComboBox {
-                    width: 340px;
-                    height: 34px;
+                    height: 36px;
                     model: AppState.region-options;
                     current-index <=> AppState.selected-region-index;
                     selected => { AppLogic.select-region(self.current-index); }
                 }
             }
 
-            // GPU Category Filter
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: end;
-
+            if AppState.provider-index == 0 : VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
                 Text {
-                    text: "GPU Filter:";
+                    text: "Zone *";
                     color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
+                    font-size: Theme.font-xs;
                     font-weight: 600;
-                    vertical-alignment: center;
+                }
+                ComboBox {
+                    height: 36px;
+                    model: AppState.zone-options;
+                    current-index <=> AppState.selected-zone-index;
+                    selected => { AppLogic.select-zone(self.current-index); }
+                }
+            }
+        }
+
+        // Row 2: GPU Type + Number of GPUs Dropdowns + Category Pills (mirrors GCP Dashboard)
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 2;
+                    Text {
+                        text: "GPU type";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    ComboBox {
+                        height: 36px;
+                        model: AppState.gpu-type-options;
+                        current-index <=> AppState.selected-gpu-type-index;
+                        selected => { AppLogic.select-gpu-type(self.current-index); }
+                    }
                 }
 
+                if AppState.provider-index == 0 : VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Number of GPUs";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    ComboBox {
+                        height: 36px;
+                        model: AppState.gpu-count-options;
+                        current-index <=> AppState.selected-gpu-count-index;
+                        selected => { AppLogic.select-gpu-count(self.current-index); }
+                    }
+                }
+            }
+
+            // Quick Category Filter Pills
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Vendor Filter";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                }
                 Rectangle {
                     height: 36px;
                     vertical-stretch: 0;
@@ -601,8 +655,8 @@ export component MachineTab inherits VerticalLayout {
             alignment: space-between;
 
             Text {
-                text: AppState.gpu-filter-index != 0
-                    ? "No GPUs match the selected category filter in this zone/region. Switch filter back to All or pick another zone."
+                text: (AppState.gpu-filter-index != 0 || AppState.selected-gpu-type-index != 0)
+                    ? "No GPUs match the selected GPU type or vendor filter in this zone/region. Switch GPU type to All GPUs or pick another region/zone."
                     : (AppState.provider-index == 0
                         ? "No GPU catalog loaded yet. Add your GCP Service Account JSON in Config, then click Refresh Catalog."
                         : "No GPU catalog loaded yet. Run `aws configure` in Config, then click Refresh Catalog.");

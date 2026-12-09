@@ -1,45 +1,67 @@
-/// Human-friendly labels for GCP compute zones.
-pub fn gcp_zone_label(zone: &str) -> String {
-    let region = zone.rsplit_once('-').map(|(r, _)| r).unwrap_or(zone);
-    let place = match region {
+/// Extract the GCP region name from a zone (e.g. "asia-southeast1-b" -> "asia-southeast1").
+pub fn gcp_region_from_zone(zone: &str) -> String {
+    zone.rsplit_once('-')
+        .map(|(r, _)| r.to_string())
+        .unwrap_or_else(|| zone.to_string())
+}
+
+/// Human-friendly place name for a GCP region.
+fn gcp_region_place(region: &str) -> &'static str {
+    match region {
         "asia-southeast1" => "Singapore",
         "asia-southeast2" => "Jakarta, Indonesia",
-        "asia-east1" => "Taiwan (Changhua)",
+        "asia-east1" => "Taiwan",
         "asia-east2" => "Hong Kong",
-        "asia-northeast1" => "Tokyo, Japan",
-        "asia-northeast2" => "Osaka, Japan",
-        "asia-northeast3" => "Seoul, South Korea",
-        "asia-south1" => "Mumbai, India",
-        "asia-south2" => "Delhi, India",
-        "australia-southeast1" => "Sydney, Australia",
-        "australia-southeast2" => "Melbourne, Australia",
-        "us-west1" => "Oregon, USA",
-        "us-west2" => "Los Angeles, USA",
-        "us-west3" => "Salt Lake City, USA",
-        "us-west4" => "Las Vegas, USA",
-        "us-central1" => "Iowa, USA",
-        "us-east1" => "South Carolina, USA",
-        "us-east4" => "Northern Virginia, USA",
-        "us-east5" => "Columbus, USA",
-        "us-south1" => "Dallas, USA",
-        "northamerica-northeast1" => "Montreal, Canada",
-        "northamerica-northeast2" => "Toronto, Canada",
-        "southamerica-east1" => "Sao Paulo, Brazil",
+        "asia-northeast1" => "Tokyo",
+        "asia-northeast2" => "Osaka",
+        "asia-northeast3" => "Seoul",
+        "asia-south1" => "Mumbai",
+        "asia-south2" => "Delhi",
+        "australia-southeast1" => "Sydney",
+        "australia-southeast2" => "Melbourne",
+        "us-west1" => "Oregon",
+        "us-west2" => "Los Angeles",
+        "us-west3" => "Salt Lake City",
+        "us-west4" => "Las Vegas",
+        "us-central1" => "Iowa",
+        "us-east1" => "South Carolina",
+        "us-east4" => "Northern Virginia",
+        "us-east5" => "Columbus",
+        "us-south1" => "Dallas",
+        "northamerica-northeast1" => "Montreal",
+        "northamerica-northeast2" => "Toronto",
+        "southamerica-east1" => "Sao Paulo",
         "europe-west1" => "Belgium",
-        "europe-west2" => "London, UK",
-        "europe-west3" => "Frankfurt, Germany",
+        "europe-west2" => "London",
+        "europe-west3" => "Frankfurt",
         "europe-west4" => "Netherlands",
-        "europe-west6" => "Zurich, Switzerland",
-        "europe-west8" => "Milan, Italy",
-        "europe-west9" => "Paris, France",
+        "europe-west6" => "Zurich",
+        "europe-west8" => "Milan",
+        "europe-west9" => "Paris",
         "europe-north1" => "Finland",
-        "europe-central2" => "Warsaw, Poland",
-        "me-west1" => "Tel Aviv, Israel",
-        "me-central1" => "Doha, Qatar",
-        "me-central2" => "Dammam, Saudi Arabia",
-        "africa-south1" => "Johannesburg, South Africa",
+        "europe-central2" => "Warsaw",
+        "me-west1" => "Tel Aviv",
+        "me-central1" => "Doha",
+        "me-central2" => "Dammam",
+        "africa-south1" => "Johannesburg",
         _ => "",
-    };
+    }
+}
+
+/// Human-friendly label for a GCP region (mirrors GCP dashboard: "asia-southeast1 (Singapore)").
+pub fn gcp_region_label(region: &str) -> String {
+    let place = gcp_region_place(region);
+    if place.is_empty() {
+        region.to_string()
+    } else {
+        format!("{region} ({place})")
+    }
+}
+
+/// Human-friendly labels for GCP compute zones.
+pub fn gcp_zone_label(zone: &str) -> String {
+    let region = gcp_region_from_zone(zone);
+    let place = gcp_region_place(&region);
     if place.is_empty() {
         zone.to_string()
     } else {
@@ -91,16 +113,32 @@ pub fn aws_region_label(region: &str) -> String {
 
 pub fn default_gcp_zones() -> Vec<String> {
     vec![
-        "asia-southeast1-b".into(),
         "asia-southeast1-a".into(),
+        "asia-southeast1-b".into(),
         "asia-southeast1-c".into(),
         "asia-east1-a".into(),
+        "asia-east1-b".into(),
         "asia-east1-c".into(),
+        "asia-east2-a".into(),
+        "asia-east2-b".into(),
         "asia-northeast1-a".into(),
+        "asia-northeast1-b".into(),
         "asia-northeast1-c".into(),
+        "asia-northeast2-a".into(),
+        "asia-northeast3-a".into(),
         "us-central1-a".into(),
+        "us-central1-b".into(),
+        "us-central1-c".into(),
+        "us-west1-a".into(),
         "us-west1-b".into(),
+        "us-east1-b".into(),
+        "us-east1-c".into(),
+        "europe-west2-a".into(),
+        "europe-west2-b".into(),
         "europe-west4-a".into(),
+        "europe-west4-b".into(),
+        "me-central2-a".into(),
+        "me-west1-a".into(),
     ]
 }
 

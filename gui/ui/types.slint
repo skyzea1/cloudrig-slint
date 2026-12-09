@@ -123,12 +123,18 @@ export global AppState {
     in-out property <[LogRow]> recent-logs: [];
     in-out property <[LogRow]> all-logs: [];
 
-    // Machine tab — Wizard, OS & Storage, Region & GPU, Provisioning
+    // Machine tab — Wizard, OS & Storage, Region/Zone & GPU, Provisioning
     in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Provisioning, 2=Region & GPU, 3=Review
     in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
+    in-out property <[string]> zone-options: [];
+    in-out property <int> selected-zone-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
+    in-out property <[string]> gpu-type-options: ["All GPUs"];
+    in-out property <int> selected-gpu-type-index: 0;
+    in-out property <[string]> gpu-count-options: ["1/8", "1/4", "1/2", "1", "2", "4", "8"];
+    in-out property <int> selected-gpu-count-index: 3; // default "1"
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (reinstall.sh)
     in-out property <string> win-dd-image-url: "";
@@ -229,7 +235,10 @@ export global AppLogic {
 
     // Machine actions
     callback select-region(int);
+    callback select-zone(int);
     callback select-gpu-filter(int);
+    callback select-gpu-type(int);
+    callback select-gpu-count(int);
     callback select-gpu-preset(string, string);
     callback select-vm-os-mode(int);
     callback select-disk-type(int);
