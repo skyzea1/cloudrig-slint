@@ -364,6 +364,11 @@ pub enum BackendEvent {
         message: String,
         restart_exe: Option<String>,
     },
+    DepInstallProgress {
+        tool_name: String,
+        percent: u8,
+        stage: String,
+    },
     LogLine(String),
     ActionFinished {
         ok: bool,

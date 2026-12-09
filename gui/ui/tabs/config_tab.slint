@@ -936,8 +936,46 @@ export component ConfigTab inherits VerticalLayout {
                 ActionButton {
                     text: "Recheck";
                     compact: true;
-                    enabled: AppState.backend-ok;
+                    enabled: AppState.backend-ok && !AppState.dep-installing;
                     clicked => { AppLogic.recheck-deps(); }
+                }
+            }
+
+            if AppState.dep-installing : VerticalLayout {
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "\{AppState.dep-install-percent}%";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                    }
+                }
+
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.bg-input;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: 100%;
+                        width: parent.width * AppState.dep-install-progress;
+                        border-radius: 4px;
+                        background: Theme.accent-sky;
+                    }
                 }
             }
 
@@ -989,11 +1027,13 @@ export component ConfigTab inherits VerticalLayout {
                                 width: 130px;
                                 alignment: end;
                                 if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
-                                    text: d.broken ? "Reinstall" : "Install (winget)";
+                                    text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                                        ? "Installing... \{AppState.dep-install-percent}%"
+                                        : (d.broken ? "Reinstall" : "Install (winget)");
                                     variant: d.broken ? "primary" : "secondary";
                                     compact: true;
-                                    enabled: !AppState.busy;
-                                    clicked => { AppLogic.install-dep(d.winget-id, d.name); }
+                                    enabled: !AppState.busy && !AppState.dep-installing;
+                                    clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                                 }
                             }
                         }

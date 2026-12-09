@@ -235,6 +235,11 @@ export global AppState {
 
     // Tools & Dependencies
     in-out property <[DepRow]> dep-rows: [];
+    in-out property <bool> dep-installing: false;
+    in-out property <string> dep-installing-name: "";
+    in-out property <float> dep-install-progress: 0.0;
+    in-out property <int> dep-install-percent: 0;
+    in-out property <string> dep-install-text: "";
 }
 
 export global AppLogic {
@@ -296,7 +301,7 @@ export global AppLogic {
     callback save-and-check-updates();
     callback save-and-sync-cloud();
     callback recheck-deps();
-    callback install-dep(string, string);
+    callback install-dep(string, string, bool);
     callback select-game-res(int);
     callback select-game-fps(int);
     callback select-game-bitrate(int);

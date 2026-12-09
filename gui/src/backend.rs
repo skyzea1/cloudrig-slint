@@ -3,7 +3,7 @@ use crate::state::{
     GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -152,51 +152,144 @@ pub fn open_url(url: &str) {
     }
 }
 
-pub fn run_winget_install(tx: Sender<BackendEvent>, winget_id: String, tool_name: String) {
-    thread::spawn(move || {
-        let _ = tx.send(BackendEvent::LogLine(format!(
-            "[INFO] Installing {tool_name} via winget ({winget_id})..."
-        )));
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                let _ = chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
-        let mut cmd = Command::new("winget");
-        cmd.args([
+fn parse_size_bytes(val: &str, unit: &str) -> Option<f64> {
+    let num: f64 = val.trim().parse().ok()?;
+    let mult = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "KB" | "KIB" => 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some(num * mult)
+}
+
+fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option<(u8, String)> {
+    let lower = line.to_ascii_lowercase();
+
+    // 1. Check explicit download percentage like "  ██████░░ 68%"
+    for token in line.split_whitespace() {
+        if let Some(num_str) = token.strip_suffix('%') {
+            if let Ok(dl_pct) = num_str.trim().parse::<u16>() {
+                if dl_pct <= 100 {
+                    let mapped = 15u8.saturating_add(((dl_pct as u32 * 65) / 100) as u8);
+                    return Some((
+                        mapped.max(current_pct),
+                        format!("Downloading {tool_name}... {dl_pct}%"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Check winget size progress like "12.4 MB / 31.2 MB"
+    if let Some((left, right)) = line.split_once('/') {
+        let l_parts: Vec<&str> = left.split_whitespace().collect();
+        let r_parts: Vec<&str> = right.split_whitespace().collect();
+        if l_parts.len() >= 2 && r_parts.len() >= 2 {
+            let l_val = l_parts[l_parts.len() - 2];
+            let l_unit = l_parts[l_parts.len() - 1];
+            let r_val = r_parts[0];
+            let r_unit = r_parts[1];
+            if let (Some(done), Some(total)) =
+                (parse_size_bytes(l_val, l_unit), parse_size_bytes(r_val, r_unit))
+            {
+                if total > 0.0 {
+                    let dl_pct = ((done / total) * 100.0).clamp(0.0, 100.0) as u32;
+                    let mapped = 15u8.saturating_add(((dl_pct * 65) / 100) as u8);
+                    return Some((
+                        mapped.max(current_pct),
+                        format!("Downloading {tool_name} ({l_val} {l_unit} / {r_val} {r_unit})"),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Stage transitions
+    if lower.contains("successfully installed") {
+        return Some((98u8.max(current_pct), format!("Verifying {tool_name} installation...")));
+    }
+    if lower.contains("starting package install") || lower.contains("installing") {
+        return Some((
+            88u8.max(current_pct),
+            format!("Installing {tool_name}... (approve UAC prompt if shown)"),
+        ));
+    }
+    if lower.contains("successfully verified installer hash") || lower.contains("verifying") {
+        return Some((82u8.max(current_pct), format!("Verified {tool_name} installer hash...")));
+    }
+    if lower.contains("downloading ") {
+        return Some((15u8.max(current_pct), format!("Downloading {tool_name}...")));
+    }
+    if lower.contains("found ") {
+        return Some((10u8.max(current_pct), format!("Found {tool_name}, preparing download...")));
+    }
+
+    None
+}
+
+pub fn run_winget_install(
+    tx: Sender<BackendEvent>,
+    winget_id: String,
+    tool_name: String,
+    force_reinstall: bool,
+) {
+    thread::spawn(move || {
+        let verb = if force_reinstall {
+            "Reinstalling"
+        } else {
+            "Installing"
+        };
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] {verb} {tool_name} via winget ({winget_id})..."
+        )));
+        let _ = tx.send(BackendEvent::DepInstallProgress {
+            tool_name: tool_name.clone(),
+            percent: 5,
+            stage: format!("{verb} {tool_name} via winget..."),
+        });
+
+        let mut args: Vec<&str> = vec![
             "install",
             "-e",
             "--id",
             &winget_id,
             "--accept-package-agreements",
             "--accept-source-agreements",
-        ]);
+        ];
+        if force_reinstall {
+            args.push("--force");
+        }
+
+        let mut cmd = Command::new("winget");
+        cmd.args(&args);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines().take(20) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
-                    }
-                }
-                if out.status.success() {
-                    let _ = tx.send(BackendEvent::ActionFinished {
-                        ok: true,
-                        message: format!("Installed {tool_name}. Refreshing tool check..."),
-                        error_hint: None,
-                    });
-                } else {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let _ = tx.send(BackendEvent::ActionFinished {
-                        ok: false,
-                        message: format!("winget install for {tool_name} failed: {}", err.trim()),
-                        error_hint: Some(format!(
-                            "Try running `winget install -e --id {winget_id}` in Windows Terminal."
-                        )),
-                    });
-                }
-            }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: false,
@@ -205,6 +298,128 @@ pub fn run_winget_install(tx: Sender<BackendEvent>, winget_id: String, tool_name
                         "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
                             .to_string(),
                     ),
+                });
+                return;
+            }
+        };
+
+        // Drain stderr on a helper thread so child never deadlocks
+        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
+
+        let mut last_pct: u8 = 5;
+        let mut last_stage = String::new();
+        let mut logged_lines: Vec<String> = Vec::new();
+        let mut skipped_already_installed = false;
+
+        if let Some(mut out_pipe) = child.stdout.take() {
+            let mut chunk = [0u8; 1024];
+            let mut pending = String::new();
+            loop {
+                match out_pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        while let Some(pos) = pending.find(['\r', '\n']) {
+                            let raw_line: String = pending.drain(..=pos).collect();
+                            let clean = strip_ansi_codes(&raw_line).trim().to_string();
+                            if clean.is_empty()
+                                || clean.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░'))
+                            {
+                                continue;
+                            }
+                            let lower = clean.to_ascii_lowercase();
+                            if lower.contains("no available upgrade found")
+                                || lower.contains("no newer package versions")
+                            {
+                                skipped_already_installed = true;
+                            }
+                            if let Some((pct, stage)) =
+                                parse_winget_progress(&clean, last_pct, &tool_name)
+                            {
+                                if pct > last_pct || stage != last_stage {
+                                    last_pct = pct;
+                                    last_stage = stage.clone();
+                                    let _ = tx.send(BackendEvent::DepInstallProgress {
+                                        tool_name: tool_name.clone(),
+                                        percent: pct,
+                                        stage,
+                                    });
+                                }
+                            } else if logged_lines.len() < 30
+                                && logged_lines.last().map(|s| s.as_str()) != Some(clean.as_str())
+                            {
+                                logged_lines.push(clean.clone());
+                                let _ = tx.send(BackendEvent::LogLine(clean));
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let tail = strip_ansi_codes(&pending).trim().to_string();
+            if !tail.is_empty() {
+                logged_lines.push(tail.clone());
+                let _ = tx.send(BackendEvent::LogLine(tail));
+            }
+        }
+
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let status = child.wait();
+
+        match status {
+            Ok(st) if st.success() && !skipped_already_installed => {
+                let _ = tx.send(BackendEvent::DepInstallProgress {
+                    tool_name: tool_name.clone(),
+                    percent: 100,
+                    stage: format!("Installed {tool_name}."),
+                });
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: true,
+                    message: format!("Installed {tool_name}. Refreshing tool check..."),
+                    error_hint: None,
+                });
+            }
+            Ok(st) if st.success() && skipped_already_installed => {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: true,
+                    message: format!(
+                        "{tool_name} is already installed via winget. Refreshing tool check..."
+                    ),
+                    error_hint: None,
+                });
+            }
+            Ok(st) => {
+                let err_clean = strip_ansi_codes(&stderr_text).trim().to_string();
+                let detail = if !err_clean.is_empty() {
+                    err_clean
+                } else {
+                    logged_lines
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| format!("exit code {}", st.code().unwrap_or(-1)))
+                };
+                let force_flag = if force_reinstall { " --force" } else { "" };
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: false,
+                    message: format!("winget install for {tool_name} failed: {detail}"),
+                    error_hint: Some(format!(
+                        "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
+                    )),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    ok: false,
+                    message: format!("winget process wait error for {tool_name}: {e}"),
+                    error_hint: None,
                 });
             }
         }
@@ -215,8 +430,22 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         #[cfg(windows)]
         {
+            let aws_cmd = [
+                std::env::var("ProgramFiles")
+                    .ok()
+                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
+                std::env::var("ProgramFiles(x86)")
+                    .ok()
+                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|p| p.exists())
+            .map(|p| format!("\"{}\" configure", p.display()))
+            .unwrap_or_else(|| "aws configure".to_string());
+
             let _ = Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", "aws configure"])
+                .args(["/C", "start", "cmd", "/K", &aws_cmd])
                 .spawn();
         }
         let _ = tx.send(BackendEvent::LogLine(
