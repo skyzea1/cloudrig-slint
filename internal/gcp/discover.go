@@ -26,17 +26,29 @@ const maxDiscoveryResponseBytes = 16 << 20 // 16 MiB (Cloud Billing SKU catalog 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
 type DiskInfo struct {
 	Name   string `json:"name"`
+	Zone   string `json:"zone,omitempty"`
 	SizeGB string `json:"size_gb"`
 	Type   string `json:"type"`
 	Status string `json:"status"`
+	InUse  bool   `json:"in_use"`
 }
 
 // VMInfo summarizes an existing GCP Compute Engine VM in a zone.
 type VMInfo struct {
 	Name        string `json:"name"`
+	Zone        string `json:"zone,omitempty"`
 	Status      string `json:"status"`
 	MachineType string `json:"machine_type"`
+	GPUType     string `json:"gpu_type,omitempty"`
 	ExternalIP  string `json:"external_ip,omitempty"`
+	Spot        bool   `json:"spot,omitempty"`
+}
+
+// FirewallInfo summarizes a GCP VPC firewall rule.
+type FirewallInfo struct {
+	Name    string `json:"name"`
+	Network string `json:"network"`
+	Ports   string `json:"ports"`
 }
 
 // DiscoveryResult holds live account metadata for GUI dropdown selectors.
@@ -48,6 +60,8 @@ type DiscoveryResult struct {
 	Instances   []VMInfo        `json:"instances"`
 	Disks       []DiskInfo      `json:"disks"`
 	Snapshots   []SnapshotInfo  `json:"snapshots"`
+	Firewalls   []FirewallInfo  `json:"firewalls"`
+	Schedules   []ScheduleInfo  `json:"schedules"`
 	USDToMYR    float64         `json:"usd_to_myr,omitempty"`
 	LivePricing bool            `json:"live_pricing,omitempty"`
 	Warnings    []string        `json:"warnings,omitempty"`
@@ -146,21 +160,23 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		region := RegionFromZone(activeZone)
 
 		var (
-			zList    []string
-			accels   map[string]accelInfo
-			machines []machineInfo
-			liveSkus map[string]float64
-			vms      []VMInfo
-			vmsErr   error
-			disks    []DiskInfo
-			disksErr error
-			snaps    []SnapshotInfo
-			snapsErr error
-			wg       sync.WaitGroup
+			zList     []string
+			accels    map[string]accelInfo
+			machines  []machineInfo
+			liveSkus  map[string]float64
+			vms       []VMInfo
+			vmsErr    error
+			disks     []DiskInfo
+			disksErr  error
+			snaps     []SnapshotInfo
+			snapsErr  error
+			firewalls []FirewallInfo
+			schedules []ScheduleInfo
+			wg        sync.WaitGroup
 		)
 
 		// Run all independent zone/project queries concurrently using the cached token.
-		wg.Add(7)
+		wg.Add(9)
 		go func() {
 			defer wg.Done()
 			zList = c.listZones(ctx)
@@ -179,15 +195,23 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		}()
 		go func() {
 			defer wg.Done()
-			vms, vmsErr = c.listInstances(ctx)
+			vms, vmsErr = c.listAllInstances(ctx)
 		}()
 		go func() {
 			defer wg.Done()
-			disks, disksErr = c.listDisks(ctx)
+			disks, disksErr = c.listAllDisks(ctx)
 		}()
 		go func() {
 			defer wg.Done()
 			snaps, snapsErr = c.ListSnapshots(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			firewalls = c.listFirewalls(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			schedules, _ = c.ListResourcePolicies(ctx)
 		}()
 		wg.Wait()
 
@@ -211,6 +235,8 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		if snapsErr == nil {
 			res.Snapshots = snaps
 		}
+		res.Firewalls = firewalls
+		res.Schedules = schedules
 	}
 
 	res.Zones = sortedKeys(zoneSet)
@@ -407,8 +433,12 @@ func gpuBaseSpotUSD(gpu string) (label string, vram string, spotUSD float64) {
 		return "NVIDIA A100 80GB", "80 GB VRAM", 1.35
 	case "nvidia-h100-80gb":
 		return "NVIDIA H100", "80 GB VRAM", 2.95
+	case "ct5lp":
+		return "Google TPU v5e (ct5lp)", "Cloud TPU", 0.40
+	case "ct6e":
+		return "Google TPU v6e (ct6e)", "Cloud TPU", 0.45
 	default:
-		return strings.ToUpper(gpu), "GPU", 0.35
+		return strings.ToUpper(gpu), "Accelerator", 0.35
 	}
 }
 
@@ -605,6 +635,56 @@ func (c *Client) listZones(ctx context.Context) []string {
 	return out
 }
 
+func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
+	url := fmt.Sprintf("%s/projects/%s/aggregated/instances", computeBaseURL, c.Project)
+	var resp struct {
+		Items map[string]struct {
+			Instances []gceInstanceResp `json:"instances"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return c.listInstances(ctx)
+	}
+	var out []VMInfo
+	for scopeKey, scoped := range resp.Items {
+		zone := strings.TrimPrefix(scopeKey, "zones/")
+		for _, it := range scoped.Instances {
+			extIP := ""
+			if len(it.NetworkInterfaces) > 0 && len(it.NetworkInterfaces[0].AccessConfigs) > 0 {
+				extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
+			}
+			mt := shortName(it.MachineType)
+			gpu := ""
+			if len(it.GuestAccelerators) > 0 {
+				gpu = shortName(it.GuestAccelerators[0].AcceleratorType)
+			} else if UsesBuiltInGPU(mt) {
+				gpu = "nvidia-l4"
+			}
+			out = append(out, VMInfo{
+				Name:        it.Name,
+				Zone:        zone,
+				Status:      it.Status,
+				MachineType: mt,
+				GPUType:     gpu,
+				ExternalIP:  extIP,
+				Spot:        it.Scheduling.ProvisioningModel == "SPOT" || it.Scheduling.Preemptible,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b VMInfo) int {
+		if a.Status != b.Status {
+			if a.Status == "RUNNING" {
+				return -1
+			}
+			if b.Status == "RUNNING" {
+				return 1
+			}
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out, nil
+}
+
 func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
 	var resp struct {
@@ -621,6 +701,7 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 		}
 		out = append(out, VMInfo{
 			Name:        it.Name,
+			Zone:        c.Zone,
 			Status:      it.Status,
 			MachineType: shortName(it.MachineType),
 			ExternalIP:  extIP,
@@ -629,14 +710,51 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 	return out, nil
 }
 
+func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
+	url := fmt.Sprintf("%s/projects/%s/aggregated/disks", computeBaseURL, c.Project)
+	var resp struct {
+		Items map[string]struct {
+			Disks []struct {
+				Name   string   `json:"name"`
+				SizeGb string   `json:"sizeGb"`
+				Type   string   `json:"type"`
+				Status string   `json:"status"`
+				Users  []string `json:"users"`
+			} `json:"disks"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return c.listDisks(ctx)
+	}
+	var out []DiskInfo
+	for scopeKey, scoped := range resp.Items {
+		zone := strings.TrimPrefix(scopeKey, "zones/")
+		for _, d := range scoped.Disks {
+			out = append(out, DiskInfo{
+				Name:   d.Name,
+				Zone:   zone,
+				SizeGB: d.SizeGb,
+				Type:   shortName(d.Type),
+				Status: d.Status,
+				InUse:  len(d.Users) > 0,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b DiskInfo) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out, nil
+}
+
 func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
 	var resp struct {
 		Items []struct {
-			Name   string `json:"name"`
-			SizeGb string `json:"sizeGb"`
-			Type   string `json:"type"`
-			Status string `json:"status"`
+			Name   string   `json:"name"`
+			SizeGb string   `json:"sizeGb"`
+			Type   string   `json:"type"`
+			Status string   `json:"status"`
+			Users  []string `json:"users"`
 		} `json:"items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
@@ -646,12 +764,52 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 	for _, d := range resp.Items {
 		out = append(out, DiskInfo{
 			Name:   d.Name,
+			Zone:   c.Zone,
 			SizeGB: d.SizeGb,
 			Type:   shortName(d.Type),
 			Status: d.Status,
+			InUse:  len(d.Users) > 0,
 		})
 	}
 	return out, nil
+}
+
+func (c *Client) listFirewalls(ctx context.Context) []FirewallInfo {
+	url := fmt.Sprintf("%s/projects/%s/global/firewalls", computeBaseURL, c.Project)
+	var resp struct {
+		Items []struct {
+			Name    string `json:"name"`
+			Network string `json:"network"`
+			Allowed []struct {
+				IPProtocol string   `json:"IPProtocol"`
+				Ports      []string `json:"ports"`
+			} `json:"allowed"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil
+	}
+	var out []FirewallInfo
+	for _, fw := range resp.Items {
+		// Show non-default or CloudRig-related firewall rules so inventory stays focused
+		if strings.HasPrefix(fw.Name, "default-allow-") {
+			continue
+		}
+		var parts []string
+		for _, a := range fw.Allowed {
+			if len(a.Ports) > 0 {
+				parts = append(parts, fmt.Sprintf("%s:%s", a.IPProtocol, strings.Join(a.Ports, ",")))
+			} else if a.IPProtocol != "" {
+				parts = append(parts, a.IPProtocol)
+			}
+		}
+		out = append(out, FirewallInfo{
+			Name:    fw.Name,
+			Network: shortName(fw.Network),
+			Ports:   strings.Join(parts, " "),
+		})
+	}
+	return out
 }
 
 func sortedKeys(m map[string]bool) []string {

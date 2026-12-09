@@ -316,6 +316,48 @@ func BuildWindowsBootScript(env *config.Env) string {
 	return b.String()
 }
 
+// BuildWindowsBootstrapScript returns a full automated PowerShell bootstrap
+// script for fresh Windows Server 2022 cloud VMs (installs Tailscale, Sunshine,
+// Windows Firewall rules, and Steam without requiring a pre-baked custom image).
+func BuildWindowsBootstrapScript(env *config.Env) string {
+	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
+	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
+	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
+	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+	var b strings.Builder
+	b.WriteString("$ErrorActionPreference = 'Continue'\n")
+	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue\n")
+	b.WriteString("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n")
+	b.WriteString("# 1. Open Windows Firewall for Sunshine/Moonlight streaming\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort 47984-47990 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort 47998-48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("# 2. Install Tailscale if missing\n")
+	b.WriteString("if (-not (Test-Path 'C:\\Program Files\\Tailscale\\tailscale.exe')) {\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile 'C:\\Windows\\Temp\\tailscale.msi' -UseBasicParsing\n")
+	b.WriteString("  Start-Process msiexec.exe -Wait -ArgumentList '/i C:\\Windows\\Temp\\tailscale.msi /qn /norestart'\n")
+	b.WriteString("}\n")
+	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
+	if tsKey != "" {
+		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+	}
+	b.WriteString("# 3. Install Sunshine if missing\n")
+	b.WriteString("if (-not (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe')) {\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-windows-installer.exe' -OutFile 'C:\\Windows\\Temp\\sunshine-installer.exe' -UseBasicParsing\n")
+	b.WriteString("  Start-Process 'C:\\Windows\\Temp\\sunshine-installer.exe' -Wait -ArgumentList '/S'\n")
+	b.WriteString("}\n")
+	b.WriteString("$sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
+	b.WriteString("if (Test-Path $sunConfDir) {\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *') -Encoding Ascii\n")
+	b.WriteString("}\n")
+	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
+	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
+	b.WriteString("}\n")
+	b.WriteString("Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
+	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")
+	return b.String()
+}
+
 // CreateInstance creates a new GCP Spot (or Standard) GPU VM modeled after
 // Cloudy Pad's GCP configuration, supporting both automated Ubuntu 22.04 and
 // pre-baked custom Windows gaming images.
@@ -336,17 +378,22 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		customImg := strings.TrimSpace(env.Get("GCP_CUSTOM_IMAGE"))
 		if customImg == "" {
-			return fmt.Errorf("VM_OS_MODE=windows requires GCP_CUSTOM_IMAGE (your pre-baked Windows image name in Cloud Config)")
-		}
-		if strings.Contains(customImg, "/") {
-			sourceImage = customImg
+			sourceImage = "projects/windows-cloud/global/images/family/windows-2022"
+			metadataItems = append(metadataItems, map[string]string{
+				"key":   "windows-startup-script-ps1",
+				"value": BuildWindowsBootstrapScript(env),
+			})
 		} else {
-			sourceImage = fmt.Sprintf("projects/%s/global/images/%s", c.Project, customImg)
+			if strings.Contains(customImg, "/") {
+				sourceImage = customImg
+			} else {
+				sourceImage = fmt.Sprintf("projects/%s/global/images/%s", c.Project, customImg)
+			}
+			metadataItems = append(metadataItems, map[string]string{
+				"key":   "windows-startup-script-ps1",
+				"value": BuildWindowsBootScript(env),
+			})
 		}
-		metadataItems = append(metadataItems, map[string]string{
-			"key":   "windows-startup-script-ps1",
-			"value": BuildWindowsBootScript(env),
-		})
 	} else {
 		startupScript, err := BuildStartupScript(env)
 		if err != nil {
@@ -478,8 +525,12 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op); err != nil {
+	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
+	if err != nil {
 		return err
+	}
+	if code == http.StatusNotFound || op.Name == "" {
+		return nil
 	}
 	return c.waitOp(ctx, op.Name)
 }

@@ -164,6 +164,7 @@ if command -v sunshine >/dev/null 2>&1; then
 capture = x11
 encoder = nvenc
 packet_size = 1024
+origin_web_ui_allowed = wan
 csrf_allowed_origins = *
 SUNCONF_EOF
   chown -R gamer:gamer /home/gamer/.config/sunshine

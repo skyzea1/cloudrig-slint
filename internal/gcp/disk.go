@@ -56,6 +56,21 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
 }
 
+// DeleteDisk permanently removes a persistent disk in the client's zone.
+// Missing disks (404) are treated as already deleted.
+func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s", computeBaseURL, c.Project, c.Zone, diskName)
+	var op gceOperation
+	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound || op.Name == "" {
+		return nil
+	}
+	return c.waitOp(ctx, op.Name)
+}
+
 // CreateGamesSnapshot creates a compressed GCP snapshot of the persistent games
 // disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
@@ -114,8 +129,12 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
 	url := fmt.Sprintf("%s/projects/%s/global/snapshots/%s", computeBaseURL, c.Project, snapName)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op); err != nil {
+	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
+	if err != nil {
 		return err
+	}
+	if code == http.StatusNotFound {
+		return nil
 	}
 	// Global operation polling is optional; return nil once accepted.
 	return nil

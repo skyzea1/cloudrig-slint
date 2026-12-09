@@ -7,10 +7,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -150,23 +152,60 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
+func probeTCP(host, port string, timeout time.Duration) bool {
+	if host == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
-	target := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME"))
-	if target == "" {
+	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+
+	target := stream.ResolveTailscaleIP(ctx, tsHost)
+	viaTailscale := target != ""
+	if !viaTailscale {
 		target = fallbackIP
 	}
+
+	// Verify Sunshine (TCP 47989) is actually reachable before launching Moonlight.
+	// If first-boot bootstrap is still running, do NOT launch Moonlight or trigger Auto-Stop!
+	if !probeTCP(target, "47989", 3*time.Second) {
+		if !viaTailscale {
+			if tsKey == "" {
+				out.Die(fmt.Sprintf("Cannot reach Sunshine on %s:47989 and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config (or wait for first-boot setup) — %s was left running.", target, vmLabel))
+			} else {
+				out.Die(fmt.Sprintf("VM is running (%s), but Tailscale peer %q is not online yet. First-boot NVIDIA + Tailscale + Sunshine setup takes ~4-6 min (includes 1 reboot). Click 'Check Bootstrap' to monitor progress — %s was left running.", fallbackIP, tsHost, vmLabel))
+			}
+			return 1
+		}
+		out.Die(fmt.Sprintf("Tailscale connected (%s), but Sunshine is not listening on port 47989 yet. Wait 1-2 min for first-boot setup to finish and click 'Check Bootstrap' — %s was left running.", target, vmLabel))
+		return 1
+	}
+
 	autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
 	if autoStop {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
 	} else {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
 	}
+	startedAt := time.Now()
 	if err := launchMoonlightForEnv(ctx, env, target, autoStop); err != nil {
 		out.Fail(err)
 		return 1
 	}
 	out.OK("moonlight", "Moonlight session ended")
 	if autoStop {
+		if time.Since(startedAt) < 5*time.Second {
+			out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", vmLabel))
+			return 0
+		}
 		out.Step("auto-stop", fmt.Sprintf("Moonlight closed — auto-stopping %s to halt GPU billing...", vmLabel))
 		if err := stopFn(ctx); err != nil {
 			out.Fail(err)
@@ -416,20 +455,77 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		return 0
 	case "stop":
-		out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s (halts GPU billing)...", name))
-		if err := c.StopInstance(ctx, name); err != nil {
+		targetName := name
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--name":
+				if i+1 < len(args) {
+					targetName = args[i+1]
+					i++
+				}
+			case "--zone":
+				if i+1 < len(args) {
+					c.Zone = args[i+1]
+					i++
+				}
+			}
+		}
+		out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s in %s (halts GPU billing)...", targetName, c.Zone))
+		if err := c.StopInstance(ctx, targetName); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-stop", "GCP VM stopped")
+		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped", targetName))
 		return 0
 	case "destroy", "delete":
-		out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s (persistent games disk is kept)...", name))
-		if err := c.DeleteInstance(ctx, name); err != nil {
+		includeResources := false
+		targetName := name
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--include-disks", "--all", "--purge":
+				includeResources = true
+			case "--name":
+				if i+1 < len(args) {
+					targetName = args[i+1]
+					i++
+				}
+			case "--zone":
+				if i+1 < len(args) {
+					c.Zone = args[i+1]
+					i++
+				}
+			}
+		}
+		if includeResources {
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s and related disks/schedules/snapshots...", targetName))
+		} else {
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s (persistent games disk is kept)...", targetName))
+		}
+		if err := c.DeleteInstance(ctx, targetName); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-destroy", "GCP VM deleted")
+		if includeResources {
+			gamesDisk := gcp.GamesDiskName(targetName)
+			out.Step("gcp-destroy-disk", fmt.Sprintf("Deleting persistent games disk %s...", gamesDisk))
+			if err := c.DeleteDisk(ctx, gamesDisk); err != nil {
+				out.Warn("Could not delete games disk: " + err.Error())
+			}
+			if snaps, err := c.ListSnapshots(ctx); err == nil {
+				for _, s := range snaps {
+					if s.SourceDisk == gamesDisk || strings.HasPrefix(s.Name, gamesDisk+"-") {
+						_ = c.DeleteSnapshot(ctx, s.Name)
+					}
+				}
+			}
+			out.Step("gcp-destroy-schedule", fmt.Sprintf("Removing daily stop schedule %s...", gcp.SchedulePolicyName(targetName)))
+			if err := c.DeleteDailyStopSchedule(ctx, targetName); err != nil {
+				out.Warn("Could not delete daily stop schedule: " + err.Error())
+			}
+			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted", targetName))
+		} else {
+			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
+		}
 		return 0
 	case "snapshot":
 		action := "list"
@@ -574,18 +670,43 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		return 0
 	case "stop":
+		instID := ""
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--instance-id" && i+1 < len(args) {
+				instID = args[i+1]
+				i++
+			}
+		}
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
-		if err := aws.StopInstance(ctx, env); err != nil {
-			out.Fail(err)
+		var stopErr error
+		if instID != "" {
+			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), instID)
+		} else {
+			stopErr = aws.StopInstance(ctx, env)
+		}
+		if stopErr != nil {
+			out.Fail(stopErr)
 			return 1
 		}
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":
+		includeResources := false
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--include-disks", "--all", "--purge":
+				includeResources = true
+			}
+		}
 		out.Step("aws-destroy", "Terminating AWS EC2 VM...")
 		if err := aws.DeleteInstance(ctx, env); err != nil {
 			out.Fail(err)
 			return 1
+		}
+		if includeResources {
+			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
+				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
+			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
 		return 0

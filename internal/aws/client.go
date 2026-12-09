@@ -128,10 +128,19 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			return fmt.Errorf("VM_OS_MODE=windows requires AWS_CUSTOM_AMI (your pre-baked ami-... ID in Cloud Config)")
+			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+				"--name", "/aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base",
+				"--query", "Parameter.Value", "--output", "text")
+			if err != nil {
+				return fmt.Errorf("resolve Windows Server 2022 AMI: %w", err)
+			}
+			amiID = strings.TrimSpace(string(amiRaw))
+			ps := "<powershell>\n" + gcp.BuildWindowsBootstrapScript(env) + "</powershell>\n"
+			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+		} else {
+			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
-		ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
-		userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
 			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
@@ -197,7 +206,12 @@ func StopInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "stop-instances", "--instance-ids", st.InstanceID)
+	return StopInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
+}
+
+// StopInstanceByID stops a specific EC2 instance by ID.
+func StopInstanceByID(ctx context.Context, region, instanceID string) error {
+	_, err := runAWS(ctx, region, "ec2", "stop-instances", "--instance-ids", instanceID)
 	return err
 }
 
@@ -209,4 +223,32 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 	}
 	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
 	return err
+}
+
+// DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes in the region.
+func DeleteRelatedVolumes(ctx context.Context, env *config.Env) (int, error) {
+	region := env.Get("AWS_REGION")
+	raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
+		"--filters", "Name=status,Values=available", "Name=tag:ManagedBy,Values=cloudrig-slint")
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		Volumes []struct {
+			VolumeId string `json:"VolumeId"`
+		} `json:"Volumes"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, err
+	}
+	deleted := 0
+	for _, v := range resp.Volumes {
+		if v.VolumeId == "" {
+			continue
+		}
+		if _, err := runAWS(ctx, region, "ec2", "delete-volume", "--volume-id", v.VolumeId); err == nil {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
