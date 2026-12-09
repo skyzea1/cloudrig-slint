@@ -1,0 +1,636 @@
+package gcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/skyzea1/cloudrig-win/internal/config"
+)
+
+// DiskInfo describes an existing GCP Compute Engine persistent disk.
+type DiskInfo struct {
+	Name   string `json:"name"`
+	SizeGB string `json:"size_gb"`
+	Type   string `json:"type"`
+	Status string `json:"status"`
+}
+
+// VMInfo summarizes an existing GCP Compute Engine VM in a zone.
+type VMInfo struct {
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	MachineType string `json:"machine_type"`
+	ExternalIP  string `json:"external_ip,omitempty"`
+}
+
+// DiscoveryResult holds live account metadata for GUI dropdown selectors.
+type DiscoveryResult struct {
+	Provider    string          `json:"provider"`
+	Projects    []string        `json:"projects"`
+	Zones       []string        `json:"zones"`
+	Presets     []MachinePreset `json:"presets"`
+	Instances   []VMInfo        `json:"instances"`
+	Disks       []DiskInfo      `json:"disks"`
+	Snapshots   []SnapshotInfo  `json:"snapshots"`
+	USDToMYR    float64         `json:"usd_to_myr,omitempty"`
+	LivePricing bool            `json:"live_pricing,omitempty"`
+	Warnings    []string        `json:"warnings,omitempty"`
+}
+
+// ProjectIDFromCredFile extracts `project_id` from a GCP service account JSON key.
+func ProjectIDFromCredFile(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var sa struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := json.Unmarshal(raw, &sa); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(sa.ProjectID)
+}
+
+// Discover fetches live GCP projects, zones, zone-available GPUs & machine types,
+// live USD->MYR exchange rate, VMs, disks, and snapshots using configured credentials.
+func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
+	httpClient := &http.Client{Timeout: 20 * time.Second}
+	res := &DiscoveryResult{
+		Provider: "gcp",
+		Presets:  append([]MachinePreset(nil), GamingPresets...),
+		USDToMYR: fetchUSDToMYR(ctx, httpClient),
+	}
+	zoneSet := map[string]bool{}
+	for _, r := range GamingRegions {
+		zoneSet[r.DefaultZone] = true
+	}
+
+	credFile := strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE"))
+	projSet := map[string]bool{}
+	if p := strings.TrimSpace(env.Get("GCP_PROJECT")); p != "" {
+		projSet[p] = true
+	}
+	if p := ProjectIDFromCredFile(credFile); p != "" {
+		projSet[p] = true
+	}
+
+	tok, err := AccessToken(ctx, credFile)
+	if err != nil {
+		res.Warnings = append(res.Warnings, err.Error())
+		res.Projects = sortedKeys(projSet)
+		res.Zones = sortedKeys(zoneSet)
+		return res
+	}
+
+	if projs := fetchProjectsAPI(ctx, httpClient, tok); len(projs) > 0 {
+		for _, p := range projs {
+			projSet[p] = true
+		}
+	} else if projs := fetchProjectsGcloud(ctx); len(projs) > 0 {
+		for _, p := range projs {
+			projSet[p] = true
+		}
+	}
+	res.Projects = sortedKeys(projSet)
+
+	activeProj := strings.TrimSpace(env.Get("GCP_PROJECT"))
+	if activeProj == "" && len(res.Projects) > 0 {
+		activeProj = res.Projects[0]
+	}
+	activeZone := strings.TrimSpace(env.Get("GCP_ZONE"))
+	if activeZone == "" {
+		activeZone = "asia-southeast1-b"
+	}
+	zoneSet[activeZone] = true
+
+	if activeProj != "" {
+		c := &Client{Project: activeProj, Zone: activeZone, CredFile: credFile, HTTP: httpClient}
+
+		if zList := c.listZones(ctx); len(zList) > 0 {
+			for _, z := range zList {
+				zoneSet[z] = true
+			}
+		}
+
+		accels := c.listAcceleratorTypes(ctx)
+		machines := c.listMachineTypes(ctx)
+		if len(accels) > 0 || len(machines) > 0 {
+			region := regionFromZone(activeZone)
+			liveSkus := fetchRegionSpotRates(ctx, httpClient, tok, region)
+			res.LivePricing = len(liveSkus) > 0
+			built := buildLiveZonePresets(region, accels, machines, liveSkus)
+			if len(built) > 0 {
+				res.Presets = built
+			}
+		}
+
+		if vms, err := c.listInstances(ctx); err == nil {
+			res.Instances = vms
+		} else {
+			res.Warnings = append(res.Warnings, "instances: "+err.Error())
+		}
+
+		if disks, err := c.listDisks(ctx); err == nil {
+			res.Disks = disks
+		}
+
+		if snaps, err := c.ListSnapshots(ctx); err == nil {
+			res.Snapshots = snaps
+		}
+	}
+
+	res.Zones = sortedKeys(zoneSet)
+	return res
+}
+
+type accelInfo struct {
+	Name        string
+	Description string
+	MaxCards    int
+}
+
+type machineInfo struct {
+	Name         string
+	GuestCpus    int
+	MemoryMb     int
+	Accelerators []struct {
+		GuestAcceleratorType  string `json:"guestAcceleratorType"`
+		GuestAcceleratorCount int    `json:"guestAcceleratorCount"`
+	}
+}
+
+func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorTypes", computeBaseURL, c.Project, c.Zone)
+	var resp struct {
+		Items []struct {
+			Name                    string `json:"name"`
+			Description             string `json:"description"`
+			MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil
+	}
+	out := make(map[string]accelInfo, len(resp.Items))
+	for _, it := range resp.Items {
+		name := strings.ToLower(strings.TrimSpace(it.Name))
+		if name == "" || strings.HasSuffix(name, "-vws") {
+			continue
+		}
+		out[name] = accelInfo{
+			Name:        name,
+			Description: it.Description,
+			MaxCards:    it.MaximumCardsPerInstance,
+		}
+	}
+	return out
+}
+
+func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/machineTypes?maxResults=500", computeBaseURL, c.Project, c.Zone)
+	var resp struct {
+		Items []struct {
+			Name         string `json:"name"`
+			GuestCpus    int    `json:"guestCpus"`
+			MemoryMb     int    `json:"memoryMb"`
+			Accelerators []struct {
+				GuestAcceleratorType  string `json:"guestAcceleratorType"`
+				GuestAcceleratorCount int    `json:"guestAcceleratorCount"`
+			} `json:"accelerators"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil
+	}
+	out := make([]machineInfo, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		out = append(out, machineInfo{
+			Name:         it.Name,
+			GuestCpus:    it.GuestCpus,
+			MemoryMb:     it.MemoryMb,
+			Accelerators: it.Accelerators,
+		})
+	}
+	return out
+}
+
+func regionFromZone(zone string) string {
+	idx := strings.LastIndex(zone, "-")
+	if idx <= 0 {
+		return zone
+	}
+	return zone[:idx]
+}
+
+func regionMultiplier(region string) float64 {
+	switch {
+	case strings.HasPrefix(region, "us-"):
+		return 1.00
+	case strings.HasPrefix(region, "asia-southeast1"):
+		return 1.08
+	case strings.HasPrefix(region, "asia-southeast2"):
+		return 1.12
+	case strings.HasPrefix(region, "asia-east"):
+		return 1.10
+	case strings.HasPrefix(region, "asia-northeast"):
+		return 1.18
+	case strings.HasPrefix(region, "asia-south"):
+		return 1.05
+	case strings.HasPrefix(region, "australia-"):
+		return 1.22
+	case strings.HasPrefix(region, "europe-"):
+		return 1.10
+	case strings.HasPrefix(region, "southamerica-"):
+		return 1.32
+	default:
+		return 1.10
+	}
+}
+
+func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region string) map[string]float64 {
+	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	url := "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=1000"
+	req, err := http.NewRequestWithContext(bctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := hc.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		Skus []struct {
+			Description    string   `json:"description"`
+			ServiceRegions []string `json:"serviceRegions"`
+			Category       struct {
+				ResourceFamily string `json:"resourceFamily"`
+				ResourceGroup  string `json:"resourceGroup"`
+				UsageType      string `json:"usageType"`
+			} `json:"category"`
+			PricingInfo []struct {
+				PricingExpression struct {
+					TieredRates []struct {
+						UnitPrice struct {
+							Units string `json:"units"`
+							Nanos int64  `json:"nanos"`
+						} `json:"unitPrice"`
+					} `json:"tieredRates"`
+				} `json:"pricingExpression"`
+			} `json:"pricingInfo"`
+		} `json:"skus"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil
+	}
+
+	rates := map[string]float64{}
+	for _, s := range body.Skus {
+		if !strings.EqualFold(s.Category.UsageType, "Preemptible") {
+			continue
+		}
+		inReg := false
+		for _, r := range s.ServiceRegions {
+			if r == region {
+				inReg = true
+				break
+			}
+		}
+		if !inReg || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
+			continue
+		}
+		up := s.PricingInfo[0].PricingExpression.TieredRates[0].UnitPrice
+		var units float64
+		fmt.Sscanf(up.Units, "%f", &units)
+		price := units + float64(up.Nanos)/1e9
+		if price <= 0 {
+			continue
+		}
+		desc := strings.ToLower(s.Description)
+		switch {
+		case strings.Contains(desc, "nvidia tesla t4") && !strings.Contains(desc, "workstation"):
+			rates["nvidia-tesla-t4"] = price
+		case strings.Contains(desc, "nvidia l4") && !strings.Contains(desc, "workstation"):
+			rates["nvidia-l4"] = price
+		case strings.Contains(desc, "nvidia tesla p4") && !strings.Contains(desc, "workstation"):
+			rates["nvidia-tesla-p4"] = price
+		case strings.Contains(desc, "nvidia tesla v100") && !strings.Contains(desc, "workstation"):
+			rates["nvidia-tesla-v100"] = price
+		case strings.Contains(desc, "nvidia tesla a100") && !strings.Contains(desc, "80gb"):
+			rates["nvidia-tesla-a100"] = price
+		}
+	}
+	return rates
+}
+
+func gpuBaseSpotUSD(gpu string) (label string, vram string, spotUSD float64) {
+	switch strings.ToLower(gpu) {
+	case "nvidia-tesla-t4":
+		return "NVIDIA T4", "16 GB VRAM", 0.11
+	case "nvidia-l4":
+		return "NVIDIA L4", "24 GB VRAM", 0.25
+	case "nvidia-tesla-p4":
+		return "NVIDIA P4", "8 GB VRAM", 0.18
+	case "nvidia-tesla-p100":
+		return "NVIDIA P100", "16 GB VRAM", 0.43
+	case "nvidia-tesla-v100":
+		return "NVIDIA V100", "16 GB VRAM", 0.74
+	case "nvidia-tesla-a100":
+		return "NVIDIA A100", "40 GB VRAM", 0.98
+	case "nvidia-a100-80gb":
+		return "NVIDIA A100 80GB", "80 GB VRAM", 1.35
+	case "nvidia-h100-80gb":
+		return "NVIDIA H100", "80 GB VRAM", 2.95
+	default:
+		return strings.ToUpper(gpu), "GPU", 0.35
+	}
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+func buildLiveZonePresets(region string, accels map[string]accelInfo, machines []machineInfo, liveSkus map[string]float64) []MachinePreset {
+	mult := regionMultiplier(region)
+	seen := map[string]bool{}
+	var out []MachinePreset
+
+	n1Shapes := map[string]machineInfo{}
+	for _, m := range machines {
+		if strings.HasPrefix(m.Name, "n1-standard-") || strings.HasPrefix(m.Name, "n1-highmem-") {
+			n1Shapes[m.Name] = m
+		}
+		if BuiltInGPUMachine(m.Name) && m.GuestCpus <= 32 {
+			gpu := "nvidia-l4"
+			gpuCount := 1
+			if len(m.Accelerators) > 0 {
+				gpu = strings.ToLower(shortName(m.Accelerators[0].GuestAcceleratorType))
+				if m.Accelerators[0].GuestAcceleratorCount > 0 {
+					gpuCount = m.Accelerators[0].GuestAcceleratorCount
+				}
+			} else if strings.HasPrefix(m.Name, "a2-") {
+				gpu = "nvidia-tesla-a100"
+			} else if strings.HasPrefix(m.Name, "a3-") {
+				gpu = "nvidia-h100-80gb"
+			}
+			if gpuCount > 1 {
+				continue
+			}
+			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
+			gpuName, vram, baseGPU := gpuBaseSpotUSD(gpu)
+			live := false
+			gpuSpot := baseGPU * mult
+			if lp, ok := liveSkus[gpu]; ok {
+				gpuSpot = lp
+				live = true
+			}
+			cpuRamSpot := (float64(m.GuestCpus)*0.011 + float64(ramGB)*0.0015) * mult
+			spot := round2(gpuSpot + cpuRamSpot)
+			ondemand := round2(spot * 2.6)
+			key := m.Name + "|" + gpu
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, MachinePreset{
+				MachineType:     m.Name,
+				GPUType:         gpu,
+				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuName, vram, m.GuestCpus, ramGB),
+				BuiltInGPU:      true,
+				VCPU:            m.GuestCpus,
+				RAMGB:           ramGB,
+				EstSpotHour:     spot,
+				EstOnDemandHour: ondemand,
+				LivePrice:       live,
+				InZone:          true,
+				Description:     "Discovered live from GCP zone machineTypes",
+			})
+		}
+	}
+
+	preferredN1 := []string{"n1-standard-4", "n1-standard-8", "n1-standard-16", "n1-highmem-8"}
+	for gpuNameKey := range accels {
+		if gpuNameKey == "nvidia-l4" || strings.Contains(gpuNameKey, "a100") || strings.Contains(gpuNameKey, "h100") || strings.Contains(gpuNameKey, "b200") || strings.Contains(gpuNameKey, "tpu") {
+			continue
+		}
+		gpuLabelName, vram, baseGPU := gpuBaseSpotUSD(gpuNameKey)
+		live := false
+		gpuSpot := baseGPU * mult
+		if lp, ok := liveSkus[gpuNameKey]; ok {
+			gpuSpot = lp
+			live = true
+		}
+		for _, shapeName := range preferredN1 {
+			m, ok := n1Shapes[shapeName]
+			if !ok {
+				continue
+			}
+			if (gpuNameKey == "nvidia-tesla-v100" || gpuNameKey == "nvidia-tesla-p100") && m.GuestCpus < 8 {
+				continue
+			}
+			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
+			cpuRamSpot := (float64(m.GuestCpus)*0.0095 + float64(ramGB)*0.0013) * mult
+			spot := round2(gpuSpot + cpuRamSpot)
+			ondemand := round2(spot * 3.1)
+			key := m.Name + "|" + gpuNameKey
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, MachinePreset{
+				MachineType:     m.Name,
+				GPUType:         gpuNameKey,
+				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuLabelName, vram, m.GuestCpus, ramGB),
+				BuiltInGPU:      false,
+				VCPU:            m.GuestCpus,
+				RAMGB:           ramGB,
+				EstSpotHour:     spot,
+				EstOnDemandHour: ondemand,
+				LivePrice:       live,
+				InZone:          true,
+				Description:     "Discovered live from GCP zone acceleratorTypes",
+			})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].InZone != out[j].InZone {
+			return out[i].InZone
+		}
+		if out[i].EstSpotHour != out[j].EstSpotHour {
+			return out[i].EstSpotHour < out[j].EstSpotHour
+		}
+		return out[i].MachineType < out[j].MachineType
+	})
+	return out
+}
+
+func fetchUSDToMYR(ctx context.Context, hc *http.Client) float64 {
+	fxCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fxCtx, http.MethodGet, "https://open.er-api.com/v6/latest/USD", nil)
+	if err != nil {
+		return 4.45
+	}
+	resp, err := hc.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return 4.45
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Rates map[string]float64 `json:"rates"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&body) == nil {
+		if r := body.Rates["MYR"]; r > 2.0 && r < 10.0 {
+			return round2(r)
+		}
+	}
+	return 4.45
+}
+
+func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var body struct {
+		Projects []struct {
+			ProjectID string `json:"projectId"`
+		} `json:"projects"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(body.Projects))
+	for _, p := range body.Projects {
+		if p.ProjectID != "" {
+			out = append(out, p.ProjectID)
+		}
+	}
+	return out
+}
+
+func fetchProjectsGcloud(ctx context.Context) []string {
+	out, err := exec.CommandContext(ctx, "gcloud", "projects", "list", "--format=value(projectId)").Output()
+	if err != nil {
+		return nil
+	}
+	var res []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			res = append(res, p)
+		}
+	}
+	return res
+}
+
+func (c *Client) listZones(ctx context.Context) []string {
+	url := fmt.Sprintf("%s/projects/%s/zones", computeBaseURL, c.Project)
+	var resp struct {
+		Items []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(resp.Items))
+	for _, z := range resp.Items {
+		if z.Status == "UP" && z.Name != "" {
+			out = append(out, z.Name)
+		}
+	}
+	return out
+}
+
+func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+	var resp struct {
+		Items []gceInstanceResp `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]VMInfo, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		extIP := ""
+		if len(it.NetworkInterfaces) > 0 && len(it.NetworkInterfaces[0].AccessConfigs) > 0 {
+			extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
+		}
+		out = append(out, VMInfo{
+			Name:        it.Name,
+			Status:      it.Status,
+			MachineType: shortName(it.MachineType),
+			ExternalIP:  extIP,
+		})
+	}
+	return out, nil
+}
+
+func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
+	var resp struct {
+		Items []struct {
+			Name   string `json:"name"`
+			SizeGb string `json:"sizeGb"`
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"items"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]DiskInfo, 0, len(resp.Items))
+	for _, d := range resp.Items {
+		out = append(out, DiskInfo{
+			Name:   d.Name,
+			SizeGB: d.SizeGb,
+			Type:   shortName(d.Type),
+			Status: d.Status,
+		})
+	}
+	return out, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
