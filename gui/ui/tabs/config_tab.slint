@@ -554,10 +554,50 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
+            if AppState.updating : VerticalLayout {
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update...";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "\{AppState.update-progress-percent}%";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                    }
+                }
+
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.bg-input;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        height: 100%;
+                        width: parent.width * AppState.update-progress;
+                        border-radius: 4px;
+                        background: Theme.accent-sky;
+                    }
+                }
+            }
+
             if AppState.update-available : HorizontalLayout {
                 alignment: start;
                 ActionButton {
-                    text: "Download, Update & Restart";
+                    text: AppState.updating
+                        ? "Downloading... \{AppState.update-progress-percent}%"
+                        : "Download, Update & Restart";
                     variant: "success";
                     enabled: !AppState.updating;
                     clicked => { AppLogic.start-update(); }

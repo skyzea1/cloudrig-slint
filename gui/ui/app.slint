@@ -209,7 +209,11 @@ export component AppWindow inherits Window {
                         alignment: end;
 
                         if AppState.update-available : ActionButton {
-                            text: "Update to \{AppState.latest-version}";
+                            text: AppState.updating
+                                ? (AppState.update-progress-percent > 0
+                                    ? "Updating \{AppState.update-progress-percent}%"
+                                    : "Updating...")
+                                : "Update to \{AppState.latest-version}";
                             variant: "success";
                             height: 36px;
                             compact: true;
@@ -285,7 +289,40 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                     }
 
-                    if AppState.busy || AppState.updating || AppState.checking-quota || AppState.checking-spend : Text {
+                    if AppState.updating : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 120px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.bg-input;
+                                clip: true;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    height: 100%;
+                                    width: parent.width * AppState.update-progress;
+                                    border-radius: 3px;
+                                    background: Theme.accent-sky;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "\{AppState.update-progress-percent}%";
+                            color: Theme.accent-sky;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if !AppState.updating && (AppState.busy || AppState.checking-quota || AppState.checking-spend) : Text {
                         text: "Working...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;

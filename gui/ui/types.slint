@@ -87,6 +87,9 @@ export global AppState {
     in-out property <string> update-status-text: "Checking for updates...";
     in-out property <string> update-status-level: "info"; // "ok" | "warn" | "error" | "info"
     in-out property <string> release-notes: "";
+    in-out property <float> update-progress: 0.0;
+    in-out property <int> update-progress-percent: 0;
+    in-out property <string> update-progress-text: "";
 
     // Home — Hero VM Status
     in-out property <string> provider-short: "GCP";
