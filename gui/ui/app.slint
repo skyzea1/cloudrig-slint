@@ -34,7 +34,9 @@ export {
 }
 
 export component AppWindow inherits Window {
+    in property <image> window-icon;
     title: "CloudRig Slint \{AppState.app-version} — Spot Cloud Gaming";
+    icon: root.window-icon;
     preferred-width: 1140px;
     preferred-height: 760px;
     min-width: 920px;

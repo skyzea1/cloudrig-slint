@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-#[cfg(windows)]
+#[allow(dead_code)]
 mod win_icon {
     use std::fs;
     use std::path::Path;
@@ -68,7 +68,7 @@ mod win_icon {
         ]
     }
 
-    fn render_rgba(size: usize) -> Vec<u8> {
+    pub fn render_rgba(size: usize) -> Vec<u8> {
         let mut out = vec![0u8; size * size * 4];
         let aa = 1.8 / (size as f32);
         for y in 0..size {
@@ -226,6 +226,12 @@ fn main() {
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
     if let Err(err) = slint_build::compile_with_config("ui/app.slint", config) {
         panic!("Failed to compile Slint UI (ui/app.slint): {err}");
+    }
+
+    if let Ok(out_dir) = std::env::var("OUT_DIR") {
+        let rgba_path = PathBuf::from(&out_dir).join("cloudrig_icon_64.rgba");
+        let rgba = win_icon::render_rgba(64);
+        let _ = fs::write(&rgba_path, rgba);
     }
 
     #[cfg(windows)]
