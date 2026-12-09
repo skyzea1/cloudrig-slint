@@ -30,6 +30,7 @@ pub struct AppController {
     updating: bool,
     checking_quota: bool,
     checking_spend: bool,
+    update_check_manual: bool,
 
     status: BoxStatus,
     config: BTreeMap<String, String>,
@@ -63,6 +64,7 @@ impl AppController {
             updating: false,
             checking_quota: false,
             checking_spend: false,
+            update_check_manual: false,
             status: BoxStatus::default(),
             config: BTreeMap::new(),
             deps: Vec::new(),
@@ -179,10 +181,14 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_updates(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let c = ctrl.borrow();
-                    let token = ui.global::<AppState>().get_github_token().to_string();
-                    ui.global::<AppState>()
-                        .set_update_status_text("Checking GitHub releases...".into());
+                    let mut c = ctrl.borrow_mut();
+                    c.update_check_manual = true;
+                    let state = ui.global::<AppState>();
+                    let token = updater::sanitize_token(&state.get_github_token());
+                    state.set_update_status_level("info".into());
+                    state.set_update_status_text("Checking GitHub releases...".into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Checking GitHub releases...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
                 }
             });
@@ -511,11 +517,19 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_and_check_updates(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let c = ctrl.borrow();
-                    let token = ui.global::<AppState>().get_github_token().to_string();
-                    updater::save_github_token(&token);
-                    ui.global::<AppState>()
-                        .set_banner_text("Saved GitHub token — checking for updates...".into());
+                    let mut c = ctrl.borrow_mut();
+                    c.update_check_manual = true;
+                    let state = ui.global::<AppState>();
+                    let token = updater::sanitize_token(&state.get_github_token());
+                    state.set_github_token(token.clone().into());
+                    c.config.insert("GITHUB_TOKEN".into(), token.clone());
+                    if let Err(err) = updater::save_github_token(&token) {
+                        c.push_log(&ui, format!("[WARN] Could not save GitHub token to .env: {err}"));
+                    }
+                    state.set_update_status_level("info".into());
+                    state.set_update_status_text("Verifying GitHub token & checking releases...".into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Verifying GitHub token & checking for updates...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
                 }
             });
@@ -578,11 +592,11 @@ impl AppController {
                 BackendEvent::ConfigLoaded(map) => {
                     self.config = map;
                     self.push_config_to_ui(ui);
+                    self.update_setup_incomplete(ui);
                     self.sync_region_model(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
                     self.sync_cost_estimator(ui);
-                    self.update_setup_incomplete(ui);
                 }
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
@@ -729,12 +743,12 @@ impl AppController {
         state.set_provider_index(provider.to_index());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
+        self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
-        self.update_setup_incomplete(ui);
         self.refresh_all(ui);
     }
 
@@ -789,7 +803,7 @@ impl AppController {
         state.set_updating(true);
         state.set_banner_ok(true);
         state.set_banner_text(format!("Downloading CloudRig {}...", info.latest_version).into());
-        let token = state.get_github_token().to_string();
+        let token = updater::sanitize_token(&state.get_github_token());
         updater::apply_update(
             self.tx.clone(),
             info.asset_api_url.clone(),
@@ -898,12 +912,15 @@ impl AppController {
             ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
             ("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()),
             ("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()),
+            ("GITHUB_TOKEN".into(), updater::sanitize_token(&state.get_github_token())),
         ];
 
         for (k, v) in &entries {
             self.config.insert(k.clone(), v.clone());
         }
-        updater::save_github_token(state.get_github_token().trim());
+        let clean_gh = updater::sanitize_token(&state.get_github_token());
+        state.set_github_token(clean_gh.clone().into());
+        let _ = updater::save_github_token(&clean_gh);
         self.update_setup_incomplete(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, entries);
@@ -980,10 +997,14 @@ impl AppController {
             get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
             "0" | "false" | "FALSE" | "no"
         ));
-        state.set_game_idle_min(get("GAME_IDLE_MIN", "30").into());
+        state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
         state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
         state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
         state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+        let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
+        if !gh.is_empty() {
+            state.set_github_token(gh.into());
+        }
     }
 
     fn fx_rate(&self) -> f64 {
@@ -1059,7 +1080,11 @@ impl AppController {
     fn sync_hero_metrics(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let raw_state = if self.status.state.is_empty() {
-            "UNKNOWN"
+            if state.get_setup_incomplete() {
+                "SETUP NEEDED"
+            } else {
+                "NOT CREATED"
+            }
         } else {
             self.status.state.as_str()
         };
@@ -1445,35 +1470,70 @@ impl AppController {
             .set_dep_rows(ModelRc::new(VecModel::from(rows)));
     }
 
-    fn sync_update_ui(&self, ui: &AppWindow) {
+    fn format_release_notes(raw: &str) -> String {
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                if out.last().map(|l: &String| !l.is_empty()).unwrap_or(false) {
+                    out.push(String::new());
+                }
+                continue;
+            }
+            let cleaned = trimmed
+                .trim_start_matches('#')
+                .trim()
+                .replace("**", "")
+                .replace('`', "");
+            if let Some(item) = cleaned.strip_prefix("- ") {
+                out.push(format!("• {item}"));
+            } else {
+                out.push(cleaned);
+            }
+        }
+        out.join("\n").trim().to_string()
+    }
+
+    fn sync_update_ui(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let Some(info) = &self.update_info else {
             return;
         };
         state.set_update_available(info.update_available);
         state.set_latest_version(info.latest_version.clone().into());
-        state.set_release_notes(info.release_notes.clone().into());
+        state.set_release_notes(Self::format_release_notes(&info.release_notes).into());
 
-        if let Some(err) = &info.error {
-            state.set_update_status_text(err.clone().into());
-            state.set_update_status_level("error".into());
+        let (msg, level, ok) = if let Some(err) = &info.error {
+            (err.clone(), "error", false)
         } else if let Some(hint) = &info.private_hint {
-            state.set_update_status_text(hint.clone().into());
-            state.set_update_status_level("warn".into());
+            (hint.clone(), "warn", true)
         } else if info.update_available {
             let mb = info.asset_size as f64 / (1024.0 * 1024.0);
-            let msg = if info.asset_size > 0 {
+            let m = if info.asset_size > 0 {
                 format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
             } else {
                 format!("Update available: {}", info.latest_version)
             };
-            state.set_update_status_text(msg.into());
-            state.set_update_status_level("ok".into());
+            (m, "ok", true)
         } else {
-            state.set_update_status_text(
-                format!("Up to date (latest: {}).", info.latest_version).into(),
-            );
-            state.set_update_status_level("ok".into());
+            (
+                format!("Connected to GitHub — up to date ({}).", info.latest_version),
+                "ok",
+                true,
+            )
+        };
+
+        state.set_update_status_text(msg.clone().into());
+        state.set_update_status_level(level.into());
+
+        let cur_banner = state.get_banner_text().to_string();
+        if self.update_check_manual
+            || cur_banner.contains("GitHub")
+            || cur_banner.contains("checking for updates")
+        {
+            state.set_banner_ok(ok);
+            state.set_banner_text(msg.into());
+            self.update_check_manual = false;
         }
     }
 
