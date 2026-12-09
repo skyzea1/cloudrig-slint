@@ -1013,6 +1013,30 @@ impl AppController {
                     self.update_info = Some(info);
                     self.sync_update_ui(ui);
                 }
+                BackendEvent::UpdateProgress {
+                    percent,
+                    downloaded_bytes,
+                    total_bytes,
+                    stage,
+                } => {
+                    let state = ui.global::<AppState>();
+                    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+                    state.set_update_progress(frac);
+                    state.set_update_progress_percent(percent as i32);
+                    let detail = if total_bytes > 0 {
+                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        format!("{stage} ({dl_mb:.1} / {tot_mb:.1} MB)")
+                    } else if downloaded_bytes > 0 {
+                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        format!("{stage} ({dl_mb:.1} MB)")
+                    } else {
+                        stage
+                    };
+                    state.set_update_progress_text(detail.clone().into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text(detail.into());
+                }
                 BackendEvent::UpdateApplied {
                     ok,
                     message,
@@ -1021,6 +1045,11 @@ impl AppController {
                     self.updating = false;
                     let state = ui.global::<AppState>();
                     state.set_updating(false);
+                    state.set_update_progress(if ok { 1.0 } else { 0.0 });
+                    state.set_update_progress_percent(if ok { 100 } else { 0 });
+                    if !ok {
+                        state.set_update_progress_text(SharedString::default());
+                    }
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
                     self.push_log(
@@ -1135,23 +1164,36 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some(info) = self.update_info.as_ref() else {
+        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
+            (
+                info.asset_api_url.clone(),
+                info.release_url.clone(),
+                info.latest_version.clone(),
+                info.asset_size,
+            )
+        }) else {
             return;
         };
-        if info.asset_api_url.is_empty() {
-            backend::open_url(&info.release_url);
+        if asset_url.is_empty() {
+            backend::open_url(&release_url);
             return;
         }
         self.updating = true;
         let state = ui.global::<AppState>();
         state.set_updating(true);
+        state.set_update_progress(0.0);
+        state.set_update_progress_percent(0);
+        let init_msg = format!("Downloading CloudRig {latest_ver}...");
+        state.set_update_progress_text(init_msg.clone().into());
         state.set_banner_ok(true);
-        state.set_banner_text(format!("Downloading CloudRig {}...", info.latest_version).into());
+        state.set_banner_text(init_msg.into());
         let token = state.get_github_token().to_string();
+        self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
         updater::apply_update(
             self.tx.clone(),
-            info.asset_api_url.clone(),
-            info.latest_version.clone(),
+            asset_url,
+            latest_ver,
+            asset_size,
             token,
         );
     }

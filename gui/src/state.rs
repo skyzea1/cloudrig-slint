@@ -341,6 +341,12 @@ pub enum BackendEvent {
     QuotaLoaded(QuotaReport),
     AwsSpendLoaded(AwsSpendReport),
     UpdateChecked(UpdateInfo),
+    UpdateProgress {
+        percent: u8,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        stage: String,
+    },
     UpdateApplied {
         ok: bool,
         message: String,

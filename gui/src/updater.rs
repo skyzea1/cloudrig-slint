@@ -1,10 +1,12 @@
 use crate::state::{BackendEvent, UpdateInfo};
 use serde::Deserialize;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "skyzea1/cloudrig-slint";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/releases";
@@ -72,11 +74,19 @@ fn curl_bin() -> &'static str {
 }
 
 /// Removes any leftover `*.exe.old` left behind after an in-app self-update.
+/// Retries briefly in the background if the previous process is still releasing its file handle.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.exists() {
-            let _ = fs::remove_file(&old);
+        if old.exists() && fs::remove_file(&old).is_err() {
+            thread::spawn(move || {
+                for _ in 0..10 {
+                    thread::sleep(Duration::from_millis(250));
+                    if !old.exists() || fs::remove_file(&old).is_ok() {
+                        break;
+                    }
+                }
+            });
         }
     }
 }
@@ -292,6 +302,7 @@ pub fn apply_update(
     tx: Sender<BackendEvent>,
     asset_api_url: String,
     new_version: String,
+    expected_size: u64,
     token_override: String,
 ) {
     thread::spawn(move || {
@@ -309,6 +320,7 @@ pub fn apply_update(
 
         let new_path = PathBuf::from(format!("{}.new", exe_path.display()));
         let old_path = PathBuf::from(format!("{}.old", exe_path.display()));
+        let _ = fs::remove_file(&new_path);
         let cleaned_override = sanitize_token(&token_override);
         let token = if !cleaned_override.is_empty() {
             cleaned_override
@@ -319,6 +331,12 @@ pub fn apply_update(
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Downloading CloudRig {new_version}..."
         )));
+        let _ = tx.send(BackendEvent::UpdateProgress {
+            percent: 0,
+            downloaded_bytes: 0,
+            total_bytes: expected_size,
+            stage: format!("Downloading CloudRig {new_version}..."),
+        });
 
         let mut cmd = hidden_cmd(curl_bin());
         cmd.args([
@@ -326,7 +344,7 @@ pub fn apply_update(
             "--connect-timeout",
             "15",
             "--max-time",
-            "180",
+            "300",
             "-H",
             "Accept: application/octet-stream",
             "-H",
@@ -338,19 +356,11 @@ pub fn apply_update(
             cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
         }
         cmd.args(["-o", &new_path.display().to_string(), &asset_api_url]);
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
 
-        match cmd.output() {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr);
-                let _ = fs::remove_file(&new_path);
-                let _ = tx.send(BackendEvent::UpdateApplied {
-                    ok: false,
-                    message: format!("Download failed: {}", err.trim()),
-                    restart_exe: None,
-                });
-                return;
-            }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(e) => {
                 let _ = fs::remove_file(&new_path);
                 let _ = tx.send(BackendEvent::UpdateApplied {
@@ -360,7 +370,63 @@ pub fn apply_update(
                 });
                 return;
             }
+        };
+
+        let mut last_reported_bytes: u64 = 0;
+        let status = loop {
+            let downloaded = fs::metadata(&new_path).map(|m| m.len()).unwrap_or(0);
+            if downloaded != last_reported_bytes {
+                last_reported_bytes = downloaded;
+                let pct = if expected_size > 0 {
+                    (((downloaded as f64) / (expected_size as f64)) * 100.0)
+                        .clamp(0.0, 99.0) as u8
+                } else {
+                    0
+                };
+                let _ = tx.send(BackendEvent::UpdateProgress {
+                    percent: pct,
+                    downloaded_bytes: downloaded,
+                    total_bytes: expected_size,
+                    stage: format!("Downloading CloudRig {new_version}..."),
+                });
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => thread::sleep(Duration::from_millis(120)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = fs::remove_file(&new_path);
+                    let _ = tx.send(BackendEvent::UpdateApplied {
+                        ok: false,
+                        message: format!("Download wait error: {e}"),
+                        restart_exe: None,
+                    });
+                    return;
+                }
+            }
+        };
+
+        if !status.success() {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            let _ = fs::remove_file(&new_path);
+            let _ = tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: format!("Download failed: {}", err_buf.trim()),
+                restart_exe: None,
+            });
+            return;
         }
+
+        let final_size = fs::metadata(&new_path).map(|m| m.len()).unwrap_or(expected_size);
+        let _ = tx.send(BackendEvent::UpdateProgress {
+            percent: 100,
+            downloaded_bytes: final_size,
+            total_bytes: expected_size.max(final_size),
+            stage: format!("Verifying & installing CloudRig {new_version}..."),
+        });
 
         let valid_pe = fs::read(&new_path)
             .map(|bytes| bytes.len() > 100_000 && bytes.starts_with(b"MZ"))
