@@ -91,12 +91,8 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	httpClient := &http.Client{Timeout: 20 * time.Second}
 	res := &DiscoveryResult{
 		Provider: "gcp",
-		Presets:  slices.Clone(GamingPresets),
 	}
 	zoneSet := map[string]bool{}
-	for _, r := range GamingRegions {
-		zoneSet[r.DefaultZone] = true
-	}
 
 	credFile := strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE"))
 	projSet := map[string]bool{}
@@ -150,48 +146,61 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	if activeProj == "" && len(res.Projects) > 0 {
 		activeProj = res.Projects[0]
 	}
-	activeZone := cmp.Or(strings.TrimSpace(env.Get("GCP_ZONE")), "asia-southeast1-b")
-	zoneSet[activeZone] = true
+	activeZone := strings.TrimSpace(env.Get("GCP_ZONE"))
+	if activeZone != "" {
+		zoneSet[activeZone] = true
+	}
 
 	if activeProj != "" {
 		c := &Client{Project: activeProj, Zone: activeZone, CredFile: credFile, HTTP: httpClient}
 		c.setToken(tok, tokExp)
 
+		zList := c.listZones(ctx)
+		for _, z := range zList {
+			zoneSet[z] = true
+		}
+		if activeZone == "" && len(zList) > 0 {
+			activeZone = zList[0]
+			c.Zone = activeZone
+		}
+
 		region := RegionFromZone(activeZone)
 
 		var (
-			zList     []string
-			accels    map[string]accelInfo
-			machines  []machineInfo
-			liveSkus  map[string]float64
-			vms       []VMInfo
-			vmsErr    error
-			disks     []DiskInfo
-			disksErr  error
-			snaps     []SnapshotInfo
-			snapsErr  error
-			firewalls []FirewallInfo
-			schedules []ScheduleInfo
-			wg        sync.WaitGroup
+			accels       map[string]accelInfo
+			machines     []machineInfo
+			spotSkus     map[string]float64
+			ondemandSkus map[string]float64
+			vms          []VMInfo
+			vmsErr       error
+			disks        []DiskInfo
+			disksErr     error
+			snaps        []SnapshotInfo
+			snapsErr     error
+			firewalls    []FirewallInfo
+			schedules    []ScheduleInfo
+			wg           sync.WaitGroup
 		)
 
 		// Run all independent zone/project queries concurrently using the cached token.
-		wg.Add(9)
+		wg.Add(8)
 		go func() {
 			defer wg.Done()
-			zList = c.listZones(ctx)
+			if c.Zone != "" {
+				accels = c.listAcceleratorTypes(ctx)
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			accels = c.listAcceleratorTypes(ctx)
+			if c.Zone != "" {
+				machines = c.listMachineTypes(ctx)
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			machines = c.listMachineTypes(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			liveSkus = fetchRegionSpotRates(ctx, httpClient, tok, region)
+			if region != "" {
+				spotSkus, ondemandSkus = fetchRegionBillingRates(ctx, httpClient, tok, region)
+			}
 		}()
 		go func() {
 			defer wg.Done()
@@ -215,14 +224,12 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		}()
 		wg.Wait()
 
-		for _, z := range zList {
-			zoneSet[z] = true
-		}
 		if len(accels) > 0 || len(machines) > 0 {
-			res.LivePricing = len(liveSkus) > 0
-			if built := buildLiveZonePresets(region, accels, machines, liveSkus); len(built) > 0 {
-				res.Presets = built
-			}
+			res.LivePricing = len(spotSkus) > 0
+			res.Presets = buildLiveZonePresets(accels, machines, spotSkus, ondemandSkus)
+		}
+		if len(res.Presets) == 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU presets discovered in zone %s", activeZone))
 		}
 		if vmsErr == nil {
 			res.Instances = vms
@@ -314,49 +321,23 @@ func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
 	return out
 }
 
-// regionMultiplier approximates regional GCP compute price deltas when Cloud Billing Catalog API is disabled.
-func regionMultiplier(region string) float64 {
-	switch {
-	case strings.HasPrefix(region, "us-"):
-		return 1.00
-	case strings.HasPrefix(region, "asia-southeast1"):
-		return 1.08
-	case strings.HasPrefix(region, "asia-southeast2"):
-		return 1.12
-	case strings.HasPrefix(region, "asia-east"):
-		return 1.10
-	case strings.HasPrefix(region, "asia-northeast"):
-		return 1.18
-	case strings.HasPrefix(region, "asia-south"):
-		return 1.05
-	case strings.HasPrefix(region, "australia-"):
-		return 1.22
-	case strings.HasPrefix(region, "europe-"):
-		return 1.10
-	case strings.HasPrefix(region, "southamerica-"):
-		return 1.32
-	default:
-		return 1.10
-	}
-}
-
-// fetchRegionSpotRates optionally queries Google Cloud Billing Catalog API for live regional Spot GPU rates.
-func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region string) map[string]float64 {
-	bctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+// fetchRegionBillingRates queries Google Cloud Billing Catalog API for live regional Spot and On-Demand GPU & compute rates.
+func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, region string) (spot map[string]float64, ondemand map[string]float64) {
+	bctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	url := "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=1000"
 	req, err := http.NewRequestWithContext(bctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, nil
 	}
 
 	var body struct {
@@ -381,12 +362,15 @@ func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region stri
 		} `json:"skus"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoveryResponseBytes)).Decode(&body); err != nil {
-		return nil
+		return nil, nil
 	}
 
-	rates := map[string]float64{}
+	spot = map[string]float64{}
+	ondemand = map[string]float64{}
 	for _, s := range body.Skus {
-		if !strings.EqualFold(s.Category.UsageType, "Preemptible") {
+		isSpot := strings.EqualFold(s.Category.UsageType, "Preemptible")
+		isOnDemand := strings.EqualFold(s.Category.UsageType, "OnDemand")
+		if !isSpot && !isOnDemand {
 			continue
 		}
 		if !slices.Contains(s.ServiceRegions, region) || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
@@ -398,56 +382,55 @@ func fetchRegionSpotRates(ctx context.Context, hc *http.Client, tok, region stri
 		if price <= 0 {
 			continue
 		}
+		target := spot
+		if isOnDemand {
+			target = ondemand
+		}
 		desc := strings.ToLower(s.Description)
 		switch {
 		case strings.Contains(desc, "nvidia tesla t4") && !strings.Contains(desc, "workstation"):
-			rates["nvidia-tesla-t4"] = price
+			target["nvidia-tesla-t4"] = price
 		case strings.Contains(desc, "nvidia l4") && !strings.Contains(desc, "workstation"):
-			rates["nvidia-l4"] = price
+			target["nvidia-l4"] = price
 		case strings.Contains(desc, "nvidia tesla p4") && !strings.Contains(desc, "workstation"):
-			rates["nvidia-tesla-p4"] = price
+			target["nvidia-tesla-p4"] = price
+		case strings.Contains(desc, "nvidia tesla p100") && !strings.Contains(desc, "workstation"):
+			target["nvidia-tesla-p100"] = price
 		case strings.Contains(desc, "nvidia tesla v100") && !strings.Contains(desc, "workstation"):
-			rates["nvidia-tesla-v100"] = price
-		case strings.Contains(desc, "nvidia tesla a100") && !strings.Contains(desc, "80gb"):
-			rates["nvidia-tesla-a100"] = price
+			target["nvidia-tesla-v100"] = price
+		case strings.Contains(desc, "nvidia tesla a100") && strings.Contains(desc, "80gb"):
+			target["nvidia-a100-80gb"] = price
+		case strings.Contains(desc, "nvidia tesla a100"):
+			target["nvidia-tesla-a100"] = price
+		case strings.Contains(desc, "nvidia h100") && strings.Contains(desc, "80gb"):
+			target["nvidia-h100-80gb"] = price
+		case strings.Contains(desc, "n1") && strings.Contains(desc, "core"):
+			target["n1_cpu"] = price
+		case strings.Contains(desc, "n1") && strings.Contains(desc, "ram"):
+			target["n1_ram"] = price
+		case strings.Contains(desc, "g2") && strings.Contains(desc, "core"):
+			target["g2_cpu"] = price
+		case strings.Contains(desc, "g2") && strings.Contains(desc, "ram"):
+			target["g2_ram"] = price
 		}
 	}
-	return rates
+	return spot, ondemand
 }
 
-func gpuBaseSpotUSD(gpu string) (label string, vram string, spotUSD float64) {
-	switch strings.ToLower(gpu) {
-	case "nvidia-tesla-t4":
-		return "NVIDIA T4", "16 GB VRAM", 0.11
-	case "nvidia-l4":
-		return "NVIDIA L4", "24 GB VRAM", 0.25
-	case "nvidia-tesla-p4":
-		return "NVIDIA P4", "8 GB VRAM", 0.18
-	case "nvidia-tesla-p100":
-		return "NVIDIA P100", "16 GB VRAM", 0.43
-	case "nvidia-tesla-v100":
-		return "NVIDIA V100", "16 GB VRAM", 0.74
-	case "nvidia-tesla-a100":
-		return "NVIDIA A100", "40 GB VRAM", 0.98
-	case "nvidia-a100-80gb":
-		return "NVIDIA A100 80GB", "80 GB VRAM", 1.35
-	case "nvidia-h100-80gb":
-		return "NVIDIA H100", "80 GB VRAM", 2.95
-	case "ct5lp":
-		return "Google TPU v5e (ct5lp)", "Cloud TPU", 0.40
-	case "ct6e":
-		return "Google TPU v6e (ct6e)", "Cloud TPU", 0.45
-	default:
-		return strings.ToUpper(gpu), "Accelerator", 0.35
+func formatAccelName(gpu string, accels map[string]accelInfo) string {
+	if info, ok := accels[gpu]; ok && strings.TrimSpace(info.Description) != "" {
+		return strings.TrimSpace(info.Description)
 	}
+	clean := strings.TrimPrefix(strings.ToLower(gpu), "nvidia-tesla-")
+	clean = strings.TrimPrefix(clean, "nvidia-")
+	return "NVIDIA " + strings.ToUpper(clean)
 }
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
-func buildLiveZonePresets(region string, accels map[string]accelInfo, machines []machineInfo, liveSkus map[string]float64) []MachinePreset {
-	mult := regionMultiplier(region)
+func buildLiveZonePresets(accels map[string]accelInfo, machines []machineInfo, spotSkus map[string]float64, ondemandSkus map[string]float64) []MachinePreset {
 	seen := map[string]bool{}
 	var out []MachinePreset
 
@@ -457,36 +440,32 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			n1Shapes[m.Name] = m
 		}
 		// 1) Built-in GPU machines discovered directly from live zone machineTypes (g2-*, a2-*, a3-*)
-		if BuiltInGPUMachine(m.Name) {
-			gpu := "nvidia-l4"
-			gpuCount := BuiltInMachineGPUCount(m.Name)
-			if len(m.Accelerators) > 0 {
-				gpu = strings.ToLower(shortName(m.Accelerators[0].GuestAcceleratorType))
-				if m.Accelerators[0].GuestAcceleratorCount > 0 {
-					gpuCount = m.Accelerators[0].GuestAcceleratorCount
-				}
-			} else if strings.HasPrefix(m.Name, "a2-") {
-				gpu = "nvidia-tesla-a100"
-			} else if strings.HasPrefix(m.Name, "a3-") {
-				gpu = "nvidia-h100-80gb"
-			}
-			if gpuCount < 1 {
-				gpuCount = 1
-			}
-			if gpuCount > 8 {
+		if BuiltInGPUMachine(m.Name) && len(m.Accelerators) > 0 {
+			gpu := strings.ToLower(shortName(m.Accelerators[0].GuestAcceleratorType))
+			gpuCount := m.Accelerators[0].GuestAcceleratorCount
+			if gpu == "" || gpuCount < 1 || gpuCount > 8 {
 				continue
 			}
 			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
-			gpuName, vram, baseGPU := gpuBaseSpotUSD(gpu)
-			live := false
-			gpuSpot := baseGPU * mult
-			if lp, ok := liveSkus[gpu]; ok {
-				gpuSpot = lp
-				live = true
+			gpuName := formatAccelName(gpu, accels)
+
+			gpuSpot, hasSpot := spotSkus[gpu]
+			live := hasSpot
+			spot := 0.0
+			if hasSpot {
+				cpuRate := spotSkus["g2_cpu"]
+				ramRate := spotSkus["g2_ram"]
+				cpuRamSpot := float64(m.GuestCpus)*cpuRate + float64(ramGB)*ramRate
+				spot = round2(float64(gpuCount)*gpuSpot + cpuRamSpot)
 			}
-			cpuRamSpot := (float64(m.GuestCpus)*0.011 + float64(ramGB)*0.0015) * mult
-			spot := round2(float64(gpuCount)*gpuSpot + cpuRamSpot)
-			ondemand := round2(spot * 2.6)
+
+			ondemand := 0.0
+			if gpuOD, ok := ondemandSkus[gpu]; ok {
+				cpuOD := ondemandSkus["g2_cpu"]
+				ramOD := ondemandSkus["g2_ram"]
+				ondemand = round2(float64(gpuCount)*gpuOD + float64(m.GuestCpus)*cpuOD + float64(ramGB)*ramOD)
+			}
+
 			key := m.Name + "|" + gpu
 			if seen[key] {
 				continue
@@ -495,7 +474,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			out = append(out, MachinePreset{
 				MachineType:     m.Name,
 				GPUType:         gpu,
-				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuName, vram, m.GuestCpus, ramGB),
+				GPULabel:        fmt.Sprintf("%s (%d vCPU / %d GB) [In zone]", gpuName, m.GuestCpus, ramGB),
 				BuiltInGPU:      true,
 				GPUCount:        gpuCount,
 				MaxGPUCount:     gpuCount,
@@ -518,26 +497,35 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 		if gpuNameKey == "nvidia-l4" || strings.Contains(gpuNameKey, "a100") || strings.Contains(gpuNameKey, "h100") || strings.Contains(gpuNameKey, "b200") || strings.Contains(gpuNameKey, "tpu") {
 			continue
 		}
-		gpuLabelName, vram, baseGPU := gpuBaseSpotUSD(gpuNameKey)
-		live := false
-		gpuSpot := baseGPU * mult
-		if lp, ok := liveSkus[gpuNameKey]; ok {
-			gpuSpot = lp
-			live = true
+		if accelMeta.MaxCards <= 0 {
+			continue
 		}
+		gpuLabelName := formatAccelName(gpuNameKey, accels)
+		gpuSpot, hasSpot := spotSkus[gpuNameKey]
+		live := hasSpot
+
 		for _, shapeName := range preferredN1 {
 			m, ok := n1Shapes[shapeName]
 			if !ok {
 				continue
 			}
-			// Pair V100/P100 with 8+ vCPU only to keep dropdown focused
 			if (gpuNameKey == "nvidia-tesla-v100" || gpuNameKey == "nvidia-tesla-p100") && m.GuestCpus < 8 {
 				continue
 			}
 			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
-			cpuRamSpot := (float64(m.GuestCpus)*0.0095 + float64(ramGB)*0.0013) * mult
-			spot := round2(gpuSpot + cpuRamSpot)
-			ondemand := round2(spot * 3.1)
+			spot := 0.0
+			if hasSpot {
+				cpuRate := spotSkus["n1_cpu"]
+				ramRate := spotSkus["n1_ram"]
+				cpuRamSpot := float64(m.GuestCpus)*cpuRate + float64(ramGB)*ramRate
+				spot = round2(gpuSpot + cpuRamSpot)
+			}
+			ondemand := 0.0
+			if gpuOD, ok := ondemandSkus[gpuNameKey]; ok {
+				cpuOD := ondemandSkus["n1_cpu"]
+				ramOD := ondemandSkus["n1_ram"]
+				ondemand = round2(gpuOD + float64(m.GuestCpus)*cpuOD + float64(ramGB)*ramOD)
+			}
 			key := m.Name + "|" + gpuNameKey
 			if seen[key] {
 				continue
@@ -546,10 +534,10 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			out = append(out, MachinePreset{
 				MachineType:     m.Name,
 				GPUType:         gpuNameKey,
-				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuLabelName, vram, m.GuestCpus, ramGB),
+				GPULabel:        fmt.Sprintf("%s (%d vCPU / %d GB) [In zone]", gpuLabelName, m.GuestCpus, ramGB),
 				BuiltInGPU:      false,
 				GPUCount:        1,
-				MaxGPUCount:     func() int { if accelMeta.MaxCards > 0 && accelMeta.MaxCards <= MaxGPUCountForType(gpuNameKey) { return accelMeta.MaxCards }; return MaxGPUCountForType(gpuNameKey) }(),
+				MaxGPUCount:     accelMeta.MaxCards,
 				GPUSpotHour:     round2(gpuSpot),
 				VCPU:            m.GuestCpus,
 				RAMGB:           ramGB,
@@ -565,6 +553,12 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 	slices.SortFunc(out, func(a, b MachinePreset) int {
 		if a.InZone != b.InZone {
 			if a.InZone {
+				return -1
+			}
+			return 1
+		}
+		if a.LivePrice != b.LivePrice {
+			if a.LivePrice {
 				return -1
 			}
 			return 1

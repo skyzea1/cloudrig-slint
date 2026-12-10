@@ -438,19 +438,21 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			len(disc.Projects), len(disc.Zones), len(disc.Instances), len(disc.Disks), len(disc.Snapshots))
 		return 0
 	case "machines":
+		disc := gcp.Discover(ctx, env)
 		if out.JSON {
-			return printJSONOrFail(out, gcp.GamingPresets)
+			return printJSONOrFail(out, disc.Presets)
 		}
-		for _, p := range gcp.GamingPresets {
-			fmt.Printf("%-15s %-24s ~$%.2f/h  %s\n", p.MachineType, p.GPULabel, p.EstSpotHour, p.Description)
+		for _, p := range disc.Presets {
+			fmt.Printf("%-15s %-24s $%.2f/h  %s\n", p.MachineType, p.GPULabel, p.EstSpotHour, p.Description)
 		}
 		return 0
 	case "regions":
+		disc := gcp.Discover(ctx, env)
 		if out.JSON {
-			return printJSONOrFail(out, gcp.GamingRegions)
+			return printJSONOrFail(out, disc.Zones)
 		}
-		for _, r := range gcp.GamingRegions {
-			fmt.Printf("%-22s %-24s %s\n", r.Region, r.DefaultZone, r.Location)
+		for _, z := range disc.Zones {
+			fmt.Println(z)
 		}
 		return 0
 	case "quota":

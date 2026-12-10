@@ -108,16 +108,16 @@ export global AppState {
     in-out property <string> vm-state: "NOT CREATED";
     in-out property <bool> vm-running: false;
     in-out property <bool> vm-missing: false;
-    in-out property <string> vm-location: "asia-southeast1-b — Singapore";
-    in-out property <string> vm-shape: "n1-standard-4";
-    in-out property <string> vm-spot-rate: "RM 0.71/hr";
+    in-out property <string> vm-location: "—";
+    in-out property <string> vm-shape: "—";
+    in-out property <string> vm-spot-rate: "—";
     in-out property <string> vm-session-timer: "Idle ($0.00)";
     in-out property <string> vm-public-ip: "";
     in-out property <string> vm-tailscale-ip: "";
 
     // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
     in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
-    in-out property <string> spec-machine-text: "n1-standard-4 · NVIDIA T4";
+    in-out property <string> spec-machine-text: "Sync required";
     in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games (pd-balanced)";
     in-out property <string> spec-stream-text: "STANDARD · 1920x1080 @ 60 FPS · 20 Mbps";
     in-out property <int> active-vm-count: 0;
@@ -154,8 +154,8 @@ export global AppState {
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
     in-out property <[string]> gpu-type-options: ["All GPUs"];
     in-out property <int> selected-gpu-type-index: 0;
-    in-out property <[string]> gpu-count-options: ["1", "2", "4", "8"];
-    in-out property <int> selected-gpu-count-index: 0; // default "1"
+    in-out property <[string]> gpu-count-options: [];
+    in-out property <int> selected-gpu-count-index: -1;
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (reinstall.sh)
     in-out property <string> win-dd-image-url: "";

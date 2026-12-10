@@ -98,7 +98,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				Spot:         inst.InstanceLifecycle == "spot",
 				Status:       strings.ToUpper(inst.State.Name),
 				ExternalIP:   inst.PublicIpAddress,
-				EstHourlyUSD: 0.25,
+				EstHourlyUSD: 0,
 			}, nil
 		}
 	}

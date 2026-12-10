@@ -262,7 +262,7 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 		ExternalIP:   extIP,
 		InternalIP:   intIP,
 		NetworkTier:  netTier,
-		EstHourlyUSD: EstHourlySpot(mt),
+		EstHourlyUSD: 0,
 	}, nil
 }
 
@@ -653,9 +653,10 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if gpuCount < 1 {
 			gpuCount = 1
 		}
-		maxCards := MaxGPUCountForType(gpuType)
-		if gpuCount > maxCards {
-			gpuCount = maxCards
+		if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
+			if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
+				gpuCount = info.MaxCards
+			}
 		}
 		payload["guestAccelerators"] = []map[string]any{
 			{

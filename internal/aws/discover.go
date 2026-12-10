@@ -19,6 +19,7 @@ import (
 type MachineOption struct {
 	MachineType string  `json:"machine_type"`
 	GPULabel    string  `json:"gpu_label"`
+	GPUCount    int     `json:"gpu_count,omitempty"`
 	VCPU        int     `json:"vcpu,omitempty"`
 	RAMGB       int     `json:"ram_gb,omitempty"`
 	EstSpotHour float64 `json:"est_spot_usd_per_hour"`
@@ -54,36 +55,20 @@ type DiscoveryResult struct {
 	Warnings  []string        `json:"warnings,omitempty"`
 }
 
-var defaultRegions = []string{
-	"ap-southeast-1", "ap-southeast-5", "ap-southeast-3", "ap-south-1",
-	"ap-northeast-1", "ap-northeast-2", "ap-southeast-2",
-	"us-east-1", "us-east-2", "us-west-2",
-	"eu-central-1", "eu-west-1", "eu-west-2",
-}
-
-var defaultPresets = []MachineOption{
-	{MachineType: "g4dn.xlarge", GPULabel: "NVIDIA T4 (16 GB, 4 vCPU / 16 GB)", VCPU: 4, RAMGB: 16, EstSpotHour: 0.19, InRegion: true},
-	{MachineType: "g4dn.2xlarge", GPULabel: "NVIDIA T4 (16 GB, 8 vCPU / 32 GB)", VCPU: 8, RAMGB: 32, EstSpotHour: 0.27, InRegion: true},
-	{MachineType: "g5.xlarge", GPULabel: "NVIDIA A10G (24 GB, 4 vCPU / 16 GB)", VCPU: 4, RAMGB: 16, EstSpotHour: 0.42, InRegion: true},
-	{MachineType: "g6.xlarge", GPULabel: "NVIDIA L4 (24 GB, 4 vCPU / 16 GB)", VCPU: 4, RAMGB: 16, EstSpotHour: 0.36, InRegion: true},
-}
-
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
 func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	region := cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "ap-southeast-1")
 	res := &DiscoveryResult{
 		Provider: "aws",
-		Regions:  slices.Clone(defaultRegions),
-		Presets:  slices.Clone(defaultPresets),
 	}
 
 	// 1. Fetch FX rate and live enabled regions concurrently.
 	var (
-		fxRate float64
-		rawReg []byte
-		regErr error
-		initWG sync.WaitGroup
+		fxRate    float64
+		rawReg    []byte
+		regErr    error
+		initWG    sync.WaitGroup
 	)
 	initWG.Add(2)
 	go func() {
@@ -142,7 +127,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	if len(livePresets) > 0 {
 		res.Presets = livePresets
 	} else {
-		refreshSpotPrices(ctx, region, res.Presets)
+		res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU instance types discovered in AWS region %s", region))
 	}
 	res.Instances = instances
 	res.Disks = disks
@@ -295,8 +280,9 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 			continue
 		}
 		g := it.GpuInfo.Gpus[0]
-		if g.Count > 1 {
-			continue // keep single-GPU gaming shapes clean
+		gpuCnt := g.Count
+		if gpuCnt < 1 {
+			gpuCnt = 1
 		}
 		vramGB := int(math.Round(float64(g.MemoryInfo.SizeInMiB) / 1024.0))
 		ramGB := int(math.Round(float64(it.MemoryInfo.SizeInMiB) / 1024.0))
@@ -304,9 +290,10 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		presets = append(presets, MachineOption{
 			MachineType: it.InstanceType,
 			GPULabel:    strings.TrimSpace(lbl),
+			GPUCount:    gpuCnt,
 			VCPU:        it.VCpuInfo.DefaultVCpus,
 			RAMGB:       ramGB,
-			EstSpotHour: 0.30,
+			EstSpotHour: 0,
 			InRegion:    true,
 		})
 	}
