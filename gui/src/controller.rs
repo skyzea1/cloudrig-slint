@@ -5,7 +5,7 @@ use crate::regions::{
 };
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
-    GcpDiscovery, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
+    GcpDiscovery, GcpPreset, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::{
@@ -34,7 +34,8 @@ pub struct AppController {
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
-    selected_gpu_count_index: i32,
+    selected_gpu_count: i32,
+    gpu_count_options: Vec<String>,
     gpu_type_options: Vec<String>,
     selected_vm_name: Option<String>,
 
@@ -80,7 +81,8 @@ impl AppController {
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
-            selected_gpu_count_index: 3, // "1"
+            selected_gpu_count: 1,
+            gpu_count_options: vec!["1".into(), "2".into(), "4".into(), "8".into()],
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
             status: BoxStatus::default(),
@@ -480,6 +482,9 @@ impl AppController {
                     let fam = c.gpu_type_options.get(idx as usize).cloned().unwrap_or_else(|| "All GPUs".into());
                     c.push_ui_log(&ui, "ui", format!("GPU type filter set to {fam}"));
                     c.sync_gpu_presets(&ui);
+                    c.sync_hero_metrics(&ui);
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -1055,7 +1060,7 @@ impl AppController {
                 BackendEvent::ConfigLoaded(map) => {
                     let key_count = map.len();
                     self.config = map;
-                    self.selected_gpu_count_index = Self::gpu_count_index_from_code(self.config.get("GCP_GPU_COUNT").map(|s| s.as_str()).unwrap_or("1"));
+                    self.selected_gpu_count = Self::parse_gpu_count(self.config.get("GCP_GPU_COUNT").map(|s| s.as_str()).unwrap_or("1"));
                     self.push_config_to_ui(ui);
                     self.update_setup_incomplete(ui);
                     self.sync_region_model(ui);
@@ -1533,54 +1538,125 @@ impl AppController {
         }
     }
 
-    fn gpu_count_code_from_index(idx: i32) -> &'static str {
-        match idx {
-            0 => "1/8",
-            1 => "1/4",
-            2 => "1/2",
-            3 => "1",
-            4 => "2",
-            5 => "4",
-            6 => "8",
-            _ => "1",
-        }
-    }
-
-    fn gpu_count_index_from_code(code: &str) -> i32 {
+    fn parse_gpu_count(code: &str) -> i32 {
         match code.trim() {
-            "1/8" | "0.125" => 0,
-            "1/4" | "0.25" => 1,
-            "1/2" | "0.5" => 2,
-            "2" => 4,
-            "4" => 5,
-            "8" => 6,
-            _ => 3,
+            "2" => 2,
+            "4" => 4,
+            "8" => 8,
+            _ => 1,
         }
     }
 
-    fn gpu_count_multiplier(&self) -> f64 {
-        match self.selected_gpu_count_index {
-            0 => 0.125,
-            1 => 0.25,
-            2 => 0.5,
-            4 => 2.0,
-            5 => 4.0,
-            6 => 8.0,
-            _ => 1.0,
+    fn is_built_in_gpu_machine(machine_type: &str) -> bool {
+        let mt = machine_type.trim().to_ascii_lowercase();
+        mt.starts_with("g2-") || mt.starts_with("a2-") || mt.starts_with("a3-")
+    }
+
+    fn built_in_machine_gpu_count(machine_type: &str) -> i32 {
+        let mt = machine_type.trim().to_ascii_lowercase();
+        if mt.starts_with("g2-standard-96") || mt.ends_with("-8g") {
+            8
+        } else if mt.starts_with("g2-standard-48") || mt.ends_with("-4g") {
+            4
+        } else if mt.starts_with("g2-standard-24") || mt.ends_with("-2g") {
+            2
+        } else {
+            1
         }
+    }
+
+    fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: i32) -> (f64, f64) {
+        if gpu_count <= 1 || p.effective_built_in() {
+            return (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour);
+        }
+        let gpu_spot = if p.gpu_spot_usd_per_hour > 0.0 {
+            p.gpu_spot_usd_per_hour
+        } else {
+            match p.gpu_type.to_ascii_lowercase().as_str() {
+                "nvidia-tesla-t4" => 0.11,
+                "nvidia-tesla-p4" => 0.18,
+                "nvidia-tesla-p100" => 0.43,
+                "nvidia-tesla-v100" => 0.74,
+                _ => p.est_spot_usd_per_hour * 0.7,
+            }
+        };
+        let cpu_ram_spot = (p.est_spot_usd_per_hour - gpu_spot).max(0.0);
+        let spot_usd = (cpu_ram_spot + gpu_spot * gpu_count as f64).max(0.05);
+        let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 && p.est_spot_usd_per_hour > 0.0 {
+            (p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)).max(0.10)
+        } else {
+            0.0
+        };
+        (spot_usd, ondemand_usd)
+    }
+
+    fn sync_gpu_count_options(&mut self, ui: &AppWindow) {
+        let mut counts: Vec<i32> = Vec::new();
+        if self.provider == Provider::Gcp {
+            if let Some(disc) = &self.gcp_disc {
+                for p in &disc.presets {
+                    if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
+                        continue;
+                    }
+                    if p.effective_built_in() {
+                        let c = p.effective_gpu_count();
+                        if !counts.contains(&c) {
+                            counts.push(c);
+                        }
+                    } else {
+                        let max_c = p.effective_max_gpu_count();
+                        for c in [1, 2, 4, 8] {
+                            if c <= max_c && !counts.contains(&c) {
+                                counts.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if counts.is_empty() {
+            counts = vec![1, 2, 4, 8];
+        } else {
+            counts.sort_unstable();
+        }
+        if !counts.contains(&self.selected_gpu_count) {
+            let snapped = counts
+                .iter()
+                .copied()
+                .filter(|&c| c <= self.selected_gpu_count)
+                .last()
+                .unwrap_or(counts[0]);
+            self.selected_gpu_count = snapped;
+            self.config.insert("GCP_GPU_COUNT".into(), snapped.to_string());
+        }
+        let opts: Vec<String> = counts.iter().map(|c| c.to_string()).collect();
+        let next_idx = counts
+            .iter()
+            .position(|&c| c == self.selected_gpu_count)
+            .unwrap_or(0) as i32;
+        self.gpu_count_options = opts.clone();
+        let labels: Vec<SharedString> = opts.into_iter().map(SharedString::from).collect();
+        let state = ui.global::<AppState>();
+        state.set_gpu_count_options(ModelRc::new(VecModel::from(labels)));
+        state.set_selected_gpu_count_index(next_idx);
     }
 
     fn select_gpu_count(&mut self, ui: &AppWindow, idx: i32) {
-        self.selected_gpu_count_index = idx;
+        let code = self
+            .gpu_count_options
+            .get(idx as usize)
+            .cloned()
+            .unwrap_or_else(|| "1".into());
+        let parsed = Self::parse_gpu_count(&code);
+        self.selected_gpu_count = parsed;
         ui.global::<AppState>().set_selected_gpu_count_index(idx);
-        let code = Self::gpu_count_code_from_index(idx).to_string();
-        self.config.insert("GCP_GPU_COUNT".into(), code.clone());
-        self.push_ui_log(ui, "ui", format!("GPU count changed to {code}"));
+        self.config.insert("GCP_GPU_COUNT".into(), parsed.to_string());
+        self.push_ui_log(ui, "ui", format!("GPU count changed to {parsed}"));
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), code)], false);
+        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), parsed.to_string())], false);
     }
 
     fn select_region(&mut self, ui: &AppWindow, idx: i32) {
@@ -1646,6 +1722,17 @@ impl AppController {
                 self.config
                     .insert("GCP_MACHINE_TYPE".into(), machine_type.clone());
                 self.config.insert("GCP_GPU_TYPE".into(), gpu_type.clone());
+                if Self::is_built_in_gpu_machine(&machine_type) {
+                    let fixed_count = self
+                        .gcp_disc
+                        .as_ref()
+                        .and_then(|d| d.presets.iter().find(|p| p.machine_type == machine_type))
+                        .map(|p| p.effective_gpu_count())
+                        .unwrap_or_else(|| Self::built_in_machine_gpu_count(&machine_type));
+                    self.selected_gpu_count = fixed_count;
+                    self.config.insert("GCP_GPU_COUNT".into(), fixed_count.to_string());
+                    entries.push(("GCP_GPU_COUNT".into(), fixed_count.to_string()));
+                }
                 entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
                 entries.push(("GCP_GPU_TYPE".into(), gpu_type));
             }
@@ -1837,7 +1924,7 @@ impl AppController {
             ("GCP_NETWORK_TIER".into(), net_tier.into()),
             ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
-            ("GCP_GPU_COUNT".into(), Self::gpu_count_code_from_index(state.get_selected_gpu_count_index()).into()),
+            ("GCP_GPU_COUNT".into(), self.selected_gpu_count.to_string()),
             ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
             ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
             (
@@ -1926,7 +2013,13 @@ impl AppController {
             get("GCP_VWS_GPU", "0").as_str(),
             "1" | "true" | "TRUE" | "yes"
         ));
-        state.set_selected_gpu_count_index(Self::gpu_count_index_from_code(&get("GCP_GPU_COUNT", "1")));
+        let gpu_cnt = Self::parse_gpu_count(&get("GCP_GPU_COUNT", "1"));
+        let cnt_idx = self
+            .gpu_count_options
+            .iter()
+            .position(|o| Self::parse_gpu_count(o) == gpu_cnt)
+            .unwrap_or(0) as i32;
+        state.set_selected_gpu_count_index(cnt_idx);
         state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
         state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
         state.set_gcp_disk_type_index(match get("GCP_DISK_TYPE", "pd-balanced").to_ascii_lowercase().as_str() {
@@ -2143,8 +2236,26 @@ impl AppController {
                     .get("GCP_GPU_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("");
-                let base = self.estimate_vm_hourly_usd(mt, gpu, spot);
-                (base * self.gpu_count_multiplier()).max(0.05)
+                if Self::is_built_in_gpu_machine(mt) {
+                    self.estimate_vm_hourly_usd(mt, gpu, spot).max(0.05)
+                } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
+                    d.presets
+                        .iter()
+                        .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
+                        .or_else(|| d.presets.iter().find(|p| p.machine_type == mt))
+                }) {
+                    let (spot_usd, ondemand_usd) = self.attachable_preset_prices(p, self.selected_gpu_count);
+                    if spot {
+                        spot_usd.max(0.05)
+                    } else if ondemand_usd > 0.0 {
+                        ondemand_usd.max(0.10)
+                    } else {
+                        (spot_usd * 2.8).max(0.10)
+                    }
+                } else {
+                    let base = self.estimate_vm_hourly_usd(mt, gpu, spot);
+                    (base * self.selected_gpu_count as f64).max(0.05)
+                }
             }
             Provider::Aws => {
                 let mt = self
@@ -2476,9 +2587,9 @@ impl AppController {
 
     fn sync_gpu_presets(&mut self, ui: &AppWindow) {
         self.sync_gpu_type_options(ui);
+        self.sync_gpu_count_options(ui);
         let mut rows: Vec<GpuPresetRow> = Vec::new();
-        let count_mult = self.gpu_count_multiplier();
-        let count_code = Self::gpu_count_code_from_index(self.selected_gpu_count_index);
+        let count = self.selected_gpu_count;
 
         match self.provider {
             Provider::Gcp => {
@@ -2492,16 +2603,22 @@ impl AppController {
                         if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
                             continue;
                         }
-                        let spot_usd = (p.est_spot_usd_per_hour * count_mult).max(0.05);
-                        let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 {
-                            (p.est_ondemand_usd_per_hour * count_mult).max(0.10)
+                        if p.effective_built_in() {
+                            if p.effective_gpu_count() != count {
+                                continue;
+                            }
+                        } else if count > p.effective_max_gpu_count() {
+                            continue;
+                        }
+                        let (spot_usd, ondemand_usd) = if p.effective_built_in() {
+                            (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour)
                         } else {
-                            0.0
+                            self.attachable_preset_prices(p, count)
                         };
-                        let label = if count_code == "1" {
+                        let label = if count == 1 {
                             p.gpu_label.clone()
                         } else {
-                            format!("{count_code}x {}", p.gpu_label)
+                            format!("{count}x {}", p.gpu_label)
                         };
                         rows.push(GpuPresetRow {
                             machine_type: p.machine_type.clone().into(),
@@ -2595,8 +2712,12 @@ impl AppController {
                     .map(|s| s.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(if mt.starts_with("g2-") { "nvidia-l4" } else { "nvidia-tesla-t4" });
-                let cnt = Self::gpu_count_code_from_index(self.selected_gpu_count_index);
-                if cnt == "1" {
+                let cnt = if Self::is_built_in_gpu_machine(mt) {
+                    Self::built_in_machine_gpu_count(mt)
+                } else {
+                    self.selected_gpu_count
+                };
+                if cnt <= 1 {
                     format!("{mt} · {gpu} ({prov_mode})")
                 } else {
                     format!("{mt} · {cnt}x {gpu} ({prov_mode})")
