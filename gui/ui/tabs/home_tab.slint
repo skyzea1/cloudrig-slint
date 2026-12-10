@@ -172,8 +172,14 @@ export component HomeTab inherits VerticalLayout {
             ActionButton {
                 text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
                 variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
                 clicked => { AppLogic.create-box(); }
+            }
+            if AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
+                text: "Save Custom Image";
+                variant: "secondary";
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.bake-gcp-image(); }
             }
             ActionButton {
                 text: "Delete VM";
@@ -307,9 +313,9 @@ export component HomeTab inherits VerticalLayout {
             }
 
             ActionButton {
-                text: "Check Bootstrap";
+                text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
                 clicked => { AppLogic.check-bootstrap(); }
             }
         }
@@ -328,7 +334,7 @@ export component HomeTab inherits VerticalLayout {
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
                     font-family: "Consolas";
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
             }
         }

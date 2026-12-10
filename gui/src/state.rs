@@ -347,6 +347,7 @@ pub enum BackendEvent {
     StatusLoaded(BoxStatus),
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
+    BootstrapError(String),
     SnapshotsLoaded(Vec<SnapshotInfo>),
     GcpDiscovered(GcpDiscovery),
     AwsDiscovered(AwsDiscovery),

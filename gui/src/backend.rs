@@ -760,9 +760,19 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
 
 pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
     thread::spawn(move || {
-        if let Ok(raw) = run_json_cmd(&["bootstrap-log", "--json"]) {
-            if let Ok(bs) = serde_json::from_str::<BootstrapStatus>(&raw) {
-                let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
+        match run_json_cmd(&["bootstrap-log", "--json"]) {
+            Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
+                Ok(bs) => {
+                    let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::BootstrapError(format!(
+                        "Could not parse bootstrap status: {e}"
+                    )));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
             }
         }
     });
