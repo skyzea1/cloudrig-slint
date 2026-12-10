@@ -251,7 +251,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		go func() {
 			defer wg.Done()
 			if activeRegion != "" {
-				spotSkus, ondemandSkus, billingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeRegion)
+				spotSkus, ondemandSkus, billingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, activeRegion)
 			}
 		}()
 		go func() {
@@ -526,17 +526,18 @@ func saveBillingCache(region string, spot, ondemand map[string]float64) {
 
 // fetchRegionBillingRates queries Google Cloud Billing Catalog API (paginated + locally cached)
 // for live regional Spot (Preemptible) and On-Demand GPU & compute SKU rates across all families.
-func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, region string) (map[string]float64, map[string]float64, error) {
+func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectID, region string) (map[string]float64, map[string]float64, error) {
 	if spot, od, ok := loadBillingCache(region); ok {
 		return spot, od, nil
 	}
 
-	bctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	bctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
 	spot := map[string]float64{}
 	ondemand := map[string]float64{}
 	pageToken := ""
+	completed := false
 
 	for page := 0; page < 25; page++ {
 		endpoint := "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=5000"
@@ -548,6 +549,9 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, region s
 			return spot, ondemand, err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
+		if projectID != "" {
+			req.Header.Set("X-Goog-User-Project", projectID)
+		}
 		resp, err := hc.Do(req)
 		if err != nil {
 			if len(spot) > 0 || len(ondemand) > 0 {
@@ -562,7 +566,19 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, region s
 				break
 			}
 			if resp.StatusCode == http.StatusForbidden {
-				return nil, nil, fmt.Errorf("Cloud Billing API returned 403 (enable cloudbilling.googleapis.com on your GCP project for live pricing)")
+				msg := strings.TrimSpace(string(errBody))
+				var apiErr struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(errBody, &apiErr) == nil && apiErr.Error.Message != "" {
+					msg = apiErr.Error.Message
+				}
+				if msg == "" {
+					msg = "enable cloudbilling.googleapis.com on your GCP project for live pricing"
+				}
+				return nil, nil, fmt.Errorf("Cloud Billing API returned 403: %s", msg)
 			}
 			return nil, nil, fmt.Errorf("Cloud Billing API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 		}
@@ -649,12 +665,13 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, region s
 		}
 
 		if body.NextPageToken == "" {
+			completed = true
 			break
 		}
 		pageToken = body.NextPageToken
 	}
 
-	if len(spot) > 0 || len(ondemand) > 0 {
+	if completed && (len(spot) > 0 || len(ondemand) > 0) {
 		saveBillingCache(region, spot, ondemand)
 	}
 	return spot, ondemand, nil

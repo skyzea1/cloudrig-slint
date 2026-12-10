@@ -99,7 +99,7 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Tim
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
 	claimsMap := map[string]any{
 		"iss":   sa.ClientEmail,
-		"scope": "https://www.googleapis.com/auth/compute",
+		"scope": "https://www.googleapis.com/auth/cloud-platform",
 		"aud":   tokenURI,
 		"iat":   now.Unix(),
 		"exp":   now.Unix() + 3600,
@@ -122,13 +122,22 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Tim
 	form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
 	form.Set("assertion", assertion)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", time.Time{}, err
+	encodedForm := form.Encode()
+	var resp *http.Response
+	for attempt := 0; attempt < 3; attempt++ {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(encodedForm))
+		if reqErr != nil {
+			return "", time.Time{}, reqErr
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err = tokenHTTPClient.Do(req)
+		if err == nil {
+			break
+		}
+		if attempt < 2 && ctx.Err() == nil {
+			time.Sleep(time.Duration(attempt+1) * 600 * time.Millisecond)
+		}
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := tokenHTTPClient.Do(req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("request GCP OAuth2 token: %w", err)
 	}
