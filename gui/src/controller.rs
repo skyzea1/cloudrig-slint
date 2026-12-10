@@ -297,12 +297,11 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
-                    let label = if c.vm_is_missing() {
-                        "Create Box"
+                    if c.vm_is_missing() {
+                        c.start_action(&ui, vec![p, "create".into()], "Create Box");
                     } else {
-                        "Start Box"
-                    };
-                    c.start_action(&ui, vec![p, "create".into()], label);
+                        c.start_action(&ui, vec![p, "start".into()], "Start Box");
+                    }
                 }
             });
         }
@@ -386,23 +385,51 @@ impl AppController {
             logic.on_pair_sunshine(move |pin| {
                 if let Some(ui) = weak.upgrade() {
                     let trimmed = pin.trim().to_string();
+                    let mut c = ctrl.borrow_mut();
                     if trimmed.len() == 4 {
-                        let mut c = ctrl.borrow_mut();
                         c.start_action(
                             &ui,
                             vec!["pair".into(), trimmed],
                             "Moonlight PIN Pairing",
                         );
+                    } else {
+                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
+                        let state = ui.global::<AppState>();
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
                     }
                 }
             });
         }
 
         {
+            let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_bootstrap(move || {
-                let c = ctrl.borrow();
-                backend::fetch_bootstrap(c.tx.clone(), c.provider);
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    state.set_checking_bootstrap(true);
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Checking live VM bootstrap logs...".into());
+                    c.push_ui_log(&ui, "ui", "Checking live VM bootstrap status...");
+                    backend::fetch_bootstrap(c.tx.clone(), c.provider);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_bake_gcp_image(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_action(
+                        &ui,
+                        vec!["gcp".into(), "image".into(), "create".into()],
+                        "Save Custom GCP Image",
+                    );
+                }
             });
         }
 
@@ -1102,17 +1129,36 @@ impl AppController {
                 BackendEvent::BootstrapLoaded(bs) => {
                     self.bootstrap = bs;
                     let state = ui.global::<AppState>();
+                    state.set_checking_bootstrap(false);
                     state.set_bootstrap_ready(self.bootstrap.ready);
                     let tail: Vec<SharedString> = self
                         .bootstrap
                         .last_lines
                         .iter()
                         .rev()
-                        .take(4)
+                        .take(8)
                         .rev()
                         .map(|s| SharedString::from(s.as_str()))
                         .collect();
+                    let count = tail.len();
                     state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
+                    let status_msg = if self.bootstrap.ready {
+                        "VM bootstrap complete — ready for Start & Play!".to_string()
+                    } else {
+                        format!("VM bootstrap still running — loaded {count} recent console line(s).")
+                    };
+                    state.set_banner_ok(true);
+                    state.set_banner_text(status_msg.clone().into());
+                    self.push_ui_log(ui, if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                }
+                BackendEvent::BootstrapError(err) => {
+                    let state = ui.global::<AppState>();
+                    state.set_checking_bootstrap(false);
+                    let msg = format!("Bootstrap check failed: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::SnapshotsLoaded(snaps) => {
                     self.snapshots = snaps;
@@ -1285,6 +1331,9 @@ impl AppController {
                     );
                     backend::fetch_status(self.tx.clone(), self.provider);
                     backend::fetch_deps(self.tx.clone());
+                    if ok && message.contains("Custom") {
+                        backend::fetch_config(self.tx.clone());
+                    }
                 }
             }
         }
