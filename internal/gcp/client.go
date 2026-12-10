@@ -334,25 +334,28 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
+	b.WriteString("echo '[cloudrig] Starting Windows 11 Pro conversion via bin456789/reinstall...'\n")
 	b.WriteString("cd /root\n")
 	b.WriteString("curl -fsSLO https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -O reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh\n")
 	b.WriteString("chmod +x /root/reinstall.sh\n")
 
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
+		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
 		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping --no-lockout-threshold\n",
 			shellSingleQuote(ddURL),
 			shellSingleQuote(winPass),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
+		// Note: --no-lockout-threshold is DD-only in bin456789/reinstall and must NOT be passed to windows mode.
+		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
 		args := []string{
 			"windows",
 			`--image-name='Windows 11 Pro'`,
 			"--lang=en-us",
 			"--password=" + shellSingleQuote(winPass),
 			"--allow-ping",
-			"--no-lockout-threshold",
 		}
 		if isoURL != "" {
 			args = append(args, "--iso="+shellSingleQuote(isoURL))
@@ -364,6 +367,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 		fmt.Fprintf(&b, "bash /root/reinstall.sh %s\n", strings.Join(args, " "))
 	}
 
+	b.WriteString("echo '[cloudrig] reinstall.sh staged successfully — rebooting into Windows 11 Pro installer...'\n")
 	b.WriteString("sync\n")
 	b.WriteString("reboot\n")
 	return b.String()
@@ -495,6 +499,21 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    }\n")
 	b.WriteString("  }\n")
 	b.WriteString("}\n")
+
+	b.WriteString("# 11. Register native Windows startup task so baked Custom Images auto-join Tailscale & start Sunshine on every boot\n")
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	b.WriteString("$bootScript = @'\n")
+	b.WriteString("try {\n")
+	b.WriteString("  $meta = Invoke-RestMethod -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/windows-startup-script-ps1' -TimeoutSec 5 -ErrorAction Stop\n")
+	b.WriteString("  if ($meta) { Invoke-Expression $meta }\n")
+	b.WriteString("} catch {\n")
+	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
+	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+	b.WriteString("'@\n")
+	b.WriteString("Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
+	b.WriteString("schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
 
 	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
 	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")
@@ -693,6 +712,92 @@ func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 		return nil
 	}
 	return c.waitOp(ctx, op.Name)
+}
+
+func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
+		defer cancel()
+	}
+	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", computeBaseURL, c.Project, opName)
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		var op gceOperation
+		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+			return err
+		}
+		if op.Status == "DONE" {
+			if op.Error != nil && len(op.Error.Errors) > 0 {
+				e := op.Error.Errors[0]
+				return fmt.Errorf("gcp global operation %s failed (%s): %s", opName, e.Code, e.Message)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// GetSerialPortOutput fetches live Serial Port 1 console output directly from
+// the GCP Compute API (works without SSH keys or Tailscale during first boot).
+func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, error) {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, c.Zone, name)
+	var resp struct {
+		Contents string `json:"contents"`
+	}
+	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp)
+	if err != nil {
+		return "", err
+	}
+	if code == http.StatusNotFound {
+		return "", fmt.Errorf("GCP instance %q not found in zone %s", name, c.Zone)
+	}
+	return resp.Contents, nil
+}
+
+// CreateImageFromBootDisk stops the VM (if running) and creates a reusable
+// global GCP Custom Image directly from its boot disk (zero local upload).
+func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imageName string) (string, error) {
+	st, err := c.GetStatus(ctx, instanceName)
+	if err != nil {
+		return "", err
+	}
+	if !st.Exists {
+		return "", fmt.Errorf("GCP instance %q does not exist in zone %s", instanceName, c.Zone)
+	}
+	if st.Status != "TERMINATED" && st.Status != "STOPPED" {
+		if err := c.StopInstance(ctx, instanceName); err != nil {
+			return "", fmt.Errorf("stop VM before creating custom image: %w", err)
+		}
+	}
+	imageName = strings.TrimSpace(imageName)
+	if imageName == "" {
+		clean := strings.ToLower(strings.ReplaceAll(instanceName, "_", "-"))
+		imageName = fmt.Sprintf("cloudrig-%s-%s", clean, time.Now().UTC().Format("20060102-1504"))
+	}
+	payload := map[string]any{
+		"name":        imageName,
+		"sourceDisk":  fmt.Sprintf("zones/%s/disks/%s", c.Zone, instanceName),
+		"description": "CloudRig baked custom OS image (Windows/Linux + NVIDIA + Tailscale + Sunshine)",
+		"labels": map[string]string{
+			"managed-by": managedByLabelValue,
+		},
+	}
+	url := fmt.Sprintf("%s/projects/%s/global/images", computeBaseURL, c.Project)
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+		return "", err
+	}
+	if err := c.waitGlobalOp(ctx, op.Name); err != nil {
+		return "", err
+	}
+	return imageName, nil
 }
 
 func shortName(resourceURL string) string {

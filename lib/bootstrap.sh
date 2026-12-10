@@ -21,12 +21,25 @@ SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
 
 export DEBIAN_FRONTEND=noninteractive
 
-# 1. Base packages
-echo "[cloudrig] [1/8] Installing desktop, audio, and system packages..."
-dpkg --add-architecture i386 || true
+# 1. Install Tailscale FIRST so private VPN & SSH come online within ~1 minute
+echo "[cloudrig] [1/8] Installing Tailscale VPN..."
 apt-get update -y
+apt-get install -y --no-install-recommends curl wget ca-certificates gnupg lsb-release jq
+if ! command -v tailscale >/dev/null 2>&1; then
+  curl -fsSL https://tailscale.com/install.sh | sh
+fi
+if [ -n "$TS_AUTH_KEY" ]; then
+  if ! tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --ssh --force-reauth; then
+    echo "[cloudrig] [WARN] tailscale up failed — verify TAILSCALE_AUTH_KEY is reusable and not expired"
+  fi
+else
+  echo "[cloudrig] [WARN] CLOUDRIG_TS_AUTH_KEY is empty — skipping Tailscale auto-join"
+fi
+
+# 2. Desktop, audio, and system packages
+echo "[cloudrig] [2/8] Installing desktop, audio, and system packages..."
+dpkg --add-architecture i386 || true
 apt-get install -y --no-install-recommends \
-  curl wget ca-certificates gnupg lsb-release jq \
   xorg xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
 
@@ -139,13 +152,10 @@ user-session=xfce
 LDM_EOF
 systemctl enable lightdm || true
 
-# 5. Install Tailscale (private mesh VPN — no public streaming ports needed)
-echo "[cloudrig] [5/8] Installing Tailscale..."
-if ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL https://tailscale.com/install.sh | sh
-fi
-if [ -n "$TS_AUTH_KEY" ]; then
-  tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --ssh || true
+# 5. Re-verify Tailscale connection before installing Sunshine
+echo "[cloudrig] [5/8] Verifying Tailscale VPN connection..."
+if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
+  tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --ssh --force-reauth || echo "[cloudrig] [WARN] Tailscale still offline"
 fi
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service

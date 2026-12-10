@@ -305,7 +305,104 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
+func extractSerialBootstrapLines(raw string) (bool, []string) {
+	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
+		strings.Contains(raw, "C:\\cloudrig-ready") ||
+		strings.Contains(raw, "cloudrig-ready")
+	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
+	var relevant []string
+	var nonEmpty []string
+	for _, l := range allLines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		nonEmpty = append(nonEmpty, t)
+		low := strings.ToLower(t)
+		if strings.Contains(low, "[cloudrig]") ||
+			strings.Contains(low, "startup-script") ||
+			strings.Contains(low, "reinstall") ||
+			strings.Contains(low, "tailscale") ||
+			strings.Contains(low, "sunshine") ||
+			strings.Contains(low, "nvidia") ||
+			strings.Contains(low, "gcemetadatascripts") {
+			relevant = append(relevant, t)
+		}
+	}
+	chosen := relevant
+	if len(chosen) == 0 {
+		chosen = nonEmpty
+	}
+	if len(chosen) > 40 {
+		chosen = chosen[len(chosen)-40:]
+	}
+	if len(chosen) == 0 {
+		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+	}
+	return ready, chosen
+}
+
 func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
+	tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+	if tsIP != "" {
+		if bs, err := stream.FetchBootstrapLog(ctx, tsIP); err == nil {
+			if out.JSON {
+				return printJSONOrFail(out, bs)
+			}
+			state := "INSTALLING"
+			if bs.Ready {
+				state = "READY"
+			}
+			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+			for _, l := range bs.Lines {
+				fmt.Println(l)
+			}
+			return 0
+		}
+	}
+
+	// Fallback to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
+	if env.Get("CLOUD_PROVIDER") != "aws" {
+		c, err := gcp.NewClient(env)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		name := env.Get("GCP_INSTANCE_NAME")
+		st, err := c.GetStatus(ctx, name)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			out.Die(fmt.Sprintf("GCP VM %q does not exist yet — create a VM first", name))
+			return 1
+		}
+		serialRaw, err := c.GetSerialPortOutput(ctx, name)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		ready, lines := extractSerialBootstrapLines(serialRaw)
+		bs := &stream.BootstrapStatus{
+			Host:  st.ExternalIP,
+			Ready: ready,
+			Lines: lines,
+		}
+		if out.JSON {
+			return printJSONOrFail(out, bs)
+		}
+		state := "INSTALLING (GCP Serial Console)"
+		if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+		return 0
+	}
+
 	host := resolveActiveHost(ctx, env)
 	bs, err := stream.FetchBootstrapLog(ctx, host)
 	if err != nil {
@@ -534,6 +631,31 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		} else {
 			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
 		}
+		return 0
+	case "image":
+		action := ""
+		if len(args) > 1 {
+			action = args[1]
+		}
+		if action != "create" {
+			out.Die("usage: cloudrig gcp image create [--name <image-name>]")
+			return 1
+		}
+		imgName := ""
+		for i := 2; i < len(args); i++ {
+			if args[i] == "--name" && i+1 < len(args) {
+				imgName = strings.TrimSpace(args[i+1])
+				i++
+			}
+		}
+		out.Step("gcp-image", fmt.Sprintf("Stopping %s (if running) and baking reusable GCP Custom Image from boot disk...", name))
+		created, err := c.CreateImageFromBootDisk(ctx, name, imgName)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		_ = env.Set("GCP_CUSTOM_IMAGE", created)
+		out.OK("gcp-image", fmt.Sprintf("Custom image %q created and saved to GCP_CUSTOM_IMAGE! Future VMs will boot it in ~1-2 min.", created))
 		return 0
 	case "disk":
 		action := ""
