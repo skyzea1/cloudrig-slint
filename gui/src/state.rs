@@ -128,11 +128,59 @@ pub struct GcpPreset {
     #[serde(default)]
     pub gpu_label: String,
     #[serde(default)]
+    pub built_in_gpu: bool,
+    #[serde(default)]
+    pub gpu_count: i32,
+    #[serde(default)]
+    pub max_gpu_count: i32,
+    #[serde(default)]
+    pub gpu_spot_usd_per_hour: f64,
+    #[serde(default)]
     pub est_spot_usd_per_hour: f64,
     #[serde(default)]
     pub est_ondemand_usd_per_hour: f64,
     #[serde(default)]
     pub live_price: bool,
+}
+
+impl GcpPreset {
+    pub fn effective_built_in(&self) -> bool {
+        if self.built_in_gpu {
+            return true;
+        }
+        let mt = self.machine_type.to_ascii_lowercase();
+        mt.starts_with("g2-") || mt.starts_with("a2-") || mt.starts_with("a3-")
+    }
+
+    pub fn effective_gpu_count(&self) -> i32 {
+        if self.gpu_count > 0 {
+            return self.gpu_count;
+        }
+        let mt = self.machine_type.to_ascii_lowercase();
+        if mt.starts_with("g2-standard-96") || mt.ends_with("-8g") {
+            8
+        } else if mt.starts_with("g2-standard-48") || mt.ends_with("-4g") {
+            4
+        } else if mt.starts_with("g2-standard-24") || mt.ends_with("-2g") {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn effective_max_gpu_count(&self) -> i32 {
+        if self.effective_built_in() {
+            return self.effective_gpu_count();
+        }
+        if self.max_gpu_count > 0 {
+            return self.max_gpu_count;
+        }
+        match self.gpu_type.to_ascii_lowercase().as_str() {
+            "nvidia-tesla-t4" | "nvidia-tesla-p4" | "nvidia-tesla-p100" => 4,
+            "nvidia-l4" | "nvidia-tesla-v100" | "nvidia-tesla-a100" | "nvidia-a100-80gb" | "nvidia-h100-80gb" => 8,
+            _ => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -8,6 +8,9 @@ type MachinePreset struct {
 	GPUType         string  `json:"gpu_type"`
 	GPULabel        string  `json:"gpu_label"`
 	BuiltInGPU      bool    `json:"built_in_gpu"`
+	GPUCount        int     `json:"gpu_count,omitempty"`
+	MaxGPUCount     int     `json:"max_gpu_count,omitempty"`
+	GPUSpotHour     float64 `json:"gpu_spot_usd_per_hour,omitempty"`
 	VCPU            int     `json:"vcpu"`
 	RAMGB           int     `json:"ram_gb"`
 	EstSpotHour     float64 `json:"est_spot_usd_per_hour"`
@@ -24,6 +27,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-tesla-t4",
 		GPULabel:        "NVIDIA T4 (16 GB VRAM, 4 vCPU / 15 GB)",
 		BuiltInGPU:      false,
+		GPUCount:        1,
+		MaxGPUCount:     4,
+		GPUSpotHour:     0.11,
 		VCPU:            4,
 		RAMGB:           15,
 		EstSpotHour:     0.16,
@@ -36,6 +42,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-tesla-t4",
 		GPULabel:        "NVIDIA T4 (16 GB VRAM, 8 vCPU / 30 GB)",
 		BuiltInGPU:      false,
+		GPUCount:        1,
+		MaxGPUCount:     4,
+		GPUSpotHour:     0.11,
 		VCPU:            8,
 		RAMGB:           30,
 		EstSpotHour:     0.21,
@@ -48,6 +57,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-tesla-t4",
 		GPULabel:        "NVIDIA T4 (16 GB VRAM, 16 vCPU / 60 GB)",
 		BuiltInGPU:      false,
+		GPUCount:        1,
+		MaxGPUCount:     4,
+		GPUSpotHour:     0.11,
 		VCPU:            16,
 		RAMGB:           60,
 		EstSpotHour:     0.31,
@@ -60,6 +72,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-l4",
 		GPULabel:        "NVIDIA L4 (24 GB VRAM, 4 vCPU / 16 GB)",
 		BuiltInGPU:      true,
+		GPUCount:        1,
+		MaxGPUCount:     1,
+		GPUSpotHour:     0.25,
 		VCPU:            4,
 		RAMGB:           16,
 		EstSpotHour:     0.34,
@@ -72,6 +87,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-l4",
 		GPULabel:        "NVIDIA L4 (24 GB VRAM, 8 vCPU / 32 GB)",
 		BuiltInGPU:      true,
+		GPUCount:        1,
+		MaxGPUCount:     1,
+		GPUSpotHour:     0.25,
 		VCPU:            8,
 		RAMGB:           32,
 		EstSpotHour:     0.42,
@@ -84,6 +102,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-l4",
 		GPULabel:        "NVIDIA L4 (24 GB VRAM, 12 vCPU / 48 GB)",
 		BuiltInGPU:      true,
+		GPUCount:        1,
+		MaxGPUCount:     1,
+		GPUSpotHour:     0.25,
 		VCPU:            12,
 		RAMGB:           48,
 		EstSpotHour:     0.50,
@@ -96,6 +117,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-l4",
 		GPULabel:        "NVIDIA L4 (24 GB VRAM, 16 vCPU / 64 GB)",
 		BuiltInGPU:      true,
+		GPUCount:        1,
+		MaxGPUCount:     1,
+		GPUSpotHour:     0.25,
 		VCPU:            16,
 		RAMGB:           64,
 		EstSpotHour:     0.58,
@@ -104,10 +128,43 @@ var GamingPresets = []MachinePreset{
 		Description:     "Max single-L4 workstation & 4K cloud gaming",
 	},
 	{
+		MachineType:     "g2-standard-24",
+		GPUType:         "nvidia-l4",
+		GPULabel:        "NVIDIA L4 (24 GB VRAM, 24 vCPU / 96 GB)",
+		BuiltInGPU:      true,
+		GPUCount:        2,
+		MaxGPUCount:     2,
+		GPUSpotHour:     0.25,
+		VCPU:            24,
+		RAMGB:           96,
+		EstSpotHour:     0.91,
+		EstOnDemandHour: 2.36,
+		InZone:          true,
+		Description:     "Dual NVIDIA L4 workstation & multi-GPU rendering",
+	},
+	{
+		MachineType:     "g2-standard-48",
+		GPUType:         "nvidia-l4",
+		GPULabel:        "NVIDIA L4 (24 GB VRAM, 48 vCPU / 192 GB)",
+		BuiltInGPU:      true,
+		GPUCount:        4,
+		MaxGPUCount:     4,
+		GPUSpotHour:     0.25,
+		VCPU:            48,
+		RAMGB:           192,
+		EstSpotHour:     1.82,
+		EstOnDemandHour: 4.73,
+		InZone:          true,
+		Description:     "Quad NVIDIA L4 compute & high-density GPU node",
+	},
+	{
 		MachineType:     "n1-highmem-8",
 		GPUType:         "nvidia-tesla-v100",
 		GPULabel:        "NVIDIA V100 (16 GB VRAM, 8 vCPU / 52 GB)",
 		BuiltInGPU:      false,
+		GPUCount:        1,
+		MaxGPUCount:     8,
+		GPUSpotHour:     0.74,
 		VCPU:            8,
 		RAMGB:           52,
 		EstSpotHour:     0.85,
@@ -120,6 +177,9 @@ var GamingPresets = []MachinePreset{
 		GPUType:         "nvidia-tesla-a100",
 		GPULabel:        "NVIDIA A100 (40 GB VRAM, 12 vCPU / 85 GB)",
 		BuiltInGPU:      true,
+		GPUCount:        1,
+		MaxGPUCount:     1,
+		GPUSpotHour:     0.98,
 		VCPU:            12,
 		RAMGB:           85,
 		EstSpotHour:     1.20,
@@ -156,7 +216,8 @@ var GamingRegions = []RegionInfo{
 	{Region: "europe-west3", DefaultZone: "europe-west3-b", Location: "Frankfurt, Germany", Group: "Europe"},
 }
 
-// BuiltInGPUMachine returns true for GCP machine families that bundle GPUs directly.
+// BuiltInGPUMachine returns true for GCP machine families that bundle GPUs directly
+// (e.g., g2-standard-* includes NVIDIA L4, a2-highgpu-* includes A100).
 func BuiltInGPUMachine(machineType string) bool {
 	mt := strings.ToLower(strings.TrimSpace(machineType))
 	return strings.HasPrefix(mt, "g2-") || strings.HasPrefix(mt, "a2-") || strings.HasPrefix(mt, "a3-")
@@ -185,4 +246,37 @@ func EstHourlySpot(machineType string) float64 {
 		return 3.50
 	}
 	return 0.18
+}
+
+// MaxGPUCountForType returns the maximum number of GPUs supported per VM for a GCP accelerator type.
+func MaxGPUCountForType(gpuType string) int {
+	switch strings.ToLower(strings.TrimSpace(gpuType)) {
+	case "nvidia-tesla-t4", "nvidia-tesla-p4", "nvidia-tesla-p100":
+		return 4
+	case "nvidia-l4", "nvidia-tesla-v100", "nvidia-tesla-a100", "nvidia-a100-80gb", "nvidia-h100-80gb":
+		return 8
+	default:
+		return 4
+	}
+}
+
+// BuiltInMachineGPUCount returns the fixed GPU count bundled with a built-in GPU machine type.
+func BuiltInMachineGPUCount(machineType string) int {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	switch {
+	case strings.HasPrefix(mt, "g2-standard-96"):
+		return 8
+	case strings.HasPrefix(mt, "g2-standard-48"):
+		return 4
+	case strings.HasPrefix(mt, "g2-standard-24"):
+		return 2
+	case strings.HasSuffix(mt, "-8g"):
+		return 8
+	case strings.HasSuffix(mt, "-4g"):
+		return 4
+	case strings.HasSuffix(mt, "-2g"):
+		return 2
+	default:
+		return 1
+	}
 }

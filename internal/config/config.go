@@ -41,7 +41,7 @@ var Registry = []Setting{
 	{Key: "GCP_INSTANCE_NAME", Kind: "text", Default: "cloudrig-box", Label: "GCP Instance Name", Group: "GCP", Note: "Name of the Compute Engine VM."},
 	{Key: "GCP_MACHINE_TYPE", Kind: "text", Default: "n1-standard-4", Label: "GCP Machine Type", Group: "GCP", Note: "Gaming families: n1-standard-4 (+T4) or g2-standard-4 (built-in L4)."},
 	{Key: "GCP_GPU_TYPE", Kind: "text", Default: "nvidia-tesla-t4", Label: "GCP GPU", Group: "GCP", Note: "GPU accelerator: nvidia-tesla-t4, nvidia-l4, nvidia-tesla-p4, nvidia-tesla-v100, nvidia-tesla-a100, nvidia-h100-80gb, nvidia-rtx-pro-6000."},
-	{Key: "GCP_GPU_COUNT", Kind: "choice", Default: "1", Rule: "1/8,1/4,1/2,1,2,4,8", Label: "GCP GPU Count", Group: "GCP", Note: "Number of GPUs attached to the VM (1, 2, 4, 8, or fractional 1/8, 1/4, 1/2 for G4 / RTX PRO 6000)."},
+	{Key: "GCP_GPU_COUNT", Kind: "choice", Default: "1", Rule: "1,2,4,8", Label: "GCP GPU Count", Group: "GCP", Note: "Number of GPUs for the VM (1, 2, 4 for T4/P4/P100; 1, 2, 4, 8 for L4/V100/A100/H100)."},
 	{Key: "GCP_CUSTOM_IMAGE", Kind: "text", Default: "", Label: "GCP Pre-Baked Image", Group: "GCP", Note: "Optional pre-baked GCP custom Windows image name or full path (bypasses reinstall.sh DD/ISO when set)."},
 	{Key: "GCP_VWS_GPU", Kind: "choice", Default: "0", Rule: "0,1", Label: "GCP NVIDIA vWS (GRID)", Group: "GCP", Note: "1 = attach NVIDIA RTX Virtual Workstation (vWS/GRID) GPU license for Windows graphics."},
 	{Key: "GCP_DISK_GB", Kind: "number", Default: "60", Rule: "40", Label: "GCP Boot Disk (GB)", Group: "GCP", Note: "OS boot disk size in GB."},

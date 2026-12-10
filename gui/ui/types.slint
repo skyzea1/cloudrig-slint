@@ -154,8 +154,8 @@ export global AppState {
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
     in-out property <[string]> gpu-type-options: ["All GPUs"];
     in-out property <int> selected-gpu-type-index: 0;
-    in-out property <[string]> gpu-count-options: ["1/8", "1/4", "1/2", "1", "2", "4", "8"];
-    in-out property <int> selected-gpu-count-index: 3; // default "1"
+    in-out property <[string]> gpu-count-options: ["1", "2", "4", "8"];
+    in-out property <int> selected-gpu-count-index: 0; // default "1"
     in-out property <[GpuPresetRow]> gpu-presets: [];
     in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (reinstall.sh)
     in-out property <string> win-dd-image-url: "";
