@@ -28,6 +28,7 @@ const (
 type Client struct {
 	Project  string
 	Zone     string
+	Region   string
 	CredFile string
 	HTTP     *http.Client
 
@@ -59,10 +60,18 @@ func NewClient(env *config.Env) (*Client, error) {
 	if proj == "" {
 		return nil, fmt.Errorf("GCP_PROJECT is not set (configure it in Cloud Config or .env)")
 	}
-	zone := cmp.Or(strings.TrimSpace(env.Get("GCP_ZONE")), "asia-southeast1-b")
+	zone := strings.TrimSpace(env.Get("GCP_ZONE"))
+	if strings.EqualFold(zone, "any") {
+		zone = ""
+	}
+	region := strings.TrimSpace(env.Get("GCP_REGION"))
+	if region == "" && zone != "" {
+		region = RegionFromZone(zone)
+	}
 	return &Client{
 		Project:  proj,
 		Zone:     zone,
+		Region:   region,
 		CredFile: strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE")),
 		HTTP:     &http.Client{Timeout: 45 * time.Second},
 	}, nil
@@ -203,21 +212,113 @@ type gceInstanceResp struct {
 	} `json:"scheduling"`
 }
 
+// EffectiveRegion returns the configured GCP region, deriving it from Zone if needed.
+func (c *Client) EffectiveRegion() string {
+	if r := strings.TrimSpace(c.Region); r != "" {
+		return r
+	}
+	return RegionFromZone(c.Zone)
+}
+
 // TestConnection verifies GCP auth and Compute Engine API access in the chosen zone.
 func (c *Client) TestConnection(ctx context.Context) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s", computeBaseURL, c.Project, c.Zone)
+	var url string
+	switch {
+	case c.Zone != "":
+		url = fmt.Sprintf("%s/projects/%s/zones/%s", computeBaseURL, c.Project, c.Zone)
+	case c.Region != "":
+		url = fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, c.Region)
+	default:
+		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", computeBaseURL, c.Project)
+	}
 	code, err := c.doJSON(ctx, http.MethodGet, url, nil, nil)
 	if err != nil {
 		return err
 	}
 	if code == http.StatusNotFound {
-		return fmt.Errorf("project %q or zone %q not found", c.Project, c.Zone)
+		return fmt.Errorf("project %q or location %q not found", c.Project, cmp.Or(c.Zone, c.Region))
 	}
 	return nil
 }
 
+// ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
+// picking the first live zone in c.Region that actually supports the requested machine & GPU.
+func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	if c.Zone != "" {
+		return c.Zone, nil
+	}
+	zones := c.listZones(ctx)
+	var candidates []string
+	for _, z := range zones {
+		if c.Region == "" || RegionFromZone(z) == c.Region {
+			candidates = append(candidates, z)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
+	}
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
+	for _, z := range candidates {
+		if mtLower != "" {
+			machines := c.listMachineTypesInZone(ctx, z)
+			hasMT := false
+			for _, m := range machines {
+				if strings.EqualFold(m.Name, mtLower) {
+					hasMT = true
+					break
+				}
+			}
+			if !hasMT {
+				continue
+			}
+		}
+		if needAccelCheck {
+			accels := c.listAcceleratorTypesInZone(ctx, z)
+			if _, ok := accels[gpuLower]; !ok {
+				continue
+			}
+		}
+		c.Zone = z
+		return z, nil
+	}
+	c.Zone = candidates[0]
+	return c.Zone, nil
+}
+
 // GetStatus returns the live Compute Engine instance status.
 func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, error) {
+	if c.Zone == "" {
+		vms, err := c.listAllInstances(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, vm := range vms {
+			if vm.Name == name && (c.Region == "" || RegionFromZone(vm.Zone) == c.Region) {
+				c.Zone = vm.Zone
+				break
+			}
+		}
+		if c.Zone == "" {
+			for _, vm := range vms {
+				if vm.Name == name {
+					c.Zone = vm.Zone
+					break
+				}
+			}
+		}
+		if c.Zone == "" {
+			return &InstanceStatus{
+				Provider: "gcp",
+				Exists:   false,
+				Name:     name,
+				Project:  c.Project,
+				Zone:     "",
+				Status:   "NOT_FOUND",
+			}, nil
+		}
+	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
 	var inst gceInstanceResp
 	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &inst)
@@ -238,8 +339,6 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	gpu := ""
 	if len(inst.GuestAccelerators) > 0 {
 		gpu = shortName(inst.GuestAccelerators[0].AcceleratorType)
-	} else if UsesBuiltInGPU(mt) {
-		gpu = "nvidia-l4"
 	}
 	var extIP, intIP, netTier string
 	if len(inst.NetworkInterfaces) > 0 {
@@ -530,6 +629,11 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	name := env.Get("GCP_INSTANCE_NAME")
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
+	if c.Zone == "" {
+		if _, err := c.ResolveZoneForMachine(ctx, mt, gpuType); err != nil {
+			return err
+		}
+	}
 	diskGB := env.GetInt("GCP_DISK_GB", 60)
 	gamesDiskGB := env.GetInt("GCP_GAMES_DISK_GB", 100)
 	diskType := env.Get("GCP_DISK_TYPE")

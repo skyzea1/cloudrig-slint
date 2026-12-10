@@ -38,7 +38,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 		return "", nil
 	}
 	timeZone = cmp.Or(strings.TrimSpace(timeZone), "UTC")
-	region := RegionFromZone(c.Zone)
+	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
 	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)
 
@@ -71,7 +71,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 // DeleteDailyStopSchedule removes the daily stop resource policy for an instance.
 // Missing policies (404) are treated as already deleted.
 func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName string) error {
-	region := RegionFromZone(c.Zone)
+	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
 	url := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies/%s", computeBaseURL, c.Project, region, policyName)
 	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, nil)
@@ -86,7 +86,7 @@ func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName strin
 
 // ListResourcePolicies lists GCP Instance Schedule policies in the client's region.
 func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, error) {
-	region := RegionFromZone(c.Zone)
+	region := c.EffectiveRegion()
 	url := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies", computeBaseURL, c.Project, region)
 	var resp struct {
 		Items []struct {

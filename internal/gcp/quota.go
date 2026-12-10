@@ -38,7 +38,7 @@ type gceQuotaEntry struct {
 // CheckGPUQuotas queries live Compute Engine global (GPUS_ALL_REGIONS) and
 // regional Spot/On-Demand GPU quotas for the configured project and region.
 func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
-	region := RegionFromZone(c.Zone)
+	region := c.EffectiveRegion()
 	rep := &QuotaReport{
 		Provider:   "gcp",
 		Project:    c.Project,
