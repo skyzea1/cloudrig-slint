@@ -1,7 +1,6 @@
 use crate::backend;
 use crate::regions::{
-    aws_region_label, default_aws_regions, default_gcp_zones, gcp_region_from_zone,
-    gcp_region_label, gcp_zone_label,
+    aws_region_label, gcp_region_from_zone, gcp_region_label, gcp_zone_label,
 };
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
@@ -82,7 +81,7 @@ impl AppController {
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
             selected_gpu_count: 1,
-            gpu_count_options: vec!["1".into(), "2".into(), "4".into(), "8".into()],
+            gpu_count_options: Vec::new(),
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
             status: BoxStatus::default(),
@@ -95,7 +94,7 @@ impl AppController {
             quota_report: None,
             aws_spend: None,
             update_info: None,
-            gcp_all_zones: default_gcp_zones(),
+            gcp_all_zones: Vec::new(),
             region_codes: Vec::new(),
             zone_codes: Vec::new(),
             hours_per_week: 10.0,
@@ -1552,38 +1551,18 @@ impl AppController {
         mt.starts_with("g2-") || mt.starts_with("a2-") || mt.starts_with("a3-")
     }
 
-    fn built_in_machine_gpu_count(machine_type: &str) -> i32 {
-        let mt = machine_type.trim().to_ascii_lowercase();
-        if mt.starts_with("g2-standard-96") || mt.ends_with("-8g") {
-            8
-        } else if mt.starts_with("g2-standard-48") || mt.ends_with("-4g") {
-            4
-        } else if mt.starts_with("g2-standard-24") || mt.ends_with("-2g") {
-            2
-        } else {
-            1
-        }
-    }
-
     fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: i32) -> (f64, f64) {
         if gpu_count <= 1 || p.effective_built_in() {
             return (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour);
         }
-        let gpu_spot = if p.gpu_spot_usd_per_hour > 0.0 {
-            p.gpu_spot_usd_per_hour
-        } else {
-            match p.gpu_type.to_ascii_lowercase().as_str() {
-                "nvidia-tesla-t4" => 0.11,
-                "nvidia-tesla-p4" => 0.18,
-                "nvidia-tesla-p100" => 0.43,
-                "nvidia-tesla-v100" => 0.74,
-                _ => p.est_spot_usd_per_hour * 0.7,
-            }
-        };
+        if p.gpu_spot_usd_per_hour <= 0.0 || p.est_spot_usd_per_hour <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let gpu_spot = p.gpu_spot_usd_per_hour;
         let cpu_ram_spot = (p.est_spot_usd_per_hour - gpu_spot).max(0.0);
-        let spot_usd = (cpu_ram_spot + gpu_spot * gpu_count as f64).max(0.05);
-        let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 && p.est_spot_usd_per_hour > 0.0 {
-            (p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)).max(0.10)
+        let spot_usd = cpu_ram_spot + gpu_spot * gpu_count as f64;
+        let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 {
+            p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)
         } else {
             0.0
         };
@@ -1592,33 +1571,51 @@ impl AppController {
 
     fn sync_gpu_count_options(&mut self, ui: &AppWindow) {
         let mut counts: Vec<i32> = Vec::new();
-        if self.provider == Provider::Gcp {
-            if let Some(disc) = &self.gcp_disc {
-                for p in &disc.presets {
-                    if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
-                        continue;
-                    }
-                    if p.effective_built_in() {
-                        let c = p.effective_gpu_count();
-                        if !counts.contains(&c) {
-                            counts.push(c);
+        match self.provider {
+            Provider::Gcp => {
+                if let Some(disc) = &self.gcp_disc {
+                    for p in &disc.presets {
+                        if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
+                            continue;
                         }
-                    } else {
-                        let max_c = p.effective_max_gpu_count();
-                        for c in [1, 2, 4, 8] {
-                            if c <= max_c && !counts.contains(&c) {
+                        if p.effective_built_in() {
+                            let c = p.effective_gpu_count();
+                            if !counts.contains(&c) {
                                 counts.push(c);
+                            }
+                        } else {
+                            let max_c = p.effective_max_gpu_count();
+                            for c in [1, 2, 4, 8] {
+                                if c <= max_c && !counts.contains(&c) {
+                                    counts.push(c);
+                                }
                             }
                         }
                     }
                 }
             }
+            Provider::Aws => {
+                if let Some(disc) = &self.aws_disc {
+                    for p in &disc.presets {
+                        if !self.matches_gpu_filter("", &p.gpu_label) {
+                            continue;
+                        }
+                        let c = p.gpu_count.max(1);
+                        if !counts.contains(&c) {
+                            counts.push(c);
+                        }
+                    }
+                }
+            }
         }
+        let state = ui.global::<AppState>();
         if counts.is_empty() {
-            counts = vec![1, 2, 4, 8];
-        } else {
-            counts.sort_unstable();
+            self.gpu_count_options.clear();
+            state.set_gpu_count_options(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            state.set_selected_gpu_count_index(-1);
+            return;
         }
+        counts.sort_unstable();
         if !counts.contains(&self.selected_gpu_count) {
             let snapped = counts
                 .iter()
@@ -1636,7 +1633,6 @@ impl AppController {
             .unwrap_or(0) as i32;
         self.gpu_count_options = opts.clone();
         let labels: Vec<SharedString> = opts.into_iter().map(SharedString::from).collect();
-        let state = ui.global::<AppState>();
         state.set_gpu_count_options(ModelRc::new(VecModel::from(labels)));
         state.set_selected_gpu_count_index(next_idx);
     }
@@ -1722,13 +1718,13 @@ impl AppController {
                 self.config
                     .insert("GCP_MACHINE_TYPE".into(), machine_type.clone());
                 self.config.insert("GCP_GPU_TYPE".into(), gpu_type.clone());
-                if Self::is_built_in_gpu_machine(&machine_type) {
-                    let fixed_count = self
-                        .gcp_disc
-                        .as_ref()
-                        .and_then(|d| d.presets.iter().find(|p| p.machine_type == machine_type))
-                        .map(|p| p.effective_gpu_count())
-                        .unwrap_or_else(|| Self::built_in_machine_gpu_count(&machine_type));
+                if let Some(fixed_count) = self
+                    .gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.presets.iter().find(|p| p.machine_type == machine_type))
+                    .filter(|p| p.effective_built_in())
+                    .map(|p| p.effective_gpu_count())
+                {
                     self.selected_gpu_count = fixed_count;
                     self.config.insert("GCP_GPU_COUNT".into(), fixed_count.to_string());
                     entries.push(("GCP_GPU_COUNT".into(), fixed_count.to_string()));
@@ -2124,6 +2120,9 @@ impl AppController {
     }
 
     fn format_rate(&self, usd_per_hr: f64) -> String {
+        if usd_per_hr <= 0.0 {
+            return "—".into();
+        }
         match self.currency {
             Currency::Myr => format!("RM {:.2}/hr", usd_per_hr * self.fx_rate()),
             Currency::Usd => format!("${:.3}/hr", usd_per_hr),
@@ -2177,25 +2176,12 @@ impl AppController {
                     if let Some(p) = matched {
                         return if spot {
                             p.est_spot_usd_per_hour
-                        } else if p.est_ondemand_usd_per_hour > 0.0 {
-                            p.est_ondemand_usd_per_hour
                         } else {
-                            p.est_spot_usd_per_hour * 2.8
+                            p.est_ondemand_usd_per_hour
                         };
                     }
                 }
-                let base_spot = if machine_type.starts_with("g2-standard-8") {
-                    0.42
-                } else if machine_type.starts_with("g2-") {
-                    0.34
-                } else if machine_type.starts_with("a2-") {
-                    1.34
-                } else if machine_type.starts_with("a3-") {
-                    3.87
-                } else {
-                    0.18
-                };
-                if spot { base_spot } else { base_spot * 2.8 }
+                0.0
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
@@ -2203,18 +2189,11 @@ impl AppController {
                         return if spot {
                             p.est_spot_usd_per_hour
                         } else {
-                            p.est_spot_usd_per_hour * 2.9
+                            0.0
                         };
                     }
                 }
-                let base_spot = if machine_type.starts_with("g6.") {
-                    0.30
-                } else if machine_type.starts_with("g5.") {
-                    0.35
-                } else {
-                    0.18
-                };
-                if spot { base_spot } else { base_spot * 2.9 }
+                0.0
             }
         }
     }
@@ -2230,14 +2209,17 @@ impl AppController {
                     .config
                     .get("GCP_MACHINE_TYPE")
                     .map(|s| s.as_str())
-                    .unwrap_or("n1-standard-4");
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    return 0.0;
+                }
                 let gpu = self
                     .config
                     .get("GCP_GPU_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("");
                 if Self::is_built_in_gpu_machine(mt) {
-                    self.estimate_vm_hourly_usd(mt, gpu, spot).max(0.05)
+                    self.estimate_vm_hourly_usd(mt, gpu, spot)
                 } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
                     d.presets
                         .iter()
@@ -2245,16 +2227,9 @@ impl AppController {
                         .or_else(|| d.presets.iter().find(|p| p.machine_type == mt))
                 }) {
                     let (spot_usd, ondemand_usd) = self.attachable_preset_prices(p, self.selected_gpu_count);
-                    if spot {
-                        spot_usd.max(0.05)
-                    } else if ondemand_usd > 0.0 {
-                        ondemand_usd.max(0.10)
-                    } else {
-                        (spot_usd * 2.8).max(0.10)
-                    }
+                    if spot { spot_usd } else { ondemand_usd }
                 } else {
-                    let base = self.estimate_vm_hourly_usd(mt, gpu, spot);
-                    (base * self.selected_gpu_count as f64).max(0.05)
+                    0.0
                 }
             }
             Provider::Aws => {
@@ -2262,7 +2237,10 @@ impl AppController {
                     .config
                     .get("AWS_INSTANCE_TYPE")
                     .map(|s| s.as_str())
-                    .unwrap_or("g4dn.xlarge");
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    return 0.0;
+                }
                 self.estimate_vm_hourly_usd(mt, "", spot)
             }
         }
@@ -2367,9 +2345,11 @@ impl AppController {
             zones.sort();
         }
         if zones.is_empty() {
-            zones.push(format!("{region}-a"));
-            zones.push(format!("{region}-b"));
-            zones.push(format!("{region}-c"));
+            self.zone_codes.clear();
+            let state = ui.global::<AppState>();
+            state.set_zone_options(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            state.set_selected_zone_index(-1);
+            return;
         }
 
         let mut codes = Vec::with_capacity(zones.len() + 1);
@@ -2398,15 +2378,13 @@ impl AppController {
                     .gcp_disc
                     .as_ref()
                     .map(|d| d.zones.clone())
-                    .filter(|z| !z.is_empty())
-                    .unwrap_or_else(default_gcp_zones);
+                    .unwrap_or_default();
                 let cur_zone = self
                     .config
                     .get("GCP_ZONE")
                     .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "asia-southeast1-b".into());
-                if !zones.iter().any(|z| z == &cur_zone) {
+                    .unwrap_or_default();
+                if !cur_zone.is_empty() && !zones.iter().any(|z| z == &cur_zone) {
                     zones.push(cur_zone.clone());
                 }
                 zones.sort();
@@ -2420,11 +2398,19 @@ impl AppController {
                         regions.push(r);
                     }
                 }
-                let cur_region = gcp_region_from_zone(&cur_zone);
-                let selected_region_idx = regions
-                    .iter()
-                    .position(|r| r == &cur_region)
-                    .unwrap_or(0) as i32;
+                let cur_region = if cur_zone.is_empty() {
+                    regions.first().cloned().unwrap_or_default()
+                } else {
+                    gcp_region_from_zone(&cur_zone)
+                };
+                let selected_region_idx = if regions.is_empty() {
+                    -1
+                } else {
+                    regions
+                        .iter()
+                        .position(|r| r == &cur_region)
+                        .unwrap_or(0) as i32
+                };
                 let region_labels: Vec<SharedString> = regions
                     .iter()
                     .map(|r| SharedString::from(gcp_region_label(r)))
@@ -2442,18 +2428,20 @@ impl AppController {
                     .aws_disc
                     .as_ref()
                     .map(|d| d.regions.clone())
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(default_aws_regions);
+                    .unwrap_or_default();
                 let current = self
                     .config
                     .get("AWS_REGION")
                     .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "ap-southeast-1".into());
-                if !list.iter().any(|c| c == &current) {
+                    .unwrap_or_default();
+                if !current.is_empty() && !list.iter().any(|c| c == &current) {
                     list.insert(0, current.clone());
                 }
-                let selected_idx = list.iter().position(|c| c == &current).unwrap_or(0) as i32;
+                let selected_idx = if list.is_empty() {
+                    -1
+                } else {
+                    list.iter().position(|c| c == &current).unwrap_or(0) as i32
+                };
                 let labels: Vec<SharedString> = list
                     .iter()
                     .map(|c| SharedString::from(aws_region_label(c)))
@@ -2465,7 +2453,7 @@ impl AppController {
                 state.set_region_options(ModelRc::new(VecModel::from(labels)));
                 state.set_selected_region_index(selected_idx);
                 state.set_zone_options(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-                state.set_selected_zone_index(0);
+                state.set_selected_zone_index(-1);
             }
         }
     }
@@ -2630,7 +2618,7 @@ impl AppController {
                             } else {
                                 "—".into()
                             },
-                            source_label: if p.live_price { "LIVE" } else { "EST" }.into(),
+                            source_label: if p.live_price { "LIVE" } else { "—" }.into(),
                             live_price: p.live_price,
                             selected: p.machine_type == active_mt,
                         });
@@ -2642,19 +2630,28 @@ impl AppController {
                     .config
                     .get("AWS_INSTANCE_TYPE")
                     .map(|s| s.as_str())
-                    .unwrap_or("g4dn.xlarge");
+                    .unwrap_or("");
                 if let Some(disc) = &self.aws_disc {
                     for p in &disc.presets {
                         if !self.matches_gpu_filter("", &p.gpu_label) {
                             continue;
                         }
+                        let gpu_cnt = p.gpu_count.max(1);
+                        if count > 0 && gpu_cnt != count {
+                            continue;
+                        }
+                        let label = if gpu_cnt == 1 {
+                            p.gpu_label.clone()
+                        } else {
+                            format!("{gpu_cnt}x {}", p.gpu_label)
+                        };
                         rows.push(GpuPresetRow {
                             machine_type: p.machine_type.clone().into(),
                             gpu_type: SharedString::default(),
-                            gpu_label: p.gpu_label.clone().into(),
+                            gpu_label: label.into(),
                             spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
                             ondemand_price: "—".into(),
-                            source_label: if p.live_price { "LIVE" } else { "EST" }.into(),
+                            source_label: if p.live_price { "LIVE" } else { "—" }.into(),
                             live_price: p.live_price,
                             selected: p.machine_type == active_mt,
                         });
@@ -2704,32 +2701,46 @@ impl AppController {
                 let mt = self
                     .config
                     .get("GCP_MACHINE_TYPE")
-                    .map(|s| s.as_str())
-                    .unwrap_or("n1-standard-4");
-                let gpu = self
-                    .config
-                    .get("GCP_GPU_TYPE")
-                    .map(|s| s.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if mt.starts_with("g2-") { "nvidia-l4" } else { "nvidia-tesla-t4" });
-                let cnt = if Self::is_built_in_gpu_machine(mt) {
-                    Self::built_in_machine_gpu_count(mt)
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    "Not selected (sync & pick in Machine)".to_string()
                 } else {
-                    self.selected_gpu_count
-                };
-                if cnt <= 1 {
-                    format!("{mt} · {gpu} ({prov_mode})")
-                } else {
-                    format!("{mt} · {cnt}x {gpu} ({prov_mode})")
+                    let disc_preset = self
+                        .gcp_disc
+                        .as_ref()
+                        .and_then(|d| d.presets.iter().find(|p| p.machine_type == mt));
+                    let gpu = self
+                        .config
+                        .get("GCP_GPU_TYPE")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| disc_preset.map(|p| p.gpu_type.as_str()))
+                        .unwrap_or("");
+                    let cnt = disc_preset
+                        .filter(|p| p.effective_built_in())
+                        .map(|p| p.effective_gpu_count())
+                        .unwrap_or(self.selected_gpu_count.max(1));
+                    if gpu.is_empty() {
+                        format!("{mt} ({prov_mode})")
+                    } else if cnt <= 1 {
+                        format!("{mt} · {gpu} ({prov_mode})")
+                    } else {
+                        format!("{mt} · {cnt}x {gpu} ({prov_mode})")
+                    }
                 }
             }
             Provider::Aws => {
                 let mt = self
                     .config
                     .get("AWS_INSTANCE_TYPE")
-                    .map(|s| s.as_str())
-                    .unwrap_or("g4dn.xlarge");
-                format!("{mt} (EC2 {prov_mode})")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    "Not selected (sync & pick in Machine)".to_string()
+                } else {
+                    format!("{mt} (EC2 {prov_mode})")
+                }
             }
         };
 
