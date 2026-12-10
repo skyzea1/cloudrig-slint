@@ -457,9 +457,9 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			n1Shapes[m.Name] = m
 		}
 		// 1) Built-in GPU machines discovered directly from live zone machineTypes (g2-*, a2-*, a3-*)
-		if BuiltInGPUMachine(m.Name) && m.GuestCpus <= 32 {
+		if BuiltInGPUMachine(m.Name) {
 			gpu := "nvidia-l4"
-			gpuCount := 1
+			gpuCount := BuiltInMachineGPUCount(m.Name)
 			if len(m.Accelerators) > 0 {
 				gpu = strings.ToLower(shortName(m.Accelerators[0].GuestAcceleratorType))
 				if m.Accelerators[0].GuestAcceleratorCount > 0 {
@@ -470,8 +470,10 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 			} else if strings.HasPrefix(m.Name, "a3-") {
 				gpu = "nvidia-h100-80gb"
 			}
-			// Focus on single-GPU shapes for cloud gaming
-			if gpuCount > 1 {
+			if gpuCount < 1 {
+				gpuCount = 1
+			}
+			if gpuCount > 8 {
 				continue
 			}
 			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
@@ -483,7 +485,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 				live = true
 			}
 			cpuRamSpot := (float64(m.GuestCpus)*0.011 + float64(ramGB)*0.0015) * mult
-			spot := round2(gpuSpot + cpuRamSpot)
+			spot := round2(float64(gpuCount)*gpuSpot + cpuRamSpot)
 			ondemand := round2(spot * 2.6)
 			key := m.Name + "|" + gpu
 			if seen[key] {
@@ -495,6 +497,9 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 				GPUType:         gpu,
 				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuName, vram, m.GuestCpus, ramGB),
 				BuiltInGPU:      true,
+				GPUCount:        gpuCount,
+				MaxGPUCount:     gpuCount,
+				GPUSpotHour:     round2(gpuSpot),
 				VCPU:            m.GuestCpus,
 				RAMGB:           ramGB,
 				EstSpotHour:     spot,
@@ -508,7 +513,7 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 
 	// 2) Attachable N1 GPUs discovered directly from live zone acceleratorTypes
 	preferredN1 := []string{"n1-standard-4", "n1-standard-8", "n1-standard-16", "n1-highmem-8"}
-	for gpuNameKey := range accels {
+	for gpuNameKey, accelMeta := range accels {
 		// Skip built-in-only accelerators that cannot attach to N1
 		if gpuNameKey == "nvidia-l4" || strings.Contains(gpuNameKey, "a100") || strings.Contains(gpuNameKey, "h100") || strings.Contains(gpuNameKey, "b200") || strings.Contains(gpuNameKey, "tpu") {
 			continue
@@ -543,6 +548,9 @@ func buildLiveZonePresets(region string, accels map[string]accelInfo, machines [
 				GPUType:         gpuNameKey,
 				GPULabel:        fmt.Sprintf("%s (%s, %d vCPU / %d GB) [In zone]", gpuLabelName, vram, m.GuestCpus, ramGB),
 				BuiltInGPU:      false,
+				GPUCount:        1,
+				MaxGPUCount:     func() int { if accelMeta.MaxCards > 0 && accelMeta.MaxCards <= MaxGPUCountForType(gpuNameKey) { return accelMeta.MaxCards }; return MaxGPUCountForType(gpuNameKey) }(),
+				GPUSpotHour:     round2(gpuSpot),
 				VCPU:            m.GuestCpus,
 				RAMGB:           ramGB,
 				EstSpotHour:     spot,

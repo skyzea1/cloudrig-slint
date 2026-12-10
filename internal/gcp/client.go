@@ -653,8 +653,9 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if gpuCount < 1 {
 			gpuCount = 1
 		}
-		if gpuCount > 8 {
-			gpuCount = 8
+		maxCards := MaxGPUCountForType(gpuType)
+		if gpuCount > maxCards {
+			gpuCount = maxCards
 		}
 		payload["guestAccelerators"] = []map[string]any{
 			{
