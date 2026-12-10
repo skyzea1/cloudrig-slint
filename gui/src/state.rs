@@ -130,7 +130,9 @@ pub struct GcpPreset {
     #[serde(default)]
     pub built_in_gpu: bool,
     #[serde(default)]
-    pub gpu_count: i32,
+    pub gpu_count: f64,
+    #[serde(default)]
+    pub gpu_count_label: String,
     #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
@@ -141,6 +143,8 @@ pub struct GcpPreset {
     pub est_ondemand_usd_per_hour: f64,
     #[serde(default)]
     pub live_price: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub zones: Vec<String>,
 }
 
 impl GcpPreset {
@@ -149,18 +153,42 @@ impl GcpPreset {
             return true;
         }
         let mt = self.machine_type.to_ascii_lowercase();
-        mt.starts_with("g2-") || mt.starts_with("a2-") || mt.starts_with("a3-")
+        mt.starts_with("g2-")
+            || mt.starts_with("g4-")
+            || mt.starts_with("a2-")
+            || mt.starts_with("a3-")
+            || mt.starts_with("a4-")
     }
 
-    pub fn effective_gpu_count(&self) -> i32 {
-        self.gpu_count.max(1)
+    pub fn effective_gpu_count(&self) -> f64 {
+        if self.gpu_count > 0.0 {
+            self.gpu_count
+        } else {
+            1.0
+        }
     }
 
     pub fn effective_max_gpu_count(&self) -> i32 {
         if self.effective_built_in() {
-            return self.effective_gpu_count();
+            return self.effective_gpu_count().ceil().max(1.0) as i32;
         }
         self.max_gpu_count.max(1)
+    }
+
+    pub fn effective_gpu_count_label(&self) -> String {
+        if !self.gpu_count_label.trim().is_empty() {
+            return self.gpu_count_label.trim().to_string();
+        }
+        let c = self.effective_gpu_count();
+        if (c - 0.125).abs() < 0.001 {
+            "1/8".into()
+        } else if (c - 0.25).abs() < 0.001 {
+            "1/4".into()
+        } else if (c - 0.5).abs() < 0.001 {
+            "1/2".into()
+        } else {
+            (c.round().max(1.0) as i32).to_string()
+        }
     }
 }
 

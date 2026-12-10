@@ -33,7 +33,7 @@ pub struct AppController {
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
-    selected_gpu_count: i32,
+    selected_gpu_count: f64,
     gpu_count_options: Vec<String>,
     gpu_type_options: Vec<String>,
     selected_vm_name: Option<String>,
@@ -80,7 +80,7 @@ impl AppController {
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
-            selected_gpu_count: 1,
+            selected_gpu_count: 1.0,
             gpu_count_options: Vec::new(),
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
@@ -1537,22 +1537,53 @@ impl AppController {
         }
     }
 
-    fn parse_gpu_count(code: &str) -> i32 {
+    fn parse_gpu_count(code: &str) -> f64 {
         match code.trim() {
-            "2" => 2,
-            "4" => 4,
-            "8" => 8,
-            _ => 1,
+            "1/8" => 0.125,
+            "1/4" => 0.25,
+            "1/2" => 0.5,
+            other => other
+                .parse::<f64>()
+                .ok()
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(1.0),
         }
+    }
+
+    fn format_gpu_count(count: f64) -> String {
+        if (count - 0.125).abs() < 0.001 {
+            "1/8".into()
+        } else if (count - 0.25).abs() < 0.001 {
+            "1/4".into()
+        } else if (count - 0.5).abs() < 0.001 {
+            "1/2".into()
+        } else if count <= 0.0 {
+            "1".into()
+        } else {
+            let rounded = count.round();
+            if (count - rounded).abs() < 0.001 {
+                (rounded as i32).to_string()
+            } else {
+                format!("{count:.3}")
+            }
+        }
+    }
+
+    fn gpu_count_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() < 0.001
     }
 
     fn is_built_in_gpu_machine(machine_type: &str) -> bool {
         let mt = machine_type.trim().to_ascii_lowercase();
-        mt.starts_with("g2-") || mt.starts_with("a2-") || mt.starts_with("a3-")
+        mt.starts_with("g2-")
+            || mt.starts_with("g4-")
+            || mt.starts_with("a2-")
+            || mt.starts_with("a3-")
+            || mt.starts_with("a4-")
     }
 
-    fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: i32) -> (f64, f64) {
-        if gpu_count <= 1 || p.effective_built_in() {
+    fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
+        if gpu_count <= 1.001 || p.effective_built_in() {
             return (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour);
         }
         if p.gpu_spot_usd_per_hour <= 0.0 || p.est_spot_usd_per_hour <= 0.0 {
@@ -1560,7 +1591,7 @@ impl AppController {
         }
         let gpu_spot = p.gpu_spot_usd_per_hour;
         let cpu_ram_spot = (p.est_spot_usd_per_hour - gpu_spot).max(0.0);
-        let spot_usd = cpu_ram_spot + gpu_spot * gpu_count as f64;
+        let spot_usd = cpu_ram_spot + gpu_spot * gpu_count;
         let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 {
             p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)
         } else {
@@ -1570,7 +1601,12 @@ impl AppController {
     }
 
     fn sync_gpu_count_options(&mut self, ui: &AppWindow) {
-        let mut counts: Vec<i32> = Vec::new();
+        let mut counts: Vec<f64> = Vec::new();
+        let push_unique = |list: &mut Vec<f64>, val: f64| {
+            if !list.iter().any(|&x| Self::gpu_count_eq(x, val)) {
+                list.push(val);
+            }
+        };
         match self.provider {
             Provider::Gcp => {
                 if let Some(disc) = &self.gcp_disc {
@@ -1579,15 +1615,12 @@ impl AppController {
                             continue;
                         }
                         if p.effective_built_in() {
-                            let c = p.effective_gpu_count();
-                            if !counts.contains(&c) {
-                                counts.push(c);
-                            }
+                            push_unique(&mut counts, p.effective_gpu_count());
                         } else {
                             let max_c = p.effective_max_gpu_count();
                             for c in [1, 2, 4, 8] {
-                                if c <= max_c && !counts.contains(&c) {
-                                    counts.push(c);
+                                if c <= max_c {
+                                    push_unique(&mut counts, c as f64);
                                 }
                             }
                         }
@@ -1600,10 +1633,7 @@ impl AppController {
                         if !self.matches_gpu_filter("", &p.gpu_label) {
                             continue;
                         }
-                        let c = p.gpu_count.max(1);
-                        if !counts.contains(&c) {
-                            counts.push(c);
-                        }
+                        push_unique(&mut counts, p.gpu_count.max(1) as f64);
                     }
                 }
             }
@@ -1615,21 +1645,22 @@ impl AppController {
             state.set_selected_gpu_count_index(-1);
             return;
         }
-        counts.sort_unstable();
-        if !counts.contains(&self.selected_gpu_count) {
+        counts.sort_by(|a, b| a.total_cmp(b));
+        if !counts.iter().any(|&c| Self::gpu_count_eq(c, self.selected_gpu_count)) {
             let snapped = counts
                 .iter()
                 .copied()
-                .filter(|&c| c <= self.selected_gpu_count)
+                .filter(|&c| c <= self.selected_gpu_count + 0.001)
                 .last()
                 .unwrap_or(counts[0]);
             self.selected_gpu_count = snapped;
-            self.config.insert("GCP_GPU_COUNT".into(), snapped.to_string());
+            self.config
+                .insert("GCP_GPU_COUNT".into(), Self::format_gpu_count(snapped));
         }
-        let opts: Vec<String> = counts.iter().map(|c| c.to_string()).collect();
+        let opts: Vec<String> = counts.iter().map(|&c| Self::format_gpu_count(c)).collect();
         let next_idx = counts
             .iter()
-            .position(|&c| c == self.selected_gpu_count)
+            .position(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
             .unwrap_or(0) as i32;
         self.gpu_count_options = opts.clone();
         let labels: Vec<SharedString> = opts.into_iter().map(SharedString::from).collect();
@@ -1644,15 +1675,16 @@ impl AppController {
             .cloned()
             .unwrap_or_else(|| "1".into());
         let parsed = Self::parse_gpu_count(&code);
+        let formatted = Self::format_gpu_count(parsed);
         self.selected_gpu_count = parsed;
         ui.global::<AppState>().set_selected_gpu_count_index(idx);
-        self.config.insert("GCP_GPU_COUNT".into(), parsed.to_string());
-        self.push_ui_log(ui, "ui", format!("GPU count changed to {parsed}"));
+        self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+        self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), parsed.to_string())], false);
+        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), formatted)], false);
     }
 
     fn select_region(&mut self, ui: &AppWindow, idx: i32) {
@@ -1662,28 +1694,29 @@ impl AppController {
         match self.provider {
             Provider::Gcp => {
                 ui.global::<AppState>().set_selected_region_index(idx);
-                let zones_in_region: Vec<String> = self
-                    .gcp_all_zones
-                    .iter()
-                    .filter(|z| gcp_region_from_zone(z) == code)
-                    .cloned()
-                    .collect();
-                let next_zone = zones_in_region
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| format!("{code}-a"));
-                self.config.insert("GCP_ZONE".into(), next_zone.clone());
-                self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (default zone {next_zone})"));
-                self.sync_zone_dropdown(ui, &code, &next_zone);
-                self.save_entries(ui, "machine", "GCP Zone", vec![("GCP_ZONE".into(), next_zone)], false);
-                self.refresh_all(ui);
+                // Default zone to "Any" (empty GCP_ZONE) so all zones in the region are discovered.
+                self.config.insert("GCP_REGION".into(), code.clone());
+                self.config.insert("GCP_ZONE".into(), String::new());
+                self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (Zone: Any)"));
+                self.sync_zone_dropdown(ui, &code, "");
+                self.sync_hero_metrics(ui);
+                self.save_entries(
+                    ui,
+                    "machine",
+                    "GCP Region",
+                    vec![
+                        ("GCP_REGION".into(), code),
+                        ("GCP_ZONE".into(), String::new()),
+                    ],
+                    true,
+                );
             }
             Provider::Aws => {
                 self.config.insert("AWS_REGION".into(), code.clone());
                 self.push_ui_log(ui, "ui", format!("AWS Region changed to {code}"));
                 ui.global::<AppState>().set_selected_region_index(idx);
-                self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], false);
-                self.refresh_all(ui);
+                self.sync_hero_metrics(ui);
+                self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], true);
             }
         }
     }
@@ -1695,20 +1728,29 @@ impl AppController {
         let Some(code) = self.zone_codes.get(idx as usize).cloned() else {
             return;
         };
-        // Index 0 ("Any") automatically picks the first available zone in the selected region.
-        let resolved = if code.is_empty() {
-            self.zone_codes
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| "asia-southeast1-b".into())
+        let active_region = if !code.is_empty() {
+            gcp_region_from_zone(&code)
         } else {
-            code
+            let r_idx = ui.global::<AppState>().get_selected_region_index();
+            self.region_codes
+                .get(r_idx as usize)
+                .cloned()
+                .or_else(|| self.config.get("GCP_REGION").cloned().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
         };
-        self.config.insert("GCP_ZONE".into(), resolved.clone());
-        self.push_ui_log(ui, "ui", format!("GCP Zone changed to {resolved}"));
+        if !active_region.is_empty() {
+            self.config.insert("GCP_REGION".into(), active_region.clone());
+        }
+        self.config.insert("GCP_ZONE".into(), code.clone());
+        let label = if code.is_empty() { "Any" } else { code.as_str() };
+        self.push_ui_log(ui, "ui", format!("GCP Zone changed to {label}"));
         ui.global::<AppState>().set_selected_zone_index(idx);
-        self.save_entries(ui, "machine", "GCP Zone", vec![("GCP_ZONE".into(), resolved)], false);
-        self.refresh_all(ui);
+        self.sync_hero_metrics(ui);
+        let mut entries = vec![("GCP_ZONE".into(), code)];
+        if !active_region.is_empty() {
+            entries.insert(0, ("GCP_REGION".into(), active_region));
+        }
+        self.save_entries(ui, "machine", "GCP Zone", entries, true);
     }
 
     fn select_gpu_preset(&mut self, ui: &AppWindow, machine_type: String, gpu_type: String) {
@@ -1725,9 +1767,10 @@ impl AppController {
                     .filter(|p| p.effective_built_in())
                     .map(|p| p.effective_gpu_count())
                 {
+                    let formatted = Self::format_gpu_count(fixed_count);
                     self.selected_gpu_count = fixed_count;
-                    self.config.insert("GCP_GPU_COUNT".into(), fixed_count.to_string());
-                    entries.push(("GCP_GPU_COUNT".into(), fixed_count.to_string()));
+                    self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+                    entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
                 entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
                 entries.push(("GCP_GPU_TYPE".into(), gpu_type));
@@ -1920,7 +1963,7 @@ impl AppController {
             ("GCP_NETWORK_TIER".into(), net_tier.into()),
             ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
-            ("GCP_GPU_COUNT".into(), self.selected_gpu_count.to_string()),
+            ("GCP_GPU_COUNT".into(), Self::format_gpu_count(self.selected_gpu_count)),
             ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
             ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
             (
@@ -2013,7 +2056,7 @@ impl AppController {
         let cnt_idx = self
             .gpu_count_options
             .iter()
-            .position(|o| Self::parse_gpu_count(o) == gpu_cnt)
+            .position(|o| Self::gpu_count_eq(Self::parse_gpu_count(o), gpu_cnt))
             .unwrap_or(0) as i32;
         state.set_selected_gpu_count_index(cnt_idx);
         state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
@@ -2263,31 +2306,47 @@ impl AppController {
         state.set_vm_running(running);
         state.set_vm_missing(self.vm_is_missing());
 
-        let loc_code = match self.provider {
+        let loc_pretty = match self.provider {
             Provider::Gcp => {
                 if !self.status.zone.is_empty() {
-                    self.status.zone.clone()
+                    gcp_zone_label(&self.status.zone)
                 } else {
-                    self.config
+                    let cfg_zone = self
+                        .config
                         .get("GCP_ZONE")
-                        .cloned()
-                        .unwrap_or_else(|| "asia-southeast1-b".into())
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if !cfg_zone.is_empty() && !cfg_zone.eq_ignore_ascii_case("any") {
+                        gcp_zone_label(cfg_zone)
+                    } else {
+                        let cfg_region = self
+                            .config
+                            .get("GCP_REGION")
+                            .map(|s| s.trim())
+                            .unwrap_or("");
+                        if !cfg_region.is_empty() {
+                            format!("{} — Any zone", gcp_region_label(cfg_region))
+                        } else {
+                            "Sync required".into()
+                        }
+                    }
                 }
             }
             Provider::Aws => {
-                if !self.status.region.is_empty() {
-                    self.status.region.clone()
+                let code = if !self.status.region.is_empty() {
+                    self.status.region.as_str()
                 } else {
                     self.config
                         .get("AWS_REGION")
-                        .cloned()
-                        .unwrap_or_else(|| "ap-southeast-1".into())
+                        .map(|s| s.trim())
+                        .unwrap_or("")
+                };
+                if code.is_empty() {
+                    "Sync required".into()
+                } else {
+                    aws_region_label(code)
                 }
             }
-        };
-        let loc_pretty = match self.provider {
-            Provider::Gcp => gcp_zone_label(&loc_code),
-            Provider::Aws => aws_region_label(&loc_code),
         };
         state.set_vm_location(loc_pretty.into());
 
@@ -2361,10 +2420,14 @@ impl AppController {
             codes.push(z);
         }
 
-        let selected_idx = codes
-            .iter()
-            .position(|z| !z.is_empty() && z == current_zone)
-            .unwrap_or(1) as i32;
+        let selected_idx = if current_zone.trim().is_empty() || current_zone.eq_ignore_ascii_case("any") {
+            0
+        } else {
+            codes
+                .iter()
+                .position(|z| !z.is_empty() && z == current_zone)
+                .unwrap_or(0) as i32
+        };
         self.zone_codes = codes;
         let state = ui.global::<AppState>();
         state.set_zone_options(ModelRc::new(VecModel::from(labels)));
@@ -2379,11 +2442,16 @@ impl AppController {
                     .as_ref()
                     .map(|d| d.zones.clone())
                     .unwrap_or_default();
-                let cur_zone = self
+                let raw_zone = self
                     .config
                     .get("GCP_ZONE")
-                    .cloned()
+                    .map(|s| s.trim().to_string())
                     .unwrap_or_default();
+                let cur_zone = if raw_zone.eq_ignore_ascii_case("any") {
+                    String::new()
+                } else {
+                    raw_zone
+                };
                 if !cur_zone.is_empty() && !zones.iter().any(|z| z == &cur_zone) {
                     zones.push(cur_zone.clone());
                 }
@@ -2398,10 +2466,17 @@ impl AppController {
                         regions.push(r);
                     }
                 }
-                let cur_region = if cur_zone.is_empty() {
-                    regions.first().cloned().unwrap_or_default()
-                } else {
+                let cfg_region = self
+                    .config
+                    .get("GCP_REGION")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let cur_region = if !cur_zone.is_empty() {
                     gcp_region_from_zone(&cur_zone)
+                } else if !cfg_region.is_empty() {
+                    cfg_region
+                } else {
+                    regions.first().cloned().unwrap_or_default()
                 };
                 let selected_region_idx = if regions.is_empty() {
                     -1
@@ -2585,17 +2660,17 @@ impl AppController {
                     .config
                     .get("GCP_MACHINE_TYPE")
                     .map(|s| s.as_str())
-                    .unwrap_or("n1-standard-4");
+                    .unwrap_or("");
                 if let Some(disc) = &self.gcp_disc {
                     for p in &disc.presets {
                         if !self.matches_gpu_filter(&p.gpu_type, &p.gpu_label) {
                             continue;
                         }
                         if p.effective_built_in() {
-                            if p.effective_gpu_count() != count {
+                            if !Self::gpu_count_eq(p.effective_gpu_count(), count) {
                                 continue;
                             }
-                        } else if count > p.effective_max_gpu_count() {
+                        } else if count < 0.999 || count > p.effective_max_gpu_count() as f64 + 0.001 {
                             continue;
                         }
                         let (spot_usd, ondemand_usd) = if p.effective_built_in() {
@@ -2603,10 +2678,11 @@ impl AppController {
                         } else {
                             self.attachable_preset_prices(p, count)
                         };
-                        let label = if count == 1 {
+                        let cnt_lbl = Self::format_gpu_count(count);
+                        let label = if Self::gpu_count_eq(count, 1.0) {
                             p.gpu_label.clone()
                         } else {
-                            format!("{count}x {}", p.gpu_label)
+                            format!("{cnt_lbl}x {}", p.gpu_label)
                         };
                         rows.push(GpuPresetRow {
                             machine_type: p.machine_type.clone().into(),
@@ -2637,7 +2713,7 @@ impl AppController {
                             continue;
                         }
                         let gpu_cnt = p.gpu_count.max(1);
-                        if count > 0 && gpu_cnt != count {
+                        if count > 0.0 && !Self::gpu_count_eq(gpu_cnt as f64, count) {
                             continue;
                         }
                         let label = if gpu_cnt == 1 {
@@ -2720,13 +2796,14 @@ impl AppController {
                     let cnt = disc_preset
                         .filter(|p| p.effective_built_in())
                         .map(|p| p.effective_gpu_count())
-                        .unwrap_or(self.selected_gpu_count.max(1));
+                        .unwrap_or_else(|| if self.selected_gpu_count > 0.0 { self.selected_gpu_count } else { 1.0 });
                     if gpu.is_empty() {
                         format!("{mt} ({prov_mode})")
-                    } else if cnt <= 1 {
+                    } else if Self::gpu_count_eq(cnt, 1.0) {
                         format!("{mt} · {gpu} ({prov_mode})")
                     } else {
-                        format!("{mt} · {cnt}x {gpu} ({prov_mode})")
+                        let cnt_lbl = Self::format_gpu_count(cnt);
+                        format!("{mt} · {cnt_lbl}x {gpu} ({prov_mode})")
                     }
                 }
             }
