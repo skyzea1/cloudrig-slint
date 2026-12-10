@@ -2,6 +2,91 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.7.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.0) — 2026-12-10
+- **CI/CD Semantic Version Rollover Restored:**
+  - Restored the `patch`/`minor` cap at `9` rollover rule (`v0.6.9` → `v0.7.0`, `v0.9.9` → `v1.0.0`) in `.github/workflows/windows-build.yml`, which was accidentally overwritten in `v0.6.6` (`81fa7bf`) when adding Inno Setup packaging and caused versions to increment to `v0.6.10`–`v0.6.12`.
+  - Synced `docs/windows-build.yml` with the full production workflow (Inno Setup installer + rollover rule).
+- **Documentation:**
+  - Updated `CHANGELOG.md` with complete release history from `v0.5.3` through `v0.7.0`.
+  - Updated `README.md` to cover the Windows Installer, 100% live sync-only discovery, multi-GPU shapes, GCP custom image baking, serial console bootstrap logs, dependency reinstall with live progress, and updated CLI commands.
+
+## [v0.6.12](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.12) — 2026-12-10
+- **Strictly Sync-Only Live Cloud Discovery (GCP & AWS):**
+  - Removed all hardcoded fallback GPU catalogs, machine presets, region/zone lists, GPU count lists, and Spot/On-Demand price tables across both the Go backend (`internal/gcp`, `internal/aws`, `cmd/cloudrig`) and Rust Slint GUI (`gui/src/controller.rs`, `gui/src/regions.rs`, `gui/src/state.rs`, `gui/ui/types.slint`).
+  - Added live GCP Cloud Billing Catalog API (`6F81-5844-456A`) SKU rate lookups (`fetchRegionBillingRates`) for Preemptible and On-Demand GPU/CPU/RAM pricing, and live `listAcceleratorTypes` validation in `CreateInstance`.
+  - Populated live `gpu_count` from `ec2 describe-instance-types` for AWS and cleared placeholder defaults to `"—"` / `"Sync required"` until live discovery completes.
+
+## [v0.6.11](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.11) — 2026-12-10
+- **Accurate Hardware GPU Counts & Multi-GPU Shapes:**
+  - Removed fractional GPU count options (`1/8`, `1/4`, `1/2`) that do not apply to discrete GPUs like NVIDIA L4.
+  - Added live discovery for multi-GPU built-in GCP machine shapes (e.g., `g2-standard-*`, `a2-*`, `a3-*` with 1/2/4/8 GPUs) and clamped attachable N1 GPU counts to live hardware limits.
+  - Dynamically synced GPU count dropdown options and per-model pricing in the Rust GUI.
+
+## [v0.6.10](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.10) — 2026-12-10
+- **Windows 11 Pro & Linux Bootstrap Reliability + Custom Image Baking:**
+  - Fixed Windows 11 Pro `reinstall.sh` CLI flags and moved Linux Tailscale setup to Step 1 so VMs join Tailscale early during first-boot setup.
+  - Added GCP serial console log inspection (`Check Bootstrap`) with `BootstrapError` event handling and loading indicators.
+  - Added 1-click **Save Custom Image** (`cloudrig gcp image create`) to bake a reusable GCP custom image from a configured VM boot disk for ~1–2 min future boots.
+  - Fixed `Start VM` vs `Create VM` state guards and added `Pair Sunshine` input validation.
+
+## [v0.6.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.9) — 2026-12-09
+- **Windows Dependencies Reinstall & Live % Progress Bar:**
+  - Passed `--force` to `winget install` when reinstalling broken dependencies so clicking **Reinstall** executes cleanly.
+  - Prioritized the official AWS CLI v2 install path over broken user-PATH Python shims and resolved newly installed Windows tools immediately without requiring an app restart.
+  - Streamed `winget` output to display real-time `0%–100%` download and installation progress in both the top status banner and the Windows Dependencies card.
+
+## [v0.6.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.8) — 2026-12-09
+- **UI Fix:** Gave the floating save toast an explicit compact height so it no longer stretches to full window height.
+
+## [v0.6.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.7) — 2026-12-09
+- **UI Fix:** Set the Windows title bar and taskbar icon on `AppWindow` directly from the rendered RGBA logo.
+
+## [v0.6.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.6) — 2026-12-09
+- **Windows Installer Release Automation:** Updated `.github/workflows/windows-build.yml` to compile and publish the Inno Setup per-user Windows Installer (`cloudrig-setup-vX.Y.Z.exe`) alongside portable executables.
+
+## [v0.6.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.5) — 2026-12-09
+- **Installer Script, Dependency Health Checks & UX Polish:**
+  - Added Inno Setup per-user Windows Installer script (`packaging/cloudrig.iss`) with Start Menu & Desktop shortcuts and no admin UAC prompt.
+  - Added CLI `--version` health checks to detect broken tool shims, `Broken` / `Reinstall` dependency pills, provider-scoped Config/Safety cards, per-card `Unsaved` indicators, Newest-First log ordering toggle, unified & deduplicated logs, ASCII-safe log exports, and unified `GITHUB_TOKEN` persistence.
+
+## [v0.6.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.4) — 2026-12-09
+- **Windows Config Save & LogsTab Improvements:**
+  - Fixed Windows `.env` saving (`os.File.Chmod EWINDOWS`) and added atomic batch `config set`.
+  - Fixed `LogsTab` vertical scrolling and added log level filters, per-card Save buttons, setting descriptions, and save confirmation toasts.
+
+## [v0.6.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.3) — 2026-12-09
+- **In-App Updater Progress:** Added real-time percentage (`%`) download progress bars in the update banner and **Tools & Updates** tab, and hardened `.old` executable cleanup.
+
+## [v0.6.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.2) — 2026-12-09
+- **Logs Export & Stream Selectors:** Added **Copy** / **Download** diagnostic log export buttons, frontend `[UI]` action logging, and Resolution / FPS / Bitrate dropdown selectors.
+
+## [v0.6.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.1) — 2026-12-09
+- **GCP Disk Management:** Added `cloudrig gcp disk resize` and `cloudrig gcp disk restore`, automatic guest filesystem expansion (`resize2fs` on Linux, `Resize-Partition` on Windows), and [docs/VM_TRANSITIONS_AND_STORAGE.md](docs/VM_TRANSITIONS_AND_STORAGE.md).
+
+## [v0.6.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.6.0) — 2026-12-09
+- **Version Rollover:** Automated semantic minor version rollover from `v0.5.9`.
+
+## [v0.5.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.9) — 2026-12-09
+- **Machine Configuration UI:** Added GCP-style Region/Zone and GPU type/count dropdown selectors.
+
+## [v0.5.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.8) — 2026-12-09
+- **Windows 11 Pro Provisioning:** Switched Windows VM provisioning to Windows 11 Pro via `bin456789/reinstall` (DD image / official ISO) + automated gaming drivers (NVIDIA GRID, Virtual Display Driver, VB-Audio, VC++/DirectX, Tailscale, Sunshine, Steam).
+
+## [v0.5.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.7) — 2026-12-09
+- **Setup Wizard & Multi-VM Cost Estimation:** Added GCP-style VM setup wizard, persistent disk type selector, spot pricing display, and Multi-VM cost estimation in the GUI and Rust controller.
+
+## [v0.5.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.6) — 2026-12-09
+- **Cloud Inventory & Full Resource Cleanup:** Added multi-VM tracker, non-deleted cloud resource inventory view, optional full resource deletion checkbox (`--include-disks`), GPU vendor filter, VM spec summary card, and Sunshine readiness probe.
+
+## [v0.5.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.5) — 2026-12-09
+- **Layout & GitHub Token Fixes:** Fixed stretched Slint layouts, JSON null discovery parsing, and GitHub token persistence/verification banner state.
+
+## [v0.5.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.4) — 2026-12-09
+- **Release Asset Naming:** Renamed release executables to `cloudrig-slint-gui-vX.Y.Z.exe` and `cloudrig-slint-cli-vX.Y.Z.exe` and updated the in-app updater to match.
+
+## [v0.5.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.3) — 2026-12-09
+- **Documentation:** Updated `CHANGELOG.md` for `v0.5.1`–`v0.5.2` and synced `docs/windows-build.yml`.
+
 ## [v0.5.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.2) — 2026-12-09
 - **CI/CD Semantic Version Rollover:**
   - Updated `.github/workflows/windows-build.yml` so automatic semantic version bumps cap both **patch** and **minor** at `9` (`v0.5.9` → `v0.6.0`, `v0.9.9` → `v1.0.0`) with unlimited **major** versions (`v9.9.9` → `v10.0.0`).
