@@ -210,12 +210,18 @@ pub struct GcpSettings {
     pub network_tier_index: i32,
     pub custom_image: String,
     pub vws_gpu: bool,
+    pub disk_gb: String,
+    pub games_disk_gb: String,
+    pub disk_type_index: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct AwsSettings {
     pub instance_name: String,
     pub custom_ami: String,
+    pub disk_gb: String,
+    pub games_disk_gb: String,
+    pub disk_type_index: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -256,13 +262,7 @@ pub struct AllSettings {
     pub provider: Provider,
     pub gcp: GcpSettings,
     pub gcp_gpu_count: String,
-    pub gcp_disk_gb: String,
-    pub gcp_games_disk_gb: String,
-    pub gcp_disk_type_index: i32,
     pub aws: AwsSettings,
-    pub aws_disk_gb: String,
-    pub aws_games_disk_gb: String,
-    pub aws_disk_type_index: i32,
     pub use_spot: bool,
     pub vm_os_mode_index: i32,
     pub windows: WindowsSettings,
@@ -283,6 +283,12 @@ pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
         ),
         ("GCP_CUSTOM_IMAGE".into(), s.custom_image.trim().into()),
         ("GCP_VWS_GPU".into(), bool_to_env(s.vws_gpu).into()),
+        ("GCP_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("GCP_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
+        (
+            "GCP_DISK_TYPE".into(),
+            gcp_disk_type_to_env(s.disk_type_index).into(),
+        ),
     ]
 }
 
@@ -290,6 +296,12 @@ pub fn serialize_aws_settings(s: &AwsSettings) -> Vec<(String, String)> {
     vec![
         ("AWS_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         ("AWS_CUSTOM_AMI".into(), s.custom_ami.trim().into()),
+        ("AWS_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("AWS_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
+        (
+            "AWS_DISK_TYPE".into(),
+            aws_disk_type_to_env(s.disk_type_index).into(),
+        ),
     ]
 }
 
@@ -351,20 +363,10 @@ pub fn serialize_safety_settings(
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     let mut entries = Vec::with_capacity(35);
     entries.extend(serialize_gcp_settings(&s.gcp));
-    entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
-    entries.push(("GCP_DISK_GB".into(), s.gcp_disk_gb.trim().into()));
-    entries.push(("GCP_GAMES_DISK_GB".into(), s.gcp_games_disk_gb.trim().into()));
-    entries.push((
-        "GCP_DISK_TYPE".into(),
-        gcp_disk_type_to_env(s.gcp_disk_type_index).into(),
-    ));
+    if s.provider == Provider::Gcp {
+        entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
+    }
     entries.extend(serialize_aws_settings(&s.aws));
-    entries.push(("AWS_DISK_GB".into(), s.aws_disk_gb.trim().into()));
-    entries.push(("AWS_GAMES_DISK_GB".into(), s.aws_games_disk_gb.trim().into()));
-    entries.push((
-        "AWS_DISK_TYPE".into(),
-        aws_disk_type_to_env(s.aws_disk_type_index).into(),
-    ));
     entries.push((
         spot_key(s.provider).into(),
         bool_to_env(s.use_spot).into(),
@@ -513,6 +515,9 @@ mod tests {
             network_tier_index: 1,
             custom_image: " img-1 ".into(),
             vws_gpu: true,
+            disk_gb: " 80 ".into(),
+            games_disk_gb: " 200 ".into(),
+            disk_type_index: 1,
         });
         assert_eq!(
             gcp,
@@ -523,18 +528,27 @@ mod tests {
                 ("GCP_NETWORK_TIER".into(), "PREMIUM".into()),
                 ("GCP_CUSTOM_IMAGE".into(), "img-1".into()),
                 ("GCP_VWS_GPU".into(), "1".into()),
+                ("GCP_DISK_GB".into(), "80".into()),
+                ("GCP_GAMES_DISK_GB".into(), "200".into()),
+                ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
             ]
         );
 
         let aws = serialize_aws_settings(&AwsSettings {
             instance_name: " aws-rig ".into(),
             custom_ami: " ami-123 ".into(),
+            disk_gb: " 120 ".into(),
+            games_disk_gb: " 100 ".into(),
+            disk_type_index: 2,
         });
         assert_eq!(
             aws,
             vec![
                 ("AWS_INSTANCE_NAME".into(), "aws-rig".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-123".into()),
+                ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
+                ("AWS_DISK_TYPE".into(), "io2".into()),
             ]
         );
 
@@ -615,7 +629,7 @@ mod tests {
 
     #[test]
     fn serialize_all_composes_sections_machine_and_token_entries() {
-        let all = AllSettings {
+        let mut all = AllSettings {
             provider: Provider::Aws,
             gcp: GcpSettings {
                 credentials_file: " key.json ".into(),
@@ -624,18 +638,18 @@ mod tests {
                 network_tier_index: 0,
                 custom_image: "".into(),
                 vws_gpu: false,
+                disk_gb: " 60 ".into(),
+                games_disk_gb: " 100 ".into(),
+                disk_type_index: 1,
             },
             gcp_gpu_count: "1".into(),
-            gcp_disk_gb: " 60 ".into(),
-            gcp_games_disk_gb: " 100 ".into(),
-            gcp_disk_type_index: 1,
             aws: AwsSettings {
                 instance_name: " aws-box ".into(),
                 custom_ami: " ami-abc ".into(),
+                disk_gb: " 80 ".into(),
+                games_disk_gb: " 100 ".into(),
+                disk_type_index: 2,
             },
-            aws_disk_gb: " 80 ".into(),
-            aws_games_disk_gb: " 100 ".into(),
-            aws_disk_type_index: 2,
             use_spot: true,
             vm_os_mode_index: 1,
             windows: WindowsSettings {
@@ -676,7 +690,6 @@ mod tests {
                 ("GCP_NETWORK_TIER".into(), "STANDARD".into()),
                 ("GCP_CUSTOM_IMAGE".into(), "".into()),
                 ("GCP_VWS_GPU".into(), "0".into()),
-                ("GCP_GPU_COUNT".into(), "1".into()),
                 ("GCP_DISK_GB".into(), "60".into()),
                 ("GCP_GAMES_DISK_GB".into(), "100".into()),
                 ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
@@ -707,5 +720,11 @@ mod tests {
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
             ]
         );
+
+        all.provider = Provider::Gcp;
+        all.gcp_gpu_count = " 2 ".into();
+        let gcp_entries = serialize_all_settings(&all);
+        assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
+        assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
     }
 }

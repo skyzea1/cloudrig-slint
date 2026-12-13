@@ -331,60 +331,126 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
-	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
-	var relevant []string
-	var nonEmpty []string
-	for _, l := range allLines {
-		t := strings.TrimSpace(l)
-		if t == "" {
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != first && b != firstUpper {
 			continue
 		}
-		nonEmpty = append(nonEmpty, t)
-		low := strings.ToLower(t)
-
-		isFailureLine := strings.Contains(low, "[cloudrig] bootstrap failed") ||
-			strings.Contains(low, "c:\\cloudrig-failed") ||
-			strings.Contains(low, "cloudrig-failed")
-		isReadyLine := strings.Contains(low, "[cloudrig] bootstrap complete") ||
-			((strings.Contains(low, "c:\\cloudrig-ready") || strings.Contains(low, "cloudrig-ready")) &&
-				!strings.Contains(low, "remove-item") &&
-				!strings.Contains(low, "if not exist") &&
-				!strings.Contains(low, "not created") &&
-				!strings.Contains(low, "skipping"))
-
-		if isFailureLine {
-			failed = true
-			ready = false
-		} else if isReadyLine {
-			ready = true
-			failed = false
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
 		}
-
-		if strings.Contains(low, "[cloudrig]") ||
-			strings.Contains(low, "cloudrig-failed") ||
-			strings.Contains(low, "startup-script") ||
-			strings.Contains(low, "reinstall") ||
-			strings.Contains(low, "setupcomplete") ||
-			strings.Contains(low, "tailscale") ||
-			strings.Contains(low, "sunshine") ||
-			strings.Contains(low, "nvidia") ||
-			strings.Contains(low, "gcemetadatascripts") ||
-			strings.Contains(low, "cloud-init") ||
-			strings.Contains(low, "setupcomplete") ||
-			strings.Contains(low, "ec2launch") {
-			relevant = append(relevant, t)
+		if matched {
+			return true
 		}
 	}
+	return false
+}
+
+func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
+	const maxLines = 40
+	var relevant []string
+	var nonEmpty []string
+	statusKnown := false
+
+	rem := raw
+	for {
+		var line string
+		if idx := strings.LastIndexByte(rem, '\n'); idx >= 0 {
+			line = rem[idx+1:]
+			rem = rem[:idx]
+		} else {
+			line = rem
+			rem = ""
+		}
+
+		t := strings.TrimSpace(line)
+		if t != "" {
+			if strings.IndexByte(t, '\r') >= 0 {
+				t = strings.ReplaceAll(t, "\r", "")
+			}
+
+			if !statusKnown && containsASCIIFold(t, "cloudrig") {
+				isFailureLine := containsASCIIFold(t, "[cloudrig] bootstrap failed") ||
+					containsASCIIFold(t, "cloudrig-failed")
+				isReadyLine := !isFailureLine && (containsASCIIFold(t, "[cloudrig] bootstrap complete") ||
+					(containsASCIIFold(t, "cloudrig-ready") &&
+						!containsASCIIFold(t, "remove-item") &&
+						!containsASCIIFold(t, "if not exist") &&
+						!containsASCIIFold(t, "not created") &&
+						!containsASCIIFold(t, "skipping")))
+				if isFailureLine {
+					failed = true
+					statusKnown = true
+				} else if isReadyLine {
+					ready = true
+					statusKnown = true
+				}
+			}
+
+			if len(relevant) < maxLines {
+				if containsASCIIFold(t, "[cloudrig]") ||
+					containsASCIIFold(t, "cloudrig-failed") ||
+					containsASCIIFold(t, "startup-script") ||
+					containsASCIIFold(t, "reinstall") ||
+					containsASCIIFold(t, "setupcomplete") ||
+					containsASCIIFold(t, "tailscale") ||
+					containsASCIIFold(t, "sunshine") ||
+					containsASCIIFold(t, "nvidia") ||
+					containsASCIIFold(t, "gcemetadatascripts") ||
+					containsASCIIFold(t, "cloud-init") ||
+					containsASCIIFold(t, "ec2launch") {
+					if relevant == nil {
+						relevant = make([]string, 0, maxLines)
+					}
+					relevant = append(relevant, t)
+				} else if len(relevant) == 0 && len(nonEmpty) < maxLines {
+					if nonEmpty == nil {
+						nonEmpty = make([]string, 0, maxLines)
+					}
+					nonEmpty = append(nonEmpty, t)
+				}
+			}
+
+			if len(relevant) == maxLines && statusKnown {
+				break
+			}
+		}
+
+		if len(rem) == 0 {
+			break
+		}
+	}
+
 	chosen := relevant
 	if len(chosen) == 0 {
 		chosen = nonEmpty
 	}
-	if len(chosen) > 40 {
-		chosen = chosen[len(chosen)-40:]
-	}
 	if len(chosen) == 0 {
-		chosen = []string{"VM is booting — waiting for first-boot startup script console output..."}
+		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+	} else {
+		slices.Reverse(chosen)
 	}
 	if failed {
 		ready = false
