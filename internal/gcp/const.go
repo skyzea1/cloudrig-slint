@@ -46,11 +46,6 @@ func BuiltInGPUMachine(machineType string) bool {
 		strings.HasPrefix(mt, "a4-")
 }
 
-// UsesBuiltInGPU is kept as a compatibility alias for BuiltInGPUMachine.
-func UsesBuiltInGPU(machineType string) bool {
-	return BuiltInGPUMachine(machineType)
-}
-
 // IsBuiltInOnlyAccelerator returns true for GCP GPUs that only exist on built-in
 // accelerator-optimized machine families (G2, G4, A2, A3, A4) and cannot be attached to N1.
 func IsBuiltInOnlyAccelerator(gpu string) bool {
