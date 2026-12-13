@@ -17,7 +17,7 @@ TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
 IDLE_MIN="${CLOUDRIG_IDLE_MIN:-15}"
 MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
 SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
-SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
+SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-}"
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -176,12 +176,15 @@ if command -v sunshine >/dev/null 2>&1; then
 capture = x11
 encoder = nvenc
 packet_size = 1024
-origin_web_ui_allowed = wan
-csrf_allowed_origins = *
+origin_web_ui_allowed = lan
 SUNCONF_EOF
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  su - gamer -c "sunshine --creds '${SUNSHINE_USER}' '${SUNSHINE_PASS}'" || true
+  if [ -z "$SUNSHINE_PASS" ]; then
+    echo "[cloudrig] [ERROR] CLOUDRIG_SUNSHINE_PASS is empty — aborting Sunshine credential setup" >&2
+    exit 1
+  fi
+  runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" || true
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]

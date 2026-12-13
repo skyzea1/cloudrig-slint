@@ -831,6 +831,23 @@ fn is_secret_key(k: &str) -> bool {
     up.contains("KEY") || up.contains("TOKEN") || up.contains("PASS") || up.contains("SECRET")
 }
 
+fn build_config_set_args() -> Vec<String> {
+    vec![
+        "config".into(),
+        "set".into(),
+        "--json".into(),
+        "--stdin".into(),
+    ]
+}
+
+fn serialize_config_entries(entries: &[(String, String)]) -> Result<Vec<u8>, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        map.insert(k.as_str(), v.as_str());
+    }
+    serde_json::to_vec(&map).map_err(|e| format!("serialize config entries: {e}"))
+}
+
 pub fn save_config_batch(
     tx: Sender<BackendEvent>,
     section: String,
@@ -855,15 +872,59 @@ pub fn save_config_batch(
             })
             .collect();
 
-        let mut args: Vec<String> = Vec::with_capacity(entries.len() + 3);
-        args.push("config".into());
-        args.push("set".into());
-        args.push("--json".into());
-        for (k, v) in &entries {
-            args.push(format!("{k}={v}"));
+        let payload = match serialize_config_entries(&entries) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(BackendEvent::SettingsSaved {
+                    section,
+                    ok: false,
+                    message: format!("Failed to encode {section_label}: {e}"),
+                    detail: format!("Save failed ({e}) for keys: {}", key_summary.join(", ")),
+                    refresh_cloud: false,
+                });
+                return;
+            }
+        };
+
+        let args = build_config_set_args();
+        let mut child = match hidden_command(&bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(BackendEvent::SettingsSaved {
+                    section,
+                    ok: false,
+                    message: format!("Failed to run backend for {section_label}: {e}"),
+                    detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
+                    refresh_cloud: false,
+                });
+                return;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(&payload) {
+                let _ = tx.send(BackendEvent::SettingsSaved {
+                    section,
+                    ok: false,
+                    message: format!("Failed to write {section_label} to backend stdin: {e}"),
+                    detail: format!(
+                        "Could not write config payload to {} stdin: {e}",
+                        bin.display()
+                    ),
+                    refresh_cloud: false,
+                });
+                let _ = child.wait();
+                return;
+            }
         }
 
-        match hidden_command(&bin).args(&args).output() {
+        match child.wait_with_output() {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let clean = extract_clean_stderr(&stderr);
@@ -899,11 +960,35 @@ pub fn save_config_batch(
                 let _ = tx.send(BackendEvent::SettingsSaved {
                     section,
                     ok: false,
-                    message: format!("Failed to run backend for {section_label}: {e}"),
-                    detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
+                    message: format!("Failed to wait on backend for {section_label}: {e}"),
+                    detail: format!("Failed waiting for {} to save settings: {e}", bin.display()),
                     refresh_cloud: false,
                 });
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_set_args_never_contain_kv_entries() {
+        let args = build_config_set_args();
+        assert_eq!(args, vec!["config", "set", "--json", "--stdin"]);
+        assert!(args.iter().all(|a| !a.contains('=')));
+    }
+
+    #[test]
+    fn serialize_config_entries_encodes_json_object() {
+        let entries = vec![
+            ("TAILSCALE_AUTH_KEY".into(), "tskey-auth-secret123".into()),
+            ("SUNSHINE_PASS".into(), "s3cr3t=pass!".into()),
+        ];
+        let raw = serialize_config_entries(&entries).expect("serialize");
+        let parsed: BTreeMap<String, String> = serde_json::from_slice(&raw).expect("valid json");
+        assert_eq!(parsed.get("TAILSCALE_AUTH_KEY").map(String::as_str), Some("tskey-auth-secret123"));
+        assert_eq!(parsed.get("SUNSHINE_PASS").map(String::as_str), Some("s3cr3t=pass!"));
+    }
 }

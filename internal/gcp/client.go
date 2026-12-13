@@ -372,21 +372,21 @@ func BuildStartupScript(env *config.Env) (string, error) {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
 	header := fmt.Sprintf(`#!/usr/bin/env bash
-export CLOUDRIG_TS_AUTH_KEY=%q
-export CLOUDRIG_TS_HOSTNAME=%q
-export CLOUDRIG_IDLE_MIN=%q
-export CLOUDRIG_MAX_SESSION_HOURS=%q
-export CLOUDRIG_SUNSHINE_USER=%q
-export CLOUDRIG_SUNSHINE_PASS=%q
-export CLOUDRIG_GAME_RES=%q
+export CLOUDRIG_TS_AUTH_KEY=%s
+export CLOUDRIG_TS_HOSTNAME=%s
+export CLOUDRIG_IDLE_MIN=%s
+export CLOUDRIG_MAX_SESSION_HOURS=%s
+export CLOUDRIG_SUNSHINE_USER=%s
+export CLOUDRIG_SUNSHINE_PASS=%s
+export CLOUDRIG_GAME_RES=%s
 `,
-		env.Get("TAILSCALE_AUTH_KEY"),
-		env.Get("TAILSCALE_HOSTNAME"),
-		env.Get("GAME_IDLE_MIN"),
-		env.Get("GAME_MAX_SESSION_HOURS"),
-		env.Get("SUNSHINE_USER"),
-		env.Get("SUNSHINE_PASS"),
-		env.Get("GAME_RES"),
+		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
+		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
+		shellSingleQuote(env.Get("GAME_IDLE_MIN")),
+		shellSingleQuote(env.Get("GAME_MAX_SESSION_HOURS")),
+		shellSingleQuote(env.Get("SUNSHINE_USER")),
+		shellSingleQuote(env.Get("SUNSHINE_PASS")),
+		shellSingleQuote(env.Get("GAME_RES")),
 	)
 	return header + "\n" + string(raw), nil
 }
@@ -424,8 +424,10 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 	winPass := cmp.Or(
 		strings.TrimSpace(env.Get("WIN_PASSWORD")),
 		strings.TrimSpace(env.Get("SUNSHINE_PASS")),
-		"CloudRig2026!",
 	)
+	if winPass == "" {
+		return "#!/usr/bin/env bash\nset -euo pipefail\necho '[cloudrig] [ERROR] WIN_PASSWORD / SUNSHINE_PASS is empty — aborting Windows reinstall credential setup' >&2\nexit 1\n"
+	}
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -501,7 +503,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
 	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+	sunPass := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("SUNSHINE_PASS")))
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Continue'\n")
@@ -516,10 +518,11 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("powercfg /change standby-timeout-ac 0 2>$null\n")
 	b.WriteString("powercfg /h off 2>$null\n")
 
-	b.WriteString("# 2. Open Windows Firewall for Sunshine/Moonlight & RDP\n")
-	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort 47984-47990 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
-	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort 47998-48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
-	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("# 2. Open Windows Firewall for Sunshine/Moonlight & RDP (scoped to Tailscale & private LAN ranges)\n")
+	b.WriteString("$allowedRanges = @('100.64.0.0/10','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort 47984-47990 -RemoteAddress $allowedRanges -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort 47998-48010 -RemoteAddress $allowedRanges -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("New-NetFirewallRule -DisplayName 'CloudRig RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress $allowedRanges -Action Allow -ErrorAction SilentlyContinue | Out-Null\n")
 
 	b.WriteString("# 3. Install NVIDIA GPU / GRID Driver for Windows 11 if missing\n")
 	b.WriteString("if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {\n")
@@ -572,10 +575,15 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 	b.WriteString("$sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("if (Test-Path $sunConfDir) {\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("}\n")
 	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
-	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
+	if sunPass == "" {
+		b.WriteString("  Write-Error 'SUNSHINE_PASS is empty; aborting Sunshine credential setup.'\n")
+		b.WriteString("  exit 1\n")
+	} else {
+		fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
+	}
 	b.WriteString("}\n")
 	b.WriteString("Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 
@@ -640,6 +648,9 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	netTier := env.Get("GCP_NETWORK_TIER")
 	useSpot := env.Get("GCP_SPOT") != "0"
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningSecrets(isWindows); err != nil {
+		return fmt.Errorf("ensure provisioning secrets: %w", err)
+	}
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string

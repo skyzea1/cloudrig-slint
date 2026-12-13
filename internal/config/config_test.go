@@ -1,7 +1,10 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -103,5 +106,58 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	}
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
+	}
+}
+
+func TestNoHardcodedPasswordDefaultAndEnsureProvisioningSecrets(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	env := Load(tmp)
+	if got := env.Get("SUNSHINE_PASS"); got != "" {
+		t.Fatalf("expected empty default SUNSHINE_PASS, got %q", got)
+	}
+	if got := env.Get("WIN_PASSWORD"); got != "" {
+		t.Fatalf("expected empty default WIN_PASSWORD, got %q", got)
+	}
+
+	// Linux VM creation generates SUNSHINE_PASS and persists with 0600 permissions
+	if err := env.EnsureProvisioningSecrets(false); err != nil {
+		t.Fatalf("EnsureProvisioningSecrets(false): %v", err)
+	}
+	sunPass := env.Get("SUNSHINE_PASS")
+	if len(sunPass) < 16 || sunPass == "cloudrig-pass" {
+		t.Fatalf("expected strong random SUNSHINE_PASS, got %q", sunPass)
+	}
+	if env.Get("WIN_PASSWORD") != "" {
+		t.Fatalf("did not expect WIN_PASSWORD generated for Linux VM, got %q", env.Get("WIN_PASSWORD"))
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(tmp)
+		if err != nil {
+			t.Fatalf("stat .env: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected .env mode 0600, got %04o", info.Mode().Perm())
+		}
+	}
+
+	// Windows VM creation preserves existing SUNSHINE_PASS and generates WIN_PASSWORD
+	if err := env.EnsureProvisioningSecrets(true); err != nil {
+		t.Fatalf("EnsureProvisioningSecrets(true): %v", err)
+	}
+	if env.Get("SUNSHINE_PASS") != sunPass {
+		t.Fatalf("expected existing SUNSHINE_PASS preserved")
+	}
+	winPass := env.Get("WIN_PASSWORD")
+	if len(winPass) < 16 || winPass == "CloudRig2026!" || winPass == "cloudrig-pass" {
+		t.Fatalf("expected strong random WIN_PASSWORD, got %q", winPass)
+	}
+
+	// Reloading from disk preserves both custom/generated passwords
+	reloaded := Load(tmp)
+	if reloaded.Get("SUNSHINE_PASS") != sunPass || reloaded.Get("WIN_PASSWORD") != winPass {
+		t.Fatalf("reloaded passwords did not match persisted values")
+	}
+	if strings.ContainsAny(sunPass+winPass, " \t\r\n'\"") {
+		t.Fatalf("generated passwords must not contain whitespace or quotes")
 	}
 }

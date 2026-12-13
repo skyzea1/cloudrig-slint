@@ -9,7 +9,7 @@ param(
     [string]$TailscaleAuthKey = "",
     [string]$TailscaleHostname = "cloudrig-box",
     [string]$SunshineUser = "cloudrig",
-    [string]$SunshinePass = "cloudrig-pass"
+    [string]$SunshinePass = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,15 +32,20 @@ if (-not (Test-Path "C:\Program Files\Sunshine\sunshine.exe")) {
     winget install --id LizardByte.Sunshine -e --accept-source-agreements --accept-package-agreements
 }
 if (Test-Path "C:\Program Files\Sunshine\sunshine.exe") {
+    if ([string]::IsNullOrWhiteSpace($SunshinePass)) {
+        Write-Error "SunshinePass is empty — provide -SunshinePass with a strong password. Aborting credential setup."
+        exit 1
+    }
     & "C:\Program Files\Sunshine\sunshine.exe" --creds $SunshineUser $SunshinePass
     Set-Service -Name "SunshineService" -StartupType Automatic -ErrorAction SilentlyContinue
     Start-Service -Name "SunshineService" -ErrorAction SilentlyContinue
 }
 
-# 3. Allow Sunshine ports through Windows Firewall (for Tailscale private interface)
+# 3. Allow Sunshine ports through Windows Firewall (scoped to Tailscale & private LAN ranges)
 Write-Host "`n[3/4] Configuring Windows Firewall for Sunshine/Moonlight..." -ForegroundColor Yellow
-New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
-New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+$allowedRanges = @("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress $allowedRanges -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress $allowedRanges -Action Allow -ErrorAction SilentlyContinue | Out-Null
 
 # 4. Next manual steps before saving your Custom Image / AMI
 Write-Host "`n[4/4] Final Driver Checklist before creating your Custom Image / AMI:" -ForegroundColor Green

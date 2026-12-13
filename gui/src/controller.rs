@@ -3461,25 +3461,20 @@ impl AppController {
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
         let state = ui.global::<AppState>();
-        let mut out = String::new();
-        out.push_str("=== CloudRig Diagnostics Log ===\n");
-        out.push_str(&format!("App Version : {}\n", APP_VERSION));
-        out.push_str(&format!("Config File : {}\n", self.env_path));
-        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
-        out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
-        out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
-        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
-        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
-        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
-        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
-        out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
-        out.push_str("================================\n\n");
-        for line in &self.logs {
-            out.push_str(&Self::ascii_safe(line));
-            out.push('\n');
-        }
-        out
+        let backend_bin = backend::find_backend().display().to_string();
+        format_diagnostics_bundle_with_meta(
+            &self.env_path,
+            &backend_bin,
+            self.provider.short_label(),
+            &state.get_vm_state(),
+            &state.get_vm_location(),
+            &state.get_spec_machine_text(),
+            &state.get_spec_os_text(),
+            &state.get_spec_storage_text(),
+            &state.get_spec_stream_text(),
+            &self.logs,
+            &self.config,
+        )
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
@@ -3535,6 +3530,7 @@ impl AppController {
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
+        let line = scrub_secrets(&line, &self.config);
         let has_ts = line.starts_with('[')
             && line.len() >= 10
             && line.as_bytes()[3] == b':'
@@ -3626,5 +3622,218 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
+    ) || up.contains("TOKEN")
+        || up.contains("PASS")
+        || up.contains("SECRET")
+        || up.contains("AUTH_KEY")
+        || up.contains("API_KEY")
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
+}
+
+fn scrub_flag_values(input: &str, flag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let flag_len = flag.len();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if input[i..].starts_with(flag) {
+            let after_flag = i + flag_len;
+            if after_flag < bytes.len() && bytes[after_flag] == b'=' {
+                out.push_str(flag);
+                out.push('=');
+                out.push_str("[REDACTED]");
+                i = advance_past_value(bytes, after_flag + 1);
+                continue;
+            } else if after_flag < bytes.len() && bytes[after_flag].is_ascii_whitespace() {
+                out.push_str(flag);
+                let mut ws_end = after_flag;
+                while ws_end < bytes.len() && (bytes[ws_end] == b' ' || bytes[ws_end] == b'\t') {
+                    out.push(bytes[ws_end] as char);
+                    ws_end += 1;
+                }
+                if ws_end < bytes.len() && bytes[ws_end] != b'\n' && bytes[ws_end] != b'\r' {
+                    out.push_str("[REDACTED]");
+                    i = advance_past_value(bytes, ws_end);
+                } else {
+                    i = ws_end;
+                }
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn advance_past_value(bytes: &[u8], start: usize) -> usize {
+    if start >= bytes.len() {
+        return start;
+    }
+    if bytes[start] == b'\'' || bytes[start] == b'"' {
+        let quote = bytes[start];
+        let mut idx = start + 1;
+        while idx < bytes.len() {
+            if bytes[idx] == quote {
+                return idx + 1;
+            }
+            idx += 1;
+        }
+        return bytes.len();
+    }
+    let mut idx = start;
+    while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn scrub_token_prefix(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if input[i..].starts_with(prefix) {
+            out.push_str("[REDACTED]");
+            let mut end = i + prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn scrub_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
+    let mut s = input.to_string();
+
+    // 1. Scrub active secret values from configuration (longest first).
+    let mut secret_vals: Vec<&str> = config
+        .iter()
+        .filter(|(k, v)| is_secret_config_key(k) && !v.trim().is_empty())
+        .map(|(_, v)| v.as_str())
+        .collect();
+    secret_vals.sort_by(|a, b| b.len().cmp(&a.len()));
+    secret_vals.dedup();
+    for secret in secret_vals {
+        if s.contains(secret) {
+            s = s.replace(secret, "[REDACTED]");
+        }
+    }
+
+    // 2. Scrub sensitive CLI flag values.
+    for flag in ["--user-data", "--authkey", "--password"] {
+        s = scrub_flag_values(&s, flag);
+    }
+
+    // 3. Scrub known token prefixes.
+    for prefix in ["tskey-", "ghp_", "github_pat_"] {
+        s = scrub_token_prefix(&s, prefix);
+    }
+
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_diagnostics_bundle_with_meta(
+    env_path: &str,
+    backend_bin: &str,
+    provider_label: &str,
+    vm_state: &str,
+    vm_location: &str,
+    machine_text: &str,
+    os_text: &str,
+    storage_text: &str,
+    stream_text: &str,
+    logs: &[String],
+    config: &BTreeMap<String, String>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("=== CloudRig Diagnostics Log ===\n");
+    out.push_str(&format!("App Version : {}\n", APP_VERSION));
+    out.push_str(&format!("Config File : {}\n", env_path));
+    out.push_str(&format!("Backend Bin : {}\n", backend_bin));
+    out.push_str(&format!("Provider    : {}\n", provider_label));
+    out.push_str(&format!("VM State    : {}\n", vm_state));
+    out.push_str(&format!("Location    : {}\n", AppController::ascii_safe(vm_location)));
+    out.push_str(&format!("Machine     : {}\n", AppController::ascii_safe(machine_text)));
+    out.push_str(&format!("OS Mode     : {}\n", AppController::ascii_safe(os_text)));
+    out.push_str(&format!("Storage     : {}\n", AppController::ascii_safe(storage_text)));
+    out.push_str(&format!("Streaming   : {}\n", AppController::ascii_safe(stream_text)));
+    out.push_str(&format!("Log Entries : {}\n", logs.len()));
+    out.push_str("================================\n\n");
+    for line in logs {
+        let scrubbed = scrub_secrets(line, config);
+        out.push_str(&AppController::ascii_safe(&scrubbed));
+        out.push('\n');
+    }
+    scrub_secrets(&out, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_diagnostics_bundle_redacts_tokens_userdata_and_active_secrets() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "SuperSecretSunshine99!".into());
+        config.insert("WIN_PASSWORD".into(), "WinAdmin#2026Pass".into());
+        config.insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-kActiveSecret-12345".into());
+        config.insert("GITHUB_TOKEN".into(), "github_pat_11ACTIVESECRET_XYZ".into());
+
+        let logs = vec![
+            "[12:00:01] [ERROR] aws ec2 run-instances --user-data IyEvdXNyL2Jpbi9lbnYgYmFzaAo= --image-id ami-123 failed".to_string(),
+            "[12:00:02] [ERROR] retry --user-data=dGVzdC1wYXlsb2Fk --instance-type g4dn.xlarge".to_string(),
+            "[12:00:03] [INFO] tailscale up --authkey=tskey-auth-kOtherKey-98765".to_string(),
+            "[12:00:04] [WARN] github token ghp_AbCdEf0123456789 and github_pat_11ABCDEF_999 failed".to_string(),
+            "[12:00:05] [INFO] active creds SuperSecretSunshine99! and WinAdmin#2026Pass".to_string(),
+        ];
+
+        let bundle = format_diagnostics_bundle_with_meta(
+            "/tmp/.env",
+            "/usr/local/bin/cloudrig",
+            "AWS",
+            "ERROR",
+            "ap-southeast-1",
+            "g4dn.xlarge",
+            "Linux",
+            "80 GB",
+            "1080p60",
+            &logs,
+            &config,
+        );
+
+        assert!(!bundle.contains("IyEvdXNyL2Jpbi9lbnYgYmFzaAo="));
+        assert!(!bundle.contains("dGVzdC1wYXlsb2Fk"));
+        assert!(!bundle.contains("tskey-auth-"));
+        assert!(!bundle.contains("ghp_AbCdEf0123456789"));
+        assert!(!bundle.contains("github_pat_11ABCDEF_999"));
+        assert!(!bundle.contains("SuperSecretSunshine99!"));
+        assert!(!bundle.contains("WinAdmin#2026Pass"));
+
+        assert!(bundle.contains("--user-data [REDACTED]"));
+        assert!(bundle.contains("--user-data=[REDACTED]"));
+        assert!(bundle.contains("[REDACTED]"));
+        assert!(bundle.contains("--image-id ami-123"));
+        assert!(bundle.contains("--instance-type g4dn.xlarge"));
     }
 }

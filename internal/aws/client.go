@@ -4,7 +4,6 @@ package aws
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -48,12 +47,81 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+var execCommandContext = exec.CommandContext
+
+var sensitiveAWSFlags = map[string]bool{
+	"--user-data":   true,
+	"--password":    true,
+	"--secret":      true,
+	"--token":       true,
+	"--auth-key":    true,
+	"--authkey":     true,
+	"--credentials": true,
+}
+
+func isSensitiveAWSFlag(flag string) bool {
+	lower := strings.ToLower(flag)
+	if sensitiveAWSFlags[lower] {
+		return true
+	}
+	return strings.Contains(lower, "password") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "token")
+}
+
+func scrubInlineSecretTokens(s string) string {
+	for _, prefix := range []string{"tskey-", "ghp_", "github_pat_"} {
+		for {
+			idx := strings.Index(s, prefix)
+			if idx < 0 {
+				break
+			}
+			end := idx + len(prefix)
+			for end < len(s) {
+				c := s[end]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '+' || c == '=' {
+					end++
+				} else {
+					break
+				}
+			}
+			s = s[:idx] + "[REDACTED]" + s[end:]
+		}
+	}
+	return s
+}
+
+func redactAWSArgs(args []string) []string {
+	redacted := make([]string, len(args))
+	redactNext := false
+	for i, a := range args {
+		if redactNext {
+			redacted[i] = "[REDACTED]"
+			redactNext = false
+			continue
+		}
+		if flag, _, hasEq := strings.Cut(a, "="); hasEq && strings.HasPrefix(flag, "--") && isSensitiveAWSFlag(flag) {
+			redacted[i] = flag + "=[REDACTED]"
+			continue
+		}
+		if strings.HasPrefix(a, "--") && isSensitiveAWSFlag(a) {
+			redacted[i] = a
+			redactNext = true
+			continue
+		}
+		redacted[i] = scrubInlineSecretTokens(a)
+	}
+	return redacted
+}
+
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
-	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
+	cmd := execCommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		safeArgs := redactAWSArgs(args)
+		safeOut := scrubInlineSecretTokens(strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(safeArgs, " "), safeOut, err)
 	}
 	return out, nil
 }
@@ -125,8 +193,12 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	keyName := env.Get("AWS_KEY_NAME")
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
+	if err := env.EnsureProvisioningSecrets(isWindows); err != nil {
+		return fmt.Errorf("ensure provisioning secrets: %w", err)
+	}
+
 	var amiID string
-	var userDataB64 string
+	var userData string
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
@@ -139,11 +211,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			script := gcp.BuildWindowsReinstallScript(env, false)
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+			userData = gcp.BuildWindowsReinstallScript(env, false)
 		} else {
-			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+			userData = "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 		}
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
@@ -158,7 +228,29 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		if err != nil {
 			return err
 		}
-		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+		userData = script
+	}
+
+	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp user-data file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod temp user-data file: %w", err)
+		}
+	}
+	if _, err := tmpFile.WriteString(userData); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp user-data file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp user-data file: %w", err)
 	}
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
@@ -173,7 +265,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", blockDev,
-		"--user-data", userDataB64,
+		"--user-data", "fileb://" + tmpPath,
 		"--tag-specifications", tags,
 	}
 	if keyName != "" {
@@ -183,7 +275,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err := runAWS(ctx, region, args...)
+	_, err = runAWS(ctx, region, args...)
 	return err
 }
 

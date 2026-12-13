@@ -5,12 +5,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -921,7 +926,65 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 	}
 }
 
+func parseConfigStdin(r io.Reader) ([][2]string, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read config stdin: %w", err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty config stdin")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return nil, fmt.Errorf("parse JSON config from stdin: %w", err)
+		}
+		if len(obj) == 0 {
+			return nil, fmt.Errorf("empty JSON object on stdin")
+		}
+		entries := make([][2]string, 0, len(obj))
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			norm := strings.ToUpper(strings.TrimSpace(k))
+			if norm == "" {
+				return nil, fmt.Errorf("empty config key in JSON stdin")
+			}
+			entries = append(entries, [2]string{norm, obj[k]})
+		}
+		return entries, nil
+	}
+
+	var entries [][2]string
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid config line on stdin (expected KEY=VALUE)")
+		}
+		norm := strings.ToUpper(strings.TrimSpace(k))
+		if norm == "" {
+			return nil, fmt.Errorf("empty config key on stdin")
+		}
+		entries = append(entries, [2]string{norm, v})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan config stdin: %w", err)
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no config entries found on stdin")
+	}
+	return entries, nil
+}
+
 func handleConfig(env *config.Env, args []string, out *output.Out) int {
+	return handleConfigWithStdin(env, args, os.Stdin, out)
+}
+
+func handleConfigWithStdin(env *config.Env, args []string, stdin io.Reader, out *output.Out) int {
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -955,12 +1018,32 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		return 0
 	case "set":
 		if len(args) < 2 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ... or --stdin)")
 			return 1
 		}
 		absPath, err := filepath.Abs(env.Path)
 		if err != nil {
 			absPath = env.Path
+		}
+		useStdin := false
+		for _, a := range args[1:] {
+			if a == "--stdin" {
+				useStdin = true
+				break
+			}
+		}
+		if useStdin {
+			entries, err := parseConfigStdin(stdin)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if err := env.SetBatch(entries); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("config-set", fmt.Sprintf("Saved %d setting(s) to %s", len(entries), absPath))
+			return 0
 		}
 		// Batch mode: one or more KEY=VALUE arguments
 		allKV := true
@@ -976,7 +1059,7 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 				k, v, _ := strings.Cut(a, "=")
 				k = strings.ToUpper(strings.TrimSpace(k))
 				if k == "" {
-					out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+					out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ... or --stdin)")
 					return 1
 				}
 				entries = append(entries, [2]string{k, v})
@@ -989,13 +1072,13 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 			return 0
 		}
 		if len(args) < 3 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ... or --stdin)")
 			return 1
 		}
 		key := strings.ToUpper(strings.TrimSpace(args[1]))
 		val := args[2]
 		if key == "" {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ... or --stdin)")
 			return 1
 		}
 		if err := env.Set(key, val); err != nil {
@@ -1005,7 +1088,7 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		out.OK("config-set", fmt.Sprintf("Saved %s to %s", key, absPath))
 		return 0
 	default:
-		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>]")
+		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>|--stdin]")
 		return 1
 	}
 }
