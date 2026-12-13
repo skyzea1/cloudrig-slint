@@ -831,7 +831,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         match run_json_cmd(&["bootstrap-log", "--json"]) {
             Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {

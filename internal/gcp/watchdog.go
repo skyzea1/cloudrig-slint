@@ -137,9 +137,5 @@ func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cron
 	payload := map[string]any{
 		"resourcePolicies": []string{policyRef},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, payload, c.waitOp)
 }
