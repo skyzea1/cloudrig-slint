@@ -48,7 +48,7 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-var execAWS = defaultRunAWS
+var runAWSFunc = defaultRunAWS
 
 func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
@@ -61,7 +61,7 @@ func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, 
 }
 
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
-	return execAWS(ctx, region, args...)
+	return runAWSFunc(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.

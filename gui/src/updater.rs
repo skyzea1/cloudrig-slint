@@ -1,12 +1,13 @@
 use crate::state::{BackendEvent, UpdateInfo};
 use serde::Deserialize;
-use std::fs;
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const GITHUB_REPO: &str = "skyzea1/cloudrig-slint";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/releases";
@@ -144,6 +145,258 @@ pub fn read_github_token() -> String {
     String::new()
 }
 
+static ENV_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_temp_file(parent: &Path) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = ENV_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".env.{pid}.{nanos}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp .env: {e}")),
+        }
+    }
+    Err("create temp .env: could not allocate unique temp file".to_string())
+}
+
+#[cfg(unix)]
+fn restrict_env_permissions(path: &Path, file: Option<&fs::File>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = fs::Permissions::from_mode(0o600);
+    if let Some(f) = file {
+        f.set_permissions(perms)
+            .map_err(|e| format!("set .env permissions: {e}"))
+    } else {
+        fs::set_permissions(path, perms).map_err(|e| format!("set .env permissions: {e}"))
+    }
+}
+
+#[cfg(windows)]
+fn restrict_env_permissions(path: &Path, _file: Option<&fs::File>) -> Result<(), String> {
+    apply_owner_only_dacl(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_env_permissions(_path: &Path, _file: Option<&fs::File>) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            p_object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(format!(
+                "open process token: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let res = (|| -> Result<(), String> {
+            let mut buf_len: u32 = 0;
+            GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut buf_len);
+            if buf_len == 0 {
+                return Err(format!(
+                    "query token user size: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut buf = vec![0u8; buf_len as usize];
+            if GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_len,
+                &mut buf_len,
+            ) == 0
+            {
+                return Err(format!(
+                    "get token user: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let token_user = &*(buf.as_ptr() as *const TokenUser);
+            let mut sid_ptr: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null()
+            {
+                return Err(format!(
+                    "convert SID to string: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut len = 0usize;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+            LocalFree(sid_ptr as *mut c_void);
+
+            let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid_str})")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: *mut c_void = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return Err(format!(
+                    "convert SDDL to security descriptor: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let dacl_res = (|| -> Result<(), String> {
+                let mut dacl_present: i32 = 0;
+                let mut dacl: *mut c_void = null_mut();
+                let mut dacl_defaulted: i32 = 0;
+                if GetSecurityDescriptorDacl(
+                    sd,
+                    &mut dacl_present,
+                    &mut dacl,
+                    &mut dacl_defaulted,
+                ) == 0
+                    || dacl_present == 0
+                {
+                    return Err(format!(
+                        "extract DACL: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+
+                let mut path_w: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let status = SetNamedSecurityInfoW(
+                    path_w.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                );
+                if status != 0 {
+                    return Err(format!(
+                        "set owner-only DACL on {}: {}",
+                        path.display(),
+                        std::io::Error::from_raw_os_error(status as i32)
+                    ));
+                }
+                Ok(())
+            })();
+
+            LocalFree(sd);
+            dacl_res
+        })();
+
+        CloseHandle(token);
+        res
+    }
+}
+
+fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| format!("write .env: {e}"))?;
+    restrict_env_permissions(path, Some(&file))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| format!("write .env: {e}"))?;
+    file.flush().map_err(|e| format!("flush .env: {e}"))?;
+    Ok(())
+}
+
 /// Saves or updates `GITHUB_TOKEN` in `.env` atomically without disturbing other settings.
 pub fn save_github_token(token: &str) -> Result<(), String> {
     let clean = sanitize_token(token);
@@ -168,11 +421,26 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, &out).map_err(|e| format!("write temp .env: {e}"))?;
-    if fs::rename(&tmp, &path).is_err() {
-        fs::write(&path, &out).map_err(|e| format!("write .env: {e}"))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (tmp, mut file) = create_unique_temp_file(parent)?;
+    let write_res = (|| -> Result<(), String> {
+        restrict_env_permissions(&tmp, Some(&file))?;
+        file.write_all(out.as_bytes())
+            .map_err(|e| format!("write temp .env: {e}"))?;
+        file.flush().map_err(|e| format!("flush temp .env: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        write_direct_restricted(&path, &out)?;
     }
     Ok(())
 }
@@ -470,4 +738,142 @@ pub fn apply_update(
             restart_exe: Some(exe_path.display().to_string()),
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(val: &Path) -> Self {
+            let prev = std::env::var("CLOUDRIG_ENV").ok();
+            std::env::set_var("CLOUDRIG_ENV", val);
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("CLOUDRIG_ENV", v),
+                None => std::env::remove_var("CLOUDRIG_ENV"),
+            }
+        }
+    }
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-updater-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_github_token_preserves_0600_and_ignores_predictable_tmp() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = make_test_dir("perms");
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        // Pre-create a predictable {path}.tmp symlink pointing to a decoy file.
+        let decoy = dir.join("decoy.txt");
+        fs::write(&decoy, "untouched").expect("write decoy");
+        let predictable_tmp = PathBuf::from(format!("{}.tmp", env_path.display()));
+        symlink(&decoy, &predictable_tmp).expect("create .env.tmp symlink");
+
+        let _guard = EnvGuard::set(&env_path);
+        save_github_token("MARKER_TOK").expect("save_github_token failed");
+
+        let mode = fs::metadata(&env_path)
+            .expect("stat .env")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected .env mode 0600, got {:o}", mode);
+
+        let content = fs::read_to_string(&env_path).expect("read .env");
+        assert!(content.contains("SUNSHINE_PASS=MARKER_SECRET"));
+        assert!(content.contains("GITHUB_TOKEN=MARKER_TOK"));
+
+        let decoy_content = fs::read_to_string(&decoy).expect("read decoy");
+        assert_eq!(decoy_content, "untouched", "predictable .tmp symlink was followed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_direct_restricted_tightens_loose_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = make_test_dir("direct");
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "OLD=1\n").expect("seed loose .env");
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+        write_direct_restricted(&env_path, "GITHUB_TOKEN=DIRECT_TOK\n")
+            .expect("write_direct_restricted failed");
+
+        let mode = fs::metadata(&env_path)
+            .expect("stat .env")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0600 after direct write, got {:o}", mode);
+        assert_eq!(
+            fs::read_to_string(&env_path).expect("read .env"),
+            "GITHUB_TOKEN=DIRECT_TOK\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_github_token_handles_relative_env_path_and_updates_keys() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = make_test_dir("rel");
+        let orig_cwd = std::env::current_dir().expect("get cwd");
+        std::env::set_current_dir(&dir).expect("chdir to test dir");
+
+        let _guard = EnvGuard::set(Path::new(".env"));
+        let res = (|| -> Result<(), String> {
+            save_github_token("Bearer tok_one")?;
+            let first = fs::read_to_string(".env").map_err(|e| e.to_string())?;
+            assert_eq!(first, "GITHUB_TOKEN=tok_one\n");
+
+            save_github_token("tok_two")?;
+            let second = fs::read_to_string(".env").map_err(|e| e.to_string())?;
+            assert_eq!(second, "GITHUB_TOKEN=tok_two\n");
+
+            // Ensure no leftover .tmp files remain in the directory.
+            let entries: Vec<String> = fs::read_dir(".")
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec![".env".to_string()]);
+            Ok(())
+        })();
+
+        std::env::set_current_dir(&orig_cwd).expect("restore cwd");
+        let _ = fs::remove_dir_all(&dir);
+        res.expect("relative path test failed");
+    }
 }

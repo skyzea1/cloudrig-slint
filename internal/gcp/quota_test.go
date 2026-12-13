@@ -59,7 +59,7 @@ func TestCheckGPUQuotasOffline(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newTestClient(srv, "asia-southeast1-b", "asia-southeast1")
+		c := newTestServerClient(srv, "asia-southeast1-b", "asia-southeast1")
 		rep, err := c.CheckGPUQuotas(context.Background())
 		if err != nil {
 			t.Fatalf("CheckGPUQuotas failed: %v", err)
@@ -110,7 +110,7 @@ func TestCheckGPUQuotasOffline(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newTestClient(srv, "asia-southeast1-b", "asia-southeast1")
+		c := newTestServerClient(srv, "asia-southeast1-b", "asia-southeast1")
 		rep, err := c.CheckGPUQuotas(context.Background())
 		if err != nil {
 			t.Fatalf("CheckGPUQuotas failed: %v", err)
@@ -148,7 +148,7 @@ func TestCheckGPUQuotasOffline(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newTestClient(srv, "asia-southeast1-b", "asia-southeast1")
+		c := newTestServerClient(srv, "asia-southeast1-b", "asia-southeast1")
 		rep, err := c.CheckGPUQuotas(context.Background())
 		if err != nil {
 			t.Fatalf("CheckGPUQuotas failed: %v", err)
@@ -179,7 +179,7 @@ func TestCheckGPUQuotasOffline(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newTestClient(srv, "asia-southeast1-b", "asia-southeast1")
+		c := newTestServerClient(srv, "asia-southeast1-b", "asia-southeast1")
 		rep, err := c.CheckGPUQuotas(context.Background())
 		if err != nil {
 			t.Fatalf("CheckGPUQuotas failed: %v", err)

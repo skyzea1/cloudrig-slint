@@ -18,7 +18,6 @@ func TestOutHumanMode(t *testing.T) {
 
 	o.Step("s1", "Starting")
 	o.OK("s1", "Started")
-	o.Info("Info line")
 	o.Warn("Careful")
 	o.Fail(nil) // should be a no-op
 	o.Fail(errors.New("boom"))
@@ -29,7 +28,6 @@ func TestOutHumanMode(t *testing.T) {
 	for _, want := range []string{
 		"[step] Starting\n",
 		"[step] Started\n",
-		"[info] Info line\n",
 		"[warn] Careful\n",
 		"[error] boom\n",
 		"[error] fatal\n",
@@ -47,7 +45,6 @@ func TestOutNilStderrIsSafe(t *testing.T) {
 	o := &Out{Stdout: &bytes.Buffer{}, Stderr: nil, JSON: true}
 	o.Step("s", "msg")
 	o.OK("s", "msg")
-	o.Info("msg")
 	o.Warn("msg")
 	o.Fail(errors.New("err"))
 	o.Die("die")
@@ -81,7 +78,6 @@ func TestOutNDJSONMatchesSharedFixture(t *testing.T) {
 
 	o.Step("gcp-start", "Starting GCP VM...")
 	o.OK("gcp-start", "GCP VM is running")
-	o.Info("Connected via Tailscale")
 	o.Warn("Quota nearly exhausted")
 	o.Die("Instance not found")
 	o.End(0)

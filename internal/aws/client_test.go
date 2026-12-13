@@ -11,10 +11,10 @@ import (
 
 func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
-	orig := execAWS
-	execAWS = fn
+	orig := runAWSFunc
+	runAWSFunc = fn
 	t.Cleanup(func() {
-		execAWS = orig
+		runAWSFunc = orig
 	})
 }
 

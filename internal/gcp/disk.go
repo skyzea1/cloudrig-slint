@@ -66,11 +66,7 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 		},
 	}
 	createURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks", c.baseURL(), c.Project, c.Zone)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -101,11 +97,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	payload := map[string]any{
 		"sizeGb": strconv.Itoa(newSizeGB),
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, resizeURL, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, resizeURL, payload, c.waitOp)
 }
 
 // RestoreGamesDiskFromSnapshot creates the persistent games disk in the client's
@@ -133,11 +125,7 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 		payload["sizeGb"] = strconv.Itoa(sizeGB)
 	}
 	createURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks", c.baseURL(), c.Project, c.Zone)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -171,11 +159,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 			"managed-by": managedByLabelValue,
 		},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, url, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return snapName, nil
