@@ -60,6 +60,9 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 		return "", fmt.Errorf("invalid timezone %q: %s", timeZone, msg)
 	}
 	region := c.EffectiveRegion()
+	if region == "" {
+		return "", fmt.Errorf("GCP region is required to ensure daily stop schedule")
+	}
 	policyName := SchedulePolicyName(instanceName)
 	getURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
@@ -68,11 +71,8 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)
 
 	var existing gceResourcePolicyResp
-	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
-	if err != nil {
-		return "", err
-	}
-	if code == http.StatusOK {
+	_, err = c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
+	if err == nil {
 		existingCron := ""
 		existingTZ := ""
 		if existing.InstanceSchedulePolicy != nil {
@@ -91,9 +91,9 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 				return "", err
 			}
 			var detachOp gceOperation
-			if dCode, dErr := c.doJSON(ctx, http.MethodPost, detachURL, map[string]any{
+			if _, dErr := c.doJSON(ctx, http.MethodPost, detachURL, map[string]any{
 				"resourcePolicies": []string{policyRef},
-			}, &detachOp); dErr == nil && dCode >= 200 && dCode < 300 && detachOp.Name != "" {
+			}, &detachOp); dErr == nil && detachOp.Name != "" {
 				if err := c.waitOp(ctx, detachOp.Name); err != nil {
 					return "", fmt.Errorf("detach outdated schedule policy %s: %w", policyName, err)
 				}
@@ -102,6 +102,8 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 		if err := c.DeleteDailyStopSchedule(ctx, instanceName); err != nil {
 			return "", fmt.Errorf("replace outdated schedule policy %s: %w", policyName, err)
 		}
+	} else if !IsNotFound(err) {
+		return "", err
 	}
 
 	payload := map[string]any{
@@ -132,18 +134,20 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 // Missing policies (404) are treated as already deleted.
 func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName string) error {
 	region := c.EffectiveRegion()
+	if region == "" {
+		return fmt.Errorf("GCP region is required to delete daily stop schedule")
+	}
 	policyName := SchedulePolicyName(instanceName)
 	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return err
 	}
 	var op gceOperation
-	code, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op)
-	if err != nil {
+	if _, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
 		return err
-	}
-	if code == http.StatusNotFound {
-		return nil
 	}
 	return c.waitRegionalOp(ctx, region, op.Name)
 }
@@ -151,6 +155,9 @@ func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName strin
 // ListResourcePolicies lists GCP Instance Schedule policies in the client's region.
 func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, error) {
 	region := c.EffectiveRegion()
+	if region == "" {
+		return nil, fmt.Errorf("GCP region is required to list resource policies")
+	}
 	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
 	if err != nil {
 		return nil, err
@@ -191,6 +198,16 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 
 // AttachDailyStopSchedule attaches the cloud-side daily stop schedule to an existing VM.
 func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) error {
+	if err := validateGCPName("instance", instanceName); err != nil {
+		return err
+	}
+	_, found, err := c.resolveInstanceZone(ctx, instanceName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %s", instanceName, c.Project)
+	}
 	policyRef, err := c.EnsureDailyStopSchedule(ctx, instanceName, cronExpr, timeZone)
 	if err != nil || policyRef == "" {
 		return err

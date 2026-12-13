@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -21,6 +22,51 @@ func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args 
 	t.Cleanup(func() {
 		runAWSFunc = orig
 	})
+}
+
+type awsCall struct {
+	region string
+	args   []string
+}
+
+func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
+	t.Helper()
+	stubExecAWS(t, fn)
+
+	origTimeout := volumeDetachTimeout
+	origPoll := volumeDetachPollInterval
+
+	volumeDetachTimeout = 40 * time.Millisecond
+	volumeDetachPollInterval = 5 * time.Millisecond
+
+	terminatedVolumesMu.Lock()
+	terminatedVolumes = map[string][]string{}
+	terminatedVolumesMu.Unlock()
+
+	t.Cleanup(func() {
+		volumeDetachTimeout = origTimeout
+		volumeDetachPollInterval = origPoll
+		terminatedVolumesMu.Lock()
+		terminatedVolumes = map[string][]string{}
+		terminatedVolumesMu.Unlock()
+	})
+}
+
+func testAWSEnv(overrides map[string]string) *config.Env {
+	vals := map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+		"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+		"AWS_DISK_GB":       "80",
+		"AWS_DISK_TYPE":     "gp3",
+		"AWS_SPOT":          "1",
+		"VM_OS_MODE":        "windows",
+		"AWS_CUSTOM_AMI":    "ami-0123456789abcdef0",
+	}
+	for k, v := range overrides {
+		vals[k] = v
+	}
+	return &config.Env{Values: vals}
 }
 
 func makeTestEnv(overrides map[string]string) *config.Env {
@@ -68,6 +114,409 @@ func baseAWSEnv(overrides map[string]string) *config.Env {
 		vals[k] = v
 	}
 	return &config.Env{Values: vals}
+}
+
+func tagSpecsFromArgs(t *testing.T, args []string) []tagSpecification {
+	t.Helper()
+	raw, ok := findArgValue(args, "--tag-specifications")
+	if !ok {
+		t.Fatalf("missing --tag-specifications in args: %v", args)
+	}
+	var specs []tagSpecification
+	if err := json.Unmarshal([]byte(raw), &specs); err != nil {
+		t.Fatalf("unmarshal --tag-specifications %q: %v", raw, err)
+	}
+	return specs
+}
+
+func assertTagSpecsEqual(t *testing.T, got, want []tagSpecification) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("tag specifications length mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	for i := range want {
+		if got[i].ResourceType != want[i].ResourceType || !slices.Equal(got[i].Tags, want[i].Tags) {
+			t.Fatalf("tag specification[%d] mismatch:\ngot:  %+v\nwant: %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
+	var calls []awsCall
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{"AWS_SPOT": "1"})
+	if err := CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance() error: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 AWS call, got %d", len(calls))
+	}
+	args := calls[0].args
+	if len(args) < 2 || args[0] != "ec2" || args[1] != "run-instances" {
+		t.Fatalf("expected ec2 run-instances, got %v", args)
+	}
+
+	wantTags := []ec2Tag{
+		{Key: "Name", Value: "cloudrig-box"},
+		{Key: "ManagedBy", Value: "cloudrig-slint"},
+	}
+	wantSpecs := []tagSpecification{
+		{ResourceType: "instance", Tags: wantTags},
+		{ResourceType: "volume", Tags: wantTags},
+		{ResourceType: "spot-instances-request", Tags: wantTags},
+	}
+	gotSpecs := tagSpecsFromArgs(t, args)
+	assertTagSpecsEqual(t, gotSpecs, wantSpecs)
+
+	marketIdx := slices.Index(args, "--instance-market-options")
+	if marketIdx < 0 || marketIdx+1 >= len(args) {
+		t.Fatalf("expected --instance-market-options in args: %v", args)
+	}
+	marketOpts := args[marketIdx+1]
+	if !strings.Contains(marketOpts, `"SpotInstanceType":"persistent"`) || !strings.Contains(marketOpts, `"InstanceInterruptionBehavior":"stop"`) {
+		t.Fatalf("expected persistent spot with stop interruption behavior, got %s", marketOpts)
+	}
+}
+
+func TestCreateInstanceTagSpecificationsOnDemand(t *testing.T) {
+	var calls []awsCall
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{"AWS_SPOT": "0"})
+	if err := CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance() error: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 AWS call, got %d", len(calls))
+	}
+	args := calls[0].args
+
+	wantTags := []ec2Tag{
+		{Key: "Name", Value: "cloudrig-box"},
+		{Key: "ManagedBy", Value: "cloudrig-slint"},
+	}
+	wantSpecs := []tagSpecification{
+		{ResourceType: "instance", Tags: wantTags},
+		{ResourceType: "volume", Tags: wantTags},
+	}
+	gotSpecs := tagSpecsFromArgs(t, args)
+	assertTagSpecsEqual(t, gotSpecs, wantSpecs)
+	if slices.Contains(args, "--instance-market-options") {
+		t.Fatalf("did not expect --instance-market-options for On-Demand instance: %v", args)
+	}
+}
+
+func TestGetStatusDecodesSpotRequestAndVolumes(t *testing.T) {
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		return []byte(`{
+			"Reservations": [{
+				"Instances": [{
+					"InstanceId": "i-0abc1234",
+					"InstanceType": "g4dn.xlarge",
+					"PublicIpAddress": "203.0.113.10",
+					"InstanceLifecycle": "spot",
+					"SpotInstanceRequestId": "sir-98765432",
+					"State": {"Name": "running"},
+					"BlockDeviceMappings": [
+						{"DeviceName": "/dev/sda1", "Ebs": {"VolumeId": "vol-11111111"}},
+						{"DeviceName": "/dev/sdb", "Ebs": {"VolumeId": "vol-22222222"}},
+						{"DeviceName": "/dev/sdc", "Ebs": {"VolumeId": "vol-11111111"}}
+					]
+				}]
+			}]
+		}`), nil
+	})
+
+	st, err := GetStatus(context.Background(), testAWSEnv(nil))
+	if err != nil {
+		t.Fatalf("GetStatus() error: %v", err)
+	}
+	if !st.Exists || st.InstanceID != "i-0abc1234" || !st.Spot {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	if st.SpotInstanceRequestID != "sir-98765432" {
+		t.Fatalf("SpotInstanceRequestID = %q, want sir-98765432", st.SpotInstanceRequestID)
+	}
+	wantVols := []string{"vol-11111111", "vol-22222222"}
+	if !slices.Equal(st.VolumeIDs, wantVols) {
+		t.Fatalf("VolumeIDs = %v, want %v", st.VolumeIDs, wantVols)
+	}
+}
+
+func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
+	var order []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef1",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spot001",
+						"State": {"Name": "running"},
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-0123456789abcdef1"}}]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			if !slices.Contains(args, "sir-spot001") {
+				t.Fatalf("expected sir-spot001 in cancel args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			if !slices.Contains(args, "i-0123456789abcdef1") {
+				t.Fatalf("expected i-0123456789abcdef1 in terminate args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstance(context.Background(), testAWSEnv(nil)); err != nil {
+		t.Fatalf("DeleteInstance() error: %v", err)
+	}
+	wantOrder := []string{
+		"ec2 describe-instances",
+		"ec2 cancel-spot-instance-requests",
+		"ec2 terminate-instances",
+		"scheduler delete-schedule",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
+	}
+}
+
+func TestDeleteInstanceSpotCancelFailureSkipsTerminate(t *testing.T) {
+	var calledTerminate bool
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef2",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spot002",
+						"State": {"Name": "running"}
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			return nil, errors.New("AccessDenied: cannot cancel spot request")
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			calledTerminate = true
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	err := DeleteInstance(context.Background(), testAWSEnv(nil))
+	if err == nil {
+		t.Fatal("expected error when cancel-spot-instance-requests fails, got nil")
+	}
+	if !strings.Contains(err.Error(), "sir-spot002") {
+		t.Fatalf("expected error to mention spot request ID, got: %v", err)
+	}
+	if calledTerminate {
+		t.Fatal("terminate-instances must not be called when cancel-spot-instance-requests fails")
+	}
+}
+
+func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
+	var order []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef3",
+						"State": {"Name": "stopped"}
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstance(context.Background(), testAWSEnv(map[string]string{"AWS_SPOT": "0"})); err != nil {
+		t.Fatalf("DeleteInstance() error: %v", err)
+	}
+	wantOrder := []string{
+		"ec2 describe-instances",
+		"ec2 terminate-instances",
+		"scheduler delete-schedule",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
+	}
+}
+
+func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
+	const (
+		volLegacyUntagged = "vol-0000000000000001"
+		volAutoDeleted    = "vol-0000000000000002"
+		volTaggedShared   = "vol-0000000000000003"
+		volTaggedOrphan   = "vol-0000000000000004"
+	)
+
+	legacyPolls := 0
+	var deletedIDs []string
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef4",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-legacy001",
+						"State": {"Name": "running"},
+						"BlockDeviceMappings": [
+							{"Ebs": {"VolumeId": "` + volLegacyUntagged + `"}},
+							{"Ebs": {"VolumeId": "` + volAutoDeleted + `"}},
+							{"Ebs": {"VolumeId": "` + volTaggedShared + `"}}
+						]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			volID := args[slices.Index(args, "--volume-ids")+1]
+			switch volID {
+			case volLegacyUntagged:
+				legacyPolls++
+				if legacyPolls == 1 {
+					return []byte(`{"Volumes":[{"VolumeId":"` + volLegacyUntagged + `","State":"in-use"}]}`), nil
+				}
+				return []byte(`{"Volumes":[{"VolumeId":"` + volLegacyUntagged + `","State":"available"}]}`), nil
+			case volAutoDeleted:
+				return nil, errors.New("An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation")
+			case volTaggedShared:
+				return []byte(`{"Volumes":[{"VolumeId":"` + volTaggedShared + `","State":"available"}]}`), nil
+			default:
+				t.Fatalf("unexpected volume poll: %s", volID)
+				return nil, nil
+			}
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters value in %v", args)
+			}
+			var gotFilters []ec2Filter
+			if err := json.Unmarshal([]byte(rawFilters), &gotFilters); err != nil {
+				t.Fatalf("unmarshal --filters %q: %v", rawFilters, err)
+			}
+			hasManagedBy := false
+			for _, f := range gotFilters {
+				if f.Name == "tag:ManagedBy" && slices.Equal(f.Values, []string{"cloudrig-slint"}) {
+					hasManagedBy = true
+				}
+			}
+			if !hasManagedBy {
+				t.Fatalf("expected ManagedBy=cloudrig-slint JSON filter, got %+v", gotFilters)
+			}
+			return []byte(`{"Volumes":[{"VolumeId":"` + volTaggedShared + `"},{"VolumeId":"` + volTaggedOrphan + `"}]}`), nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			volID := args[slices.Index(args, "--volume-id")+1]
+			deletedIDs = append(deletedIDs, volID)
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	env := testAWSEnv(nil)
+	if err := DeleteInstance(context.Background(), env); err != nil {
+		t.Fatalf("DeleteInstance() error: %v", err)
+	}
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("deleted count = %d, want 3", n)
+	}
+	wantDeleted := []string{volTaggedShared, volLegacyUntagged, volTaggedOrphan}
+	if !slices.Equal(deletedIDs, wantDeleted) {
+		t.Fatalf("deleted volume IDs = %v, want %v", deletedIDs, wantDeleted)
+	}
+	if legacyPolls < 2 {
+		t.Fatalf("expected legacy volume to be polled until detached, got %d polls", legacyPolls)
+	}
+}
+
+func TestDeleteRelatedVolumesDetachTimeoutAndDeleteError(t *testing.T) {
+	const (
+		volStuck = "vol-00000000000000a1"
+		volOK    = "vol-00000000000000a2"
+		volFail  = "vol-00000000000000a3"
+	)
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			return []byte(`{"Volumes":[{"VolumeId":"` + volStuck + `","State":"in-use"}]}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			return []byte(`{"Volumes":[{"VolumeId":"` + volOK + `"},{"VolumeId":"` + volFail + `"}]}`), nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			volID := args[slices.Index(args, "--volume-id")+1]
+			if volID == volFail {
+				return nil, errors.New("UnauthorizedOperation")
+			}
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(nil), volStuck)
+	if n != 1 {
+		t.Fatalf("deleted count = %d, want 1", n)
+	}
+	if err == nil {
+		t.Fatal("expected error for detach timeout and delete-volume failure, got nil")
+	}
+	if !strings.Contains(err.Error(), volStuck) {
+		t.Fatalf("expected timeout error mentioning %s, got: %v", volStuck, err)
+	}
+	if !strings.Contains(err.Error(), volFail) {
+		t.Fatalf("expected delete error mentioning %s, got: %v", volFail, err)
+	}
 }
 
 func TestCreateInstanceRejectsMalformedInputsBeforeExec(t *testing.T) {
@@ -168,14 +617,14 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 	}
 
 	// Verify the marshaled JSON arguments parse cleanly back to the exact expected structures.
+	commonTags := []ec2Tag{
+		{Key: "Name", Value: injectedName},
+		{Key: "ManagedBy", Value: "cloudrig-slint"},
+	}
 	expectedTags, _ := json.Marshal([]tagSpecification{
-		{
-			ResourceType: "instance",
-			Tags: []ec2Tag{
-				{Key: "Name", Value: injectedName},
-				{Key: "ManagedBy", Value: "cloudrig-slint"},
-			},
-		},
+		{ResourceType: "instance", Tags: commonTags},
+		{ResourceType: "volume", Tags: commonTags},
+		{ResourceType: "spot-instances-request", Tags: commonTags},
 	})
 	if !slices.Contains(allArgs, string(expectedTags)) {
 		t.Fatalf("expected JSON tag specification %s in args:\n%s", string(expectedTags), joined)
