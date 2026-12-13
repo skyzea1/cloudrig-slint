@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -19,16 +22,66 @@ import (
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	InstanceID   string  `json:"instance_id,omitempty"`
-	Name         string  `json:"name"`
-	Region       string  `json:"region"`
-	MachineType  string  `json:"machine_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"`
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider              string   `json:"provider"`
+	Exists                bool     `json:"exists"`
+	InstanceID            string   `json:"instance_id,omitempty"`
+	SpotInstanceRequestID string   `json:"spot_instance_request_id,omitempty"`
+	VolumeIDs             []string `json:"volume_ids,omitempty"`
+	Name                  string   `json:"name"`
+	Region                string   `json:"region"`
+	MachineType           string   `json:"machine_type"`
+	Spot                  bool     `json:"spot"`
+	Status                string   `json:"status"`
+	ExternalIP            string   `json:"external_ip,omitempty"`
+	EstHourlyUSD          float64  `json:"est_hourly_usd"`
+}
+
+const (
+	defaultStartWaitTimeout = 180 * time.Second
+	defaultStartPollDelay   = 3 * time.Second
+)
+
+var (
+	runAWSFunc               = runAWSExec
+	startPollDelay           = defaultStartPollDelay
+	volumeDetachTimeout      = 60 * time.Second
+	volumeDetachPollInterval = 2 * time.Second
+
+	terminatedVolumesMu sync.Mutex
+	terminatedVolumes   = map[string][]string{}
+)
+
+func recordTerminatedVolumes(region string, volumeIDs []string) {
+	if len(volumeIDs) == 0 {
+		return
+	}
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	existing := terminatedVolumes[region]
+	seen := make(map[string]struct{}, len(existing)+len(volumeIDs))
+	for _, id := range existing {
+		seen[id] = struct{}{}
+	}
+	for _, id := range volumeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		existing = append(existing, id)
+	}
+	terminatedVolumes[region] = existing
+}
+
+func consumeTerminatedVolumes(region string) []string {
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	vols := terminatedVolumes[region]
+	delete(terminatedVolumes, region)
+	return vols
 }
 
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
@@ -48,9 +101,11 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-var runAWSFunc = runAWS
-
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return runAWSFunc(ctx, region, args...)
+}
+
+func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -90,17 +145,23 @@ func parseDescribeInstancesStatus(raw []byte, fallbackName, region string) (*Ins
 	var resp struct {
 		Reservations []struct {
 			Instances []struct {
-				InstanceId        string `json:"InstanceId"`
-				InstanceType      string `json:"InstanceType"`
-				PublicIpAddress   string `json:"PublicIpAddress"`
-				InstanceLifecycle string `json:"InstanceLifecycle"`
-				State             struct {
+				InstanceId            string `json:"InstanceId"`
+				InstanceType          string `json:"InstanceType"`
+				PublicIpAddress       string `json:"PublicIpAddress"`
+				InstanceLifecycle     string `json:"InstanceLifecycle"`
+				SpotInstanceRequestId string `json:"SpotInstanceRequestId"`
+				State                 struct {
 					Name string `json:"Name"`
 				} `json:"State"`
 				Tags []struct {
 					Key   string `json:"Key"`
 					Value string `json:"Value"`
 				} `json:"Tags"`
+				BlockDeviceMappings []struct {
+					Ebs struct {
+						VolumeId string `json:"VolumeId"`
+					} `json:"Ebs"`
+				} `json:"BlockDeviceMappings"`
 			} `json:"Instances"`
 		} `json:"Reservations"`
 	}
@@ -116,17 +177,32 @@ func parseDescribeInstancesStatus(raw []byte, fallbackName, region string) (*Ins
 					break
 				}
 			}
+			var volumeIDs []string
+			seenVol := map[string]struct{}{}
+			for _, bdm := range inst.BlockDeviceMappings {
+				volID := strings.TrimSpace(bdm.Ebs.VolumeId)
+				if volID == "" {
+					continue
+				}
+				if _, ok := seenVol[volID]; ok {
+					continue
+				}
+				seenVol[volID] = struct{}{}
+				volumeIDs = append(volumeIDs, volID)
+			}
 			return &InstanceStatus{
-				Provider:     "aws",
-				Exists:       true,
-				InstanceID:   inst.InstanceId,
-				Name:         name,
-				Region:       region,
-				MachineType:  inst.InstanceType,
-				Spot:         inst.InstanceLifecycle == "spot",
-				Status:       strings.ToUpper(inst.State.Name),
-				ExternalIP:   inst.PublicIpAddress,
-				EstHourlyUSD: 0,
+				Provider:              "aws",
+				Exists:                true,
+				InstanceID:            inst.InstanceId,
+				SpotInstanceRequestID: strings.TrimSpace(inst.SpotInstanceRequestId),
+				VolumeIDs:             volumeIDs,
+				Name:                  name,
+				Region:                region,
+				MachineType:           inst.InstanceType,
+				Spot:                  inst.InstanceLifecycle == "spot",
+				Status:                strings.ToUpper(inst.State.Name),
+				ExternalIP:            inst.PublicIpAddress,
+				EstHourlyUSD:          0,
 			}, nil
 		}
 	}
@@ -194,7 +270,15 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		diskType = "gp3"
 	}
 	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"%s","DeleteOnTermination":true}}]`, diskGB, diskType)
-	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name)
+	tagSpecs := []string{
+		fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
+		fmt.Sprintf(`ResourceType=volume,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
+	}
+	if useSpot {
+		tagSpecs = append(tagSpecs,
+			fmt.Sprintf(`ResourceType=spot-instances-request,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
+		)
+	}
 
 	args := []string{
 		"ec2", "run-instances",
@@ -202,8 +286,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--instance-type", instType,
 		"--block-device-mappings", blockDev,
 		"--user-data", userDataB64,
-		"--tag-specifications", tags,
+		"--tag-specifications",
 	}
+	args = append(args, tagSpecs...)
 	if keyName != "" {
 		args = append(args, "--key-name", keyName)
 	}
@@ -226,18 +311,63 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// WaitUntilRunningByID polls EC2 until the specified instance reaches the
+// RUNNING state or the context deadline/cancellation triggers.
+func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultStartWaitTimeout)
+		defer cancel()
+	}
+
+	pollDelay := startPollDelay
+	if pollDelay <= 0 {
+		pollDelay = defaultStartPollDelay
+	}
+
+	for {
+		st, err := GetStatusByID(ctx, region, instanceID)
+		if err != nil {
+			return nil, fmt.Errorf("wait for AWS instance %s running: %w", instanceID, err)
+		}
+		if !st.Exists {
+			return nil, fmt.Errorf("AWS instance %s disappeared while waiting for running state", instanceID)
+		}
+		switch st.Status {
+		case "RUNNING":
+			return st, nil
+		case "TERMINATED", "SHUTTING-DOWN":
+			return nil, fmt.Errorf("AWS instance %s entered %s state while starting", st.InstanceID, st.Status)
+		}
+
+		timer := time.NewTimer(pollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
+	if st.Status == "RUNNING" {
+		return nil
+	}
 	return StartInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
 }
 
-// StartInstanceByID starts a specific EC2 instance by ID.
+// StartInstanceByID starts a specific EC2 instance by ID and waits until it reaches RUNNING.
 func StartInstanceByID(ctx context.Context, region, instanceID string) error {
-	_, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", instanceID)
+	if _, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", instanceID); err != nil {
+		return err
+	}
+	_, err := WaitUntilRunningByID(ctx, region, instanceID)
 	return err
 }
 
@@ -256,45 +386,190 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance terminates the EC2 instance.
+func deleteInstanceStatus(ctx context.Context, region string, st *InstanceStatus) error {
+	if st.SpotInstanceRequestID != "" {
+		if _, err := runAWS(ctx, region, "ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", st.SpotInstanceRequestID); err != nil {
+			return fmt.Errorf("cancel spot instance request %s: %w", st.SpotInstanceRequestID, err)
+		}
+	}
+	if _, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	recordTerminatedVolumes(region, st.VolumeIDs)
+	return nil
+}
+
+// DeleteInstance cancels any persistent Spot request before terminating the EC2 instance.
 func DeleteInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
-	return DeleteInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
+	return deleteInstanceStatus(ctx, env.Get("AWS_REGION"), st)
 }
 
-// DeleteInstanceByID terminates a specific EC2 instance by ID.
+// DeleteInstanceByID cancels any persistent Spot request before terminating a specific EC2 instance by ID.
 func DeleteInstanceByID(ctx context.Context, region, instanceID string) error {
-	_, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", instanceID)
-	return err
+	st, err := GetStatusByID(ctx, region, instanceID)
+	if err != nil {
+		return fmt.Errorf("check AWS instance %s status: %w", instanceID, err)
+	}
+	if !st.Exists {
+		return fmt.Errorf("no AWS instance %q found in %s", instanceID, region)
+	}
+	return deleteInstanceStatus(ctx, region, st)
 }
 
-// DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes in the region.
-func DeleteRelatedVolumes(ctx context.Context, env *config.Env) (int, error) {
+func isVolumeNotFoundErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "InvalidVolume.NotFound")
+}
+
+// waitForDetachedVolumes polls the given volume IDs with a bounded timeout until
+// each becomes available (ready to delete) or is already deleted by EC2.
+func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []string) ([]string, []error) {
+	if len(volumeIDs) == 0 {
+		return nil, nil
+	}
+	pending := make([]string, 0, len(volumeIDs))
+	seen := map[string]struct{}{}
+	for _, id := range volumeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		pending = append(pending, id)
+	}
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	deadline := time.Now().Add(volumeDetachTimeout)
+	var ready []string
+	var errs []error
+
+	for len(pending) > 0 {
+		var stillPending []string
+		for _, volID := range pending {
+			raw, err := runAWS(ctx, region, "ec2", "describe-volumes", "--volume-ids", volID)
+			if err != nil {
+				if isVolumeNotFoundErr(err) {
+					continue
+				}
+				errs = append(errs, fmt.Errorf("describe volume %s: %w", volID, err))
+				continue
+			}
+			var resp struct {
+				Volumes []struct {
+					VolumeId string `json:"VolumeId"`
+					State    string `json:"State"`
+				} `json:"Volumes"`
+			}
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				errs = append(errs, fmt.Errorf("decode volume %s: %w", volID, err))
+				continue
+			}
+			if len(resp.Volumes) == 0 {
+				continue
+			}
+			state := strings.ToLower(strings.TrimSpace(resp.Volumes[0].State))
+			switch state {
+			case "available":
+				ready = append(ready, volID)
+			case "deleting", "deleted":
+				// Already being removed by EC2 (e.g. DeleteOnTermination=true).
+			default:
+				stillPending = append(stillPending, volID)
+			}
+		}
+		pending = stillPending
+		if len(pending) == 0 {
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			errs = append(errs, fmt.Errorf("timed out waiting for volume(s) to detach: %s", strings.Join(pending, ", ")))
+			break
+		}
+		sleep := volumeDetachPollInterval
+		if sleep > remaining {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			errs = append(errs, fmt.Errorf("canceled waiting for volume(s) to detach (%s): %w", strings.Join(pending, ", "), ctx.Err()))
+			return ready, errs
+		case <-timer.C:
+		}
+	}
+	return ready, errs
+}
+
+// DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes
+// in the region as well as any detached volumes recorded from terminated instances.
+func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
 	region := env.Get("AWS_REGION")
+
+	recorded := consumeTerminatedVolumes(region)
+	recorded = append(recorded, extraVolumeIDs...)
+
+	var errs []error
+	toDelete := make([]string, 0)
+	seen := map[string]struct{}{}
+	addVolume := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		toDelete = append(toDelete, id)
+	}
+
+	if len(recorded) > 0 {
+		ready, waitErrs := waitForDetachedVolumes(ctx, region, recorded)
+		for _, id := range ready {
+			addVolume(id)
+		}
+		errs = append(errs, waitErrs...)
+	}
+
 	raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
 		"--filters", "Name=status,Values=available", "Name=tag:ManagedBy,Values=cloudrig-slint")
 	if err != nil {
-		return 0, err
+		errs = append(errs, err)
+	} else {
+		var resp struct {
+			Volumes []struct {
+				VolumeId string `json:"VolumeId"`
+			} `json:"Volumes"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			errs = append(errs, err)
+		} else {
+			for _, v := range resp.Volumes {
+				addVolume(v.VolumeId)
+			}
+		}
 	}
-	var resp struct {
-		Volumes []struct {
-			VolumeId string `json:"VolumeId"`
-		} `json:"Volumes"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return 0, err
-	}
+
 	deleted := 0
-	for _, v := range resp.Volumes {
-		if v.VolumeId == "" {
+	for _, volID := range toDelete {
+		if _, err := runAWS(ctx, region, "ec2", "delete-volume", "--volume-id", volID); err != nil {
+			if isVolumeNotFoundErr(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("delete volume %s: %w", volID, err))
 			continue
 		}
-		if _, err := runAWS(ctx, region, "ec2", "delete-volume", "--volume-id", v.VolumeId); err == nil {
-			deleted++
-		}
+		deleted++
 	}
-	return deleted, nil
+	return deleted, errors.Join(errs...)
 }

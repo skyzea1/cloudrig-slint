@@ -385,16 +385,36 @@ pub enum BackendEvent {
         detail: String,
         refresh_cloud: bool,
     },
-    StatusLoaded(Provider, BoxStatus),
-    StatusFailed(Provider),
+    StatusLoaded {
+        provider: Provider,
+        generation: u64,
+        status: BoxStatus,
+    },
+    StatusFailed {
+        provider: Provider,
+        generation: u64,
+    },
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
     SnapshotsLoaded(Vec<SnapshotInfo>),
-    GcpDiscovered(GcpDiscovery),
-    AwsDiscovered(AwsDiscovery),
-    DiscoveryFailed(Provider),
-    QuotaLoaded(QuotaReport),
+    GcpDiscovered {
+        generation: u64,
+        discovery: GcpDiscovery,
+    },
+    AwsDiscovered {
+        generation: u64,
+        discovery: AwsDiscovery,
+    },
+    DiscoveryFailed {
+        provider: Provider,
+        generation: u64,
+    },
+    QuotaLoaded {
+        provider: Provider,
+        generation: u64,
+        report: QuotaReport,
+    },
     AwsSpendLoaded(AwsSpendReport),
     UpdateChecked(UpdateInfo),
     UpdateProgress {

@@ -34,6 +34,7 @@ struct ActiveVmTarget {
 
 pub struct AppController {
     provider: Provider,
+    provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
     busy: bool,
@@ -83,6 +84,7 @@ impl AppController {
         let backend_ok = backend::backend_is_available();
         Self {
             provider: Provider::Gcp,
+            provider_generation: 0,
             currency: Currency::Myr,
             backend_ok,
             busy: false,
@@ -149,8 +151,8 @@ impl AppController {
                 state.set_banner_text("Syncing cloud status & configuration...".into());
                 backend::fetch_config(ctrl.tx.clone());
                 backend::fetch_deps(ctrl.tx.clone());
-                backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
-                backend::fetch_gcp_discover(ctrl.tx.clone());
+                backend::fetch_status(ctrl.tx.clone(), ctrl.provider, ctrl.provider_generation);
+                backend::fetch_gcp_discover(ctrl.tx.clone(), ctrl.provider_generation);
                 backend::fetch_snapshots(ctrl.tx.clone());
             }
 
@@ -716,7 +718,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_quota(true);
-                    backend::fetch_quota(c.tx.clone(), c.provider);
+                    backend::fetch_quota(c.tx.clone(), c.provider, c.provider_generation);
                 }
             });
         }
@@ -1139,8 +1141,12 @@ impl AppController {
                         self.refresh_all(ui);
                     }
                 }
-                BackendEvent::StatusLoaded(provider, st) => {
-                    if provider != self.provider {
+                BackendEvent::StatusLoaded {
+                    provider,
+                    generation,
+                    status: st,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
                         continue;
                     }
                     self.status = st;
@@ -1149,8 +1155,11 @@ impl AppController {
                     self.maybe_finish_cloud_sync(ui);
                     self.sync_hero_metrics(ui);
                 }
-                BackendEvent::StatusFailed(provider) => {
-                    if provider != self.provider {
+                BackendEvent::StatusFailed {
+                    provider,
+                    generation,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
                         continue;
                     }
                     self.status_synced = true;
@@ -1200,7 +1209,13 @@ impl AppController {
                     self.sync_storage_models(ui);
                     self.sync_multi_vm_and_inventory(ui);
                 }
-                BackendEvent::GcpDiscovered(disc) => {
+                BackendEvent::GcpDiscovered {
+                    generation,
+                    discovery: disc,
+                } => {
+                    if !self.is_current_provider_event(Provider::Gcp, generation) {
+                        continue;
+                    }
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
                         self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
@@ -1209,65 +1224,70 @@ impl AppController {
                         self.snapshots = disc.snapshots.clone();
                     }
                     self.gcp_disc = Some(disc);
-                    if self.provider == Provider::Gcp {
-                        self.discovery_synced = true;
-                        self.maybe_finish_cloud_sync(ui);
-                        self.sync_multi_vm_and_inventory(ui);
-                        self.update_running_since_for_active_target();
-                        self.sync_region_model(ui);
-                        self.sync_gpu_presets(ui);
-                        self.sync_hero_metrics(ui);
-                        self.sync_vm_specs(ui);
-                        self.sync_cost_estimator(ui);
-                        self.sync_storage_models(ui);
-                        if let Some(d) = &self.gcp_disc {
-                            let summary = format!(
-                                "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
-                                d.instances.len(),
-                                d.disks.len(),
-                                self.snapshots.len(),
-                                d.presets.len()
-                            );
-                            self.push_ui_log(ui, "ui", summary);
-                        }
-                        let state = ui.global::<AppState>();
-                        state.set_banner_ok(true);
-                        state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
+                    self.discovery_synced = true;
+                    self.maybe_finish_cloud_sync(ui);
+                    self.sync_multi_vm_and_inventory(ui);
+                    self.update_running_since_for_active_target();
+                    self.sync_region_model(ui);
+                    self.sync_gpu_presets(ui);
+                    self.sync_hero_metrics(ui);
+                    self.sync_vm_specs(ui);
+                    self.sync_cost_estimator(ui);
+                    self.sync_storage_models(ui);
+                    if let Some(d) = &self.gcp_disc {
+                        let summary = format!(
+                            "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
+                            d.instances.len(),
+                            d.disks.len(),
+                            self.snapshots.len(),
+                            d.presets.len()
+                        );
+                        self.push_ui_log(ui, "ui", summary);
                     }
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(true);
+                    state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
                 }
-                BackendEvent::AwsDiscovered(disc) => {
+                BackendEvent::AwsDiscovered {
+                    generation,
+                    discovery: disc,
+                } => {
+                    if !self.is_current_provider_event(Provider::Aws, generation) {
+                        continue;
+                    }
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
                         self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
                     }
                     self.aws_disc = Some(disc);
-                    if self.provider == Provider::Aws {
-                        self.discovery_synced = true;
-                        self.maybe_finish_cloud_sync(ui);
-                        self.sync_multi_vm_and_inventory(ui);
-                        self.update_running_since_for_active_target();
-                        self.sync_region_model(ui);
-                        self.sync_gpu_presets(ui);
-                        self.sync_hero_metrics(ui);
-                        self.sync_vm_specs(ui);
-                        self.sync_cost_estimator(ui);
-                        self.sync_storage_models(ui);
-                        if let Some(d) = &self.aws_disc {
-                            let summary = format!(
-                                "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
-                                d.instances.len(),
-                                d.disks.len(),
-                                d.presets.len()
-                            );
-                            self.push_ui_log(ui, "ui", summary);
-                        }
-                        let state = ui.global::<AppState>();
-                        state.set_banner_ok(true);
-                        state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
+                    self.discovery_synced = true;
+                    self.maybe_finish_cloud_sync(ui);
+                    self.sync_multi_vm_and_inventory(ui);
+                    self.update_running_since_for_active_target();
+                    self.sync_region_model(ui);
+                    self.sync_gpu_presets(ui);
+                    self.sync_hero_metrics(ui);
+                    self.sync_vm_specs(ui);
+                    self.sync_cost_estimator(ui);
+                    self.sync_storage_models(ui);
+                    if let Some(d) = &self.aws_disc {
+                        let summary = format!(
+                            "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
+                            d.instances.len(),
+                            d.disks.len(),
+                            d.presets.len()
+                        );
+                        self.push_ui_log(ui, "ui", summary);
                     }
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(true);
+                    state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
-                BackendEvent::DiscoveryFailed(provider) => {
-                    if provider != self.provider {
+                BackendEvent::DiscoveryFailed {
+                    provider,
+                    generation,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
                         continue;
                     }
                     self.discovery_synced = true;
@@ -1275,7 +1295,14 @@ impl AppController {
                     self.sync_multi_vm_and_inventory(ui);
                     self.sync_hero_metrics(ui);
                 }
-                BackendEvent::QuotaLoaded(rep) => {
+                BackendEvent::QuotaLoaded {
+                    provider,
+                    generation,
+                    report: rep,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
+                        continue;
+                    }
                     ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
@@ -1381,14 +1408,15 @@ impl AppController {
                         ui,
                         format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
                     );
-                    backend::fetch_status(self.tx.clone(), self.provider);
+                    let gen = self.provider_generation;
+                    backend::fetch_status(self.tx.clone(), self.provider, gen);
                     match self.provider {
                         Provider::Gcp => {
-                            backend::fetch_gcp_discover(self.tx.clone());
+                            backend::fetch_gcp_discover(self.tx.clone(), gen);
                             backend::fetch_snapshots(self.tx.clone());
                         }
                         Provider::Aws => {
-                            backend::fetch_aws_discover(self.tx.clone());
+                            backend::fetch_aws_discover(self.tx.clone(), gen);
                         }
                     }
                     backend::fetch_deps(self.tx.clone());
@@ -1413,6 +1441,27 @@ impl AppController {
         }
     }
 
+    fn is_current_provider_event(&self, provider: Provider, generation: u64) -> bool {
+        self.provider == provider && self.provider_generation == generation
+    }
+
+    fn switch_provider_state(&mut self, provider: Provider) -> bool {
+        if self.provider == provider {
+            return false;
+        }
+        self.provider = provider;
+        self.provider_generation = self.provider_generation.wrapping_add(1);
+        self.selected_vm_name = None;
+        self.status = BoxStatus::default();
+        self.running_since = None;
+        self.quota_report = None;
+        self.cloud_synced = false;
+        self.cloud_syncing = self.backend_ok;
+        self.status_synced = false;
+        self.discovery_synced = false;
+        true
+    }
+
     fn maybe_finish_cloud_sync(&mut self, ui: &AppWindow) {
         if self.status_synced && self.discovery_synced {
             self.cloud_synced = true;
@@ -1424,19 +1473,10 @@ impl AppController {
     }
 
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
-        if self.provider == provider {
+        if !self.switch_provider_state(provider) {
             return;
         }
-        self.provider = provider;
-        self.selected_vm_name = None;
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
-        self.status = BoxStatus::default();
-        self.running_since = None;
-        self.quota_report = None;
-        self.cloud_synced = false;
-        self.cloud_syncing = self.backend_ok;
-        self.status_synced = false;
-        self.discovery_synced = false;
         let state = ui.global::<AppState>();
         state.set_cloud_synced(false);
         state.set_cloud_syncing(self.backend_ok);
@@ -1459,9 +1499,11 @@ impl AppController {
         if !self.backend_ok {
             return;
         }
+        self.provider_generation = self.provider_generation.wrapping_add(1);
         self.status_synced = false;
         self.discovery_synced = false;
         self.cloud_syncing = true;
+        let gen = self.provider_generation;
         self.push_ui_log(
             ui,
             "ui",
@@ -1475,14 +1517,14 @@ impl AppController {
                 .into(),
         );
         self.sync_hero_metrics(ui);
-        backend::fetch_status(self.tx.clone(), self.provider);
+        backend::fetch_status(self.tx.clone(), self.provider, gen);
         match self.provider {
             Provider::Gcp => {
-                backend::fetch_gcp_discover(self.tx.clone());
+                backend::fetch_gcp_discover(self.tx.clone(), gen);
                 backend::fetch_snapshots(self.tx.clone());
             }
             Provider::Aws => {
-                backend::fetch_aws_discover(self.tx.clone());
+                backend::fetch_aws_discover(self.tx.clone(), gen);
             }
         }
     }
@@ -3962,6 +4004,32 @@ mod tests {
             args,
             vec!["aws", "destroy", "--instance-id", "i-0abc123def456"]
         );
+    }
+
+    #[test]
+    fn provider_generation_rejects_aba_stale_events() {
+        let mut ctrl = AppController::new();
+        assert_eq!(ctrl.provider, Provider::Gcp);
+        let gen0 = ctrl.provider_generation;
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gen0));
+
+        // Switch GCP -> AWS -> GCP (A -> B -> A)
+        assert!(ctrl.switch_provider_state(Provider::Aws));
+        let gen1 = ctrl.provider_generation;
+        assert_ne!(gen1, gen0);
+        assert!(ctrl.is_current_provider_event(Provider::Aws, gen1));
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gen0));
+
+        assert!(ctrl.switch_provider_state(Provider::Gcp));
+        let gen2 = ctrl.provider_generation;
+        assert_ne!(gen2, gen1);
+        assert_ne!(gen2, gen0);
+
+        // Stale GCP event from gen0 must be rejected even though provider is GCP again.
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gen0));
+        assert!(!ctrl.is_current_provider_event(Provider::Aws, gen1));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gen2));
+        assert!(!ctrl.cloud_synced);
     }
 }
 

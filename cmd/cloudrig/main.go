@@ -172,6 +172,69 @@ func probeTCP(host, port string, timeout time.Duration) bool {
 	return true
 }
 
+type vmStatusSnapshot struct {
+	Exists     bool
+	Status     string
+	ExternalIP string
+}
+
+const (
+	defaultIPRefreshTimeout      = 30 * time.Second
+	defaultIPRefreshPollInterval = 3 * time.Second
+)
+
+// refreshPostStartIP fetches a fresh instance status and public IP after the VM
+// has reached the running state so cold-start openWithMoonlight never uses a
+// stale pre-start ExternalIP.
+func refreshPostStartIP(
+	ctx context.Context,
+	out *output.Out,
+	fetch func(context.Context) (vmStatusSnapshot, error),
+	pollInterval time.Duration,
+	maxWait time.Duration,
+) (string, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultIPRefreshPollInterval
+	}
+	if maxWait <= 0 {
+		maxWait = defaultIPRefreshTimeout
+	}
+
+	out.Step("ip-refresh", "Refreshing VM status and public IP...")
+
+	deadline := time.Now().Add(maxWait)
+	var lastIP string
+	for {
+		snap, err := fetch(ctx)
+		if err != nil {
+			return "", fmt.Errorf("refresh VM status/IP: %w", err)
+		}
+		if !snap.Exists {
+			return "", fmt.Errorf("VM no longer exists after start")
+		}
+		lastIP = strings.TrimSpace(snap.ExternalIP)
+		if strings.EqualFold(snap.Status, "RUNNING") && lastIP != "" {
+			out.OK("ip-refresh", fmt.Sprintf("IP Assigned (%s)", lastIP))
+			return lastIP, nil
+		}
+		if time.Now().After(deadline) {
+			if lastIP != "" {
+				out.OK("ip-refresh", fmt.Sprintf("IP Assigned (%s)", lastIP))
+			} else {
+				out.OK("ip-refresh", "VM running (waiting on Tailscale/private network)")
+			}
+			return lastIP, nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
 	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
 	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
@@ -649,8 +712,30 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running", targetName))
 		}
+		freshIP := st.ExternalIP
+		if st.Status != "RUNNING" || strings.TrimSpace(freshIP) == "" {
+			var refreshErr error
+			freshIP, refreshErr = refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+				cur, err := c.GetStatus(fetchCtx, targetName)
+				if err != nil {
+					return vmStatusSnapshot{}, err
+				}
+				return vmStatusSnapshot{
+					Exists:     cur.Exists,
+					Status:     cur.Status,
+					ExternalIP: cur.ExternalIP,
+				}, nil
+			}, defaultIPRefreshPollInterval, defaultIPRefreshTimeout)
+			if refreshErr != nil {
+				if ctx.Err() != nil {
+					return 130
+				}
+				out.Fail(refreshErr)
+				return 1
+			}
+		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, st.ExternalIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -976,7 +1061,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			vmLabel = "AWS EC2 VM " + flags.InstanceID
 		}
 		if st.Status != "RUNNING" {
-			out.Step("aws-start", fmt.Sprintf("Starting %s...", vmLabel))
+			out.Step("aws-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
 			if flags.InstanceID != "" {
 				err = aws.StartInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
 			} else {
@@ -986,10 +1071,40 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				out.Fail(err)
 				return 1
 			}
-			out.OK("aws-start", fmt.Sprintf("%s started", vmLabel))
+			out.OK("aws-start", fmt.Sprintf("%s is running", vmLabel))
+		}
+		freshIP := st.ExternalIP
+		if st.Status != "RUNNING" || strings.TrimSpace(freshIP) == "" {
+			var refreshErr error
+			freshIP, refreshErr = refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+				var (
+					cur *aws.InstanceStatus
+					err error
+				)
+				if flags.InstanceID != "" {
+					cur, err = aws.GetStatusByID(fetchCtx, env.Get("AWS_REGION"), flags.InstanceID)
+				} else {
+					cur, err = aws.GetStatus(fetchCtx, env)
+				}
+				if err != nil {
+					return vmStatusSnapshot{}, err
+				}
+				return vmStatusSnapshot{
+					Exists:     cur.Exists,
+					Status:     cur.Status,
+					ExternalIP: cur.ExternalIP,
+				}, nil
+			}, defaultIPRefreshPollInterval, defaultIPRefreshTimeout)
+			if refreshErr != nil {
+				if ctx.Err() != nil {
+					return 130
+				}
+				out.Fail(refreshErr)
+				return 1
+			}
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, vmLabel, st.ExternalIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, func(stopCtx context.Context) error {
 				if flags.InstanceID != "" {
 					return aws.StopInstanceByID(stopCtx, env.Get("AWS_REGION"), flags.InstanceID)
 				}
@@ -1026,8 +1141,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if flags.IncludeAll {
-			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
+			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
+			}
+			if err != nil {
+				out.Warn("Could not delete related EBS volumes: " + err.Error())
 			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")

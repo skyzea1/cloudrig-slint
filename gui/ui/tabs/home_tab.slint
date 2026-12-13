@@ -93,6 +93,28 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
+        // Compact Active-VM Target Switcher (keeps target switching on HomeTab even when Multi-VM Tracker is relocated)
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length > 0 : HorizontalLayout {
+            spacing: Theme.space-xs;
+            alignment: start;
+
+            Text {
+                text: "Target VM:";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            for vm in AppState.active-vms : ActionButton {
+                text: vm.selected ? "● \{vm.name}" : vm.name;
+                variant: vm.selected ? "primary" : "secondary";
+                compact: true;
+                enabled: !vm.selected && !AppState.busy;
+                clicked => { AppLogic.select-active-vm(vm.name); }
+            }
+        }
+
         // 4-Column KPI Strip
         HorizontalLayout {
             spacing: Theme.space-sm;

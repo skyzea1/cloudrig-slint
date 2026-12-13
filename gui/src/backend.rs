@@ -645,73 +645,101 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
             Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(provider, st));
+                let _ = tx.send(BackendEvent::StatusLoaded {
+                    provider,
+                    generation,
+                    status: st,
+                });
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse status JSON: {e}"
                 )));
-                let _ = tx.send(BackendEvent::StatusFailed(provider));
+                let _ = tx.send(BackendEvent::StatusFailed {
+                    provider,
+                    generation,
+                });
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
-            let _ = tx.send(BackendEvent::StatusFailed(provider));
+            let _ = tx.send(BackendEvent::StatusFailed {
+                provider,
+                generation,
+            });
         }
     });
 }
 
-pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
+pub fn fetch_gcp_discover(tx: Sender<BackendEvent>, generation: u64) {
     thread::spawn(move || match run_json_cmd(&["gcp", "discover", "--json"]) {
         Ok(raw) => match serde_json::from_str::<GcpDiscovery>(&raw) {
             Ok(disc) => {
-                let _ = tx.send(BackendEvent::GcpDiscovered(disc));
+                let _ = tx.send(BackendEvent::GcpDiscovered {
+                    generation,
+                    discovery: disc,
+                });
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse GCP discovery JSON: {e}"
                 )));
-                let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Gcp));
+                let _ = tx.send(BackendEvent::DiscoveryFailed {
+                    provider: Provider::Gcp,
+                    generation,
+                });
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
-            let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Gcp));
+            let _ = tx.send(BackendEvent::DiscoveryFailed {
+                provider: Provider::Gcp,
+                generation,
+            });
         }
     });
 }
 
-pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
+pub fn fetch_aws_discover(tx: Sender<BackendEvent>, generation: u64) {
     thread::spawn(move || match run_json_cmd(&["aws", "discover", "--json"]) {
         Ok(raw) => match serde_json::from_str::<AwsDiscovery>(&raw) {
             Ok(disc) => {
-                let _ = tx.send(BackendEvent::AwsDiscovered(disc));
+                let _ = tx.send(BackendEvent::AwsDiscovered {
+                    generation,
+                    discovery: disc,
+                });
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse AWS discovery JSON: {e}"
                 )));
-                let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Aws));
+                let _ = tx.send(BackendEvent::DiscoveryFailed {
+                    provider: Provider::Aws,
+                    generation,
+                });
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
-            let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Aws));
+            let _ = tx.send(BackendEvent::DiscoveryFailed {
+                provider: Provider::Aws,
+                generation,
+            });
         }
     });
 }
 
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Checking live {} GPU quotas...",
@@ -721,7 +749,11 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
         match run_json_cmd(&[provider.as_str(), "quota", "--json"]) {
             Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
                 Ok(rep) => {
-                    let _ = tx.send(BackendEvent::QuotaLoaded(rep));
+                    let _ = tx.send(BackendEvent::QuotaLoaded {
+                        provider,
+                        generation,
+                        report: rep,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(BackendEvent::LogLine(format!(
