@@ -1,6 +1,6 @@
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
+    ErrorRecovery, GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -298,6 +298,7 @@ pub fn run_winget_install(
                         "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
                             .to_string(),
                     ),
+                    error_recovery: None,
                 });
                 return;
             }
@@ -385,6 +386,7 @@ pub fn run_winget_install(
                     ok: true,
                     message: format!("Installed {tool_name}. Refreshing tool check..."),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
             Ok(st) if st.success() && skipped_already_installed => {
@@ -394,6 +396,7 @@ pub fn run_winget_install(
                         "{tool_name} is already installed via winget. Refreshing tool check..."
                     ),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
             Ok(st) => {
@@ -413,6 +416,7 @@ pub fn run_winget_install(
                     error_hint: Some(format!(
                         "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
                     )),
+                    error_recovery: None,
                 });
             }
             Err(e) => {
@@ -420,6 +424,7 @@ pub fn run_winget_install(
                     ok: false,
                     message: format!("winget process wait error for {tool_name}: {e}"),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
         }
@@ -455,45 +460,111 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn translate_error_hint(raw: &str) -> Option<String> {
+fn extract_exhausted_zones(raw: &str) -> Vec<String> {
+    let lower = raw.to_ascii_lowercase();
+    let Some(across_idx) = lower.find("across ") else {
+        return Vec::new();
+    };
+    let rest = &raw[across_idx + "across ".len()..];
+    let rest_lower = &lower[across_idx + "across ".len()..];
+    let end_idx = rest_lower
+        .find(" for ")
+        .or_else(|| rest_lower.find(" ("))
+        .unwrap_or(rest.len());
+    let zone_segment = rest[..end_idx].trim();
+    if zone_segment.is_empty() {
+        return Vec::new();
+    }
+    let normalized = zone_segment.replace(", and ", ", ").replace(" and ", ", ");
+    normalized
+        .split(',')
+        .map(|s| s.trim().trim_matches('.'))
+        .filter(|s| !s.is_empty() && s.contains('-'))
+        .map(String::from)
+        .collect()
+}
+
+pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
     let lower = raw.to_lowercase();
-    if lower.contains("zone_resource_pool_exhausted") || lower.contains("stockout") {
-        return Some(
-            "GCP Spot GPUs are temporarily out of stock in this zone. Switch to another zone (e.g. asia-southeast1-a / c or asia-east1-a) in Machine tab."
-                .to_string(),
+    let is_gcp_stockout = lower.contains("zone_resource_pool_exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("stockout");
+    let is_aws_stockout = lower.contains("insufficientinstancecapacity")
+        || lower.contains("insufficient instance capacity")
+        || lower.contains("insufficientcapacity")
+        || lower.contains("spotmaxpricetoolow");
+    let is_generic_stockout = lower.contains("spot capacity exhausted");
+
+    if is_gcp_stockout || is_aws_stockout || is_generic_stockout {
+        let exhausted_zones = extract_exhausted_zones(raw);
+        let hint = if !exhausted_zones.is_empty() {
+            format!(
+                "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
+                exhausted_zones.join(", ")
+            )
+        } else if is_aws_stockout {
+            "AWS Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        } else {
+            "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        };
+        return (
+            Some(hint),
+            Some(ErrorRecovery::SpotStockout { exhausted_zones }),
         );
     }
     if lower.contains("quota") || lower.contains("vcpu limit") {
-        return Some(
-            "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
-                .to_string(),
+        return (
+            Some(
+                "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("tailscale") && (lower.contains("auth") || lower.contains("key")) {
-        return Some(
-            "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
-                .to_string(),
+        return (
+            Some(
+                "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("moonlight") && lower.contains("not found") {
-        return Some(
-            "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
-                .to_string(),
+        return (
+            Some(
+                "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
-        return Some(
-            "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
-                .to_string(),
+        return (
+            Some(
+                "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
-        return Some(
-            "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
-                .to_string(),
+        return (
+            Some(
+                "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
+                    .to_string(),
+            ),
+            None,
         );
     }
-    None
+    (None, None)
+}
+
+#[allow(dead_code)]
+pub fn translate_error_hint(raw: &str) -> Option<String> {
+    classify_error_hint(raw).0
 }
 
 /// Simplifies noisy Python/CLI tracebacks into a single concise diagnostic line.
@@ -556,6 +627,7 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
                     ok: false,
                     message: format!("Failed to start backend: {e}"),
                     error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+                    error_recovery: None,
                 });
                 return;
             }
@@ -605,10 +677,10 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
         let status = child.wait();
         let ok = status.map(|s| s.success()).unwrap_or(false);
 
-        let hint = if ok {
-            None
+        let (hint, recovery) = if ok {
+            (None, None)
         } else {
-            translate_error_hint(&last_error_text)
+            classify_error_hint(&last_error_text)
         };
         let message = if ok {
             format!("{label} completed.")
@@ -622,6 +694,7 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
             ok,
             message,
             error_hint: hint,
+            error_recovery: recovery,
         });
     });
 }
@@ -907,3 +980,63 @@ pub fn save_config_batch(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_gcp_multi_zone_stockout_and_extracts_zones() {
+        let raw = "Spot capacity exhausted across asia-southeast1-a, asia-southeast1-b, and asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): pool exhausted";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.is_some());
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![
+                    "asia-southeast1-a".to_string(),
+                    "asia-southeast1-b".to_string(),
+                    "asia-southeast1-c".to_string(),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_aws_insufficient_instance_capacity() {
+        let raw = "Spot capacity exhausted across ap-southeast-1a and ap-southeast-1b for g4dn.xlarge (InsufficientInstanceCapacity): capacity unavailable";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.is_some());
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![
+                    "ap-southeast-1a".to_string(),
+                    "ap-southeast-1b".to_string(),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_raw_aws_capacity_error_without_zone_list() {
+        let raw = "An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.unwrap_or_default().contains("AWS Spot GPU capacity"));
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn non_stockout_quota_error_returns_no_stockout_recovery() {
+        let raw = "Quota 'PREEMPTIBLE_NVIDIA_T4_GPUS' exceeded. Limit: 0.0 in region asia-southeast1.";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.unwrap_or_default().contains("GPU quota"));
+        assert_eq!(recovery, None);
+    }
+}
+

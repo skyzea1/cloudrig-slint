@@ -392,6 +392,13 @@ pub struct NdjsonEvent {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorRecovery {
+    SpotStockout {
+        exhausted_zones: Vec<String>,
+    },
+}
+
 #[derive(Debug)]
 pub enum BackendEvent {
     ConfigLoaded(BTreeMap<String, String>),
@@ -434,5 +441,6 @@ pub enum BackendEvent {
         ok: bool,
         message: String,
         error_hint: Option<String>,
+        error_recovery: Option<ErrorRecovery>,
     },
 }

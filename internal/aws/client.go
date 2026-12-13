@@ -11,11 +11,46 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+// CreateOptions customizes AWS EC2 instance creation (e.g. one-shot On-Demand override).
+type CreateOptions struct {
+	ForceOnDemand bool
+	OnProgress    func(string)
+}
+
+// IsCapacityError returns true when an AWS EC2 error indicates Availability Zone capacity exhaustion.
+func IsCapacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "insufficientinstancecapacity") ||
+		strings.Contains(lower, "insufficient instance capacity") ||
+		strings.Contains(lower, "insufficientcapacity") ||
+		strings.Contains(lower, "spotmaxpricetoolow")
+}
+
+func formatAZList(zones []string) string {
+	switch len(zones) {
+	case 0:
+		return ""
+	case 1:
+		return zones[0]
+	case 2:
+		return zones[0] + " and " + zones[1]
+	default:
+		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
+	}
+}
+
+// runAWSFunc is the command runner used by AWS operations (overridable in unit tests).
+var runAWSFunc = runAWS
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
@@ -62,7 +97,7 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
-	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instances",
 		"--filters",
 		"Name=tag:Name,Values="+name,
 		"Name=instance-state-name,Values=pending,running,stopping,stopped",
@@ -111,19 +146,64 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}, nil
 }
 
-// CreateInstance launches either:
-//   - Linux mode: automated Ubuntu 22.04 GPU Spot VM
+func listEligibleAvailabilityZones(ctx context.Context, region, instType string) ([]string, error) {
+	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instance-type-offerings",
+		"--location-type", "availability-zone",
+		"--filters", "Name=instance-type,Values="+instType,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		InstanceTypeOfferings []struct {
+			Location string `json:"Location"`
+		} `json:"InstanceTypeOfferings"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(resp.InstanceTypeOfferings))
+	out := make([]string, 0, len(resp.InstanceTypeOfferings))
+	for _, o := range resp.InstanceTypeOfferings {
+		loc := strings.TrimSpace(o.Location)
+		if loc != "" && !seen[loc] {
+			seen[loc] = true
+			out = append(out, loc)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
+// Spot capacity fallback.
+func CreateInstance(ctx context.Context, env *config.Env) error {
+	return CreateInstanceWithOptions(ctx, env, CreateOptions{})
+}
+
+// CreateInstanceWithOptions launches either:
+//   - Linux mode: automated Ubuntu 22.04 GPU Spot/On-Demand VM
 //   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
-func CreateInstance(ctx context.Context, env *config.Env) error {
+func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := env.Get("AWS_INSTANCE_TYPE")
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
-	useSpot := env.Get("AWS_SPOT") != "0"
+	useSpot := !opts.ForceOnDemand && env.Get("AWS_SPOT") != "0"
 	keyName := env.Get("AWS_KEY_NAME")
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+
+	// Guard against creating duplicate EC2 instances with the same Name tag.
+	st, err := GetStatus(ctx, env)
+	if err != nil {
+		return fmt.Errorf("check existing AWS instance before launch: %w", err)
+	}
+	if st.Exists {
+		return fmt.Errorf("AWS instance %q already exists (%s, status=%s) in %s; start or delete it before creating a new one",
+			st.Name, st.InstanceID, st.Status, st.Region)
+	}
 
 	var amiID string
 	var userDataB64 string
@@ -132,7 +212,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
-			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 				"--query", "Parameter.Value", "--output", "text")
 			if err != nil {
@@ -146,7 +226,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
 	} else {
-		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+		amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 			"--query", "Parameter.Value", "--output", "text")
 		if err != nil {
@@ -168,7 +248,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"%s","DeleteOnTermination":true}}]`, diskGB, diskType)
 	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name)
 
-	args := []string{
+	baseArgs := []string{
 		"ec2", "run-instances",
 		"--image-id", amiID,
 		"--instance-type", instType,
@@ -177,14 +257,47 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--tag-specifications", tags,
 	}
 	if keyName != "" {
-		args = append(args, "--key-name", keyName)
+		baseArgs = append(baseArgs, "--key-name", keyName)
 	}
 	if useSpot {
-		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
+		baseArgs = append(baseArgs, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err := runAWS(ctx, region, args...)
-	return err
+	azs, azErr := listEligibleAvailabilityZones(ctx, region, instType)
+	if azErr != nil || len(azs) == 0 {
+		// Fall back to a single unplaced launch if AZ offerings couldn't be enumerated.
+		_, err := runAWSFunc(ctx, region, baseArgs...)
+		return err
+	}
+
+	var exhaustedAZs []string
+	var lastCapErr error
+
+	for idx, az := range azs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if idx > 0 && opts.OnProgress != nil {
+			opts.OnProgress(fmt.Sprintf("Availability Zone %s out of capacity — retrying in %s (%d/%d)...", azs[idx-1], az, idx+1, len(azs)))
+		}
+		args := append(slices.Clone(baseArgs), "--placement", "AvailabilityZone="+az)
+		if _, err := runAWSFunc(ctx, region, args...); err != nil {
+			if IsCapacityError(err) {
+				exhaustedAZs = append(exhaustedAZs, az)
+				lastCapErr = err
+				continue
+			}
+			return err
+		}
+		return nil
+	}
+
+	mode := "Spot"
+	if !useSpot {
+		mode = "On-Demand"
+	}
+	return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
+		mode, formatAZList(exhaustedAZs), instType, lastCapErr)
 }
 
 func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {

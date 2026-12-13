@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,15 +27,55 @@ const (
 
 // Client talks directly to Google Compute Engine v1 REST API.
 type Client struct {
-	Project  string
-	Zone     string
-	Region   string
-	CredFile string
-	HTTP     *http.Client
+	Project      string
+	Zone         string
+	Region       string
+	CredFile     string
+	HTTP         *http.Client
+	BaseURL      string        // optional override for tests (defaults to computeBaseURL)
+	PollInterval time.Duration // optional override for tests (defaults to 3s)
 
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
+}
+
+// CreateOptions customizes GCP VM creation (e.g. one-shot On-Demand override and progress logging).
+type CreateOptions struct {
+	ForceOnDemand bool
+	OnProgress    func(string)
+	OnWarn        func(string)
+}
+
+// IsStockoutError returns true when a GCP Compute API error indicates zonal Spot/capacity exhaustion.
+func IsStockoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	upper := strings.ToUpper(err.Error())
+	return strings.Contains(upper, "ZONE_RESOURCE_POOL_EXHAUSTED") ||
+		strings.Contains(upper, "RESOURCE_EXHAUSTED") ||
+		strings.Contains(upper, "STOCKOUT")
+}
+
+func formatZoneList(zones []string) string {
+	switch len(zones) {
+	case 0:
+		return ""
+	case 1:
+		return zones[0]
+	case 2:
+		return zones[0] + " and " + zones[1]
+	default:
+		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
+	}
+}
+
+func (c *Client) pollInterval() time.Duration {
+	if c.PollInterval > 0 {
+		return c.PollInterval
+	}
+	return 3 * time.Second
 }
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
@@ -102,6 +143,9 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, out any) (int, error) {
+	if c.BaseURL != "" && strings.HasPrefix(url, computeBaseURL) {
+		url = strings.TrimRight(c.BaseURL, "/") + strings.TrimPrefix(url, computeBaseURL)
+	}
 	tok, err := c.getToken(ctx)
 	if err != nil {
 		return 0, err
@@ -169,7 +213,7 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		defer cancel()
 	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(c.pollInterval())
 	defer ticker.Stop()
 
 	for {
@@ -241,26 +285,33 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return nil
 }
 
-// ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
-// picking the first live zone in c.Region that actually supports the requested machine & GPU.
-func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
-	if c.Zone != "" {
-		return c.Zone, nil
-	}
+// ResolveCandidateZones enumerates all live zones in the configured region that
+// support machineType and gpuType, ordering any zone containing an existing
+// persistent games disk first, followed by the preferred c.Zone (if set), then
+// remaining eligible zones in sorted order.
+func (c *Client) ResolveCandidateZones(ctx context.Context, instanceName, machineType, gpuType string) ([]string, string, error) {
+	region := c.EffectiveRegion()
 	zones := c.listZones(ctx)
-	var candidates []string
+	var regionZones []string
 	for _, z := range zones {
-		if c.Region == "" || RegionFromZone(z) == c.Region {
-			candidates = append(candidates, z)
+		if region == "" || RegionFromZone(z) == region {
+			regionZones = append(regionZones, z)
 		}
 	}
-	if len(candidates) == 0 {
-		return "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
+	slices.Sort(regionZones)
+	if len(regionZones) == 0 {
+		if c.Zone != "" {
+			return []string{c.Zone}, "", nil
+		}
+		return nil, "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", region)
 	}
+
 	mtLower := strings.ToLower(strings.TrimSpace(machineType))
 	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
 	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
-	for _, z := range candidates {
+
+	var eligible []string
+	for _, z := range regionZones {
 		if mtLower != "" {
 			machines := c.listMachineTypesInZone(ctx, z)
 			hasMT := false
@@ -280,11 +331,117 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 				continue
 			}
 		}
-		c.Zone = z
-		return z, nil
+		eligible = append(eligible, z)
+	}
+	if len(eligible) == 0 {
+		if c.Zone != "" {
+			eligible = []string{c.Zone}
+		} else {
+			eligible = regionZones
+		}
+	}
+
+	existingDiskZone := ""
+	if strings.TrimSpace(instanceName) != "" {
+		diskName := GamesDiskName(instanceName)
+		if disks, err := c.listAllDisks(ctx); err == nil {
+			for _, d := range disks {
+				if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
+					existingDiskZone = d.Zone
+					break
+				}
+			}
+		}
+	}
+
+	ordered := make([]string, 0, len(eligible))
+	seen := make(map[string]bool, len(eligible))
+	addIfEligible := func(z string) {
+		if z == "" || seen[z] {
+			return
+		}
+		if slices.Contains(eligible, z) {
+			seen[z] = true
+			ordered = append(ordered, z)
+		}
+	}
+
+	// 1. Existing persistent games disk zone first (avoids creating an empty disk in another zone).
+	addIfEligible(existingDiskZone)
+	// 2. Configured preferred zone next.
+	addIfEligible(c.Zone)
+	// 3. Remaining eligible zones in sorted order.
+	for _, z := range eligible {
+		addIfEligible(z)
+	}
+
+	return ordered, existingDiskZone, nil
+}
+
+// ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
+// picking the first live zone in c.Region that actually supports the requested machine & GPU.
+func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	if c.Zone != "" {
+		return c.Zone, nil
+	}
+	candidates, _, err := c.ResolveCandidateZones(ctx, "", machineType, gpuType)
+	if err != nil {
+		return "", err
 	}
 	c.Zone = candidates[0]
 	return c.Zone, nil
+}
+
+// ResolveInstanceZone resolves the concrete zone of an existing GCP instance
+// via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
+func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, error) {
+	if c.Zone != "" {
+		return c.Zone, nil
+	}
+	vms, err := c.listAllInstances(ctx)
+	if err != nil {
+		return "", err
+	}
+	region := c.EffectiveRegion()
+	for _, vm := range vms {
+		if vm.Name == name && (region == "" || RegionFromZone(vm.Zone) == region) {
+			c.Zone = vm.Zone
+			return c.Zone, nil
+		}
+	}
+	for _, vm := range vms {
+		if vm.Name == name {
+			c.Zone = vm.Zone
+			return c.Zone, nil
+		}
+	}
+	return "", fmt.Errorf("GCP instance %q not found in project %s", name, c.Project)
+}
+
+// ResolveDiskZone resolves the concrete zone of an existing GCP persistent disk
+// via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
+func (c *Client) ResolveDiskZone(ctx context.Context, diskName string) (string, error) {
+	if c.Zone != "" {
+		return c.Zone, nil
+	}
+	disks, err := c.listAllDisks(ctx)
+	if err != nil {
+		return "", err
+	}
+	region := c.EffectiveRegion()
+	for _, d := range disks {
+		if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
+			c.Zone = d.Zone
+			return c.Zone, nil
+		}
+	}
+	for _, d := range disks {
+		if d.Name == diskName && d.Zone != "" {
+			c.Zone = d.Zone
+			return c.Zone, nil
+		}
+	}
+	return "", fmt.Errorf("GCP disk %q not found in project %s", diskName, c.Project)
 }
 
 // GetStatus returns the live Compute Engine instance status.
@@ -619,27 +776,41 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	return b.String()
 }
 
-// CreateInstance creates a new GCP Spot (or Standard) GPU VM, supporting:
+// CreateInstance creates a new GCP Spot (or Standard) GPU VM, automatically
+// retrying across eligible zones in the configured region on capacity stockouts.
+func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
+	return c.CreateInstanceWithOptions(ctx, env, CreateOptions{})
+}
+
+// CreateInstanceWithOptions creates a new GCP Spot (or Standard) GPU VM, supporting:
+//   - Automatic intra-region multi-zone fallback on stockout (with empty games disk cleanup)
+//   - Optional one-shot ForceOnDemand override (without modifying .env)
 //   - Linux mode: automated Ubuntu 22.04 + NVIDIA + Sunshine + Steam
 //   - Windows mode (default): boots Ubuntu 22.04 (no Windows Server license fee)
 //     and runs bin456789/reinstall (Feature 2 DD image or official Windows 11 Pro ISO)
 //     with full Windows 11 Pro gaming drivers bootstrap metadata
 //   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
-func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
+func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
+		defer cancel()
+	}
+
 	name := env.Get("GCP_INSTANCE_NAME")
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
-	if c.Zone == "" {
-		if _, err := c.ResolveZoneForMachine(ctx, mt, gpuType); err != nil {
-			return err
-		}
-	}
 	diskGB := env.GetInt("GCP_DISK_GB", 60)
 	gamesDiskGB := env.GetInt("GCP_GAMES_DISK_GB", 100)
 	diskType := env.Get("GCP_DISK_TYPE")
 	netTier := env.Get("GCP_NETWORK_TIER")
-	useSpot := env.Get("GCP_SPOT") != "0"
+	useSpot := !opts.ForceOnDemand && env.Get("GCP_SPOT") != "0"
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+
+	candidates, existingDiskZone, err := c.ResolveCandidateZones(ctx, name, mt, gpuType)
+	if err != nil {
+		return err
+	}
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
@@ -681,108 +852,172 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		})
 	}
 
-	disks := []map[string]any{
-		{
-			"boot":       true,
-			"autoDelete": true,
-			"initializeParams": map[string]any{
-				"sourceImage": sourceImage,
-				"diskSizeGb":  strconv.Itoa(diskGB),
-				"diskType":    fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
-			},
-		},
-	}
-
-	// Attach persistent secondary games disk (survives VM deletion)
-	if gamesDiskGB > 0 {
-		diskSource, err := c.EnsureGamesDisk(ctx, name, gamesDiskGB, diskType)
-		if err != nil {
-			return fmt.Errorf("ensure persistent games disk: %w", err)
+	// Best-effort: prepare regional daily stop schedule once without blocking VM creation.
+	var policyRef string
+	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
+		if ref, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE")); err == nil && ref != "" {
+			policyRef = ref
 		}
-		disks = append(disks, map[string]any{
-			"source":     diskSource,
-			"deviceName": "cloudrig-games",
-			"boot":       false,
-			"autoDelete": false,
-			"mode":       "READ_WRITE",
-		})
 	}
 
-	scheduling := map[string]any{
-		"onHostMaintenance": "TERMINATE",
-		"automaticRestart":  !useSpot,
-	}
-	if useSpot {
-		scheduling["provisioningModel"] = "SPOT"
-		scheduling["instanceTerminationAction"] = "STOP"
-		scheduling["preemptible"] = true
-	} else {
-		scheduling["provisioningModel"] = "STANDARD"
-	}
+	origZone := c.Zone
+	var exhaustedZones []string
+	var lastStockoutErr error
 
-	payload := map[string]any{
-		"name":        name,
-		"machineType": fmt.Sprintf("zones/%s/machineTypes/%s", c.Zone, mt),
-		"disks":       disks,
-		"networkInterfaces": []map[string]any{
+	for idx, zone := range candidates {
+		if ctx.Err() != nil {
+			c.Zone = origZone
+			return ctx.Err()
+		}
+		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
+			opts.OnWarn(fmt.Sprintf(
+				"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
+				GamesDiskName(name), existingDiskZone, zone,
+			))
+		}
+		if idx > 0 && opts.OnProgress != nil {
+			opts.OnProgress(fmt.Sprintf("Zone %s out of capacity — retrying in %s (%d/%d)...", candidates[idx-1], zone, idx+1, len(candidates)))
+		}
+
+		c.Zone = zone
+
+		disks := []map[string]any{
 			{
-				"network": "global/networks/default",
-				"accessConfigs": []map[string]any{
-					{
-						"name":        "External NAT",
-						"type":        "ONE_TO_ONE_NAT",
-						"networkTier": netTier,
+				"boot":       true,
+				"autoDelete": true,
+				"initializeParams": map[string]any{
+					"sourceImage": sourceImage,
+					"diskSizeGb":  strconv.Itoa(diskGB),
+					"diskType":    fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
+				},
+			},
+		}
+
+		createdGamesDisk := false
+		// Attach persistent secondary games disk (survives VM deletion)
+		if gamesDiskGB > 0 {
+			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType)
+			if err != nil {
+				c.Zone = origZone
+				return fmt.Errorf("ensure persistent games disk in %s: %w", zone, err)
+			}
+			createdGamesDisk = created
+			disks = append(disks, map[string]any{
+				"source":     diskSource,
+				"deviceName": "cloudrig-games",
+				"boot":       false,
+				"autoDelete": false,
+				"mode":       "READ_WRITE",
+			})
+		}
+
+		scheduling := map[string]any{
+			"onHostMaintenance": "TERMINATE",
+			"automaticRestart":  !useSpot,
+		}
+		if useSpot {
+			scheduling["provisioningModel"] = "SPOT"
+			scheduling["instanceTerminationAction"] = "STOP"
+			scheduling["preemptible"] = true
+		} else {
+			scheduling["provisioningModel"] = "STANDARD"
+		}
+
+		payload := map[string]any{
+			"name":        name,
+			"machineType": fmt.Sprintf("zones/%s/machineTypes/%s", c.Zone, mt),
+			"disks":       disks,
+			"networkInterfaces": []map[string]any{
+				{
+					"network": "global/networks/default",
+					"accessConfigs": []map[string]any{
+						{
+							"name":        "External NAT",
+							"type":        "ONE_TO_ONE_NAT",
+							"networkTier": netTier,
+						},
 					},
 				},
 			},
-		},
-		"scheduling": scheduling,
-		"metadata": map[string]any{
-			"items": metadataItems,
-		},
-		"tags": map[string]any{
-			"items": []string{"cloudrig-gaming"},
-		},
-		"labels": map[string]string{
-			"managed-by": managedByLabelValue,
-		},
-	}
-
-	if !UsesBuiltInGPU(mt) && gpuType != "" {
-		accel := gpuType
-		if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
-			accel = accel + "-vws"
-		}
-		gpuCount := env.GetInt("GCP_GPU_COUNT", 1)
-		if gpuCount < 1 {
-			gpuCount = 1
-		}
-		if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
-			if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
-				gpuCount = info.MaxCards
-			}
-		}
-		payload["guestAccelerators"] = []map[string]any{
-			{
-				"acceleratorType":  fmt.Sprintf("zones/%s/acceleratorTypes/%s", c.Zone, accel),
-				"acceleratorCount": gpuCount,
+			"scheduling": scheduling,
+			"metadata": map[string]any{
+				"items": metadataItems,
+			},
+			"tags": map[string]any{
+				"items": []string{"cloudrig-gaming"},
+			},
+			"labels": map[string]string{
+				"managed-by": managedByLabelValue,
 			},
 		}
-	}
 
-	// Best-effort: attach cloud-side daily stop schedule if configured without blocking VM creation.
-	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
-		if policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE")); err == nil && policyRef != "" {
+		if !UsesBuiltInGPU(mt) && gpuType != "" {
+			accel := gpuType
+			if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
+				accel = accel + "-vws"
+			}
+			gpuCount := env.GetInt("GCP_GPU_COUNT", 1)
+			if gpuCount < 1 {
+				gpuCount = 1
+			}
+			if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
+				if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
+					gpuCount = info.MaxCards
+				}
+			}
+			payload["guestAccelerators"] = []map[string]any{
+				{
+					"acceleratorType":  fmt.Sprintf("zones/%s/acceleratorTypes/%s", c.Zone, accel),
+					"acceleratorCount": gpuCount,
+				},
+			}
+		}
+
+		if policyRef != "" {
 			payload["resourcePolicies"] = []string{policyRef}
 		}
+
+		url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+		var op gceOperation
+		_, createErr := c.doJSON(ctx, http.MethodPost, url, payload, &op)
+		if createErr == nil {
+			createErr = c.waitOp(ctx, op.Name)
+		}
+		if createErr == nil {
+			if env != nil && env.Path != "" {
+				if err := env.Set("GCP_ZONE", c.Zone); err != nil && opts.OnWarn != nil {
+					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE to %s: %v", c.Zone, env.Path, err))
+				}
+			}
+			return nil
+		}
+
+		// Clean up newly created empty games disk in the failed zone before moving on.
+		if createdGamesDisk {
+			_ = c.DeleteDisk(ctx, GamesDiskName(name))
+		}
+
+		if IsStockoutError(createErr) {
+			exhaustedZones = append(exhaustedZones, zone)
+			lastStockoutErr = createErr
+			continue
+		}
+
+		c.Zone = origZone
+		return createErr
 	}
 
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
+	c.Zone = origZone
+	shape := mt
+	if !UsesBuiltInGPU(mt) && gpuType != "" {
+		shape = fmt.Sprintf("%s + %s", mt, gpuType)
 	}
-	return c.waitOp(ctx, op.Name)
+	mode := "Spot"
+	if !useSpot {
+		mode = "On-Demand"
+	}
+	return fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
+		mode, formatZoneList(exhaustedZones), shape, lastStockoutErr)
 }
 
 // StartInstance boots a stopped GCP VM.
@@ -797,6 +1032,11 @@ func (c *Client) StartInstance(ctx context.Context, name string) error {
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
+	if c.Zone == "" {
+		if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+			return err
+		}
+	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
 	var op gceOperation
 	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
@@ -808,6 +1048,11 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
 // persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
+	if c.Zone == "" {
+		if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+			return err
+		}
+	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
 	var op gceOperation
 	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)

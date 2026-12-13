@@ -36,21 +36,26 @@ type gceDiskResp struct {
 // If the disk already exists and sizeGB is larger than its current size, it is
 // automatically resized upward before being attached.
 func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, error) {
+	ref, _, err := c.ensureGamesDiskWithCreated(ctx, instanceName, sizeGB, diskType)
+	return ref, err
+}
+
+func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, bool, error) {
 	diskName := GamesDiskName(instanceName)
 	getURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s", computeBaseURL, c.Project, c.Zone, diskName)
 	var existing gceDiskResp
 	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if code == http.StatusOK {
 		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 		if sizeGB > curGB && curGB > 0 {
 			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
-				return "", fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)
+				return "", false, fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)
 			}
 		}
-		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), false, nil
 	}
 
 	if strings.TrimSpace(diskType) == "" {
@@ -68,12 +73,12 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 	createURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
 	var op gceOperation
 	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := c.waitOp(ctx, op.Name); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), true, nil
 }
 
 // ResizeDisk increases the size of a GCP persistent disk in the client's zone.
@@ -82,6 +87,11 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int) error {
 	if newSizeGB <= 0 {
 		return fmt.Errorf("new disk size must be positive (got %d GB)", newSizeGB)
+	}
+	if c.Zone == "" {
+		if _, err := c.ResolveDiskZone(ctx, diskName); err != nil {
+			return err
+		}
 	}
 	getURL := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s", computeBaseURL, c.Project, c.Zone, diskName)
 	var existing gceDiskResp
@@ -162,6 +172,13 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 // disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
 	diskName := GamesDiskName(instanceName)
+	if c.Zone == "" {
+		if _, err := c.ResolveInstanceZone(ctx, instanceName); err != nil {
+			if _, diskErr := c.ResolveDiskZone(ctx, diskName); diskErr != nil {
+				return "", err
+			}
+		}
+	}
 	snapName := fmt.Sprintf("%s-%s", diskName, time.Now().UTC().Format("20060102-150405"))
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/disks/%s/createSnapshot", computeBaseURL, c.Project, c.Zone, diskName)
 	payload := map[string]any{

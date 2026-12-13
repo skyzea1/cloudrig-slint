@@ -248,9 +248,38 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppState>().set_error_hint(SharedString::default());
+                    ctrl.borrow().clear_error_hint(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_retry_spot_create(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "create".into()], "Retry Spot Create");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_launch_on_demand(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(
+                        &ui,
+                        vec![p, "create".into(), "--on-demand".into()],
+                        "Launch On-Demand",
+                    );
                 }
             });
         }
@@ -1313,6 +1342,7 @@ impl AppController {
                     ok,
                     message,
                     error_hint,
+                    error_recovery,
                 } => {
                     self.busy = false;
                     let state = ui.global::<AppState>();
@@ -1325,7 +1355,21 @@ impl AppController {
                     state.set_dep_install_text(SharedString::default());
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
-                    state.set_error_hint(error_hint.unwrap_or_default().into());
+                    match (!ok).then_some(error_recovery).flatten() {
+                        Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
+                            let banner_msg =
+                                self.format_stockout_message(&exhausted_zones, error_hint);
+                            let ondemand_label = self.current_ondemand_button_label();
+                            state.set_error_hint(banner_msg.into());
+                            state.set_error_hint_is_stockout(true);
+                            state.set_error_hint_ondemand_label(ondemand_label.into());
+                        }
+                        None => {
+                            state.set_error_hint(error_hint.unwrap_or_default().into());
+                            state.set_error_hint_is_stockout(false);
+                            state.set_error_hint_ondemand_label(SharedString::default());
+                        }
+                    }
                     if was_dep_install {
                         self.show_toast(ui, ok, message.clone());
                     }
@@ -1335,7 +1379,11 @@ impl AppController {
                     );
                     backend::fetch_status(self.tx.clone(), self.provider);
                     backend::fetch_deps(self.tx.clone());
-                    if ok && message.contains("Custom") {
+                    if ok
+                        && (message.contains("Custom")
+                            || message.contains("Create")
+                            || message.contains("On-Demand"))
+                    {
                         backend::fetch_config(self.tx.clone());
                     }
                 }
@@ -1371,6 +1419,7 @@ impl AppController {
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
+        self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -1419,8 +1468,121 @@ impl AppController {
         state.set_busy(true);
         state.set_banner_ok(true);
         state.set_banner_text(format!("Running {label}...").into());
-        state.set_error_hint(SharedString::default());
+        self.clear_error_hint(ui);
         backend::run_action(self.tx.clone(), args, label);
+    }
+
+    fn clear_error_hint(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_error_hint(SharedString::default());
+        state.set_error_hint_is_stockout(false);
+        state.set_error_hint_ondemand_label(SharedString::default());
+    }
+
+    fn current_ondemand_usd_per_hr(&self) -> f64 {
+        match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(disc) = &self.gcp_disc {
+                    let matched = disc
+                        .presets
+                        .iter()
+                        .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
+                        .or_else(|| disc.presets.iter().find(|p| p.machine_type == mt));
+                    if let Some(p) = matched {
+                        let (_, ondemand_usd) = if p.effective_built_in() {
+                            (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour)
+                        } else {
+                            self.attachable_preset_prices(p, self.selected_gpu_count.max(1.0))
+                        };
+                        return ondemand_usd;
+                    }
+                }
+                0.0
+            }
+            Provider::Aws => 0.0,
+        }
+    }
+
+    fn current_ondemand_button_label(&self) -> String {
+        let usd = self.current_ondemand_usd_per_hr();
+        if usd <= 0.0 {
+            return "Launch On-Demand".to_string();
+        }
+        let rate = match self.currency {
+            Currency::Myr => format!("RM {:.2}/hr", usd * self.fx_rate()),
+            Currency::Usd => format!("${:.2}/hr", usd),
+        };
+        format!("Launch On-Demand ({rate})")
+    }
+
+    fn format_stockout_message(
+        &self,
+        exhausted_zones: &[String],
+        fallback_hint: Option<String>,
+    ) -> String {
+        let shape = match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    "selected GPU machine".to_string()
+                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                    mt.to_string()
+                } else {
+                    let short_gpu = gpu
+                        .strip_prefix("nvidia-tesla-")
+                        .or_else(|| gpu.strip_prefix("nvidia-"))
+                        .unwrap_or(gpu)
+                        .to_uppercase();
+                    format!("{mt} + {short_gpu}")
+                }
+            }
+            Provider::Aws => self
+                .config
+                .get("AWS_INSTANCE_TYPE")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("selected GPU instance")
+                .to_string(),
+        };
+
+        if !exhausted_zones.is_empty() {
+            let zones_str = match exhausted_zones.len() {
+                1 => exhausted_zones[0].clone(),
+                2 => format!("{} and {}", exhausted_zones[0], exhausted_zones[1]),
+                _ => format!(
+                    "{}, and {}",
+                    exhausted_zones[..exhausted_zones.len() - 1].join(", "),
+                    exhausted_zones[exhausted_zones.len() - 1]
+                ),
+            };
+            return format!("Spot capacity exhausted across {zones_str} for {shape}.");
+        }
+
+        if let Some(h) = fallback_hint {
+            if !h.trim().is_empty() {
+                return h;
+            }
+        }
+        format!("Spot capacity exhausted for {shape}.")
     }
 
     fn start_update(&mut self, ui: &AppWindow) {

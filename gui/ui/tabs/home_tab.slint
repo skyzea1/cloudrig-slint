@@ -19,10 +19,18 @@ export component HomeTab inherits VerticalLayout {
     }
 
     if AppState.error-hint != "" : CalloutBanner {
-        message: "Tip: \{AppState.error-hint}";
+        message: AppState.error-hint-is-stockout ? AppState.error-hint : "Tip: \{AppState.error-hint}";
+        secondary-action-label: AppState.error-hint-is-stockout ? "Retry Spot" : "";
+        primary-action-label: AppState.error-hint-is-stockout ? AppState.error-hint-ondemand-label : "";
         action-label: "Dismiss";
+        action-ghost: AppState.error-hint-is-stockout;
+        actions-enabled: !AppState.busy && AppState.backend-ok;
+        show-alert-icon: AppState.error-hint-is-stockout;
         accent: Theme.accent-red;
+        text-color: AppState.error-hint-is-stockout ? #FFDAD6 : Theme.accent-red;
         bg: Theme.accent-red-soft;
+        secondary-action-clicked => { AppLogic.retry-spot-create(); }
+        primary-action-clicked => { AppLogic.launch-on-demand(); }
         action-clicked => { AppLogic.dismiss-error-hint(); }
     }
 

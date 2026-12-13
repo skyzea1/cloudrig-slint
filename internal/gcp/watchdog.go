@@ -124,6 +124,11 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 
 // AttachDailyStopSchedule attaches the cloud-side daily stop schedule to an existing VM.
 func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) error {
+	if c.Zone == "" {
+		if _, err := c.ResolveInstanceZone(ctx, instanceName); err != nil {
+			return err
+		}
+	}
 	policyRef, err := c.EnsureDailyStopSchedule(ctx, instanceName, cronExpr, timeZone)
 	if err != nil || policyRef == "" {
 		return err
