@@ -43,7 +43,6 @@ type blockDeviceMapping struct {
 	DeviceName string         `json:"DeviceName"`
 	Ebs        ebsBlockDevice `json:"Ebs"`
 }
-
 type ec2Tag struct {
 	Key   string `json:"Key"`
 	Value string `json:"Value"`
@@ -487,18 +486,18 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return fmt.Errorf("encode EC2 block device mappings: %w", err)
 	}
-	baseTags := []ec2Tag{
+	commonTags := []ec2Tag{
 		{Key: "Name", Value: name},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
 	}
 	tagSpecs := []tagSpecification{
-		{ResourceType: "instance", Tags: baseTags},
-		{ResourceType: "volume", Tags: baseTags},
+		{ResourceType: "instance", Tags: commonTags},
+		{ResourceType: "volume", Tags: commonTags},
 	}
 	if useSpot {
 		tagSpecs = append(tagSpecs, tagSpecification{
 			ResourceType: "spot-instances-request",
-			Tags:         baseTags,
+			Tags:         commonTags,
 		})
 	}
 	tagsJSON, err := json.Marshal(tagSpecs)
@@ -675,7 +674,6 @@ func DeleteInstanceByID(ctx context.Context, region, instanceID string) error {
 	}
 	return deleteInstanceStatus(ctx, region, st)
 }
-
 func isVolumeNotFoundErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "InvalidVolume.NotFound")
 }
@@ -691,6 +689,9 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 	for _, id := range volumeIDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
+			continue
+		}
+		if err := ValidateVolumeID(id); err != nil {
 			continue
 		}
 		if _, ok := seen[id]; ok {
