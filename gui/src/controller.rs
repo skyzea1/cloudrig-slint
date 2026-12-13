@@ -359,7 +359,6 @@ impl LogBuffer {
 
 pub struct AppController {
     provider: Provider,
-    provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
     action_in_flight: bool,
@@ -419,7 +418,6 @@ impl AppController {
         let backend_ok = backend::backend_is_available();
         Self {
             provider: Provider::Gcp,
-            provider_generation: 0,
             currency: Currency::Myr,
             backend_ok,
             action_in_flight: false,
@@ -501,7 +499,7 @@ impl AppController {
                 state.set_banner_text("Syncing cloud status & configuration...".into());
                 backend::fetch_config(ctrl.tx.clone());
                 backend::fetch_deps(ctrl.tx.clone());
-                backend::fetch_status(ctrl.tx.clone(), ctrl.provider, ctrl.provider_generation);
+                backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
                 backend::fetch_gcp_discover(ctrl.tx.clone());
                 backend::fetch_snapshots(ctrl.tx.clone());
             }
@@ -1088,7 +1086,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_quota(true);
-                    backend::fetch_quota(c.tx.clone(), c.provider, c.provider_generation);
+                    backend::fetch_quota(c.tx.clone(), c.provider);
                 }
             });
         }
@@ -1612,14 +1610,7 @@ impl AppController {
                         }
                     }
                 }
-                BackendEvent::StatusLoaded {
-                    provider,
-                    generation,
-                    status: st,
-                } => {
-                    if provider != self.provider || generation != self.provider_generation {
-                        return false;
-                    }
+                BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                     if is_running {
                         let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
@@ -1737,51 +1728,15 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
-                BackendEvent::QuotaLoaded {
-                    provider,
-                    generation,
-                    report: rep,
-                } => {
-                    if provider != self.provider || generation != self.provider_generation {
-                        return false;
-                    }
+                BackendEvent::QuotaLoaded(rep) => {
                     ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
-                }
-                BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error,
-                } => {
-                    if provider != self.provider || generation != self.provider_generation {
-                        return false;
-                    }
-                    let state = ui.global::<AppState>();
-                    state.set_checking_quota(false);
-                    let msg = format!("Quota check failed: {error}");
-                    if !self.is_action_busy() {
-                        state.set_banner_ok(false);
-                        state.set_banner_text(msg.clone().into());
-                    }
-                    self.show_toast(ui, false, msg.clone());
-                    logs_dirty |= self.append_ui_log("warn", msg);
                 }
                 BackendEvent::AwsSpendLoaded(rep) => {
                     ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
-                }
-                BackendEvent::AwsSpendError(error) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_spend(false);
-                    let msg = format!("AWS spend check failed: {error}");
-                    if !self.is_action_busy() {
-                        state.set_banner_ok(false);
-                        state.set_banner_text(msg.clone().into());
-                    }
-                    self.show_toast(ui, false, msg.clone());
-                    logs_dirty |= self.append_ui_log("warn", msg);
                 }
                 BackendEvent::LatencyLoaded(rep) => {
                     self.testing_latency = false;
@@ -1948,7 +1903,7 @@ impl AppController {
                         "{} {message}",
                         if ok { "[OK]" } else { "[ERROR]" }
                     ));
-                    backend::fetch_status(self.tx.clone(), self.provider, self.provider_generation);
+                    backend::fetch_status(self.tx.clone(), self.provider);
                     backend::fetch_deps(self.tx.clone());
                     if ok && message.contains("Custom") {
                         backend::fetch_config(self.tx.clone());
@@ -1989,7 +1944,6 @@ impl AppController {
             return;
         }
         self.provider = provider;
-        self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
@@ -2000,7 +1954,6 @@ impl AppController {
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
-        state.set_checking_quota(false);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -2027,7 +1980,7 @@ impl AppController {
             format!("Syncing {} cloud status & live Spot pricing...", self.provider.short_label())
                 .into(),
         );
-        backend::fetch_status(self.tx.clone(), self.provider, self.provider_generation);
+        backend::fetch_status(self.tx.clone(), self.provider);
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone());
@@ -5023,104 +4976,6 @@ mod tests {
     }
 
     #[test]
-    fn quota_and_spend_errors_clear_checking_flags_and_show_feedback() {
-        run_on_ui_thread(|| {
-            let (ui, mut ctrl) = setup_ui_and_controller();
-
-            ui.global::<AppState>().set_checking_quota(true);
-            ui.global::<AppState>().set_checking_spend(true);
-
-            ctrl.tx
-                .send(BackendEvent::QuotaError {
-                    provider: ctrl.provider,
-                    generation: ctrl.provider_generation,
-                    error: "network timeout".into(),
-                })
-                .unwrap();
-            ctrl.poll_events(&ui);
-
-            assert!(!ui.global::<AppState>().get_checking_quota());
-            assert!(!ui.global::<AppState>().get_banner_ok());
-            assert!(ui.global::<AppState>().get_toast_visible());
-            assert!(ui.global::<AppState>().get_toast_text().contains("network timeout"));
-
-            ctrl.tx
-                .send(BackendEvent::AwsSpendError("access denied".into()))
-                .unwrap();
-            ctrl.poll_events(&ui);
-
-            assert!(!ui.global::<AppState>().get_checking_spend());
-            assert!(!ui.global::<AppState>().get_banner_ok());
-            assert!(ui.global::<AppState>().get_toast_text().contains("access denied"));
-        });
-    }
-
-    #[test]
-    fn stale_provider_or_generation_events_are_dropped() {
-        run_on_ui_thread(|| {
-            let (ui, mut ctrl) = setup_ui_and_controller();
-
-            let old_provider = ctrl.provider;
-            let old_gen = ctrl.provider_generation;
-            ui.global::<AppState>().set_checking_quota(true);
-
-            // Switch provider from GCP -> AWS (increments provider_generation and resets checking_quota).
-            ctrl.select_provider(&ui, Provider::Aws);
-            assert_eq!(ctrl.provider, Provider::Aws);
-            assert_eq!(ctrl.provider_generation, old_gen + 1);
-            assert!(!ui.global::<AppState>().get_checking_quota());
-
-            // Late StatusLoaded and QuotaLoaded from old GCP generation must be ignored.
-            ctrl.tx
-                .send(BackendEvent::StatusLoaded {
-                    provider: old_provider,
-                    generation: old_gen,
-                    status: BoxStatus {
-                        state: "RUNNING".into(),
-                        ..BoxStatus::default()
-                    },
-                })
-                .unwrap();
-            ctrl.tx
-                .send(BackendEvent::QuotaLoaded {
-                    provider: old_provider,
-                    generation: old_gen,
-                    report: QuotaReport {
-                        all_ok: true,
-                        ..QuotaReport::default()
-                    },
-                })
-                .unwrap();
-            ctrl.tx
-                .send(BackendEvent::QuotaError {
-                    provider: Provider::Aws,
-                    generation: old_gen,
-                    error: "stale error".into(),
-                })
-                .unwrap();
-            ctrl.poll_events(&ui);
-
-            assert!(ctrl.status.state.is_empty());
-            assert!(ctrl.quota_report.is_none());
-            assert!(!ui.global::<AppState>().get_toast_visible());
-
-            // Matching provider & generation IS applied.
-            ctrl.tx
-                .send(BackendEvent::StatusLoaded {
-                    provider: Provider::Aws,
-                    generation: ctrl.provider_generation,
-                    status: BoxStatus {
-                        state: "RUNNING".into(),
-                        ..BoxStatus::default()
-                    },
-                })
-                .unwrap();
-            ctrl.poll_events(&ui);
-            assert_eq!(ctrl.status.state, "RUNNING");
-        });
-    }
-
-    #[test]
     fn start_action_and_install_dep_log_warning_when_rejected_by_busy_lanes() {
         run_on_ui_thread(|| {
             let (ui, mut ctrl) = setup_ui_and_controller();
@@ -5386,21 +5241,17 @@ mod tests {
         let sec = rem % 60;
         let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
 
-        let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
-            provider: ctrl.provider,
-            generation: ctrl.provider_generation,
-            status: BoxStatus {
-                exists: true,
-                state: "RUNNING".into(),
-                machine_type: "g2-standard-4".into(),
-                zone: "asia-southeast1-b".into(),
-                region: "asia-southeast1".into(),
-                external_ip: "34.1.2.3".into(),
-                tailscale_ip: String::new(),
-                est_hourly_usd: 0.40,
-                last_start_time: ts,
-            },
-        });
+        let _ = ctrl.tx.send(BackendEvent::StatusLoaded(BoxStatus {
+            exists: true,
+            state: "RUNNING".into(),
+            machine_type: "g2-standard-4".into(),
+            zone: "asia-southeast1-b".into(),
+            region: "asia-southeast1".into(),
+            external_ip: "34.1.2.3".into(),
+            tailscale_ip: String::new(),
+            est_hourly_usd: 0.40,
+            last_start_time: ts,
+        }));
         ctrl.poll_events(&ui);
 
         let timer_text = ui.global::<AppState>().get_vm_session_timer().to_string();

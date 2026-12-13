@@ -894,11 +894,6 @@ enum JsonFetchErrorPolicy {
         parse_prefix: &'static str,
         cmd_prefix: &'static str,
     },
-    Quota {
-        provider: Provider,
-        generation: u64,
-    },
-    AwsSpend,
     Bootstrap,
     Latency,
     Silent,
@@ -929,21 +924,6 @@ fn dispatch_json_result<T, F>(
                         "[ERROR] [BACKEND] {parse_prefix}: {e}"
                     )));
                 }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse quota JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
-                    )));
-                }
                 JsonFetchErrorPolicy::Bootstrap => {
                     let _ = tx.send(BackendEvent::BootstrapError(format!(
                         "Could not parse bootstrap status: {e}"
@@ -969,19 +949,6 @@ fn dispatch_json_result<T, F>(
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[ERROR] [BACKEND] {cmd_prefix}: {e}"
                 )));
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
             }
             JsonFetchErrorPolicy::Bootstrap => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
@@ -1014,16 +981,12 @@ fn spawn_json_fetch<T, F, A>(
     });
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
     spawn_json_fetch(
         tx,
         None,
         [provider.as_str(), "status", "--json"],
-        move |status| BackendEvent::StatusLoaded {
-            provider,
-            generation,
-            status,
-        },
+        BackendEvent::StatusLoaded,
         JsonFetchErrorPolicy::Warn {
             parse_label: "status",
             cmd_prefix: None,
@@ -1057,7 +1020,7 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
     );
 }
 
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
     spawn_json_fetch(
         tx,
         Some(format!(
@@ -1065,14 +1028,10 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64
             provider.short_label()
         )),
         [provider.as_str(), "quota", "--json"],
-        move |report| BackendEvent::QuotaLoaded {
-            provider,
-            generation,
-            report,
-        },
-        JsonFetchErrorPolicy::Quota {
-            provider,
-            generation,
+        BackendEvent::QuotaLoaded,
+        JsonFetchErrorPolicy::Warn {
+            parse_label: "quota",
+            cmd_prefix: Some("Quota check"),
         },
     );
 }
@@ -1083,7 +1042,10 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
         Some("[INFO] Fetching live AWS month-to-date spend...".to_string()),
         ["aws", "spend", "--json"],
         BackendEvent::AwsSpendLoaded,
-        JsonFetchErrorPolicy::AwsSpend,
+        JsonFetchErrorPolicy::Warn {
+            parse_label: "AWS spend",
+            cmd_prefix: Some("AWS spend check"),
+        },
     );
 }
 
@@ -1294,11 +1256,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Ok(r#"{"exists":true,"status":"RUNNING","zone":"us-central1-a"}"#.to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 9,
-                status,
-            },
+            BackendEvent::StatusLoaded,
             JsonFetchErrorPolicy::Warn {
                 parse_label: "status",
                 cmd_prefix: None,
@@ -1306,13 +1264,7 @@ mod tests {
         );
 
         match rx.try_recv().expect("expected StatusLoaded event") {
-            BackendEvent::StatusLoaded {
-                provider,
-                generation,
-                status: st,
-            } => {
-                assert_eq!(provider, Provider::Gcp);
-                assert_eq!(generation, 9);
+            BackendEvent::StatusLoaded(st) => {
                 assert!(st.exists);
                 assert_eq!(st.state, "RUNNING");
                 assert_eq!(st.zone, "us-central1-a");
@@ -1328,11 +1280,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Ok("not-json".to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 1,
-                status,
-            },
+            BackendEvent::StatusLoaded,
             JsonFetchErrorPolicy::Warn {
                 parse_label: "status",
                 cmd_prefix: None,
@@ -1348,11 +1296,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Err("auth expired".to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 1,
-                status,
-            },
+            BackendEvent::StatusLoaded,
             JsonFetchErrorPolicy::Warn {
                 parse_label: "status",
                 cmd_prefix: None,
@@ -1373,7 +1317,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Ok("{bad".to_string()),
-            BackendEvent::GcpDiscovered,
+            BackendEvent::QuotaLoaded,
             JsonFetchErrorPolicy::Warn {
                 parse_label: "quota",
                 cmd_prefix: Some("Quota check"),
@@ -1389,7 +1333,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Err("permission denied".to_string()),
-            BackendEvent::GcpDiscovered,
+            BackendEvent::QuotaLoaded,
             JsonFetchErrorPolicy::Warn {
                 parse_label: "quota",
                 cmd_prefix: Some("Quota check"),
@@ -1534,149 +1478,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
-    }
-
-    #[test]
-    fn quota_event_emits_error_on_cli_failure_and_invalid_json() {
-        let (tx, rx) = mpsc::channel();
-        dispatch_json_result(
-            &tx,
-            Err("gcloud exited with status 1".to_string()),
-            |report| BackendEvent::QuotaLoaded {
-                provider: Provider::Gcp,
-                generation: 7,
-                report,
-            },
-            JsonFetchErrorPolicy::Quota {
-                provider: Provider::Gcp,
-                generation: 7,
-            },
-        );
-        match rx.try_recv().expect("expected QuotaError for CLI failure") {
-            BackendEvent::QuotaError {
-                provider,
-                generation,
-                error,
-            } => {
-                assert_eq!(provider, Provider::Gcp);
-                assert_eq!(generation, 7);
-                assert!(error.contains("gcloud exited with status 1"));
-            }
-            other => panic!("expected QuotaError, got {other:?}"),
-        }
-
-        dispatch_json_result(
-            &tx,
-            Ok("{not valid json".to_string()),
-            |report| BackendEvent::QuotaLoaded {
-                provider: Provider::Aws,
-                generation: 3,
-                report,
-            },
-            JsonFetchErrorPolicy::Quota {
-                provider: Provider::Aws,
-                generation: 3,
-            },
-        );
-        match rx.try_recv().expect("expected QuotaError for invalid JSON") {
-            BackendEvent::QuotaError {
-                provider,
-                generation,
-                error,
-            } => {
-                assert_eq!(provider, Provider::Aws);
-                assert_eq!(generation, 3);
-                assert!(error.contains("Could not parse quota JSON"));
-            }
-            other => panic!("expected QuotaError, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn quota_and_status_events_preserve_provider_and_generation() {
-        let (tx, rx) = mpsc::channel();
-        dispatch_json_result(
-            &tx,
-            Ok(r#"{"provider":"aws","all_ok":true,"quotas":[],"warnings":[]}"#.to_string()),
-            |report| BackendEvent::QuotaLoaded {
-                provider: Provider::Aws,
-                generation: 4,
-                report,
-            },
-            JsonFetchErrorPolicy::Quota {
-                provider: Provider::Aws,
-                generation: 4,
-            },
-        );
-        match rx.try_recv().expect("expected QuotaLoaded") {
-            BackendEvent::QuotaLoaded {
-                provider,
-                generation,
-                report,
-            } => {
-                assert_eq!(provider, Provider::Aws);
-                assert_eq!(generation, 4);
-                assert!(report.all_ok);
-            }
-            other => panic!("expected QuotaLoaded, got {other:?}"),
-        }
-
-        dispatch_json_result(
-            &tx,
-            Ok(r#"{"state":"RUNNING","ip":"1.2.3.4"}"#.to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 9,
-                status,
-            },
-            JsonFetchErrorPolicy::Warn {
-                parse_label: "status",
-                cmd_prefix: None,
-            },
-        );
-        match rx.try_recv().expect("expected StatusLoaded") {
-            BackendEvent::StatusLoaded {
-                provider,
-                generation,
-                status,
-            } => {
-                assert_eq!(provider, Provider::Gcp);
-                assert_eq!(generation, 9);
-                assert_eq!(status.state, "RUNNING");
-            }
-            other => panic!("expected StatusLoaded, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn aws_spend_event_emits_error_on_cli_failure_and_invalid_json() {
-        let (tx, rx) = mpsc::channel();
-        dispatch_json_result(
-            &tx,
-            Err("aws ce failed".to_string()),
-            BackendEvent::AwsSpendLoaded,
-            JsonFetchErrorPolicy::AwsSpend,
-        );
-        match rx.try_recv().expect("expected AwsSpendError for CLI failure") {
-            BackendEvent::AwsSpendError(err) => assert!(err.contains("aws ce failed")),
-            other => panic!("expected AwsSpendError, got {other:?}"),
-        }
-
-        dispatch_json_result(
-            &tx,
-            Ok("bad json".to_string()),
-            BackendEvent::AwsSpendLoaded,
-            JsonFetchErrorPolicy::AwsSpend,
-        );
-        match rx.try_recv().expect("expected AwsSpendError for invalid JSON") {
-            BackendEvent::AwsSpendError(err) => {
-                assert!(err.contains("Could not parse AWS spend JSON"))
-            }
-            other => panic!("expected AwsSpendError, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]
