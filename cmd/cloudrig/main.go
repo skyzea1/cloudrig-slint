@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -305,39 +306,102 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func extractSerialBootstrapLines(raw string) (bool, []string) {
-	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
-		strings.Contains(raw, "C:\\cloudrig-ready") ||
-		strings.Contains(raw, "cloudrig-ready")
-	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
-	var relevant []string
-	var nonEmpty []string
-	for _, l := range allLines {
-		t := strings.TrimSpace(l)
-		if t == "" {
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != first && b != firstUpper {
 			continue
 		}
-		nonEmpty = append(nonEmpty, t)
-		low := strings.ToLower(t)
-		if strings.Contains(low, "[cloudrig]") ||
-			strings.Contains(low, "startup-script") ||
-			strings.Contains(low, "reinstall") ||
-			strings.Contains(low, "tailscale") ||
-			strings.Contains(low, "sunshine") ||
-			strings.Contains(low, "nvidia") ||
-			strings.Contains(low, "gcemetadatascripts") {
-			relevant = append(relevant, t)
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
+	return false
+}
+
+func extractSerialBootstrapLines(raw string) (bool, []string) {
+	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
+		strings.Contains(raw, "cloudrig-ready")
+
+	const maxLines = 40
+	var relevant []string
+	var nonEmpty []string
+
+	rem := raw
+	for {
+		var line string
+		if idx := strings.LastIndexByte(rem, '\n'); idx >= 0 {
+			line = rem[idx+1:]
+			rem = rem[:idx]
+		} else {
+			line = rem
+			rem = ""
+		}
+
+		t := strings.TrimSpace(line)
+		if t != "" {
+			if strings.IndexByte(t, '\r') >= 0 {
+				t = strings.ReplaceAll(t, "\r", "")
+			}
+			if containsASCIIFold(t, "[cloudrig]") ||
+				containsASCIIFold(t, "startup-script") ||
+				containsASCIIFold(t, "reinstall") ||
+				containsASCIIFold(t, "tailscale") ||
+				containsASCIIFold(t, "sunshine") ||
+				containsASCIIFold(t, "nvidia") ||
+				containsASCIIFold(t, "gcemetadatascripts") {
+				if relevant == nil {
+					relevant = make([]string, 0, maxLines)
+				}
+				relevant = append(relevant, t)
+				if len(relevant) == maxLines {
+					break
+				}
+			} else if len(relevant) == 0 && len(nonEmpty) < maxLines {
+				if nonEmpty == nil {
+					nonEmpty = make([]string, 0, maxLines)
+				}
+				nonEmpty = append(nonEmpty, t)
+			}
+		}
+
+		if len(rem) == 0 {
+			break
+		}
+	}
+
 	chosen := relevant
 	if len(chosen) == 0 {
 		chosen = nonEmpty
 	}
-	if len(chosen) > 40 {
-		chosen = chosen[len(chosen)-40:]
-	}
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+	} else {
+		slices.Reverse(chosen)
 	}
 	return ready, chosen
 }
