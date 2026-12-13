@@ -10,9 +10,10 @@ import (
 
 // BootstrapStatus reports live VM bootstrap readiness and recent log lines.
 type BootstrapStatus struct {
-	Host  string   `json:"host"`
-	Ready bool     `json:"ready"`
-	Lines []string `json:"lines"`
+	Host   string   `json:"host"`
+	Ready  bool     `json:"ready"`
+	Failed bool     `json:"failed,omitempty"`
+	Lines  []string `json:"lines"`
 }
 
 // FetchBootstrapLog queries the cloud VM over Tailscale SSH for

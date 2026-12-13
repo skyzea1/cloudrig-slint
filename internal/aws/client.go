@@ -111,6 +111,14 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}, nil
 }
 
+func buildWindowsUserData(env *config.Env, customAMI string) string {
+	if strings.TrimSpace(customAMI) == "" {
+		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
+		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript)
+	}
+	return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+}
+
 // CreateInstance launches either:
 //   - Linux mode: automated Ubuntu 22.04 GPU Spot VM
 //   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
@@ -139,10 +147,10 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			script := gcp.BuildWindowsReinstallScript(env, false)
+			script := buildWindowsUserData(env, "")
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 		} else {
-			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+			ps := buildWindowsUserData(env, amiID)
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
 	} else {
