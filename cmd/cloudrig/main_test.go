@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -271,5 +272,32 @@ func TestExtractSerialBootstrapLinesCloudrigReadyMarker(t *testing.T) {
 	}
 	if len(lines) == 0 {
 		t.Fatalf("expected non-empty extracted lines")
+	}
+}
+
+func TestRunLatencyBypassesUnrelatedEnvValidation(t *testing.T) {
+	envPath := setupTestEnvFile(t, nil)
+	if err := os.WriteFile(envPath, []byte("AWS_DISK_TYPE=invalid-disk\n"), 0o600); err != nil {
+		t.Fatalf("write invalid .env: %v", err)
+	}
+
+	// Operational commands must still fail fast on invalid .env.
+	if rc := run(context.Background(), []string{"status"}); rc != 1 {
+		t.Fatalf("expected status to fail on invalid .env, got rc=%d", rc)
+	}
+
+	// Latency command should bypass unrelated .env errors and reach handleLatency
+	// flag validation (e.g., rejecting an unknown flag rather than failing on AWS_DISK_TYPE).
+	var stdout, stderr bytes.Buffer
+	env := config.Load(envPath)
+	out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+	if rc := handleLatency(context.Background(), env, []string{"--provider", "invalid"}, out); rc != 1 {
+		t.Fatalf("expected handleLatency to reject unsupported provider, got rc=%d", rc)
+	}
+	if !strings.Contains(stderr.String(), "unsupported provider") {
+		t.Fatalf("expected unsupported provider error, got: %s", stderr.String())
+	}
+	if rc := run(context.Background(), []string{"latency", "--provider", "invalid"}); rc != 1 {
+		t.Fatalf("expected latency with invalid provider to return rc=1, got %d", rc)
 	}
 }
