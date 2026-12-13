@@ -377,13 +377,44 @@ type accelInfo struct {
 }
 
 type machineInfo struct {
-	Name         string
-	GuestCpus    int
-	MemoryMb     int
+	Name         string `json:"name"`
+	GuestCpus    int    `json:"guestCpus"`
+	MemoryMb     int    `json:"memoryMb"`
 	Accelerators []struct {
 		GuestAcceleratorType  string `json:"guestAcceleratorType"`
 		GuestAcceleratorCount int    `json:"guestAcceleratorCount"`
+	} `json:"accelerators"`
+}
+
+func listZonalPages[T any](ctx context.Context, c *Client, zone, resource string) []T {
+	if zone == "" {
+		return nil
 	}
+	var items []T
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		q := url.Values{"maxResults": {"500"}}
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "zones", zone, resource)
+		if err != nil {
+			break
+		}
+		var resp struct {
+			Items         []T    `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			break
+		}
+		items = append(items, resp.Items...)
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return items
 }
 
 func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
@@ -394,91 +425,29 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 	if zone == "" {
 		return nil
 	}
-	out := make(map[string]accelInfo)
-	pageToken := ""
-	for page := 0; page < 10; page++ {
-		q := url.Values{"maxResults": {"500"}}
-		if pageToken != "" {
-			q.Set("pageToken", pageToken)
+	type accelItem struct {
+		Name                    string `json:"name"`
+		Description             string `json:"description"`
+		MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+	}
+	items := listZonalPages[accelItem](ctx, c, zone, "acceleratorTypes")
+	out := make(map[string]accelInfo, len(items))
+	for _, it := range items {
+		name := strings.ToLower(strings.TrimSpace(it.Name))
+		if name == "" || strings.HasSuffix(name, "-vws") {
+			continue
 		}
-		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "zones", zone, "acceleratorTypes")
-		if err != nil {
-			break
+		out[name] = accelInfo{
+			Name:        name,
+			Description: it.Description,
+			MaxCards:    it.MaximumCardsPerInstance,
 		}
-		var resp struct {
-			Items []struct {
-				Name                    string `json:"name"`
-				Description             string `json:"description"`
-				MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
-			} `json:"items"`
-			NextPageToken string `json:"nextPageToken"`
-		}
-		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
-			break
-		}
-		for _, it := range resp.Items {
-			name := strings.ToLower(strings.TrimSpace(it.Name))
-			if name == "" || strings.HasSuffix(name, "-vws") {
-				continue
-			}
-			out[name] = accelInfo{
-				Name:        name,
-				Description: it.Description,
-				MaxCards:    it.MaximumCardsPerInstance,
-			}
-		}
-		if resp.NextPageToken == "" {
-			break
-		}
-		pageToken = resp.NextPageToken
 	}
 	return out
 }
 
 func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []machineInfo {
-	if zone == "" {
-		return nil
-	}
-	var out []machineInfo
-	pageToken := ""
-	for page := 0; page < 10; page++ {
-		q := url.Values{"maxResults": {"500"}}
-		if pageToken != "" {
-			q.Set("pageToken", pageToken)
-		}
-		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "zones", zone, "machineTypes")
-		if err != nil {
-			break
-		}
-		var resp struct {
-			Items []struct {
-				Name         string `json:"name"`
-				GuestCpus    int    `json:"guestCpus"`
-				MemoryMb     int    `json:"memoryMb"`
-				Accelerators []struct {
-					GuestAcceleratorType  string `json:"guestAcceleratorType"`
-					GuestAcceleratorCount int    `json:"guestAcceleratorCount"`
-				} `json:"accelerators"`
-			} `json:"items"`
-			NextPageToken string `json:"nextPageToken"`
-		}
-		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
-			break
-		}
-		for _, it := range resp.Items {
-			out = append(out, machineInfo{
-				Name:         it.Name,
-				GuestCpus:    it.GuestCpus,
-				MemoryMb:     it.MemoryMb,
-				Accelerators: it.Accelerators,
-			})
-		}
-		if resp.NextPageToken == "" {
-			break
-		}
-		pageToken = resp.NextPageToken
-	}
-	return out
+	return listZonalPages[machineInfo](ctx, c, zone, "machineTypes")
 }
 
 type billingCacheEntry struct {
@@ -891,10 +860,66 @@ func (c *Client) estimateInstanceHourlyUSD(ctx context.Context, zone, machineTyp
 	return round2(total)
 }
 
+type presetPricing struct {
+	ramGB           int
+	gpuSpotHour     float64
+	estSpotHour     float64
+	estOnDemandHour float64
+	livePrice       bool
+}
+
+func computePresetPricing(m machineInfo, gpu, fam string, gpuCount float64, spotSkus, ondemandSkus map[string]float64) presetPricing {
+	ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
+	gpuSpot, hasSpot := spotSkus[gpu]
+	spot := 0.0
+	if hasSpot {
+		cpuRamSpot := float64(m.GuestCpus)*spotSkus[fam+"_cpu"] + float64(ramGB)*spotSkus[fam+"_ram"]
+		spot = round2(gpuCount*gpuSpot + cpuRamSpot)
+	}
+	ondemand := 0.0
+	if gpuOD, ok := ondemandSkus[gpu]; ok {
+		ondemand = round2(gpuCount*gpuOD + float64(m.GuestCpus)*ondemandSkus[fam+"_cpu"] + float64(ramGB)*ondemandSkus[fam+"_ram"])
+	}
+	return presetPricing{
+		ramGB:           ramGB,
+		gpuSpotHour:     round2(gpuSpot),
+		estSpotHour:     spot,
+		estOnDemandHour: ondemand,
+		livePrice:       hasSpot,
+	}
+}
+
 func buildLiveZonePresets(accels map[string]accelInfo, machines []machineInfo, spotSkus map[string]float64, ondemandSkus map[string]float64) []MachinePreset {
 	seen := map[string]bool{}
 	builtInGPUs := map[string]bool{}
 	var out []MachinePreset
+
+	appendPreset := func(m machineInfo, gpu, fam string, builtIn bool, gpuCount float64, maxGPUCount int, desc string) {
+		key := m.Name + "|" + gpu
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		p := computePresetPricing(m, gpu, fam, gpuCount, spotSkus, ondemandSkus)
+		gpuName := formatAccelName(gpu, accels)
+		out = append(out, MachinePreset{
+			MachineType:     m.Name,
+			GPUType:         gpu,
+			GPULabel:        fmt.Sprintf("%s (%d vCPU / %d GB) [In zone]", gpuName, m.GuestCpus, p.ramGB),
+			BuiltInGPU:      builtIn,
+			GPUCount:        gpuCount,
+			GPUCountLabel:   FormatGPUCount(gpuCount),
+			MaxGPUCount:     maxGPUCount,
+			GPUSpotHour:     p.gpuSpotHour,
+			VCPU:            m.GuestCpus,
+			RAMGB:           p.ramGB,
+			EstSpotHour:     p.estSpotHour,
+			EstOnDemandHour: p.estOnDemandHour,
+			LivePrice:       p.livePrice,
+			InZone:          true,
+			Description:     desc,
+		})
+	}
 
 	n1Shapes := map[string]machineInfo{}
 	for _, m := range machines {
@@ -925,50 +950,7 @@ func buildLiveZonePresets(accels map[string]accelInfo, machines []machineInfo, s
 		}
 		builtInGPUs[gpu] = true
 
-		ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
-		gpuName := formatAccelName(gpu, accels)
-		fam := MachineFamily(m.Name)
-
-		gpuSpot, hasSpot := spotSkus[gpu]
-		live := hasSpot
-		spot := 0.0
-		if hasSpot {
-			cpuRate := spotSkus[fam+"_cpu"]
-			ramRate := spotSkus[fam+"_ram"]
-			cpuRamSpot := float64(m.GuestCpus)*cpuRate + float64(ramGB)*ramRate
-			spot = round2(gpuCount*gpuSpot + cpuRamSpot)
-		}
-
-		ondemand := 0.0
-		if gpuOD, ok := ondemandSkus[gpu]; ok {
-			cpuOD := ondemandSkus[fam+"_cpu"]
-			ramOD := ondemandSkus[fam+"_ram"]
-			ondemand = round2(gpuCount*gpuOD + float64(m.GuestCpus)*cpuOD + float64(ramGB)*ramOD)
-		}
-
-		key := m.Name + "|" + gpu
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		cntLabel := FormatGPUCount(gpuCount)
-		out = append(out, MachinePreset{
-			MachineType:     m.Name,
-			GPUType:         gpu,
-			GPULabel:        fmt.Sprintf("%s (%d vCPU / %d GB) [In zone]", gpuName, m.GuestCpus, ramGB),
-			BuiltInGPU:      true,
-			GPUCount:        gpuCount,
-			GPUCountLabel:   cntLabel,
-			MaxGPUCount:     int(math.Ceil(gpuCount)),
-			GPUSpotHour:     round2(gpuSpot),
-			VCPU:            m.GuestCpus,
-			RAMGB:           ramGB,
-			EstSpotHour:     spot,
-			EstOnDemandHour: ondemand,
-			LivePrice:       live,
-			InZone:          true,
-			Description:     "Discovered live from GCP zone machineTypes",
-		})
+		appendPreset(m, gpu, MachineFamily(m.Name), true, gpuCount, int(math.Ceil(gpuCount)), "Discovered live from GCP zone machineTypes")
 	}
 
 	// 2) Attachable N1 GPUs discovered directly from live zone acceleratorTypes.
@@ -981,9 +963,6 @@ func buildLiveZonePresets(accels map[string]accelInfo, machines []machineInfo, s
 		if accelMeta.MaxCards <= 0 {
 			continue
 		}
-		gpuLabelName := formatAccelName(gpuNameKey, accels)
-		gpuSpot, hasSpot := spotSkus[gpuNameKey]
-		live := hasSpot
 
 		for _, shapeName := range preferredN1 {
 			m, ok := n1Shapes[shapeName]
@@ -993,42 +972,7 @@ func buildLiveZonePresets(accels map[string]accelInfo, machines []machineInfo, s
 			if (gpuNameKey == "nvidia-tesla-v100" || gpuNameKey == "nvidia-tesla-p100") && m.GuestCpus < 8 {
 				continue
 			}
-			ramGB := int(math.Round(float64(m.MemoryMb) / 1024.0))
-			spot := 0.0
-			if hasSpot {
-				cpuRate := spotSkus["n1_cpu"]
-				ramRate := spotSkus["n1_ram"]
-				cpuRamSpot := float64(m.GuestCpus)*cpuRate + float64(ramGB)*ramRate
-				spot = round2(gpuSpot + cpuRamSpot)
-			}
-			ondemand := 0.0
-			if gpuOD, ok := ondemandSkus[gpuNameKey]; ok {
-				cpuOD := ondemandSkus["n1_cpu"]
-				ramOD := ondemandSkus["n1_ram"]
-				ondemand = round2(gpuOD + float64(m.GuestCpus)*cpuOD + float64(ramGB)*ramOD)
-			}
-			key := m.Name + "|" + gpuNameKey
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, MachinePreset{
-				MachineType:     m.Name,
-				GPUType:         gpuNameKey,
-				GPULabel:        fmt.Sprintf("%s (%d vCPU / %d GB) [In zone]", gpuLabelName, m.GuestCpus, ramGB),
-				BuiltInGPU:      false,
-				GPUCount:        1,
-				GPUCountLabel:   "1",
-				MaxGPUCount:     accelMeta.MaxCards,
-				GPUSpotHour:     round2(gpuSpot),
-				VCPU:            m.GuestCpus,
-				RAMGB:           ramGB,
-				EstSpotHour:     spot,
-				EstOnDemandHour: ondemand,
-				LivePrice:       live,
-				InZone:          true,
-				Description:     "Discovered live from GCP zone acceleratorTypes",
-			})
+			appendPreset(m, gpuNameKey, "n1", false, 1, accelMeta.MaxCards, "Discovered live from GCP zone acceleratorTypes")
 		}
 	}
 
@@ -1135,6 +1079,40 @@ func (c *Client) listZones(ctx context.Context) []string {
 	return out
 }
 
+func vmInfoFromInstance(it gceInstanceResp, zone string) VMInfo {
+	extIP := ""
+	if len(it.NetworkInterfaces) > 0 && len(it.NetworkInterfaces[0].AccessConfigs) > 0 {
+		extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
+	}
+	gpu := ""
+	if len(it.GuestAccelerators) > 0 {
+		gpu = shortName(it.GuestAccelerators[0].AcceleratorType)
+	}
+	return VMInfo{
+		Name:        it.Name,
+		Zone:        zone,
+		Status:      it.Status,
+		MachineType: shortName(it.MachineType),
+		GPUType:     gpu,
+		ExternalIP:  extIP,
+		Spot:        it.Scheduling.ProvisioningModel == "SPOT" || it.Scheduling.Preemptible,
+	}
+}
+
+func sortVMInfos(vms []VMInfo) {
+	slices.SortFunc(vms, func(a, b VMInfo) int {
+		if a.Status != b.Status {
+			if a.Status == "RUNNING" {
+				return -1
+			}
+			if b.Status == "RUNNING" {
+				return 1
+			}
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
 func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 	endpoint, err := c.computeURL("projects", c.Project, "aggregated", "instances")
 	if err != nil {
@@ -1155,37 +1133,10 @@ func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 	for scopeKey, scoped := range resp.Items {
 		zone := strings.TrimPrefix(scopeKey, "zones/")
 		for _, it := range scoped.Instances {
-			extIP := ""
-			if len(it.NetworkInterfaces) > 0 && len(it.NetworkInterfaces[0].AccessConfigs) > 0 {
-				extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
-			}
-			mt := shortName(it.MachineType)
-			gpu := ""
-			if len(it.GuestAccelerators) > 0 {
-				gpu = shortName(it.GuestAccelerators[0].AcceleratorType)
-			}
-			out = append(out, VMInfo{
-				Name:        it.Name,
-				Zone:        zone,
-				Status:      it.Status,
-				MachineType: mt,
-				GPUType:     gpu,
-				ExternalIP:  extIP,
-				Spot:        it.Scheduling.ProvisioningModel == "SPOT" || it.Scheduling.Preemptible,
-			})
+			out = append(out, vmInfoFromInstance(it, zone))
 		}
 	}
-	slices.SortFunc(out, func(a, b VMInfo) int {
-		if a.Status != b.Status {
-			if a.Status == "RUNNING" {
-				return -1
-			}
-			if b.Status == "RUNNING" {
-				return 1
-			}
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
+	sortVMInfos(out)
 	return out, nil
 }
 
@@ -1202,19 +1153,27 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 	}
 	out := make([]VMInfo, 0, len(resp.Items))
 	for _, it := range resp.Items {
-		extIP := ""
-		if len(it.NetworkInterfaces) > 0 && len(it.NetworkInterfaces[0].AccessConfigs) > 0 {
-			extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
-		}
-		out = append(out, VMInfo{
-			Name:        it.Name,
-			Zone:        c.Zone,
-			Status:      it.Status,
-			MachineType: shortName(it.MachineType),
-			ExternalIP:  extIP,
-		})
+		out = append(out, vmInfoFromInstance(it, c.Zone))
 	}
+	sortVMInfos(out)
 	return out, nil
+}
+
+func diskInfoFromResp(d gceDiskResp, zone string) DiskInfo {
+	return DiskInfo{
+		Name:   d.Name,
+		Zone:   zone,
+		SizeGB: d.SizeGb,
+		Type:   shortName(d.Type),
+		Status: d.Status,
+		InUse:  len(d.Users) > 0,
+	}
+}
+
+func sortDiskInfos(disks []DiskInfo) {
+	slices.SortFunc(disks, func(a, b DiskInfo) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 }
 
 func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
@@ -1224,13 +1183,7 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 	}
 	var resp struct {
 		Items map[string]struct {
-			Disks []struct {
-				Name   string   `json:"name"`
-				SizeGb string   `json:"sizeGb"`
-				Type   string   `json:"type"`
-				Status string   `json:"status"`
-				Users  []string `json:"users"`
-			} `json:"disks"`
+			Disks []gceDiskResp `json:"disks"`
 		} `json:"items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
@@ -1243,19 +1196,10 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 	for scopeKey, scoped := range resp.Items {
 		zone := strings.TrimPrefix(scopeKey, "zones/")
 		for _, d := range scoped.Disks {
-			out = append(out, DiskInfo{
-				Name:   d.Name,
-				Zone:   zone,
-				SizeGB: d.SizeGb,
-				Type:   shortName(d.Type),
-				Status: d.Status,
-				InUse:  len(d.Users) > 0,
-			})
+			out = append(out, diskInfoFromResp(d, zone))
 		}
 	}
-	slices.SortFunc(out, func(a, b DiskInfo) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
+	sortDiskInfos(out)
 	return out, nil
 }
 
@@ -1265,28 +1209,16 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 		return nil, err
 	}
 	var resp struct {
-		Items []struct {
-			Name   string   `json:"name"`
-			SizeGb string   `json:"sizeGb"`
-			Type   string   `json:"type"`
-			Status string   `json:"status"`
-			Users  []string `json:"users"`
-		} `json:"items"`
+		Items []gceDiskResp `json:"items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
 		return nil, err
 	}
 	out := make([]DiskInfo, 0, len(resp.Items))
 	for _, d := range resp.Items {
-		out = append(out, DiskInfo{
-			Name:   d.Name,
-			Zone:   c.Zone,
-			SizeGB: d.SizeGb,
-			Type:   shortName(d.Type),
-			Status: d.Status,
-			InUse:  len(d.Users) > 0,
-		})
+		out = append(out, diskInfoFromResp(d, c.Zone))
 	}
+	sortDiskInfos(out)
 	return out, nil
 }
 
