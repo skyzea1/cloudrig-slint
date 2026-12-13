@@ -132,6 +132,7 @@ The **Logs** tab uses a virtualized `ListView` backed by a 600-line ring buffer 
 
 - **Go Backend (`cmd/cloudrig/`, `internal/`, `lib/`):**
   - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens, safe URL builder, explicit `fields`/`filter` partial-response projections, streaming JSON decode, parallel aggregated zone resolution, field-masked Cloud Billing Catalog SKU lookup with 6-hour global region cache, live hourly pricing & RFC 3339 launch timestamps, serial console logs, and custom image baking) and AWS CLI v2 wrapper with 2-stage parallel discovery, 1-hour Spot cache, quota checks, persistent games disk/snapshots, and Cost Explorer spend.
+  - `internal/toolpath` — Stdlib-only cross-platform CLI binary resolver (`aws`, `gcloud`, `tailscale`, `ssh`, `Moonlight`) shared across `internal/aws`, `internal/gcp`, and `internal/stream`, preferring native AWS CLI v2 over broken PATH shims on Windows.
   - `internal/latency` — Zero-dependency concurrent TCP-443 regional latency probe for GCP and AWS.
   - `internal/fx` — Shared live USD→MYR exchange rate client.
   - `internal/stream` — Native Moonlight launcher (with typed post-launch exit classification), Tailscale IP resolution, private/Tailscale-restricted Sunshine PIN pairing, shared log secret redaction (`RedactSecrets`), and least-privilege SSH bootstrap log inspection.
