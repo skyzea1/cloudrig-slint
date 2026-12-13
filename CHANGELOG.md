@@ -2,6 +2,22 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.6) — 2026-12-13
+- **PowerShell Base64 Secret Encoding & EC2 User-Data Tag Guard (`#10` — Completes Wave 2B Security):**
+  - Updated `BuildWindowsBootScript`, `BuildWindowsBootstrapScript`, and `writePowerShellTailscaleUp` (`internal/gcp/client.go`) to Base64-decode `TAILSCALE_AUTH_KEY`, `TAILSCALE_HOSTNAME`, `SUNSHINE_USER`, and `SUNSHINE_PASS` into PowerShell variables (`$tsKey`, `$tsHost`, `$sunUser`, `$sunPass`) inside `#33`'s `Stop-Transcript` blocks and pass them as separate arguments, preventing Unicode single-quote (`U+2018`–`U+201B`) breakout.
+  - Hardened `escapePowerShellSingleQuoted` to strip `\r`, `\n`, `\0`, and Unicode line terminators (`U+0085`, `U+2028`, `U+2029`) and double all five PowerShell single-quote delimiters.
+  - Added `wrapEC2PowerShellUserData` (`internal/aws/client.go`) to reject case-insensitive `</powershell>` tags before wrapping custom Windows AMI boot scripts in `<powershell>...</powershell>`.
+- **CI Format Enforcement (`gofmt` & `cargo fmt --check`) & LF Line-Ending Policy (`#35` — Completes Wave 2A CI):**
+  - Added strict `gofmt -l .` and `cargo fmt --check` gates (with `components: rustfmt, clippy` and explicit `$LASTEXITCODE` checks, preserving `--locked` Cargo verification) to the `Verify Go & Rust` job in `.github/workflows/windows-build.yml`.
+  - Added `gui/rustfmt.toml` (`newline_style = "Unix"`), extended `.gitattributes` (`*.go text eol=lf`, `*.rs text eol=lf`), and formatted the Rust GUI sources (`gui/build.rs`, `gui/src/*.rs`) for cross-platform formatting consistency.
+  - Updated `README.md` for Base64 PowerShell hardening, EC2 user-data tag validation, and `gofmt`/`cargo fmt` CI checks.
+
+## [v0.8.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.5) — 2026-12-13
+- **Shared Stdlib-Only CLI Binary Resolver (`internal/toolpath`, `#36`):**
+  - Added the zero-dependency `internal/toolpath` package (`Resolve`, `Command`) resolving `aws`, `gcloud`, `tailscale`, `ssh`, and `Moonlight` consistently across `PATH` and standard Windows install locations while preferring native AWS CLI v2 over broken Python pip shims.
+  - Routed `internal/aws` (`FindAWSCLI`), `internal/gcp` (`tokenFromGcloud`, `fetchProjectsGcloud`), and `internal/stream` (`FindMoonlight`, `ResolveTailscaleIP`, `CheckDeps`, `FetchBootstrapLog`, `OpenSSH`) through `internal/toolpath`, eliminating duplicated binary lookup logic and bare `exec.Command` calls.
+  - Updated `README.md` architecture documentation for `internal/toolpath`.
+
 ## [v0.8.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.4) — 2026-12-13
 - **VM Script Hardening & End-to-End Log Secret Redaction (`#33`):**
   - Added `umask 077` before creating `/var/log/cloudrig-reinstall.log` in `BuildWindowsReinstallScript`, paused/resumed PowerShell `Start-Transcript` around Tailscale auth-key and Sunshine credential invocations in `BuildWindowsBootstrapScript`, and restricted `/var/log/cloudrig-bootstrap.log` permissions (`umask 077`, `0600` pre-user / `0640 root:gamer` post-user) in `lib/bootstrap.sh`.
