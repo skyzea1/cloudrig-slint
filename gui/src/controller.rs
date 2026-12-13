@@ -22,6 +22,62 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+fn gcp_disk_rate_and_type(idx: i32) -> (f64, &'static str) {
+    match idx {
+        1 => (0.17, "pd-ssd"),
+        2 => (0.04, "pd-standard"),
+        _ => (0.10, "pd-balanced"),
+    }
+}
+
+fn gcp_disk_type_from_index(idx: i32) -> &'static str {
+    gcp_disk_rate_and_type(idx).1
+}
+
+fn aws_disk_rate_and_type(idx: i32) -> (f64, &'static str) {
+    match idx {
+        1 => (0.10, "gp2"),
+        2 => (0.125, "io2"),
+        _ => (0.08, "gp3"),
+    }
+}
+
+fn aws_disk_type_from_index(idx: i32) -> &'static str {
+    aws_disk_rate_and_type(idx).1
+}
+
+fn vm_os_mode_from_index(idx: i32) -> &'static str {
+    if idx == 1 { "windows" } else { "linux" }
+}
+
+fn gcp_network_tier_from_index(idx: i32) -> &'static str {
+    if idx == 1 { "PREMIUM" } else { "STANDARD" }
+}
+
+fn display_mode_from_index(idx: i32) -> &'static str {
+    match idx {
+        1 => "borderless",
+        2 => "windowed",
+        _ => "fullscreen",
+    }
+}
+
+fn video_codec_from_index(idx: i32) -> &'static str {
+    match idx {
+        1 => "H.264",
+        2 => "HEVC",
+        3 => "AV1",
+        _ => "auto",
+    }
+}
+
+fn spot_config_key(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Gcp => "GCP_SPOT",
+        Provider::Aws => "AWS_SPOT",
+    }
+}
+
 pub struct AppController {
     provider: Provider,
     currency: Currency,
@@ -518,7 +574,7 @@ impl AppController {
             logic.on_select_vm_os_mode(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let val = if idx == 1 { "windows" } else { "linux" };
+                    let val = vm_os_mode_from_index(idx);
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
                     c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
@@ -536,22 +592,12 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let (key, val) = match c.provider {
                         Provider::Gcp => {
-                            let v = match idx {
-                                1 => "pd-ssd",
-                                2 => "pd-standard",
-                                _ => "pd-balanced",
-                            };
                             ui.global::<AppState>().set_gcp_disk_type_index(idx);
-                            ("GCP_DISK_TYPE", v)
+                            ("GCP_DISK_TYPE", gcp_disk_type_from_index(idx))
                         }
                         Provider::Aws => {
-                            let v = match idx {
-                                1 => "gp2",
-                                2 => "io2",
-                                _ => "gp3",
-                            };
                             ui.global::<AppState>().set_aws_disk_type_index(idx);
-                            ("AWS_DISK_TYPE", v)
+                            ("AWS_DISK_TYPE", aws_disk_type_from_index(idx))
                         }
                     };
                     c.config.insert(key.into(), val.into());
@@ -569,10 +615,7 @@ impl AppController {
             logic.on_toggle_spot(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let key = match c.provider {
-                        Provider::Gcp => "GCP_SPOT",
-                        Provider::Aws => "AWS_SPOT",
-                    };
+                    let key = spot_config_key(c.provider);
                     let val = if enabled { "1" } else { "0" };
                     c.config.insert(key.into(), val.into());
                     ui.global::<AppState>().set_use_spot(enabled);
@@ -1822,24 +1865,73 @@ impl AppController {
         );
     }
 
-    fn save_gcp_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let net_tier = if state.get_gcp_network_tier_index() == 1 {
-            "PREMIUM"
-        } else {
-            "STANDARD"
-        };
-        let entries: Vec<(String, String)> = vec![
+    fn apply_config_entries(&mut self, entries: &[(String, String)]) {
+        for (k, v) in entries {
+            self.config.insert(k.clone(), v.clone());
+        }
+    }
+
+    fn collect_gcp_entries(&self, state: &AppState<'_>) -> Vec<(String, String)> {
+        vec![
             ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
             ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
             ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
-            ("GCP_NETWORK_TIER".into(), net_tier.into()),
+            ("GCP_NETWORK_TIER".into(), gcp_network_tier_from_index(state.get_gcp_network_tier_index()).into()),
             ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
+        ]
+    }
+
+    fn collect_aws_entries(&self, state: &AppState<'_>) -> Vec<(String, String)> {
+        vec![
+            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
+            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
+        ]
+    }
+
+    fn collect_windows_entries(&self, state: &AppState<'_>) -> Vec<(String, String)> {
+        vec![
+            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
+            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
+        ]
+    }
+
+    fn collect_own_pc_entries(&self, state: &AppState<'_>) -> Vec<(String, String)> {
+        vec![
+            ("OWN_HOST".into(), state.get_own_host().trim().into()),
+            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
+        ]
+    }
+
+    fn collect_streaming_entries(&self, state: &AppState<'_>) -> Vec<(String, String)> {
+        vec![
+            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
+            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
+            ("GAME_RES".into(), state.get_game_res().trim().into()),
+            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
+            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
+            ("GAME_DISPLAY_MODE".into(), display_mode_from_index(state.get_display_mode_index()).into()),
+            ("GAME_VIDEO_CODEC".into(), video_codec_from_index(state.get_video_codec_index()).into()),
+            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
+        ]
+    }
+
+    fn collect_safety_entries(&self, state: &AppState<'_>, include_gcp_schedule: bool) -> Vec<(String, String)> {
+        let mut entries = vec![
+            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
+            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
+            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
         ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
+        if include_gcp_schedule {
+            entries.push(("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()));
+            entries.push(("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()));
         }
+        entries
+    }
+
+    fn save_gcp_settings(&mut self, ui: &AppWindow) {
+        let entries = self.collect_gcp_entries(&ui.global::<AppState>());
+        self.apply_config_entries(&entries);
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
@@ -1847,179 +1939,63 @@ impl AppController {
     }
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
-            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = self.collect_aws_entries(&ui.global::<AppState>());
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
     }
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
-            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = self.collect_windows_entries(&ui.global::<AppState>());
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
     }
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("OWN_HOST".into(), state.get_own_host().trim().into()),
-            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = self.collect_own_pc_entries(&ui.global::<AppState>());
+        self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let display_mode = match state.get_display_mode_index() {
-            1 => "borderless",
-            2 => "windowed",
-            _ => "fullscreen",
-        };
-        let codec = match state.get_video_codec_index() {
-            1 => "H.264",
-            2 => "HEVC",
-            3 => "AV1",
-            _ => "auto",
-        };
-        let entries: Vec<(String, String)> = vec![
-            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
-            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
-            ("GAME_RES".into(), state.get_game_res().trim().into()),
-            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
-            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
-            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
-            ("GAME_VIDEO_CODEC".into(), codec.into()),
-            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = self.collect_streaming_entries(&ui.global::<AppState>());
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
     fn save_safety_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let mut entries: Vec<(String, String)> = vec![
-            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
-            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
-            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
-        ];
-        if self.provider == Provider::Gcp {
-            entries.push(("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()));
-            entries.push(("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()));
-        }
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = self.collect_safety_entries(&ui.global::<AppState>(), self.provider == Provider::Gcp);
+        self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
-            "windows"
-        } else {
-            "linux"
-        };
-        let net_tier = if state.get_gcp_network_tier_index() == 1 {
-            "PREMIUM"
-        } else {
-            "STANDARD"
-        };
-        let display_mode = match state.get_display_mode_index() {
-            1 => "borderless",
-            2 => "windowed",
-            _ => "fullscreen",
-        };
-        let codec = match state.get_video_codec_index() {
-            1 => "H.264",
-            2 => "HEVC",
-            3 => "AV1",
-            _ => "auto",
-        };
-
-        let entries: Vec<(String, String)> = vec![
-            ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
-            ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
-            ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
-            ("GCP_NETWORK_TIER".into(), net_tier.into()),
-            ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
-            ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
+        let clean_gh = updater::sanitize_token(&state.get_github_token());
+        let mut entries = self.collect_gcp_entries(&state);
+        entries.extend([
             ("GCP_GPU_COUNT".into(), Self::format_gpu_count(self.selected_gpu_count)),
             ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
             ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
-            (
-                "GCP_DISK_TYPE".into(),
-                match state.get_gcp_disk_type_index() {
-                    1 => "pd-ssd",
-                    2 => "pd-standard",
-                    _ => "pd-balanced",
-                }
-                .into(),
-            ),
-            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
-            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
+            ("GCP_DISK_TYPE".into(), gcp_disk_type_from_index(state.get_gcp_disk_type_index()).into()),
+        ]);
+        entries.extend(self.collect_aws_entries(&state));
+        entries.extend([
             ("AWS_DISK_GB".into(), state.get_aws_disk_gb().trim().into()),
-            (
-                "AWS_DISK_TYPE".into(),
-                match state.get_aws_disk_type_index() {
-                    1 => "gp2",
-                    2 => "io2",
-                    _ => "gp3",
-                }
-                .into(),
-            ),
-            (
-                match self.provider {
-                    Provider::Gcp => "GCP_SPOT",
-                    Provider::Aws => "AWS_SPOT",
-                }
-                .into(),
-                if state.get_use_spot() { "1" } else { "0" }.into(),
-            ),
-            ("VM_OS_MODE".into(), vm_os_mode.into()),
-            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
-            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
-            ("OWN_HOST".into(), state.get_own_host().trim().into()),
-            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
-            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
-            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
-            ("GAME_RES".into(), state.get_game_res().trim().into()),
-            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
-            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
-            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
-            ("GAME_VIDEO_CODEC".into(), codec.into()),
-            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
-            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
-            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
-            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
-            ("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()),
-            ("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()),
-            ("GITHUB_TOKEN".into(), updater::sanitize_token(&state.get_github_token())),
-        ];
+            ("AWS_DISK_TYPE".into(), aws_disk_type_from_index(state.get_aws_disk_type_index()).into()),
+            (spot_config_key(self.provider).into(), if state.get_use_spot() { "1" } else { "0" }.into()),
+            ("VM_OS_MODE".into(), vm_os_mode_from_index(state.get_vm_os_mode_index()).into()),
+        ]);
+        entries.extend(self.collect_windows_entries(&state));
+        entries.extend(self.collect_own_pc_entries(&state));
+        entries.extend(self.collect_streaming_entries(&state));
+        entries.extend(self.collect_safety_entries(&state, true));
+        entries.push(("GITHUB_TOKEN".into(), clean_gh.clone()));
 
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
-        let clean_gh = updater::sanitize_token(&state.get_github_token());
+        self.apply_config_entries(&entries);
         state.set_github_token(clean_gh.into());
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
@@ -2178,10 +2154,7 @@ impl AppController {
     }
 
     fn is_spot_enabled(&self) -> bool {
-        let key = match self.provider {
-            Provider::Gcp => "GCP_SPOT",
-            Provider::Aws => "AWS_SPOT",
-        };
+        let key = spot_config_key(self.provider);
         !matches!(
             self.config.get(key).map(|s| s.trim()).unwrap_or("1"),
             "0" | "false" | "FALSE" | "no"
@@ -2191,16 +2164,8 @@ impl AppController {
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
         let state = ui.global::<AppState>();
         match self.provider {
-            Provider::Gcp => match state.get_gcp_disk_type_index() {
-                1 => (0.17, "pd-ssd"),
-                2 => (0.04, "pd-standard"),
-                _ => (0.10, "pd-balanced"),
-            },
-            Provider::Aws => match state.get_aws_disk_type_index() {
-                1 => (0.10, "gp2"),
-                2 => (0.125, "io2"),
-                _ => (0.08, "gp3"),
-            },
+            Provider::Gcp => gcp_disk_rate_and_type(state.get_gcp_disk_type_index()),
+            Provider::Aws => aws_disk_rate_and_type(state.get_aws_disk_type_index()),
         }
     }
 
@@ -3626,5 +3591,36 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_helpers_match_expected_values() {
+        for (idx, expected) in [(0, (0.10, "pd-balanced")), (1, (0.17, "pd-ssd")), (2, (0.04, "pd-standard")), (-1, (0.10, "pd-balanced")), (99, (0.10, "pd-balanced"))] {
+            assert_eq!(gcp_disk_rate_and_type(idx), expected);
+            assert_eq!(gcp_disk_type_from_index(idx), expected.1);
+        }
+        for (idx, expected) in [(0, (0.08, "gp3")), (1, (0.10, "gp2")), (2, (0.125, "io2")), (-1, (0.08, "gp3")), (99, (0.08, "gp3"))] {
+            assert_eq!(aws_disk_rate_and_type(idx), expected);
+            assert_eq!(aws_disk_type_from_index(idx), expected.1);
+        }
+        for (idx, expected) in [(0, "linux"), (1, "windows"), (2, "linux")] {
+            assert_eq!(vm_os_mode_from_index(idx), expected);
+        }
+        for (idx, expected) in [(0, "STANDARD"), (1, "PREMIUM"), (-1, "STANDARD")] {
+            assert_eq!(gcp_network_tier_from_index(idx), expected);
+        }
+        for (idx, expected) in [(0, "fullscreen"), (1, "borderless"), (2, "windowed"), (3, "fullscreen")] {
+            assert_eq!(display_mode_from_index(idx), expected);
+        }
+        for (idx, expected) in [(0, "auto"), (1, "H.264"), (2, "HEVC"), (3, "AV1"), (4, "auto")] {
+            assert_eq!(video_codec_from_index(idx), expected);
+        }
+        assert_eq!(spot_config_key(Provider::Gcp), "GCP_SPOT");
+        assert_eq!(spot_config_key(Provider::Aws), "AWS_SPOT");
     }
 }
