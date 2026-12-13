@@ -909,8 +909,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if includeResources {
-			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
+			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
+			}
+			if err != nil {
+				out.Warn("Could not delete related EBS volumes: " + err.Error())
 			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
