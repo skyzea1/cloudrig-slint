@@ -393,7 +393,7 @@ func listZonalPages[T any](ctx context.Context, c *Client, zone, resource string
 	var items []T
 	pageToken := ""
 	for page := 0; page < 10; page++ {
-		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/%s?maxResults=500", computeBaseURL, c.Project, zone, resource)
+		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/%s?maxResults=500", c.baseURL(), c.Project, zone, resource)
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
@@ -440,10 +440,6 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 		}
 	}
 	return out
-}
-
-func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
-	return c.listMachineTypesInZone(ctx, c.Zone)
 }
 
 func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []machineInfo {
@@ -912,7 +908,7 @@ func fetchProjectsGcloud(ctx context.Context) []string {
 }
 
 func (c *Client) listZones(ctx context.Context) []string {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones", computeBaseURL, c.Project)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones", c.baseURL(), c.Project)
 	var resp struct {
 		Items []struct {
 			Name   string `json:"name"`
@@ -966,7 +962,7 @@ func sortVMInfos(vms []VMInfo) {
 }
 
 func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/instances", computeBaseURL, c.Project)
+	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/instances", c.baseURL(), c.Project)
 	var resp struct {
 		Items map[string]struct {
 			Instances []gceInstanceResp `json:"instances"`
@@ -990,7 +986,7 @@ func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances", c.baseURL(), c.Project, c.Zone)
 	var resp struct {
 		Items []gceInstanceResp `json:"items"`
 	}
@@ -1023,7 +1019,7 @@ func sortDiskInfos(disks []DiskInfo) {
 }
 
 func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/disks", computeBaseURL, c.Project)
+	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/disks", c.baseURL(), c.Project)
 	var resp struct {
 		Items map[string]struct {
 			Disks []gceDiskResp `json:"disks"`
@@ -1047,7 +1043,7 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/disks", c.baseURL(), c.Project, c.Zone)
 	var resp struct {
 		Items []gceDiskResp `json:"items"`
 	}
@@ -1063,7 +1059,7 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listFirewalls(ctx context.Context) []FirewallInfo {
-	endpoint := fmt.Sprintf("%s/projects/%s/global/firewalls", computeBaseURL, c.Project)
+	endpoint := fmt.Sprintf("%s/projects/%s/global/firewalls", c.baseURL(), c.Project)
 	var resp struct {
 		Items []struct {
 			Name    string `json:"name"`

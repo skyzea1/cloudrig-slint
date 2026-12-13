@@ -3,21 +3,13 @@ package gcp
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-func newTestClient(zone string, rt roundTripFunc) *Client {
+func newDiscoverTestClient(zone string, rt roundTripFunc) *Client {
 	c := &Client{
 		Project: "test-proj",
 		Zone:    zone,
@@ -25,14 +17,6 @@ func newTestClient(zone string, rt roundTripFunc) *Client {
 	}
 	c.setToken("test-token", time.Now().Add(time.Hour))
 	return c
-}
-
-func jsonResponse(status int, body string) *http.Response {
-	return &http.Response{
-		StatusCode: status,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(strings.NewReader(body)),
-	}
 }
 
 func TestListInstancesAggregatedAndFallbackParity(t *testing.T) {
@@ -92,7 +76,7 @@ func TestListInstancesAggregatedAndFallbackParity(t *testing.T) {
 	}
 
 	t.Run("aggregated", func(t *testing.T) {
-		c := newTestClient("asia-southeast1-b", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("asia-southeast1-b", func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path != "/compute/v1/projects/test-proj/aggregated/instances" {
 				t.Fatalf("unexpected path: %s", req.URL.Path)
 			}
@@ -109,7 +93,7 @@ func TestListInstancesAggregatedAndFallbackParity(t *testing.T) {
 
 	t.Run("fallback to zonal listInstances", func(t *testing.T) {
 		var paths []string
-		c := newTestClient("asia-southeast1-b", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("asia-southeast1-b", func(req *http.Request) (*http.Response, error) {
 			paths = append(paths, req.URL.Path)
 			if req.URL.Path == "/compute/v1/projects/test-proj/aggregated/instances" {
 				return jsonResponse(http.StatusForbidden, `{"error":{"message":"forbidden"}}`), nil
@@ -171,7 +155,7 @@ func TestListDisksAggregatedAndFallbackParity(t *testing.T) {
 	}
 
 	t.Run("aggregated", func(t *testing.T) {
-		c := newTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path != "/compute/v1/projects/test-proj/aggregated/disks" {
 				t.Fatalf("unexpected path: %s", req.URL.Path)
 			}
@@ -187,7 +171,7 @@ func TestListDisksAggregatedAndFallbackParity(t *testing.T) {
 	})
 
 	t.Run("fallback to zonal listDisks", func(t *testing.T) {
-		c := newTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/compute/v1/projects/test-proj/aggregated/disks" {
 				return jsonResponse(http.StatusInternalServerError, `{"error":{"message":"unavailable"}}`), nil
 			}
@@ -210,7 +194,7 @@ func TestListDisksAggregatedAndFallbackParity(t *testing.T) {
 func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 	t.Run("empty zone guard", func(t *testing.T) {
 		called := false
-		c := newTestClient("", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("", func(req *http.Request) (*http.Response, error) {
 			called = true
 			return nil, nil
 		})
@@ -227,7 +211,7 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 
 	t.Run("acceleratorTypes multi-page with escaped pageToken", func(t *testing.T) {
 		var rawQueries []string
-		c := newTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
 			rawQueries = append(rawQueries, req.URL.RawQuery)
 			switch len(rawQueries) {
 			case 1:
@@ -271,7 +255,7 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 
 	t.Run("machineTypes multi-page and 10-page cap", func(t *testing.T) {
 		pages := 0
-		c := newTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
 			pages++
 			return jsonResponse(http.StatusOK, fmt.Sprintf(`{
 				"items": [{"name": "n1-standard-%d", "guestCpus": %d, "memoryMb": 15360}],
@@ -293,7 +277,7 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 
 	t.Run("stops on error and preserves prior pages", func(t *testing.T) {
 		pages := 0
-		c := newTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
 			pages++
 			if pages == 1 {
 				return jsonResponse(http.StatusOK, `{
@@ -307,6 +291,24 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 		got := c.listMachineTypesInZone(context.Background(), "us-central1-a")
 		if pages != 2 || len(got) != 1 || got[0].Name != "g2-standard-4" {
 			t.Fatalf("expected 1 item before error stop, got pages=%d items=%+v", pages, got)
+		}
+	})
+
+	t.Run("respects custom BaseURL override", func(t *testing.T) {
+		var gotURL string
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+			gotURL = req.URL.String()
+			return jsonResponse(http.StatusOK, `{"items":[{"name":"g2-standard-4","guestCpus":4,"memoryMb":16384}]}`), nil
+		})
+		c.BaseURL = "http://127.0.0.1:18080"
+
+		got := c.listMachineTypesInZone(context.Background(), "us-central1-a")
+		const wantURL = "http://127.0.0.1:18080/projects/test-proj/zones/us-central1-a/machineTypes?maxResults=500"
+		if gotURL != wantURL {
+			t.Fatalf("listMachineTypesInZone URL = %q, want %q", gotURL, wantURL)
+		}
+		if len(got) != 1 || got[0].Name != "g2-standard-4" {
+			t.Fatalf("unexpected items: %+v", got)
 		}
 	})
 }
