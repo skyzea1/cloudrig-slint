@@ -1,7 +1,7 @@
 import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,17 +9,17 @@ export component MachineTab inherits VerticalLayout {
 
     // GCP-Style Step-by-Step VM Setup Wizard Header & Live Monthly Estimate Strip
     Card {
+        accessible-title: "\{AppState.provider-short} VM Configuration Wizard";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                SectionHeading {
                     text: "\{AppState.provider-short} VM Configuration Wizard";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
+                    level: 2;
                 }
                 Text {
                     text: "Configure OS & Storage first, then Provisioning, then choose your Region, Zone & GPU.";
@@ -142,17 +142,17 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 1 (TOP): OS, System & Storage Settings (with Disk Type selector)
     if AppState.machine-show-all || AppState.machine-wizard-step == 0 : Card {
+        accessible-title: "1. Operating System & Storage";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                SectionHeading {
                     text: "1. Operating System & Storage";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                 }
                 Text {
                     text: "Choose your gaming OS image, persistent disk type, and storage capacity.";
@@ -337,17 +337,17 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 2: Provisioning Model & Network Settings
     if AppState.machine-show-all || AppState.machine-wizard-step == 1 : Card {
+        accessible-title: "2. Provisioning & Network";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                SectionHeading {
                     text: "2. Provisioning & Network";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                 }
                 Text {
                     text: "Spot VMs save 60–90% over On-Demand. Auto-Stop halts billing when you exit Moonlight.";
@@ -486,17 +486,17 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 3 (BOTTOM): GCP-Style Region & Zone Selection + GPU Type / Count Filtering
     if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Card {
+        accessible-title: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                SectionHeading {
                     text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                 }
                 Text {
                     text: "Pick your Region & Zone, filter by GPU type and count, then select your machine shape.";
@@ -677,94 +677,90 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        if AppState.gpu-presets.length > 0 : Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-md;
+        if AppState.gpu-presets.length > 0 : DataTable {
+            label: "\{AppState.provider-short} GPU Catalog";
+            description: AppState.provider-index == 0
+                ? "Columns: Machine, GPU / Specs, Spot / hr, On-Demand, Source, Action"
+                : "Columns: Instance, GPU / Specs, Spot / hr, Source, Action";
+            row-count: AppState.gpu-presets.length;
 
-            VerticalLayout {
+            // Header row
+            HorizontalLayout {
                 padding: 8px;
-                spacing: 4px;
+                spacing: 8px;
+                Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 155px; accessible-role: none; }
+                Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; accessible-role: none; }
+                if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; accessible-role: none; }
+                Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 64px; accessible-role: none; }
+                Text { text: ""; width: 86px; accessible-role: none; }
+            }
 
-                // Header row
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 8px;
-                    Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 155px; }
-                    Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
-                    Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
-                    if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
-                    Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 64px; }
-                    Text { text: ""; width: 86px; }
+            for preset[idx] in AppState.gpu-presets : DataTableRow {
+                row-index: idx;
+                selectable: true;
+                selected: preset.selected;
+                row-padding: 8px;
+                row-label: AppState.provider-index == 0
+                    ? "Machine: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}"
+                    : "Instance: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}";
+                row-description: AppState.provider-index == 0
+                    ? "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Source: \{preset.source-label}, Status: \{preset.selected ? "Selected" : "Available"}"
+                    : "Spot / hr: \{preset.spot-price}, Source: \{preset.source-label}, Status: \{preset.selected ? "Selected" : "Available"}";
+
+                Text {
+                    text: preset.machine-type;
+                    color: preset.selected ? Theme.accent-green : Theme.text-primary;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    width: 155px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
-
-                for preset[idx] in AppState.gpu-presets : Rectangle {
-                    background: preset.selected ? Theme.accent-green-soft
-                        : (Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent);
-                    border-color: preset.selected ? Theme.accent-green : transparent;
-                    border-width: preset.selected ? 1px : 0px;
-                    border-radius: Theme.radius-sm;
-
-                    HorizontalLayout {
-                        padding: 8px;
-                        spacing: 8px;
-
-                        Text {
-                            text: preset.machine-type;
-                            color: preset.selected ? Theme.accent-green : Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                            width: 155px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: preset.gpu-label;
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-sm;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: preset.spot-price;
-                            color: Theme.accent-sky;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                            width: 88px;
-                            vertical-alignment: center;
-                        }
-                        if AppState.provider-index == 0 : Text {
-                            text: preset.ondemand-price;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-sm;
-                            width: 88px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: preset.source-label;
-                            color: preset.live-price ? Theme.accent-green : Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
-                            width: 64px;
-                            vertical-alignment: center;
-                        }
-                        HorizontalLayout {
-                            width: 86px;
-                            alignment: end;
-                            if preset.selected : StatusPill {
-                                text: "Selected";
-                                accent: Theme.accent-green;
-                                bg: Theme.accent-green-soft;
-                            }
-                            if !preset.selected : ActionButton {
-                                text: "Select";
-                                compact: true;
-                                enabled: !AppState.busy;
-                                clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
-                            }
-                        }
+                Text {
+                    text: preset.gpu-label;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    text: preset.spot-price;
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    width: 88px;
+                    vertical-alignment: center;
+                }
+                if AppState.provider-index == 0 : Text {
+                    text: preset.ondemand-price;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    width: 88px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: preset.source-label;
+                    color: preset.live-price ? Theme.accent-green : Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                    width: 64px;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    width: 86px;
+                    alignment: end;
+                    if preset.selected : StatusPill {
+                        text: "Selected";
+                        accent: Theme.accent-green;
+                        bg: Theme.accent-green-soft;
+                    }
+                    if !preset.selected : ActionButton {
+                        text: "Select";
+                        compact: true;
+                        enabled: !AppState.busy;
+                        clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
                     }
                 }
             }
@@ -788,12 +784,8 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 4: Review & Monthly Estimate (GCP-style Summary & Create)
     if AppState.machine-show-all || AppState.machine-wizard-step == 3 : Card {
-        Text {
-            text: "4. Review Configuration & Monthly Estimate";
-            color: Theme.text-primary;
-            font-size: Theme.font-subhead;
-            font-weight: 700;
-        }
+        heading: "4. Review Configuration & Monthly Estimate";
+        heading-level: 3;
 
         Rectangle {
             background: Theme.bg-input;

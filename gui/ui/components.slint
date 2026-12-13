@@ -6,17 +6,106 @@ export component Divider inherits Rectangle {
     vertical-stretch: 0;
 }
 
+export component SectionHeading inherits Text {
+    in property <int> level: 2;
+
+    color: Theme.text-primary;
+    font-size: root.level <= 2 ? Theme.font-title : Theme.font-subhead;
+    font-weight: root.level == 1 ? 800 : 700;
+    vertical-alignment: center;
+
+    accessible-role: text;
+    accessible-label: root.text;
+    accessible-description: "Heading level \{root.level}";
+}
+
 export component Card inherits Rectangle {
+    in property <string> heading: "";
+    in property <string> subtitle: "";
+    in property <int> heading-level: 3;
+    in property <string> accessible-title: root.heading;
+
     background: Theme.bg-card;
     border-color: Theme.border-subtle;
     border-width: 1px;
     border-radius: Theme.radius-lg;
     vertical-stretch: 0;
 
+    accessible-role: groupbox;
+    accessible-label: root.accessible-title;
+
     VerticalLayout {
         padding: Theme.space-lg;
         spacing: Theme.space-md;
         alignment: start;
+
+        if root.heading != "" : VerticalLayout {
+            spacing: 2px;
+            SectionHeading {
+                text: root.heading;
+                level: root.heading-level;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+    }
+}
+
+export component DataTable inherits Rectangle {
+    in property <string> label;
+    in property <string> description: "";
+    in property <int> row-count: 0;
+
+    background: Theme.bg-input;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    vertical-stretch: 0;
+
+    accessible-role: list;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    accessible-item-count: root.row-count;
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        @children
+    }
+}
+
+export component DataTableRow inherits Rectangle {
+    in property <int> row-index: 0;
+    in property <bool> selected: false;
+    in property <bool> selectable: false;
+    in property <length> row-padding: 6px;
+    in property <length> row-spacing: 8px;
+    in property <string> row-label;
+    in property <string> row-description: "";
+
+    background: root.selected ? Theme.accent-green-soft
+        : (Math.mod(root.row-index, 2) == 1 ? Theme.bg-card : transparent);
+    border-color: root.selected ? Theme.accent-green : transparent;
+    border-width: root.selected ? 1px : 0px;
+    border-radius: Theme.radius-sm;
+    vertical-stretch: 0;
+
+    accessible-role: list-item;
+    accessible-item-index: root.row-index;
+    accessible-item-selectable: root.selectable;
+    accessible-item-selected: root.selected;
+    accessible-label: root.row-label;
+    accessible-description: root.row-description;
+
+    HorizontalLayout {
+        padding: root.row-padding;
+        spacing: root.row-spacing;
         @children
     }
 }

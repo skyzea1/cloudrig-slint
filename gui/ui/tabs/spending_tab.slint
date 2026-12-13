@@ -1,7 +1,7 @@
 import { ComboBox, Slider } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, ActionButton, MetricTile } from "../components.slint";
+import { Card, SectionHeading, ActionButton, MetricTile } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,16 +9,15 @@ export component SpendingTab inherits VerticalLayout {
 
     // Monthly Cost & Streaming Egress Estimator Card
     Card {
+        accessible-title: "Monthly Cost & Streaming Egress Estimator";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "Monthly Cost & Streaming Egress Estimator";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 2;
             }
 
             HorizontalLayout {
@@ -109,16 +108,15 @@ export component SpendingTab inherits VerticalLayout {
 
     // AWS Live Month-to-Date Spend Card (provider-scoped)
     if AppState.provider-index == 1 : Card {
+        accessible-title: "AWS Live Month-to-Date Spend (Cost Explorer)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "AWS Live Month-to-Date Spend (Cost Explorer)";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             HorizontalLayout {
@@ -174,16 +172,15 @@ export component SpendingTab inherits VerticalLayout {
 
     // Persistent Disks & GCP Snapshots Card
     Card {
+        accessible-title: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             if AppState.provider-index == 0 : ActionButton {

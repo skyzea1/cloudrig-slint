@@ -1,7 +1,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
+import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -28,6 +28,8 @@ export component HomeTab inherits VerticalLayout {
 
     // Hero VM Status Card
     Card {
+        accessible-title: "\{AppState.provider-short} Cloud Rig";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
@@ -36,12 +38,9 @@ export component HomeTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                Text {
+                SectionHeading {
                     text: "\{AppState.provider-short} Cloud Rig";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 2;
                 }
 
                 StatusPill {
@@ -200,18 +199,17 @@ export component HomeTab inherits VerticalLayout {
 
     // Own PC / Home Server Zero-Cloud-Cost Card
     Card {
+        accessible-title: "Own PC / Home Server";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Own PC / Home Server";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: "$0.00/hr — Local / Tailscale";
@@ -267,16 +265,15 @@ export component HomeTab inherits VerticalLayout {
 
     // Moonlight PIN Pairing & Bootstrap Progress Card
     Card {
+        accessible-title: "Moonlight Pairing & VM Bootstrap";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            Text {
+            SectionHeading {
                 text: "Moonlight Pairing & VM Bootstrap";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             if AppState.bootstrap-ready : StatusPill {
@@ -342,15 +339,14 @@ export component HomeTab inherits VerticalLayout {
 
     // Recent Activity Card
     Card {
+        accessible-title: "Recent Activity";
+
         HorizontalLayout {
             alignment: space-between;
 
-            Text {
+            SectionHeading {
                 text: "Recent Activity";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             ActionButton {
@@ -395,18 +391,17 @@ export component HomeTab inherits VerticalLayout {
 
     // Multi-VM Tracker Card (Selectable VMs + Live Per-VM Pricing Estimation)
     Card {
+        accessible-title: "Cloud VMs (\{AppState.provider-short})";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Cloud VMs (\{AppState.provider-short})";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: "\{AppState.active-vm-count} Running";
@@ -570,18 +565,17 @@ export component HomeTab inherits VerticalLayout {
 
     // Cloud Resource Inventory Card (Non-deleted disks, snapshots, firewalls, schedules)
     Card {
+        accessible-title: "Cloud Resource Inventory (Non-Deleted)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Cloud Resource Inventory (Non-Deleted)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: "\{AppState.resource-inventory.length} Items";
