@@ -173,7 +173,7 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	}
 	script := BuildWindowsBootstrapScript(env)
 	wantSubstrings := []string{
-		`https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe`,
+		`https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe`,
 		`<g_refresh_rate>240</g_refresh_rate>`,
 		`<g_refresh_rate>75</g_refresh_rate>`,
 		`<width>1920</width><height>1200</height>`,
@@ -188,8 +188,11 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 			t.Errorf("BuildWindowsBootstrapScript missing expected substring %q", s)
 		}
 	}
-	if strings.Contains(script, "/releases/latest/download/Virtual.Display.Driver-v24.12.24-setup-x64.exe") {
+	if strings.Contains(script, "/releases/latest/download/Virtual.Display.Driver") {
 		t.Errorf("BuildWindowsBootstrapScript still uses broken /releases/latest/download/ URL")
+	}
+	if strings.Contains(script, "24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe") {
+		t.Errorf("BuildWindowsBootstrapScript still uses removed 24.12.24 .exe installer URL")
 	}
 }
 

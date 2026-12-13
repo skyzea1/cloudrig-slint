@@ -680,7 +680,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("# 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine) & seed resolutions\n")
 	b.WriteString("if (-not (Test-Path 'C:\\VirtualDisplayDriver') -and -not (Test-Path 'C:\\IddSampleDriver')) {\n")
 	b.WriteString("  $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
-	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe' -OutFile $vddExe -UseBasicParsing\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe' -OutFile $vddExe -UseBasicParsing\n")
 	b.WriteString("  Start-Process $vddExe -Wait -ArgumentList '/VERYSILENT /NORESTART'\n")
 	b.WriteString("}\n")
 	b.WriteString("New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver' | Out-Null\n")
