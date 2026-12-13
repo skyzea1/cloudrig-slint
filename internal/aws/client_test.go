@@ -20,6 +20,34 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
 
+func TestCreateInstanceRejectsLegacyDefaultCredentials(t *testing.T) {
+	linuxEnv := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "cloudrig-pass",
+		},
+	}
+	if err := CreateInstance(context.Background(), linuxEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default SUNSHINE_PASS")
+	}
+
+	winEnv := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":        "windows",
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "Str0ng!Pass#123456",
+			"WIN_PASSWORD":      "CloudRig2026!",
+		},
+	}
+	if err := CreateInstance(context.Background(), winEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default WIN_PASSWORD")
+	}
+}
+
 func TestBuildWindowsUserDataDefaultPassesHardenedBootstrap(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
@@ -146,7 +174,7 @@ func makeTestEnv(overrides map[string]string) *config.Env {
 		"AWS_CUSTOM_AMI":    "",
 		"VM_OS_MODE":        "linux",
 		"SUNSHINE_USER":     "cloudrig",
-		"SUNSHINE_PASS":     "cloudrig-pass",
+		"SUNSHINE_PASS":     "Str0ng!TestPass#2026",
 	}
 	for k, v := range overrides {
 		vals[k] = v
@@ -743,31 +771,48 @@ func TestGetStatusOffline(t *testing.T) {
 	}
 
 	t.Run("running spot instance", func(t *testing.T) {
+		_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
+		t.Cleanup(func() {
+			_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
+		})
 		stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
 			if region != "ap-southeast-1" {
 				t.Fatalf("unexpected region %q", region)
 			}
-			if len(args) < 2 || args[0] != "ec2" || args[1] != "describe-instances" {
+			if len(args) < 2 || args[0] != "ec2" {
 				t.Fatalf("unexpected args %v", args)
 			}
-			return []byte(`{
-				"Reservations": [{
-					"Instances": [{
-						"InstanceId": "i-0abc1234567890def",
-						"InstanceType": "g4dn.xlarge",
-						"PublicIpAddress": "198.51.100.10",
-						"InstanceLifecycle": "spot",
-						"State": {"Name": "running"}
+			switch args[1] {
+			case "describe-instances":
+				return []byte(`{
+					"Reservations": [{
+						"Instances": [{
+							"InstanceId": "i-0abc1234567890def",
+							"InstanceType": "g4dn.xlarge",
+							"PublicIpAddress": "198.51.100.10",
+							"InstanceLifecycle": "spot",
+							"State": {"Name": "running"}
+						}]
 					}]
-				}]
-			}`), nil
+				}`), nil
+			case "describe-spot-price-history":
+				return []byte(`{
+					"SpotPriceHistory": [{
+						"InstanceType": "g4dn.xlarge",
+						"SpotPrice": "0.19"
+					}]
+				}`), nil
+			default:
+				t.Fatalf("unexpected args %v", args)
+				return nil, nil
+			}
 		})
 
 		st, err := GetStatus(context.Background(), env)
 		if err != nil {
 			t.Fatalf("GetStatus failed: %v", err)
 		}
-		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" {
+		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" || st.EstHourlyUSD != 0.19 {
 			t.Fatalf("unexpected status: %+v", st)
 		}
 	})
