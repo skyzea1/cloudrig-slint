@@ -48,7 +48,9 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-var runAWS = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+var runAWSFunc = defaultRunAWS
+
+func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -56,6 +58,10 @@ var runAWS = func(ctx context.Context, region string, args ...string) ([]byte, e
 		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return runAWSFunc(ctx, region, args...)
 }
 
 func wrapEC2PowerShellUserData(script string) (string, error) {
