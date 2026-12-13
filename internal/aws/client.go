@@ -48,9 +48,13 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-// runAWS executes the local AWS CLI v2 binary. It is a package variable so unit
-// tests can substitute a mock runner without adding an AWS SDK dependency.
-var runAWS = runAWSExec
+// runAWSFunc executes the local AWS CLI v2 binary. It is a package variable so
+// unit tests can substitute a mock runner without adding an AWS SDK dependency.
+var runAWSFunc = runAWSExec
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return runAWSFunc(ctx, region, args...)
+}
 
 func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)

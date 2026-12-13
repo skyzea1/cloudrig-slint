@@ -56,6 +56,8 @@ type DiscoveryResult struct {
 	Warnings  []string        `json:"warnings,omitempty"`
 }
 
+var fetchUSDToMYRFunc = fx.FetchUSDToMYR
+
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
 func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
@@ -64,23 +66,46 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		Provider: "aws",
 	}
 
-	// 1. Fetch FX rate and live enabled regions concurrently.
+	// Run FX rate, enabled regions, GPU preset discovery, instance listing,
+	// and volume listing concurrently in Stage 1.
+	discoverCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var (
-		fxRate    float64
-		rawReg    []byte
-		regErr    error
-		initWG    sync.WaitGroup
+		fxRate      float64
+		rawReg      []byte
+		regErr      error
+		livePresets []MachineOption
+		gpuWarnings []string
+		instances   []VMInfo
+		disks       []DiskInfo
+		wg          sync.WaitGroup
 	)
-	initWG.Add(2)
+	wg.Add(5)
 	go func() {
-		defer initWG.Done()
-		fxRate = fx.FetchUSDToMYR(ctx, nil)
+		defer wg.Done()
+		fxRate = fetchUSDToMYRFunc(ctx, nil)
 	}()
 	go func() {
-		defer initWG.Done()
-		rawReg, regErr = runAWS(ctx, region, "ec2", "describe-regions")
+		defer wg.Done()
+		rawReg, regErr = runAWSFunc(discoverCtx, region, "ec2", "describe-regions")
+		if regErr != nil {
+			cancel()
+		}
 	}()
-	initWG.Wait()
+	go func() {
+		defer wg.Done()
+		livePresets, gpuWarnings = discoverLiveRegionGPUs(discoverCtx, region)
+	}()
+	go func() {
+		defer wg.Done()
+		instances = listInstances(discoverCtx, region)
+	}()
+	go func() {
+		defer wg.Done()
+		disks = listVolumes(discoverCtx, region)
+	}()
+	wg.Wait()
 	res.USDToMYR = fxRate
 
 	if regErr != nil {
@@ -103,29 +128,6 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		res.Regions = regs
 	}
 
-	// 2-4. Run GPU preset discovery, instance listing, and volume listing concurrently.
-	var (
-		livePresets []MachineOption
-		gpuWarnings []string
-		instances   []VMInfo
-		disks       []DiskInfo
-		wg          sync.WaitGroup
-	)
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		livePresets, gpuWarnings = discoverLiveRegionGPUs(ctx, region)
-	}()
-	go func() {
-		defer wg.Done()
-		instances = listInstances(ctx, region)
-	}()
-	go func() {
-		defer wg.Done()
-		disks = listVolumes(ctx, region)
-	}()
-	wg.Wait()
-
 	if len(gpuWarnings) > 0 {
 		res.Warnings = append(res.Warnings, gpuWarnings...)
 	}
@@ -141,7 +143,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 }
 
 func listInstances(ctx context.Context, region string) []VMInfo {
-	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instances",
 		"--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped")
 	if err != nil {
 		return nil
@@ -188,7 +190,7 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 }
 
 func listVolumes(ctx context.Context, region string) []DiskInfo {
-	raw, err := runAWS(ctx, region, "ec2", "describe-volumes")
+	raw, err := runAWSFunc(ctx, region, "ec2", "describe-volumes")
 	if err != nil {
 		return nil
 	}
@@ -216,8 +218,8 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 }
 
 func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption, []string) {
-	// 2a. Query offered GPU instance types in this region
-	rawOff, err := runAWS(ctx, region, "ec2", "describe-instance-type-offerings",
+	// Stage 1: Query offered GPU instance types in this region
+	rawOff, err := runAWSFunc(ctx, region, "ec2", "describe-instance-type-offerings",
 		"--location-type", "region",
 		"--filters", "Name=instance-type,Values=g4dn.*,g5.*,g6.*,g6e.*")
 	if err != nil {
@@ -248,10 +250,38 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption
 		offered = offered[:25]
 	}
 
-	// 2b. Query live hardware specs (vCPU, RAM, GPU model, VRAM) via describe-instance-types
-	args := append([]string{"ec2", "describe-instance-types", "--instance-types"}, offered...)
-	rawTypes, err := runAWS(ctx, region, args...)
-	if err != nil {
+	// Stage 2: Query live hardware specs, Spot prices, and On-Demand prices in parallel
+	stage2Ctx, cancelStage2 := context.WithCancel(ctx)
+	defer cancelStage2()
+
+	var (
+		rawTypes       []byte
+		typesErr       error
+		spotPrices     map[string]float64
+		onDemandPrices map[string]float64
+		onDemandWarn   string
+		wg             sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		args := append([]string{"ec2", "describe-instance-types", "--instance-types"}, offered...)
+		rawTypes, typesErr = runAWSFunc(stage2Ctx, region, args...)
+		if typesErr != nil {
+			cancelStage2()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		spotPrices = fetchSpotPrices(stage2Ctx, region, offered)
+	}()
+	go func() {
+		defer wg.Done()
+		onDemandPrices, onDemandWarn = fetchOnDemandPrices(stage2Ctx, region, offered)
+	}()
+	wg.Wait()
+
+	if typesErr != nil {
 		return nil, nil
 	}
 	var tResp struct {
@@ -306,28 +336,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption
 		return nil, nil
 	}
 
-	// 2c. Fetch live Spot and regional On-Demand prices concurrently.
-	instanceTypes := make([]string, len(presets))
-	for i, p := range presets {
-		instanceTypes[i] = p.MachineType
-	}
-	var (
-		spotPrices     map[string]float64
-		onDemandPrices map[string]float64
-		onDemandWarn   string
-		priceWG        sync.WaitGroup
-	)
-	priceWG.Add(2)
-	go func() {
-		defer priceWG.Done()
-		spotPrices = fetchSpotPrices(ctx, region, instanceTypes)
-	}()
-	go func() {
-		defer priceWG.Done()
-		onDemandPrices, onDemandWarn = fetchOnDemandPrices(ctx, region, instanceTypes)
-	}()
-	priceWG.Wait()
-
+	// Attach live Spot and On-Demand prices
 	for i := range presets {
 		mt := presets[i].MachineType
 		if p, ok := spotPrices[mt]; ok && p > 0 {
@@ -360,14 +369,15 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption
 	return presets, warnings
 }
 
-func fetchSpotPrices(ctx context.Context, region string, instanceTypes []string) map[string]float64 {
-	if len(instanceTypes) == 0 {
+func fetchSpotPrices(ctx context.Context, region string, offered []string) map[string]float64 {
+	if len(offered) == 0 {
 		return nil
 	}
-	args := []string{"ec2", "describe-spot-price-history", "--product-descriptions", "Linux/UNIX", "--instance-types"}
-	args = append(args, instanceTypes...)
+	args := make([]string, 0, 7+len(offered))
+	args = append(args, "ec2", "describe-spot-price-history", "--product-descriptions", "Linux/UNIX", "--instance-types")
+	args = append(args, offered...)
 	args = append(args, "--max-items", "60")
-	raw, err := runAWS(ctx, region, args...)
+	raw, err := runAWSFunc(ctx, region, args...)
 	if err != nil {
 		return nil
 	}
@@ -380,7 +390,7 @@ func fetchSpotPrices(ctx context.Context, region string, instanceTypes []string)
 	if json.Unmarshal(raw, &pResp) != nil {
 		return nil
 	}
-	best := map[string]float64{}
+	best := make(map[string]float64)
 	for _, h := range pResp.SpotPriceHistory {
 		if p, err := strconv.ParseFloat(h.SpotPrice, 64); err == nil && p > 0 {
 			rounded := math.Round(p*100) / 100
@@ -430,14 +440,14 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 	}
 	wg.Wait()
 
-	if len(prices) == 0 && firstErr != nil {
+	if len(prices) == 0 && firstErr != nil && ctx.Err() == nil {
 		return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %v", firstErr)
 	}
 	return prices, ""
 }
 
 func fetchOnDemandPrice(ctx context.Context, region, instanceType string) (float64, error) {
-	raw, err := runAWS(ctx, "us-east-1", "pricing", "get-products",
+	raw, err := runAWSFunc(ctx, "us-east-1", "pricing", "get-products",
 		"--service-code", "AmazonEC2",
 		"--filters",
 		"Type=TERM_MATCH,Field=regionCode,Value="+region,

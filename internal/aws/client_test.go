@@ -19,9 +19,9 @@ type awsCall struct {
 
 func withMockAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
-	prev := runAWS
-	runAWS = fn
-	t.Cleanup(func() { runAWS = prev })
+	prev := runAWSFunc
+	runAWSFunc = fn
+	t.Cleanup(func() { runAWSFunc = prev })
 }
 
 func TestGetConsoleOutput(t *testing.T) {
