@@ -90,7 +90,7 @@ func TestDoJSONStreamingAndStatusHandling(t *testing.T) {
 	}
 
 	code, err = c.doJSON(ctx, http.MethodGet, srv.URL+"/notfound", nil, &out)
-	if err != nil || code != http.StatusNotFound {
+	if !IsNotFound(err) || code != http.StatusNotFound {
 		t.Fatalf("notfound: code=%d err=%v", code, err)
 	}
 
