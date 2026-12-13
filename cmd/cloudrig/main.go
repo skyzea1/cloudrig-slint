@@ -27,6 +27,11 @@ import (
 // version can be overridden at build time with -ldflags "-X main.version=v0.5.0".
 var version = "v0.5.0"
 
+var (
+	gcpHandler = handleGCP
+	awsHandler = handleAWS
+)
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	rc := run(ctx, os.Args[1:])
@@ -75,31 +80,33 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 
 	switch cmd {
 	case "gcp":
-		return handleGCP(ctx, env, rest, out)
+		return gcpHandler(ctx, env, rest, out)
 	case "aws":
-		return handleAWS(ctx, env, rest, out)
+		return awsHandler(ctx, env, rest, out)
 	case "own":
 		return handleOwn(ctx, env, rest, out)
 	case "status":
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return handleAWS(ctx, env, []string{"status"}, out)
+			return awsHandler(ctx, env, []string{"status"}, out)
 		}
-		return handleGCP(ctx, env, []string{"status"}, out)
+		return gcpHandler(ctx, env, []string{"status"}, out)
 	case "open":
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return handleAWS(ctx, env, []string{"open"}, out)
+			return awsHandler(ctx, env, []string{"open"}, out)
 		}
-		return handleGCP(ctx, env, []string{"open"}, out)
+		return gcpHandler(ctx, env, []string{"open"}, out)
 	case "stop":
+		subArgs := append([]string{"stop"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return handleAWS(ctx, env, []string{"stop"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return handleGCP(ctx, env, []string{"stop"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "destroy":
+		subArgs := append([]string{"destroy"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return handleAWS(ctx, env, []string{"destroy"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return handleGCP(ctx, env, []string{"destroy"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "pair":
 		return handlePair(ctx, env, rest, out)
 	case "logs", "bootstrap-log":
