@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -19,17 +20,29 @@ import (
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	InstanceID   string  `json:"instance_id,omitempty"`
-	Name         string  `json:"name"`
-	Region       string  `json:"region"`
-	MachineType  string  `json:"machine_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"`
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	InstanceID    string  `json:"instance_id,omitempty"`
+	Name          string  `json:"name"`
+	Region        string  `json:"region"`
+	MachineType   string  `json:"machine_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"`
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	TailscaleIP   string  `json:"tailscale_ip,omitempty"`
+	SunshineReady bool    `json:"sunshine_ready"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
 }
+
+const (
+	defaultStartWaitTimeout = 180 * time.Second
+	defaultStartPollDelay   = 3 * time.Second
+)
+
+var (
+	awsRunner      = execAWS
+	startPollDelay = defaultStartPollDelay
+)
 
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
 // Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
@@ -48,7 +61,7 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+func execAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -56,6 +69,10 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return awsRunner(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
@@ -198,13 +215,57 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// WaitUntilRunning polls EC2 until the instance reaches the RUNNING state or
+// the context deadline/cancellation triggers.
+func WaitUntilRunning(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultStartWaitTimeout)
+		defer cancel()
+	}
+
+	pollDelay := startPollDelay
+	if pollDelay <= 0 {
+		pollDelay = defaultStartPollDelay
+	}
+
+	for {
+		st, err := GetStatus(ctx, env)
+		if err != nil {
+			return nil, fmt.Errorf("wait for AWS instance running: %w", err)
+		}
+		if !st.Exists {
+			return nil, fmt.Errorf("AWS instance %q disappeared while waiting for running state", env.Get("AWS_INSTANCE_NAME"))
+		}
+		switch st.Status {
+		case "RUNNING":
+			return st, nil
+		case "TERMINATED", "SHUTTING-DOWN":
+			return nil, fmt.Errorf("AWS instance %s entered %s state while starting", st.InstanceID, st.Status)
+		}
+
+		timer := time.NewTimer(pollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
+	if st.Status != "RUNNING" {
+		if _, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+			return err
+		}
+	}
+	_, err = WaitUntilRunning(ctx, env)
 	return err
 }
 

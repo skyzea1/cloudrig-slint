@@ -80,6 +80,8 @@ pub struct BoxStatus {
     #[serde(default)]
     pub tailscale_ip: String,
     #[serde(default)]
+    pub sunshine_ready: bool,
+    #[serde(default)]
     pub est_hourly_usd: f64,
 }
 
@@ -387,6 +389,8 @@ pub struct NdjsonEvent {
     #[serde(default)]
     pub t: String,
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub text: String,
@@ -403,7 +407,19 @@ pub enum BackendEvent {
         detail: String,
         refresh_cloud: bool,
     },
-    StatusLoaded(BoxStatus),
+    StatusLoaded {
+        provider: Provider,
+        status: BoxStatus,
+    },
+    StatusFailed {
+        provider: Provider,
+        error: String,
+    },
+    StageEvent {
+        id: String,
+        state: String,
+        text: String,
+    },
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
@@ -432,6 +448,7 @@ pub enum BackendEvent {
     LogLine(String),
     ActionFinished {
         ok: bool,
+        cancelled: bool,
         message: String,
         error_hint: Option<String>,
     },

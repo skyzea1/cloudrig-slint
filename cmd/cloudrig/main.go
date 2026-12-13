@@ -173,29 +173,16 @@ func probeTCP(host, port string, timeout time.Duration) bool {
 }
 
 func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-
-	target := stream.ResolveTailscaleIP(ctx, tsHost)
-	viaTailscale := target != ""
-	if !viaTailscale {
-		target = fallbackIP
-	}
-
-	// Verify Sunshine (TCP 47989) is actually reachable before launching Moonlight.
-	// If first-boot bootstrap is still running, do NOT launch Moonlight or trigger Auto-Stop!
-	if !probeTCP(target, "47989", 3*time.Second) {
-		if !viaTailscale {
-			if tsKey == "" {
-				out.Die(fmt.Sprintf("Cannot reach Sunshine on %s:47989 and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config (or wait for first-boot setup) — %s was left running.", target, vmLabel))
-			} else {
-				out.Die(fmt.Sprintf("VM is running (%s), but Tailscale peer %q is not online yet. First-boot NVIDIA + Tailscale + Sunshine setup takes ~4-6 min (includes 1 reboot). Click 'Check Bootstrap' to monitor progress — %s was left running.", fallbackIP, tsHost, vmLabel))
-			}
-			return 1
+	res, err := waitForStreamingReady(ctx, defaultBootWaitConfig(env), out, vmLabel, fallbackIP)
+	if err != nil {
+		if ctx.Err() != nil {
+			out.Warn("Boot wait cancelled — " + vmLabel + " was left running.")
+			return 130
 		}
-		out.Die(fmt.Sprintf("Tailscale connected (%s), but Sunshine is not listening on port 47989 yet. Wait 1-2 min for first-boot setup to finish and click 'Check Bootstrap' — %s was left running.", target, vmLabel))
+		out.Die(err.Error())
 		return 1
 	}
+	target := res.TargetHost
 
 	autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
 	if autoStop {
@@ -523,6 +510,9 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
+		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
 		}
@@ -548,15 +538,35 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Status != "RUNNING" {
-			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s...", name))
+			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s...", name))
 			if err := c.StartInstance(ctx, name); err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("gcp-start", "GCP VM is running")
+			out.OK("vm-start", "GCP VM is running")
+		} else {
+			out.OK("vm-start", "GCP VM is already running")
+		}
+		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+			cur, err := c.GetStatus(fetchCtx, name)
+			if err != nil {
+				return vmStatusSnapshot{}, err
+			}
+			return vmStatusSnapshot{
+				Exists:     cur.Exists,
+				Status:     cur.Status,
+				ExternalIP: cur.ExternalIP,
+			}, nil
+		}, defaultBootPollInterval, defaultIPRefreshTimeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
+			out.Fail(err)
+			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+name, st.ExternalIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, "GCP VM "+name, freshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, name)
 			})
 		}
@@ -837,6 +847,9 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
+		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
 		}
@@ -861,15 +874,35 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Status != "RUNNING" {
-			out.Step("aws-start", "Starting AWS EC2 VM...")
+			out.Step("vm-start", "Starting AWS EC2 VM and waiting for running state...")
 			if err := aws.StartInstance(ctx, env); err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("aws-start", "AWS EC2 VM started")
+			out.OK("vm-start", "AWS EC2 VM is running")
+		} else {
+			out.OK("vm-start", "AWS EC2 VM is already running")
+		}
+		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+			cur, err := aws.GetStatus(fetchCtx, env)
+			if err != nil {
+				return vmStatusSnapshot{}, err
+			}
+			return vmStatusSnapshot{
+				Exists:     cur.Exists,
+				Status:     cur.Status,
+				ExternalIP: cur.ExternalIP,
+			}, nil
+		}, defaultBootPollInterval, defaultIPRefreshTimeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
+			out.Fail(err)
+			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", st.ExternalIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", freshIP, func(stopCtx context.Context) error {
 				return aws.StopInstance(stopCtx, env)
 			})
 		}

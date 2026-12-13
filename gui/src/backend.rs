@@ -6,8 +6,67 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// Tracks an active backend CLI subprocess so the GUI can cancel a slow boot
+/// wait cleanly without leaving orphaned background processes.
+#[derive(Default)]
+pub struct ActiveProcess {
+    pid: Mutex<Option<u32>>,
+    cancelled: AtomicBool,
+}
+
+impl ActiveProcess {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.pid.lock() {
+            *guard = Some(pid);
+        }
+        if self.is_cancelled() {
+            kill_process_tree(pid);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.pid.lock() {
+            if let Some(pid) = *guard {
+                kill_process_tree(pid);
+            }
+        }
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -293,6 +352,7 @@ pub fn run_winget_install(
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: false,
+                    cancelled: false,
                     message: format!("Could not run winget: {e}"),
                     error_hint: Some(
                         "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
@@ -383,6 +443,7 @@ pub fn run_winget_install(
                 });
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: true,
+                    cancelled: false,
                     message: format!("Installed {tool_name}. Refreshing tool check..."),
                     error_hint: None,
                 });
@@ -390,6 +451,7 @@ pub fn run_winget_install(
             Ok(st) if st.success() && skipped_already_installed => {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: true,
+                    cancelled: false,
                     message: format!(
                         "{tool_name} is already installed via winget. Refreshing tool check..."
                     ),
@@ -409,6 +471,7 @@ pub fn run_winget_install(
                 let force_flag = if force_reinstall { " --force" } else { "" };
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: false,
+                    cancelled: false,
                     message: format!("winget install for {tool_name} failed: {detail}"),
                     error_hint: Some(format!(
                         "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
@@ -418,6 +481,7 @@ pub fn run_winget_install(
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: false,
+                    cancelled: false,
                     message: format!("winget process wait error for {tool_name}: {e}"),
                     error_hint: None,
                 });
@@ -481,6 +545,9 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    if lower.contains("timed out after") || lower.contains("last completed stage") {
+        return Some(raw.trim().to_string());
+    }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
         return Some(
             "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
@@ -538,11 +605,24 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
     }
 }
 
-pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
+pub fn parse_ndjson_line(line: &str) -> Option<NdjsonEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<NdjsonEvent>(trimmed).ok()
+}
+
+pub fn run_action(
+    tx: Sender<BackendEvent>,
+    args: Vec<String>,
+    label: impl Into<String>,
+) -> Arc<ActiveProcess> {
     let label = label.into();
     let bin = find_backend();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json")
             .args(&args)
@@ -554,12 +634,15 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     ok: false,
+                    cancelled: false,
                     message: format!("Failed to start backend: {e}"),
                     error_hint: Some("Check that cloudrig.exe is available.".to_string()),
                 });
                 return;
             }
         };
+
+        worker_handle.set_pid(child.id());
 
         let mut last_error_text = String::new();
         if let Some(stderr) = child.stderr.take() {
@@ -569,7 +652,14 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
+                if let Some(ev) = parse_ndjson_line(trimmed) {
+                    if ev.t == "step" && !ev.id.is_empty() {
+                        let _ = tx.send(BackendEvent::StageEvent {
+                            id: ev.id.clone(),
+                            state: ev.state.clone(),
+                            text: ev.text.clone(),
+                        });
+                    }
                     if !ev.text.is_empty() {
                         if ev.t == "error" {
                             last_error_text = ev.text.clone();
@@ -603,14 +693,17 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
         }
 
         let status = child.wait();
-        let ok = status.map(|s| s.success()).unwrap_or(false);
+        let cancelled = worker_handle.is_cancelled();
+        let ok = !cancelled && status.map(|s| s.success()).unwrap_or(false);
 
-        let hint = if ok {
+        let hint = if ok || cancelled {
             None
         } else {
             translate_error_hint(&last_error_text)
         };
-        let message = if ok {
+        let message = if cancelled {
+            format!("{label} cancelled.")
+        } else if ok {
             format!("{label} completed.")
         } else if !last_error_text.is_empty() {
             format!("{label} failed: {last_error_text}")
@@ -620,10 +713,12 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
 
         let _ = tx.send(BackendEvent::ActionFinished {
             ok,
+            cancelled,
             message,
             error_hint: hint,
         });
     });
+    proc_handle
 }
 
 fn run_json_cmd(args: &[&str]) -> Result<String, String> {
@@ -649,18 +744,23 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
     thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
             Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
+                let _ = tx.send(BackendEvent::StatusLoaded {
+                    provider,
+                    status: st,
+                });
             }
             Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse status JSON: {e}"
-                )));
+                let _ = tx.send(BackendEvent::StatusFailed {
+                    provider,
+                    error: format!("Could not parse status JSON: {e}"),
+                });
             }
         },
         Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
+            let _ = tx.send(BackendEvent::StatusFailed {
+                provider,
+                error: e,
+            });
         }
     });
 }
@@ -907,3 +1007,34 @@ pub fn save_config_batch(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ndjson_stage_event_with_id() {
+        let line = r#"{"t":"step","id":"ip-refresh","state":"ok","text":"IP Assigned (54.169.42.18)","ts":"2026-12-12T18:00:00Z"}"#;
+        let ev = parse_ndjson_line(line).expect("should parse valid NDJSON stage event");
+        assert_eq!(ev.t, "step");
+        assert_eq!(ev.id, "ip-refresh");
+        assert_eq!(ev.state, "ok");
+        assert_eq!(ev.text, "IP Assigned (54.169.42.18)");
+    }
+
+    #[test]
+    fn translate_timeout_error_preserves_last_completed_stage() {
+        let raw = "Timed out after 180s waiting for Sunshine on 100.88.14.9:47989 (last completed stage: Tailscale Online (100.88.14.9)).";
+        let hint = translate_error_hint(raw).expect("timeout error should produce hint");
+        assert!(hint.contains("last completed stage: Tailscale Online"));
+    }
+
+    #[test]
+    fn active_process_cancel_sets_flag() {
+        let handle = ActiveProcess::new();
+        assert!(!handle.is_cancelled());
+        handle.cancel();
+        assert!(handle.is_cancelled());
+    }
+}
+

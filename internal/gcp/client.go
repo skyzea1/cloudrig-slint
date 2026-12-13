@@ -47,11 +47,13 @@ type InstanceStatus struct {
 	MachineType  string  `json:"machine_type"`
 	GPUType      string  `json:"gpu_type"`
 	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	InternalIP   string  `json:"internal_ip,omitempty"`
-	NetworkTier  string  `json:"network_tier,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	InternalIP    string  `json:"internal_ip,omitempty"`
+	TailscaleIP   string  `json:"tailscale_ip,omitempty"`
+	SunshineReady bool    `json:"sunshine_ready"`
+	NetworkTier   string  `json:"network_tier,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
