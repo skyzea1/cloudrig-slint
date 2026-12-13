@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -187,6 +188,64 @@ func TestValidateCronAndTimezone(t *testing.T) {
 	}
 }
 
+func TestValidateIdentifiersHostnamesAndControlChars(t *testing.T) {
+	validCases := [][2]string{
+		{"AWS_REGION", "ap-southeast-1"},
+		{"AWS_REGION", "us-gov-west-1"},
+		{"AWS_INSTANCE_TYPE", "g4dn.xlarge"},
+		{"AWS_INSTANCE_TYPE", "g6e.2xlarge"},
+		{"AWS_CUSTOM_AMI", "ami-0123456789abcdef0"},
+		{"AWS_CUSTOM_AMI", "ami-1234abcd"},
+		{"AWS_CUSTOM_AMI", ""},
+		{"AWS_DISK_TYPE", "gp3"},
+		{"AWS_DISK_TYPE", "gp2"},
+		{"AWS_DISK_TYPE", "io2"},
+		{"AWS_INSTANCE_NAME", "cloudrig-box"},
+		{"AWS_INSTANCE_NAME", "My Gaming PC"},
+		{"AWS_KEY_NAME", "my-key_pair.pem"},
+		{"OWN_HOST", "home-rig"},
+		{"OWN_HOST", "cloudrig-box.tailnet.ts.net"},
+		{"OWN_HOST", "192.168.1.42"},
+		{"OWN_HOST", "100.64.0.5"},
+		{"OWN_HOST", "::1"},
+		{"OWN_HOST", "[::1]"},
+		{"OWN_HOST", "fd7a:115c:a1e0::1"},
+		{"TAILSCALE_HOSTNAME", "cloudrig-box"},
+	}
+	for _, tc := range validCases {
+		if msg := Validate(tc[0], tc[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", tc[0], tc[1], msg)
+		}
+	}
+
+	invalidCases := [][2]string{
+		{"AWS_DISK_TYPE", `gp3","SnapshotId":"snap-test`},
+		{"AWS_REGION", "--endpoint-url"},
+		{"AWS_REGION", "US-EAST-1"},
+		{"AWS_INSTANCE_TYPE", "--dry-run"},
+		{"AWS_INSTANCE_TYPE", "g4dn"},
+		{"AWS_CUSTOM_AMI", "--image-id"},
+		{"AWS_CUSTOM_AMI", "ami-not-hex!"},
+		{"AWS_KEY_NAME", "--key"},
+		{"AWS_INSTANCE_NAME", "--dry-run"},
+		{"AWS_INSTANCE_NAME", "bad\x00name"},
+		{"OWN_HOST", "--help"},
+		{"OWN_HOST", "-4"},
+		{"OWN_HOST", "host with spaces"},
+		{"OWN_HOST", "host;id"},
+		{"TAILSCALE_HOSTNAME", "--help"},
+		{"GCP_PROJECT", "--project"},
+		{"AWS_DISK_GB", "not-a-number"},
+		{"AWS_DISK_GB", "10"},
+		{"SUNSHINE_PASS", "super-secret\x07bell"},
+	}
+	for _, tc := range invalidCases {
+		if msg := Validate(tc[0], tc[1]); msg == "" {
+			t.Errorf("Validate(%q, %q) = empty, want error", tc[0], tc[1])
+		}
+	}
+}
+
 func TestValidateGCPIdentifiers(t *testing.T) {
 	// Acceptance criteria check
 	if msg := Validate("GCP_INSTANCE_NAME", "../../zones/us-central1-a/instances/target-vm"); msg == "" {
@@ -231,6 +290,44 @@ func TestValidateGCPIdentifiers(t *testing.T) {
 	}
 }
 
+func TestLoadEnforcesValidationFromFileAndEnv(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	content := "AWS_DISK_TYPE=gp3\",\"SnapshotId\":\"snap-test\n" +
+		"AWS_DISK_GB=10\n" +
+		"OWN_HOST=--help\n" +
+		"SUNSHINE_PASS=top-secret-val\x07\n"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	env, err := LoadValidated(tmp)
+	if err == nil {
+		t.Fatalf("expected LoadValidated to fail on invalid .env")
+	}
+	for _, key := range []string{"AWS_DISK_TYPE", "AWS_DISK_GB", "OWN_HOST", "SUNSHINE_PASS"} {
+		if _, ok := env.LoadErrors[key]; !ok {
+			t.Errorf("expected LoadErrors to include %s, got %v", key, env.LoadErrors)
+		}
+	}
+	if strings.Contains(err.Error(), "top-secret-val") {
+		t.Fatalf("validation error leaked secret value: %v", err)
+	}
+
+	// Environment variable override with invalid choice/number must also be rejected.
+	cleanEnv := filepath.Join(t.TempDir(), ".env")
+	t.Setenv("AWS_DISK_TYPE", "invalid-disk")
+	t.Setenv("GAME_FPS", "abc")
+	env2, err2 := LoadValidated(cleanEnv)
+	if err2 == nil {
+		t.Fatalf("expected LoadValidated to fail on invalid env overrides")
+	}
+	if _, ok := env2.LoadErrors["AWS_DISK_TYPE"]; !ok {
+		t.Errorf("expected LoadErrors to include AWS_DISK_TYPE")
+	}
+	if _, ok := env2.LoadErrors["GAME_FPS"]; !ok {
+		t.Errorf("expected LoadErrors to include GAME_FPS")
+	}
+}
 func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file mode check is not applicable on Windows")
