@@ -247,10 +247,25 @@ func (e *Env) Save() error {
 	return nil
 }
 
+func isAlnumHyphen(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // Validate checks a value against Registry rules and rejects newline injection.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
+	}
+	if (key == "AWS_REGION" || key == "GCP_PROJECT") && value != "" && !isAlnumHyphen(value) {
+		return "must contain only letters, digits, and hyphens"
 	}
 	for _, s := range Registry {
 		if s.Key != key {

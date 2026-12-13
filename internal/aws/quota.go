@@ -31,16 +31,44 @@ type QuotaReport struct {
 	Warnings   []string    `json:"warnings,omitempty"`
 }
 
+const defaultAWSRegion = "ap-southeast-1"
+
+func isValidAWSRegion(region string) bool {
+	if region == "" {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func quotaConsoleURL(region string) string {
+	r := strings.TrimSpace(region)
+	if !isValidAWSRegion(r) {
+		r = defaultAWSRegion
+	}
+	return fmt.Sprintf("https://%s.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF", r)
+}
+
 // CheckGPUQuotas queries AWS Service Quotas for G and VT Spot (L-3819A6DF)
 // and On-Demand (L-DB2E81BA) vCPU limits in the configured AWS region.
 func CheckGPUQuotas(ctx context.Context, env *config.Env) *QuotaReport {
-	region := cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "ap-southeast-1")
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	if !isValidAWSRegion(region) {
+		region = defaultAWSRegion
+	}
 	useSpot := env.Get("AWS_SPOT") != "0"
 
 	rep := &QuotaReport{
 		Provider:   "aws",
 		Region:     region,
-		ConsoleURL: fmt.Sprintf("https://%s.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF", region),
+		ConsoleURL: quotaConsoleURL(region),
 	}
 
 	specs := []struct {

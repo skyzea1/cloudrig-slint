@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -35,6 +36,10 @@ type gceQuotaEntry struct {
 	Usage  float64 `json:"usage"`
 }
 
+func quotaConsoleURL(project string) string {
+	return fmt.Sprintf("https://console.cloud.google.com/iam-admin/quotas?project=%s", url.QueryEscape(project))
+}
+
 // CheckGPUQuotas queries live Compute Engine global (GPUS_ALL_REGIONS) and
 // regional Spot/On-Demand GPU quotas for the configured project and region.
 func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
@@ -43,7 +48,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 		Provider:   "gcp",
 		Project:    c.Project,
 		Region:     region,
-		ConsoleURL: fmt.Sprintf("https://console.cloud.google.com/iam-admin/quotas?project=%s", c.Project),
+		ConsoleURL: quotaConsoleURL(c.Project),
 	}
 
 	globalOK := false

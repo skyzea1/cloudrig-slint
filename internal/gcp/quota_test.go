@@ -29,3 +29,14 @@ func TestQuotaReportJSON(t *testing.T) {
 		t.Fatalf("unexpected parsed quota report: %+v", parsed)
 	}
 }
+
+func TestQuotaConsoleURLEscaping(t *testing.T) {
+	if got, want := quotaConsoleURL("demo-proj-123"), "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj-123"; got != want {
+		t.Fatalf("quotaConsoleURL(valid) = %q, want %q", got, want)
+	}
+	got := quotaConsoleURL("demo&calc | whoami")
+	want := "https://console.cloud.google.com/iam-admin/quotas?project=demo%26calc+%7C+whoami"
+	if got != want {
+		t.Fatalf("quotaConsoleURL(special) = %q, want %q", got, want)
+	}
+}

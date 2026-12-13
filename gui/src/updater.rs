@@ -186,6 +186,14 @@ fn parse_semver(tag: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
+fn sanitize_release_url(url: &str) -> String {
+    if url.starts_with("https://github.com/") && crate::backend::validate_https_url(url).is_some() {
+        url.to_string()
+    } else {
+        RELEASES_PAGE_URL.to_string()
+    }
+}
+
 fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
@@ -241,9 +249,7 @@ pub fn check_for_updates(
                     match serde_json::from_str::<GhRelease>(&body) {
                         Ok(rel) => {
                             info.latest_version = rel.tag_name.clone();
-                            if !rel.html_url.is_empty() {
-                                info.release_url = rel.html_url;
-                            }
+                            info.release_url = sanitize_release_url(&rel.html_url);
                             info.release_notes = rel.body;
                             info.update_available = is_newer(&current_version, &rel.tag_name);
                             if let Some(asset) = rel
@@ -469,4 +475,37 @@ pub fn apply_update(
             restart_exe: Some(exe_path.display().to_string()),
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_release_url_accepts_valid_github_https_urls() {
+        let valid = "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.5.1";
+        assert_eq!(sanitize_release_url(valid), valid);
+    }
+
+    #[test]
+    fn sanitize_release_url_rejects_untrusted_or_malformed_urls() {
+        for bad in [
+            "",
+            "http://github.com/skyzea1/cloudrig-slint/releases",
+            "https://github.com.evil.com/skyzea1/cloudrig-slint/releases",
+            "https://evil.example/releases",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://github.com/skyzea1/cloudrig-slint/releases&calc",
+            "https://github.com/skyzea1/cloudrig-slint/releases|calc",
+            "https://github.com/skyzea1/cloudrig-slint/releases^calc",
+            "https://github.com/skyzea1/cloudrig-slint/releases calc",
+        ] {
+            assert_eq!(
+                sanitize_release_url(bad),
+                RELEASES_PAGE_URL,
+                "expected fallback for {bad:?}"
+            );
+        }
+    }
 }

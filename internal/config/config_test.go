@@ -105,3 +105,41 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
 	}
 }
+
+func TestValidateCloudIdentifiers(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		value string
+	}{
+		{"AWS_REGION", ""},
+		{"AWS_REGION", "ap-southeast-1"},
+		{"AWS_REGION", "us-east-1"},
+		{"GCP_PROJECT", ""},
+		{"GCP_PROJECT", "demo-proj-123"},
+		{"GCP_PROJECT", "MyProject-01"},
+	} {
+		if msg := Validate(tc.key, tc.value); msg != "" {
+			t.Fatalf("expected %s=%q valid, got %q", tc.key, tc.value, msg)
+		}
+	}
+
+	for _, tc := range []struct {
+		key   string
+		value string
+	}{
+		{"AWS_REGION", "us-east-1&calc"},
+		{"AWS_REGION", "us-east-1|whoami"},
+		{"AWS_REGION", "us-east-1^test"},
+		{"AWS_REGION", "us-east-1 /c"},
+		{"AWS_REGION", "evil.example#"},
+		{"GCP_PROJECT", "proj&calc"},
+		{"GCP_PROJECT", "proj with space"},
+		{"GCP_PROJECT", "proj;id"},
+		{"GCP_PROJECT", "proj\"quote"},
+		{"GCP_PROJECT", "proj%PATH%"},
+	} {
+		if msg := Validate(tc.key, tc.value); msg == "" {
+			t.Fatalf("expected %s=%q to be rejected", tc.key, tc.value)
+		}
+	}
+}
