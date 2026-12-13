@@ -45,11 +45,13 @@ export component HomeTab inherits VerticalLayout {
 
                 StatusPill {
                     text: AppState.vm-state;
-                    accent: AppState.vm-running ? Theme.accent-green
+                    accent: AppState.vm-state == "SYNCING" ? Theme.accent-sky
+                        : AppState.vm-running ? Theme.accent-green
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
-                    bg: AppState.vm-running ? Theme.accent-green-soft
+                    bg: AppState.vm-state == "SYNCING" ? Theme.accent-sky-soft
+                        : AppState.vm-running ? Theme.accent-green-soft
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
                         : Theme.bg-input;
                 }

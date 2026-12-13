@@ -23,6 +23,12 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAction {
+    args: Vec<String>,
+    label: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingNav {
     Tab(i32),
@@ -35,6 +41,7 @@ pub struct AppController {
     currency: Currency,
     backend_ok: bool,
     busy: bool,
+    pending_action: Option<PendingAction>,
     updating: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
@@ -81,6 +88,7 @@ impl AppController {
             currency: Currency::Myr,
             backend_ok,
             busy: false,
+            pending_action: None,
             updating: false,
             update_check_manual: false,
             gpu_filter_index: 0,
@@ -1173,7 +1181,7 @@ impl AppController {
                     } else {
                         self.pending_nav = None;
                     }
-                    self.show_toast(ui, ok, message);
+                    self.show_toast(ui, ok, message.clone());
                     self.push_log(
                         ui,
                         format!(
@@ -1181,9 +1189,24 @@ impl AppController {
                             if ok { "[OK]" } else { "[ERROR]" }
                         ),
                     );
-                    if ok && self.pending_nav.is_some() {
+                    let had_pending_nav = ok && self.pending_nav.is_some();
+                    if had_pending_nav {
                         self.execute_pending_nav(ui);
-                    } else if ok && refresh_cloud {
+                    }
+                    if let Some(pending) = self.pending_action.take() {
+                        if ok {
+                            self.start_action(ui, pending.args, &pending.label);
+                        } else {
+                            let err_msg = format!(
+                                "Aborted {} because saving settings failed: {message}",
+                                pending.label
+                            );
+                            state.set_banner_ok(false);
+                            state.set_banner_text(err_msg.clone().into());
+                            self.show_toast(ui, false, err_msg.clone());
+                            self.push_log(ui, format!("[ERROR] [CONFIG] {err_msg}"));
+                        }
+                    } else if ok && refresh_cloud && !had_pending_nav {
                         self.refresh_all(ui);
                     }
                 }
@@ -1572,7 +1595,23 @@ impl AppController {
     }
 
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.busy {
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        if ui.global::<AppState>().get_has_unsaved_changes() {
+            self.pending_action = Some(PendingAction {
+                args,
+                label: label.to_string(),
+            });
+            self.push_ui_log(
+                ui,
+                "ui",
+                format!("Saving unsaved settings before running {label}..."),
+            );
+            self.save_all_settings_with_refresh(ui, false);
+            if !self.busy {
+                self.pending_action = None;
+            }
             return;
         }
         self.busy = true;
@@ -2098,6 +2137,10 @@ impl AppController {
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
+        self.save_all_settings_with_refresh(ui, true);
+    }
+
+    fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
         let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
@@ -2124,7 +2167,7 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "all", "All settings", entries, true);
+        self.save_entries(ui, "all", "All settings", entries, refresh_cloud);
     }
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
@@ -3958,52 +4001,66 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "Requires display server (run with xvfb-run -a cargo test -- --ignored)"]
-    fn ui_flows_and_screenshot_capture() {
-        let ui = AppWindow::new().expect("AppWindow::new");
-        let ctrl = AppController::init_and_bind(&ui);
+    struct TestPlatform;
 
-        // Populate realistic state for HomeTab verification
-        {
-            let state = ui.global::<AppState>();
-            state.set_backend_ok(true);
-            state.set_setup_incomplete(true);
-            state.set_vm_state("STOPPED".into());
-            state.set_vm_running(false);
-            state.set_vm_missing(false);
-            state.set_vm_location("asia-southeast1-b".into());
-            state.set_vm_shape("g2-standard-4 · NVIDIA L4".into());
-            state.set_vm_spot_rate("RM 1.42/hr".into());
-            state.set_vm_session_timer("Idle ($0.00)".into());
-            state.set_own_host("192.168.1.50".into());
-            state.set_pair_pin("1234".into());
-            state.set_banner_ok(true);
-            state.set_banner_text("Ready — GCP status synced just now".into());
-            state.set_dep_rows(ModelRc::new(VecModel::from(vec![
-                DepRow {
-                    name: "Moonlight".into(),
-                    installed: true,
-                    broken: false,
-                    detail: "C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe".into(),
-                    winget_id: "MoonlightGameStreamingProject.Moonlight".into(),
-                },
-                DepRow {
-                    name: "Tailscale".into(),
-                    installed: false,
-                    broken: false,
-                    detail: "Required for private VPN mesh streaming".into(),
-                    winget_id: "tailscale.tailscale".into(),
-                },
-            ])));
-            state.set_deps_all_ready(false);
-            state.set_deps_status_text("1/2 Required Installed".into());
+    impl slint::platform::Platform for TestPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(
+                slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ),
+            )
         }
+    }
 
-        // Verify dirty-state guard on tab switch, config section switch, and provider switch
-        let logic = ui.global::<AppLogic>();
-        {
+    type TestJob = Box<dyn FnOnce() + Send + 'static>;
+
+    fn run_on_slint_thread<F>(f: F)
+    where
+        F: FnOnce(AppWindow) + Send + 'static,
+    {
+        static WORKER: std::sync::OnceLock<mpsc::Sender<TestJob>> = std::sync::OnceLock::new();
+        let tx = WORKER.get_or_init(|| {
+            let (job_tx, job_rx) = mpsc::channel::<TestJob>();
+            std::thread::spawn(move || {
+                let _ = slint::platform::set_platform(Box::new(TestPlatform));
+                while let Ok(job) = job_rx.recv() {
+                    job();
+                }
+            });
+            job_tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ui = AppWindow::new().expect("create headless AppWindow");
+                f(ui);
+            }));
+            let _ = done_tx.send(res);
+        }))
+        .expect("send job to Slint test thread");
+        if let Err(payload) = done_rx.recv().expect("receive Slint test result") {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn new_test_controller() -> AppController {
+        let mut ctrl = AppController::new();
+        ctrl.backend_ok = true;
+        ctrl
+    }
+
+    #[test]
+    fn dirty_state_navigation_guard_and_provider_switch_flows() {
+        run_on_slint_thread(|ui| {
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl);
+
             let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
             assert!(!state.get_has_unsaved_changes());
             logic.invoke_request_tab_switch(5); // Config tab
             assert_eq!(state.get_active_tab(), 5);
@@ -4038,70 +4095,142 @@ mod tests {
             assert!(!state.get_unsaved_modal_open());
             assert!(!state.get_has_unsaved_changes());
             assert_eq!(state.get_provider_index(), 1);
-            // Without AWS credentials in sandbox, setup-incomplete should be true
             assert!(state.get_setup_incomplete());
+        });
+    }
 
-            // Switch back to GCP for Home screenshot
-            logic.invoke_select_provider(0);
-            logic.invoke_request_tab_switch(0);
-        }
+    #[test]
+    fn start_action_queues_save_then_launches_and_prevents_double_execution() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
 
-        let _ = ctrl;
+            state.set_gcp_disk_gb("120".into());
+            state.set_gcp_dirty(true);
 
-        if std::env::var("CLOUDRIG_CAPTURE_SCREENSHOTS").ok().as_deref() == Some("1") {
-            let save_shot = |ui: &AppWindow, path: &str| {
-                ui.show().unwrap();
-                for _ in 0..3 {
-                    slint::invoke_from_event_loop(|| {}).ok();
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-                if let Ok(rgba) = ui.window().take_snapshot() {
-                    let w = rgba.width();
-                    let h = rgba.height();
-                    let mut data = Vec::with_capacity(8 + rgba.as_bytes().len());
-                    data.extend_from_slice(&w.to_le_bytes());
-                    data.extend_from_slice(&h.to_le_bytes());
-                    data.extend_from_slice(rgba.as_bytes());
-                    std::fs::write(path, data).unwrap();
-                }
+            let (tx, rx) = mpsc::channel();
+            ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
+            ctrl.rx = rx;
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "create".into()],
+                    label: "Create Box".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
+
+            // Second action while busy/pending must be rejected
+            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop Box");
+            assert_eq!(
+                ctrl.pending_action.as_ref().map(|p| p.label.as_str()),
+                Some("Create Box")
+            );
+
+            // Deliver SettingsSaved ok=true -> clears dirty flags and starts queued Create Box
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_gcp_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(state.get_banner_text().as_str(), "Running Create Box...");
+        });
+    }
+
+    #[test]
+    fn start_action_aborts_pending_action_when_save_fails() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_windows_dirty(true);
+            let (tx, rx) = mpsc::channel();
+            ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
+            ctrl.rx = rx;
+
+            assert!(ctrl.pending_action.is_some());
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: false,
+                message: "permission denied".into(),
+                detail: "write failed".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(!state.get_busy());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Aborted Create Box"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(state.get_windows_dirty());
+        });
+    }
+
+    #[test]
+    fn unsaved_changes_modal_keyboard_trap_escape_and_activation() {
+        run_on_slint_thread(|ui| {
+            use slint::platform::{Key, WindowEvent};
+
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl);
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+
+            let press = |key: Key| {
+                let text: SharedString = key.into();
+                win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                win.dispatch_event(WindowEvent::KeyReleased { text });
             };
 
-            ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0));
-            let state = ui.global::<AppState>();
-            state.set_toast_visible(false);
-
-            // 1. Home tab (with populated VM & Own PC state)
-            state.set_vm_state("STOPPED".into());
-            state.set_vm_location("asia-southeast1-b".into());
-            state.set_vm_shape("g2-standard-4 · NVIDIA L4".into());
-            state.set_vm_spot_rate("RM 1.42/hr".into());
-            state.set_own_host("192.168.1.50".into());
-            state.set_active_tab(0);
-            state.set_setup_incomplete(true);
-            save_shot(&ui, "/tmp/cloudrig_home.rgba");
-
-            // 2. Setup tab (AWS with Needs Setup + unsaved Tailscale key)
-            state.set_provider_index(1);
-            state.set_provider_short("AWS".into());
-            state.set_setup_incomplete(true);
-            state.set_tailscale_auth_key("tskey-auth-unsaved-demo".into());
-            state.set_saved_tailscale_auth_key("".into());
-            state.set_streaming_dirty(true);
-            state.set_active_tab(1);
-            save_shot(&ui, "/tmp/cloudrig_setup.rgba");
-
-            // 3. Config tab with sticky Save / Discard bar
-            state.set_provider_index(0);
-            state.set_provider_short("GCP".into());
-            state.set_config_section(0);
-            state.set_active_tab(5);
+            // Open Config tab, dirty a field, and trigger Unsaved Changes modal
+            logic.invoke_request_tab_switch(5);
             state.set_gcp_dirty(true);
-            save_shot(&ui, "/tmp/cloudrig_config_dirty.rgba");
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
 
-            // 4. Unsaved Changes Modal
-            state.set_unsaved_modal_open(true);
-            save_shot(&ui, "/tmp/cloudrig_unsaved_modal.rgba");
-            state.set_unsaved_modal_open(false);
-        }
+            // Escape dismisses modal without switching tabs or clearing dirty flag
+            press(Key::Escape);
+            assert!(!state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+            assert!(state.get_gcp_dirty());
+
+            // Re-open modal -> initial focus is on Cancel; Backtab wraps to Save Changes,
+            // then Backtab moves to Discard, then Return activates Discard
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+            press(Key::Backtab); // Cancel -> Save Changes
+            press(Key::Backtab); // Save Changes -> Discard
+            press(Key::Tab);     // Discard -> Save Changes
+            press(Key::Tab);     // Save Changes -> Cancel
+            press(Key::Tab);     // Cancel -> Discard
+            press(Key::Return);
+            assert!(!state.get_unsaved_modal_open());
+            assert!(!state.get_gcp_dirty());
+            assert_eq!(state.get_active_tab(), 0);
+        });
     }
 }
