@@ -1,7 +1,7 @@
-import { CheckBox, LineEdit } from "std-widgets.slint";
+import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, Divider, StatusPill, ActionButton } from "../components.slint";
+import { Card, Divider, StatusPill, ActionButton, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -78,11 +78,25 @@ export component SafetyTab inherits VerticalLayout {
                 spacing: Theme.space-md;
                 alignment: start;
 
-                Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; edited => { AppState.safety-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Idle Auto-Stop (minutes):";
+                    accessible-name-override: "Idle Auto-Stop (minutes)";
+                    label-font-weight: 400;
+                    input-width: 84px;
+                    input-height: 34px;
+                    text <=> AppState.game-idle-min;
+                    edited => { AppState.safety-dirty = true; }
+                }
 
-                Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; edited => { AppState.safety-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Max Session Cap (hours):";
+                    accessible-name-override: "Max Session Cap (hours)";
+                    label-font-weight: 400;
+                    input-width: 84px;
+                    input-height: 34px;
+                    text <=> AppState.game-max-session-hours;
+                    edited => { AppState.safety-dirty = true; }
+                }
             }
         }
 
@@ -103,11 +117,27 @@ export component SafetyTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 120px; height: 34px; text <=> AppState.gcp-daily-stop-cron; edited => { AppState.safety-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Daily Stop Cron:";
+                    accessible-name-override: "Daily Stop Cron";
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 120px;
+                    input-height: 34px;
+                    text <=> AppState.gcp-daily-stop-cron;
+                    edited => { AppState.safety-dirty = true; }
+                }
 
-                Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 170px; height: 34px; text <=> AppState.gcp-timezone; edited => { AppState.safety-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Timezone:";
+                    accessible-name-override: "Timezone";
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 170px;
+                    input-height: 34px;
+                    text <=> AppState.gcp-timezone;
+                    edited => { AppState.safety-dirty = true; }
+                }
 
                 ActionButton {
                     text: "Arm GCP Daily Stop";

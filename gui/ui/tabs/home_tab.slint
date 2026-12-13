@@ -1,7 +1,6 @@
-import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
+import { Card, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -286,23 +285,15 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
-
-            Text {
-                text: "4-Digit PIN:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-            }
-
-            LineEdit {
-                width: 110px;
-                height: 32px;
-                placeholder-text: "1234";
-                text <=> AppState.pair-pin;
-            }
+        LabeledLineEdit {
+            label: "4-Digit PIN:";
+            accessible-name-override: "4-Digit PIN";
+            label-font-weight: 400;
+            row-spacing: Theme.space-sm;
+            input-width: 110px;
+            input-height: 32px;
+            placeholder-text: "1234";
+            text <=> AppState.pair-pin;
 
             ActionButton {
                 text: "Pair Sunshine";
