@@ -519,7 +519,7 @@ export component MachineTab inherits VerticalLayout {
                     compact: true;
                     enabled: !AppState.checking-quota && AppState.backend-ok;
                     clicked => {
-                        AppState.active-tab = 2;
+                        AppLogic.request-tab-switch(3);
                         AppLogic.check-quotas();
                     }
                 }
@@ -671,8 +671,8 @@ export component MachineTab inherits VerticalLayout {
                 text: "Open Config";
                 compact: true;
                 clicked => {
-                    AppState.active-tab = 4;
                     AppState.config-section = 0;
+                    AppLogic.request-tab-switch(5);
                 }
             }
         }
@@ -869,7 +869,7 @@ export component MachineTab inherits VerticalLayout {
                     enabled: !AppState.busy && AppState.backend-ok;
                     clicked => {
                         AppLogic.save-all-settings();
-                        AppState.active-tab = 0;
+                        AppLogic.request-tab-switch(0);
                         AppLogic.create-box();
                     }
                 }

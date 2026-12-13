@@ -22,6 +22,13 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingNav {
+    Tab(i32),
+    ConfigSection(i32),
+    Provider(Provider),
+}
+
 pub struct AppController {
     provider: Provider,
     currency: Currency,
@@ -60,6 +67,7 @@ pub struct AppController {
     toast_expires_at: Option<Instant>,
     recent_log_dedup: HashMap<String, Instant>,
     logs: Vec<String>,
+    pending_nav: Option<PendingNav>,
 
     tx: Sender<BackendEvent>,
     rx: Receiver<BackendEvent>,
@@ -105,6 +113,7 @@ impl AppController {
             toast_expires_at: None,
             recent_log_dedup: HashMap::new(),
             logs: Vec::new(),
+            pending_nav: None,
             tx,
             rx,
         }
@@ -144,6 +153,7 @@ impl AppController {
                 updater::read_github_token(),
             );
 
+            ctrl.update_setup_incomplete(ui);
             ctrl.sync_region_model(ui);
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
@@ -172,6 +182,82 @@ impl AppController {
             logic.on_select_provider(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().select_provider(&ui, Provider::from_index(idx));
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_request_tab_switch(move |tab| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().request_tab_switch(&ui, tab);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_request_config_section(move |section| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().request_config_section(&ui, section);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_discard_unsaved_changes(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().discard_unsaved_changes(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_save(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
+                    if c.backend_ok {
+                        c.save_all_settings(&ui);
+                    } else {
+                        c.pending_nav = None;
+                        c.show_toast(
+                            &ui,
+                            false,
+                            "Backend binary unavailable — cannot save changes.",
+                        );
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_discard(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
+                    c.discard_unsaved_changes(&ui);
+                    c.execute_pending_nav(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_cancel(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.pending_nav = None;
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
                 }
             });
         }
@@ -798,7 +884,6 @@ impl AppController {
         // Config & Wizard actions
         {
             let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
             logic.on_browse_gcp_credentials(move || {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("GCP Service Account JSON", &["json"])
@@ -807,21 +892,17 @@ impl AppController {
                     if let Some(ui) = weak.upgrade() {
                         let path_str = path.display().to_string();
                         let state = ui.global::<AppState>();
-                        state.set_gcp_credentials_file(path_str.clone().into());
-                        let mut c = ctrl.borrow_mut();
-                        c.config
-                            .insert("GCP_CREDENTIALS_FILE".into(), path_str.clone());
+                        state.set_gcp_credentials_file(path_str.into());
                         if let Ok(raw) = std::fs::read_to_string(&path) {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                                 if let Some(pid) = v.get("project_id").and_then(|x| x.as_str()) {
                                     if state.get_gcp_project().trim().is_empty() {
                                         state.set_gcp_project(pid.into());
-                                        c.config.insert("GCP_PROJECT".into(), pid.into());
                                     }
                                 }
                             }
                         }
-                        c.save_gcp_settings(&ui);
+                        state.set_gcp_dirty(true);
                     }
                 }
             });
@@ -861,6 +942,8 @@ impl AppController {
                         );
                     } else if let Err(err) = updater::save_github_token(&token) {
                         c.push_log(&ui, format!("[WARN] Could not save GitHub token to .env: {err}"));
+                    } else {
+                        state.set_github_dirty(false);
                     }
                     state.set_update_status_level("info".into());
                     state.set_update_status_text("Verifying GitHub token & checking releases...".into());
@@ -932,7 +1015,6 @@ impl AppController {
                     state.set_game_res_index(idx);
                     if let Some(val) = Self::res_preset_from_index(idx) {
                         state.set_game_res(val.into());
-                        c.config.insert("GAME_RES".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
                     } else {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
@@ -952,7 +1034,6 @@ impl AppController {
                     state.set_game_fps_index(idx);
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
-                        c.config.insert("GAME_FPS".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
                     } else {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
@@ -972,7 +1053,6 @@ impl AppController {
                     state.set_game_bitrate_index(idx);
                     if let Some(val) = Self::bitrate_preset_from_index(idx) {
                         state.set_game_bitrate_kbps(val.into());
-                        c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
                         c.push_ui_log(&ui, "ui", format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"));
@@ -1088,19 +1168,32 @@ impl AppController {
                             "aws" => state.set_aws_dirty(false),
                             "windows" => state.set_windows_dirty(false),
                             "own" => state.set_own_dirty(false),
-                            "streaming" => state.set_streaming_dirty(false),
-                            "safety" => state.set_safety_dirty(false),
-                            "all" => {
-                                state.set_gcp_dirty(false);
-                                state.set_aws_dirty(false);
-                                state.set_windows_dirty(false);
-                                state.set_own_dirty(false);
+                            "streaming" => {
                                 state.set_streaming_dirty(false);
-                                state.set_safety_dirty(false);
+                                let saved_ts = self
+                                    .config
+                                    .get("TAILSCALE_AUTH_KEY")
+                                    .map(|s| s.trim())
+                                    .unwrap_or("");
+                                state.set_saved_tailscale_auth_key(saved_ts.into());
+                            }
+                            "safety" => state.set_safety_dirty(false),
+                            "github" => state.set_github_dirty(false),
+                            "all" => {
+                                self.clear_all_dirty_flags(ui);
+                                let saved_ts = self
+                                    .config
+                                    .get("TAILSCALE_AUTH_KEY")
+                                    .map(|s| s.trim())
+                                    .unwrap_or("");
+                                state.set_saved_tailscale_auth_key(saved_ts.into());
                             }
                             _ => {}
                         }
                         state.set_last_saved_section(section.into());
+                        self.update_setup_incomplete(ui);
+                    } else {
+                        self.pending_nav = None;
                     }
                     self.show_toast(ui, ok, message);
                     self.push_log(
@@ -1110,7 +1203,9 @@ impl AppController {
                             if ok { "[OK]" } else { "[ERROR]" }
                         ),
                     );
-                    if ok && refresh_cloud {
+                    if ok && self.pending_nav.is_some() {
+                        self.execute_pending_nav(ui);
+                    } else if ok && refresh_cloud {
                         self.refresh_all(ui);
                     }
                 }
@@ -1205,6 +1300,7 @@ impl AppController {
                         self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
                     }
                     self.aws_disc = Some(disc);
+                    self.update_setup_incomplete(ui);
                     self.sync_region_model(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
@@ -1356,7 +1452,97 @@ impl AppController {
         }
     }
 
+    fn clear_all_dirty_flags(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_gcp_dirty(false);
+        state.set_aws_dirty(false);
+        state.set_windows_dirty(false);
+        state.set_own_dirty(false);
+        state.set_streaming_dirty(false);
+        state.set_safety_dirty(false);
+        state.set_github_dirty(false);
+    }
+
+    fn request_tab_switch(&mut self, ui: &AppWindow, target_tab: i32) {
+        let state = ui.global::<AppState>();
+        if state.get_active_tab() == target_tab {
+            return;
+        }
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::Tab(target_tab));
+            state.set_unsaved_modal_message(
+                "You have unsaved configuration changes. Save them before switching tabs, or discard your edits?".into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        state.set_active_tab(target_tab);
+    }
+
+    fn request_config_section(&mut self, ui: &AppWindow, target_section: i32) {
+        let state = ui.global::<AppState>();
+        if state.get_config_section() == target_section {
+            return;
+        }
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::ConfigSection(target_section));
+            state.set_unsaved_modal_message(
+                "You have unsaved configuration changes. Save them before switching Config sections, or discard your edits?".into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        state.set_config_section(target_section);
+    }
+
+    fn discard_unsaved_changes(&mut self, ui: &AppWindow) {
+        self.push_config_to_ui(ui);
+        self.clear_all_dirty_flags(ui);
+        self.update_setup_incomplete(ui);
+        self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
+        self.show_toast(ui, true, "Unsaved changes discarded.");
+        self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
+    }
+
+    fn execute_pending_nav(&mut self, ui: &AppWindow) {
+        let Some(nav) = self.pending_nav.take() else {
+            return;
+        };
+        match nav {
+            PendingNav::Tab(tab) => {
+                ui.global::<AppState>().set_active_tab(tab);
+            }
+            PendingNav::ConfigSection(section) => {
+                ui.global::<AppState>().set_config_section(section);
+            }
+            PendingNav::Provider(provider) => {
+                self.apply_provider_switch(ui, provider);
+            }
+        }
+    }
+
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+        if self.provider == provider {
+            return;
+        }
+        let state = ui.global::<AppState>();
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::Provider(provider));
+            state.set_unsaved_modal_message(
+                format!(
+                    "You have unsaved configuration changes. Save them before switching to {} Spot GPU, or discard your edits?",
+                    provider.short_label()
+                )
+                .into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        self.apply_provider_switch(ui, provider);
+    }
+
+    fn apply_provider_switch(&mut self, ui: &AppWindow, provider: Provider) {
         if self.provider == provider {
             return;
         }
@@ -2090,7 +2276,9 @@ impl AppController {
         state.set_own_host(get("OWN_HOST", "").into());
         state.set_own_mac(get("OWN_MAC", "").into());
 
-        state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
+        let ts_key = get("TAILSCALE_AUTH_KEY", "");
+        state.set_tailscale_auth_key(ts_key.clone().into());
+        state.set_saved_tailscale_auth_key(ts_key.into());
         state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
         let res_val = get("GAME_RES", "1920x1080");
         state.set_game_res(res_val.clone().into());
@@ -2133,6 +2321,10 @@ impl AppController {
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
+        } else if self.config.contains_key("GITHUB_TOKEN") {
+            state.set_github_token(SharedString::default());
+        } else {
+            state.set_github_token(updater::read_github_token().into());
         }
     }
 
@@ -3339,8 +3531,11 @@ impl AppController {
                 }
             })
             .collect();
-        ui.global::<AppState>()
-            .set_dep_rows(ModelRc::new(VecModel::from(rows)));
+        let (all_ready, status_text) = compute_deps_readiness(&self.deps);
+        let state = ui.global::<AppState>();
+        state.set_dep_rows(ModelRc::new(VecModel::from(rows)));
+        state.set_deps_all_ready(all_ready);
+        state.set_deps_status_text(status_text.into());
     }
 
     fn format_release_notes(raw: &str) -> String {
@@ -3423,9 +3618,29 @@ impl AppController {
                         .map(|s| s.trim().is_empty())
                         .unwrap_or(true)
             }
-            Provider::Aws => false,
+            Provider::Aws => !self.has_aws_credentials(),
         };
         ui.global::<AppState>().set_setup_incomplete(incomplete);
+    }
+
+    fn has_aws_credentials(&self) -> bool {
+        if self.status.exists {
+            return true;
+        }
+        if let Some(disc) = &self.aws_disc {
+            let has_auth_warn = disc.warnings.iter().any(|w| {
+                let low = w.to_ascii_lowercase();
+                low.contains("credential")
+                    || low.contains("unable to locate")
+                    || low.contains("no credentials")
+                    || low.contains("auth")
+                    || low.contains("access key")
+            });
+            if !has_auth_warn && (!disc.instances.is_empty() || !disc.disks.is_empty()) {
+                return true;
+            }
+        }
+        detect_aws_credentials(&self.config)
     }
 
     fn utc_hms() -> String {
@@ -3626,5 +3841,387 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+pub(crate) fn compute_deps_readiness(deps: &[DepStatus]) -> (bool, String) {
+    if deps.is_empty() {
+        return (false, "Checking...".to_string());
+    }
+    let required: Vec<&DepStatus> = deps
+        .iter()
+        .filter(|d| {
+            let name = d.name.to_ascii_lowercase();
+            name == "moonlight" || name == "tailscale"
+        })
+        .collect();
+    let check_set: Vec<&DepStatus> = if required.is_empty() {
+        deps.iter().collect()
+    } else {
+        required
+    };
+    let total = check_set.len();
+    let broken_count = check_set.iter().filter(|d| d.broken).count();
+    let ready_count = check_set
+        .iter()
+        .filter(|d| d.installed && !d.broken)
+        .count();
+
+    if ready_count == total {
+        (true, format!("✓ {ready_count}/{total} Ready"))
+    } else if broken_count > 0 {
+        (false, format!("{ready_count}/{total} Ready · Repair Needed"))
+    } else {
+        (false, format!("{ready_count}/{total} Required Installed"))
+    }
+}
+
+pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool {
+    let env_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+    let env_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
+    let shared_creds = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".aws").join("credentials"))
+        });
+    let shared_cfg = std::env::var("AWS_CONFIG_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".aws").join("config"))
+        });
+    has_aws_credentials_in(
+        config,
+        env_key.as_deref(),
+        env_secret.as_deref(),
+        shared_creds.as_deref(),
+        shared_cfg.as_deref(),
+    )
+}
+
+pub(crate) fn has_aws_credentials_in(
+    config: &BTreeMap<String, String>,
+    env_key: Option<&str>,
+    env_secret: Option<&str>,
+    credentials_path: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+) -> bool {
+    let cfg_key = config.get("AWS_ACCESS_KEY_ID").map(|s| s.trim()).unwrap_or("");
+    let cfg_secret = config
+        .get("AWS_SECRET_ACCESS_KEY")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if !cfg_key.is_empty() && !cfg_secret.is_empty() {
+        return true;
+    }
+    if env_key.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && env_secret.map(|s| !s.trim().is_empty()).unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(path) = credentials_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let has_key = content.lines().any(|line| {
+                let l = line.trim();
+                if l.starts_with('#') || l.starts_with(';') {
+                    return false;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    (key == "aws_access_key_id" || key == "credential_process")
+                        && !v.trim().is_empty()
+                } else {
+                    false
+                }
+            });
+            if has_key {
+                return true;
+            }
+        }
+    }
+    if let Some(path) = config_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let has_sso_or_proc = content.lines().any(|line| {
+                let l = line.trim();
+                if l.starts_with('#') || l.starts_with(';') {
+                    return false;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    (key == "sso_start_url"
+                        || key == "credential_process"
+                        || key == "role_arn"
+                        || key == "aws_access_key_id")
+                        && !v.trim().is_empty()
+                } else {
+                    false
+                }
+            });
+            if has_sso_or_proc {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aws_credentials_missing_returns_false() {
+        let cfg = BTreeMap::new();
+        assert!(!has_aws_credentials_in(&cfg, None, None, None, None));
+        assert!(!has_aws_credentials_in(&cfg, Some("AKIAONLYKEY"), None, None, None));
+    }
+
+    #[test]
+    fn aws_credentials_env_or_config_returns_true() {
+        let mut cfg = BTreeMap::new();
+        assert!(has_aws_credentials_in(
+            &cfg,
+            Some("AKIA123456"),
+            Some("secret123"),
+            None,
+            None
+        ));
+        cfg.insert("AWS_ACCESS_KEY_ID".into(), "AKIA999".into());
+        cfg.insert("AWS_SECRET_ACCESS_KEY".into(), "sec999".into());
+        assert!(has_aws_credentials_in(&cfg, None, None, None, None));
+    }
+
+    #[test]
+    fn aws_credentials_file_detection() {
+        let cfg = BTreeMap::new();
+        let tmp = std::env::temp_dir().join("cloudrig_test_aws_creds");
+        std::fs::write(&tmp, "[default]\naws_access_key_id = AKIATEST\naws_secret_access_key = SECRET\n")
+            .unwrap();
+        assert!(has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+
+        std::fs::write(&tmp, "[default]\n# commented out\naws_access_key_id =\n").unwrap();
+        assert!(!has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn deps_readiness_computes_required_tools() {
+        assert_eq!(compute_deps_readiness(&[]), (false, "Checking...".to_string()));
+
+        let deps = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "aws".into(),
+                installed: false,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(compute_deps_readiness(&deps), (true, "✓ 2/2 Ready".to_string()));
+
+        let missing = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: false,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&missing),
+            (false, "1/2 Required Installed".to_string())
+        );
+
+        let broken = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: true,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&broken),
+            (false, "1/2 Ready · Repair Needed".to_string())
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires display server (run with xvfb-run -a cargo test -- --ignored)"]
+    fn ui_flows_and_screenshot_capture() {
+        let ui = AppWindow::new().expect("AppWindow::new");
+        let ctrl = AppController::init_and_bind(&ui);
+
+        // Populate realistic state for HomeTab verification
+        {
+            let state = ui.global::<AppState>();
+            state.set_backend_ok(true);
+            state.set_setup_incomplete(true);
+            state.set_vm_state("STOPPED".into());
+            state.set_vm_running(false);
+            state.set_vm_missing(false);
+            state.set_vm_location("asia-southeast1-b".into());
+            state.set_vm_shape("g2-standard-4 · NVIDIA L4".into());
+            state.set_vm_spot_rate("RM 1.42/hr".into());
+            state.set_vm_session_timer("Idle ($0.00)".into());
+            state.set_own_host("192.168.1.50".into());
+            state.set_pair_pin("1234".into());
+            state.set_banner_ok(true);
+            state.set_banner_text("Ready — GCP status synced just now".into());
+            state.set_dep_rows(ModelRc::new(VecModel::from(vec![
+                DepRow {
+                    name: "Moonlight".into(),
+                    installed: true,
+                    broken: false,
+                    detail: "C:\\Program Files\\Moonlight Game Streaming\\Moonlight.exe".into(),
+                    winget_id: "MoonlightGameStreamingProject.Moonlight".into(),
+                },
+                DepRow {
+                    name: "Tailscale".into(),
+                    installed: false,
+                    broken: false,
+                    detail: "Required for private VPN mesh streaming".into(),
+                    winget_id: "tailscale.tailscale".into(),
+                },
+            ])));
+            state.set_deps_all_ready(false);
+            state.set_deps_status_text("1/2 Required Installed".into());
+        }
+
+        // Verify dirty-state guard on tab switch, config section switch, and provider switch
+        let logic = ui.global::<AppLogic>();
+        {
+            let state = ui.global::<AppState>();
+            assert!(!state.get_has_unsaved_changes());
+            logic.invoke_request_tab_switch(5); // Config tab
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Simulate editing a GitHub token -> github-dirty & has-unsaved-changes
+            state.set_github_dirty(true);
+            assert!(state.get_has_unsaved_changes());
+
+            // Attempt tab switch -> blocked by modal
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Cancel -> stays on Config
+            logic.invoke_unsaved_modal_cancel();
+            assert!(!state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Attempt config section switch -> blocked by modal
+            logic.invoke_request_config_section(1);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_config_section(), 0);
+            logic.invoke_unsaved_modal_cancel();
+
+            // Attempt provider switch -> blocked by modal
+            logic.invoke_select_provider(1);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_provider_index(), 0);
+
+            // Discard -> clears dirty flags & completes provider switch to AWS
+            logic.invoke_unsaved_modal_discard();
+            assert!(!state.get_unsaved_modal_open());
+            assert!(!state.get_has_unsaved_changes());
+            assert_eq!(state.get_provider_index(), 1);
+            // Without AWS credentials in sandbox, setup-incomplete should be true
+            assert!(state.get_setup_incomplete());
+
+            // Switch back to GCP for Home screenshot
+            logic.invoke_select_provider(0);
+            logic.invoke_request_tab_switch(0);
+        }
+
+        let _ = ctrl;
+
+        if std::env::var("CLOUDRIG_CAPTURE_SCREENSHOTS").ok().as_deref() == Some("1") {
+            let save_shot = |ui: &AppWindow, path: &str| {
+                ui.show().unwrap();
+                for _ in 0..3 {
+                    slint::invoke_from_event_loop(|| {}).ok();
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                if let Ok(rgba) = ui.window().take_snapshot() {
+                    let w = rgba.width();
+                    let h = rgba.height();
+                    let mut data = Vec::with_capacity(8 + rgba.as_bytes().len());
+                    data.extend_from_slice(&w.to_le_bytes());
+                    data.extend_from_slice(&h.to_le_bytes());
+                    data.extend_from_slice(rgba.as_bytes());
+                    std::fs::write(path, data).unwrap();
+                }
+            };
+
+            ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0));
+            let state = ui.global::<AppState>();
+            state.set_toast_visible(false);
+
+            // 1. Home tab (with populated VM & Own PC state)
+            state.set_vm_state("STOPPED".into());
+            state.set_vm_location("asia-southeast1-b".into());
+            state.set_vm_shape("g2-standard-4 · NVIDIA L4".into());
+            state.set_vm_spot_rate("RM 1.42/hr".into());
+            state.set_own_host("192.168.1.50".into());
+            state.set_active_tab(0);
+            state.set_setup_incomplete(true);
+            save_shot(&ui, "/tmp/cloudrig_home.rgba");
+
+            // 2. Setup tab (AWS with Needs Setup + unsaved Tailscale key)
+            state.set_provider_index(1);
+            state.set_provider_short("AWS".into());
+            state.set_setup_incomplete(true);
+            state.set_tailscale_auth_key("tskey-auth-unsaved-demo".into());
+            state.set_saved_tailscale_auth_key("".into());
+            state.set_streaming_dirty(true);
+            state.set_active_tab(1);
+            save_shot(&ui, "/tmp/cloudrig_setup.rgba");
+
+            // 3. Config tab with sticky Save / Discard bar
+            state.set_provider_index(0);
+            state.set_provider_short("GCP".into());
+            state.set_config_section(0);
+            state.set_active_tab(5);
+            state.set_gcp_dirty(true);
+            save_shot(&ui, "/tmp/cloudrig_config_dirty.rgba");
+
+            // 4. Unsaved Changes Modal
+            state.set_unsaved_modal_open(true);
+            save_shot(&ui, "/tmp/cloudrig_unsaved_modal.rgba");
+            state.set_unsaved_modal_open(false);
+        }
     }
 }

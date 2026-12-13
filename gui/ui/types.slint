@@ -62,8 +62,8 @@ export struct ResourceRow {
 export global AppState {
     // App meta & navigation
     in-out property <string> app-version: "v0.5.6";
-    in-out property <int> active-tab: 0;          // 0=Home, 1=Machine, 2=Safety, 3=Spending, 4=Config, 5=Logs
-    in-out property <int> config-section: 0;      // 0=Settings, 1=Setup Wizard, 2=Tools & Updates
+    in-out property <int> active-tab: 0;          // 0=Home, 1=Setup, 2=Machine, 3=Safety, 4=Spending, 5=Config, 6=Logs
+    in-out property <int> config-section: 0;      // 0=Cloud & Streaming, 1=Tools & Updates
     in-out property <int> provider-index: 0;      // 0=GCP, 1=AWS
     in-out property <int> currency-index: 0;      // 0=MYR (RM), 1=USD ($)
 
@@ -88,6 +88,17 @@ export global AppState {
     in-out property <bool> own-dirty: false;
     in-out property <bool> streaming-dirty: false;
     in-out property <bool> safety-dirty: false;
+    in-out property <bool> github-dirty: false;
+    out property <bool> has-unsaved-changes: root.gcp-dirty || root.aws-dirty || root.windows-dirty || root.own-dirty || root.streaming-dirty || root.safety-dirty || root.github-dirty;
+
+    // Unsaved changes navigation guard modal
+    in-out property <bool> unsaved-modal-open: false;
+    in-out property <string> unsaved-modal-message: "You have unsaved configuration changes. Save them before leaving, or discard your edits?";
+
+    // Setup tab readiness state
+    in-out property <string> saved-tailscale-auth-key: "";
+    in-out property <bool> deps-all-ready: false;
+    in-out property <string> deps-status-text: "Checking...";
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
@@ -246,6 +257,12 @@ export global AppState {
 export global AppLogic {
     callback select-provider(int);
     callback select-currency(int);
+    callback request-tab-switch(int);
+    callback request-config-section(int);
+    callback discard-unsaved-changes();
+    callback unsaved-modal-save();
+    callback unsaved-modal-discard();
+    callback unsaved-modal-cancel();
     callback sync-cloud();
     callback start-update();
     callback check-updates();
