@@ -784,6 +784,34 @@ reboot
 	return b.String()
 }
 
+// writePowerShellTailscaleUp writes PowerShell statements that Base64-decode
+// the Tailscale auth key and hostname into PowerShell variables, store the
+// auth key in a restricted temporary file under %SystemRoot%\Temp, invoke
+// `tailscale.exe up "--authkey=file:$tsKeyFile" --hostname=$tsHost`, and
+// delete the file in a finally block so the raw key never appears on the
+// tailscale.exe command line and no raw single-quoted interpolation occurs.
+func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkExit bool) {
+	fmt.Fprintf(b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
+	fmt.Fprintf(b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
+	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
+	b.WriteString("try {\n")
+	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
+	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
+	b.WriteString("  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))\n")
+	if checkExit {
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null\n")
+		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
+		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
+		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
+		b.WriteString("  }\n")
+	} else {
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended 2>$null\n")
+	}
+	b.WriteString("} finally {\n")
+	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
@@ -792,9 +820,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
-		fmt.Fprintf(&b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
-		b.WriteString("& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey=$tsKey --hostname=$tsHost --unattended 2>$null\n")
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	return b.String()
@@ -953,13 +979,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
-		fmt.Fprintf(&b, "  $tsKey = %s\n", powerShellBase64Expr(tsKey))
-		fmt.Fprintf(&b, "  $tsHost = %s\n", powerShellBase64Expr(tsHost))
-		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey=$tsKey --hostname=$tsHost --unattended *>$null\n")
-		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
-		b.WriteString("  }\n")
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")

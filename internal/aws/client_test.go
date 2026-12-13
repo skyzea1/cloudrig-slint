@@ -195,8 +195,9 @@ func TestCreateInstanceWindowsCustomAMIUserData(t *testing.T) {
 					t.Fatalf("user-data must not contain %q:\n%s", bad, gotUserData)
 				}
 			}
-			if !strings.Contains(gotUserData, "--authkey=$tsKey --hostname=$tsHost --unattended") {
-				t.Fatalf("expected Base64-decoded variable invocation in user-data:\n%s", gotUserData)
+			if !strings.Contains(gotUserData, "[System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))") ||
+				!strings.Contains(gotUserData, `"--authkey=file:$tsKeyFile" --hostname=$tsHost --unattended`) {
+				t.Fatalf("expected Base64-decoded temp-file variable invocation in user-data:\n%s", gotUserData)
 			}
 		})
 	}
