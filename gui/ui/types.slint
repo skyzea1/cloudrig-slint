@@ -73,6 +73,7 @@ export global AppState {
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;
+    in-out property <bool> testing-latency: false;
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
@@ -151,6 +152,11 @@ export global AppState {
     in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
+    in-out property <bool> has-latency-report: false;
+    in-out property <string> fastest-region-label: "";
+    in-out property <string> selected-region-latency-text: "";
+    in-out property <string> selected-region-latency-tier: ""; // "good" | "warn" | "error" | ""
+    in-out property <bool> can-use-fastest-region: false;
     in-out property <[string]> zone-options: [];
     in-out property <int> selected-zone-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
@@ -278,6 +284,8 @@ export global AppLogic {
     callback bake-gcp-image();
 
     // Machine actions
+    callback test-latency();
+    callback use-fastest-region();
     callback select-region(int);
     callback select-zone(int);
     callback select-gpu-filter(int);
