@@ -281,6 +281,17 @@ func (e *Env) Save() error {
 	return nil
 }
 
+// IsSecretKey reports whether key is registered as a secret setting in Registry.
+func IsSecretKey(key string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(key))
+	for _, s := range Registry {
+		if s.Key == norm {
+			return s.Kind == "secret"
+		}
+	}
+	return false
+}
+
 var (
 	reAWSRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
 	reAWSInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
