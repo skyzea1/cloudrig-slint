@@ -987,7 +987,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		if out.JSON {
 			return printJSONOrFail(out, st)
 		}
-		fmt.Printf("AWS %s (%s): %s | %s | IP: %s\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP)
+		fmt.Printf("AWS %s (%s): %s | %s | IP: %s | ~$%.2f/h\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
 		onDemand := false

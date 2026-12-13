@@ -195,19 +195,20 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	Name         string  `json:"name"`
-	Project      string  `json:"project"`
-	Zone         string  `json:"zone"`
-	MachineType  string  `json:"machine_type"`
-	GPUType      string  `json:"gpu_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	InternalIP   string  `json:"internal_ip,omitempty"`
-	NetworkTier  string  `json:"network_tier,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	Name          string  `json:"name"`
+	Project       string  `json:"project"`
+	Zone          string  `json:"zone"`
+	MachineType   string  `json:"machine_type"`
+	GPUType       string  `json:"gpu_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	InternalIP    string  `json:"internal_ip,omitempty"`
+	NetworkTier   string  `json:"network_tier,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
+	LastStartTime string  `json:"last_start_time,omitempty"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
@@ -390,10 +391,11 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 }
 
 type gceInstanceResp struct {
-	Name              string `json:"name"`
-	Status            string `json:"status"`
-	MachineType       string `json:"machineType"`
-	NetworkInterfaces []struct {
+	Name               string `json:"name"`
+	Status             string `json:"status"`
+	MachineType        string `json:"machineType"`
+	LastStartTimestamp string `json:"lastStartTimestamp"`
+	NetworkInterfaces  []struct {
 		NetworkIP     string `json:"networkIP"`
 		AccessConfigs []struct {
 			NatIP       string `json:"natIP"`
@@ -401,7 +403,8 @@ type gceInstanceResp struct {
 		} `json:"accessConfigs"`
 	} `json:"networkInterfaces"`
 	GuestAccelerators []struct {
-		AcceleratorType string `json:"acceleratorType"`
+		AcceleratorType  string `json:"acceleratorType"`
+		AcceleratorCount int    `json:"acceleratorCount"`
 	} `json:"guestAccelerators"`
 	Scheduling struct {
 		ProvisioningModel string `json:"provisioningModel"`
@@ -448,8 +451,60 @@ func (c *Client) TestConnection(ctx context.Context) error {
 // persistent games disk first, followed by the preferred c.Zone (if set), then
 // remaining eligible zones in sorted order.
 func (c *Client) ResolveCandidateZones(ctx context.Context, instanceName, machineType, gpuType string) ([]string, string, error) {
+	ordered, existingDiskZone, _, err := c.resolveCandidateZones(ctx, instanceName, machineType, gpuType, strings.TrimSpace(instanceName) != "")
+	return ordered, existingDiskZone, err
+}
+
+func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machineType, gpuType string, checkExistingDisk bool) ([]string, string, map[string]accelInfo, error) {
+	if _, err := c.getToken(ctx); err != nil {
+		return nil, "", nil, err
+	}
+
 	region := c.EffectiveRegion()
-	zones := c.listZones(ctx)
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
+	diskName := ""
+	if checkExistingDisk && strings.TrimSpace(instanceName) != "" {
+		diskName = GamesDiskName(instanceName)
+	}
+
+	var (
+		zones      []string
+		mtZones    map[string]bool
+		accelZones map[string]accelInfo
+		allDisks   []DiskInfo
+		disksErr   error
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		zones = c.listZones(ctx)
+	}()
+	if mtLower != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mtZones = c.listZonesWithMachineType(ctx, mtLower)
+		}()
+	}
+	if needAccelCheck {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			accelZones = c.listZonesWithAcceleratorType(ctx, gpuLower)
+		}()
+	}
+	if diskName != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			allDisks, disksErr = c.listAllDisks(ctx)
+		}()
+	}
+	wg.Wait()
+
 	var regionZones []string
 	for _, z := range zones {
 		if region == "" || RegionFromZone(z) == region {
@@ -459,33 +514,18 @@ func (c *Client) ResolveCandidateZones(ctx context.Context, instanceName, machin
 	slices.Sort(regionZones)
 	if len(regionZones) == 0 {
 		if c.Zone != "" {
-			return []string{c.Zone}, "", nil
+			return []string{c.Zone}, "", accelZones, nil
 		}
-		return nil, "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", region)
+		return nil, "", nil, fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", region)
 	}
-
-	mtLower := strings.ToLower(strings.TrimSpace(machineType))
-	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 
 	var eligible []string
 	for _, z := range regionZones {
-		if mtLower != "" {
-			machines := c.listMachineTypesInZone(ctx, z)
-			hasMT := false
-			for _, m := range machines {
-				if strings.EqualFold(m.Name, mtLower) {
-					hasMT = true
-					break
-				}
-			}
-			if !hasMT {
-				continue
-			}
+		if mtLower != "" && !mtZones[z] {
+			continue
 		}
 		if needAccelCheck {
-			accels := c.listAcceleratorTypesInZone(ctx, z)
-			if _, ok := accels[gpuLower]; !ok {
+			if _, ok := accelZones[z]; !ok {
 				continue
 			}
 		}
@@ -500,14 +540,11 @@ func (c *Client) ResolveCandidateZones(ctx context.Context, instanceName, machin
 	}
 
 	existingDiskZone := ""
-	if strings.TrimSpace(instanceName) != "" {
-		diskName := GamesDiskName(instanceName)
-		if disks, err := c.listAllDisks(ctx); err == nil {
-			for _, d := range disks {
-				if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
-					existingDiskZone = d.Zone
-					break
-				}
+	if diskName != "" && disksErr == nil {
+		for _, d := range allDisks {
+			if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
+				existingDiskZone = d.Zone
+				break
 			}
 		}
 	}
@@ -533,21 +570,30 @@ func (c *Client) ResolveCandidateZones(ctx context.Context, instanceName, machin
 		addIfEligible(z)
 	}
 
-	return ordered, existingDiskZone, nil
+	return ordered, existingDiskZone, accelZones, nil
 }
 
 // ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
 // picking the first live zone in c.Region that actually supports the requested machine & GPU.
 func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	zone, _, err := c.resolveZoneForMachine(ctx, machineType, gpuType)
+	return zone, err
+}
+
+func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, int, error) {
 	if c.Zone != "" {
-		return c.Zone, nil
+		return c.Zone, 0, nil
 	}
-	candidates, _, err := c.ResolveCandidateZones(ctx, "", machineType, gpuType)
+	candidates, _, accelZones, err := c.resolveCandidateZones(ctx, "", machineType, gpuType, false)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	c.Zone = candidates[0]
-	return c.Zone, nil
+	maxCards := 0
+	if info, ok := accelZones[c.Zone]; ok {
+		maxCards = info.MaxCards
+	}
+	return c.Zone, maxCards, nil
 }
 
 // ResolveInstanceZone resolves the concrete zone of an existing GCP instance
@@ -641,8 +687,10 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""
+	gpuCount := 0
 	if len(inst.GuestAccelerators) > 0 {
 		gpu = shortName(inst.GuestAccelerators[0].AcceleratorType)
+		gpuCount = inst.GuestAccelerators[0].AcceleratorCount
 	}
 	var extIP, intIP, netTier string
 	if len(inst.NetworkInterfaces) > 0 {
@@ -652,21 +700,36 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			netTier = inst.NetworkInterfaces[0].AccessConfigs[0].NetworkTier
 		}
 	}
+	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
+	lastStart := normalizeRFC3339(inst.LastStartTimestamp)
+	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
 	return &InstanceStatus{
-		Provider:     "gcp",
-		Exists:       true,
-		Name:         inst.Name,
-		Project:      c.Project,
-		Zone:         c.Zone,
-		MachineType:  mt,
-		GPUType:      gpu,
-		Spot:         inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible,
-		Status:       inst.Status,
-		ExternalIP:   extIP,
-		InternalIP:   intIP,
-		NetworkTier:  netTier,
-		EstHourlyUSD: 0,
+		Provider:      "gcp",
+		Exists:        true,
+		Name:          inst.Name,
+		Project:       c.Project,
+		Zone:          c.Zone,
+		MachineType:   mt,
+		GPUType:       gpu,
+		Spot:          isSpot,
+		Status:        inst.Status,
+		ExternalIP:    extIP,
+		InternalIP:    intIP,
+		NetworkTier:   netTier,
+		EstHourlyUSD:  estHourly,
+		LastStartTime: lastStart,
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
@@ -1219,9 +1282,24 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	useSpot := !opts.ForceOnDemand && env.Get("GCP_SPOT") != "0"
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
-	candidates, existingDiskZone, err := c.ResolveCandidateZones(ctx, name, mt, gpuType)
-	if err != nil {
-		return err
+	var (
+		candidates         []string
+		existingDiskZone   string
+		accelByZone        map[string]accelInfo
+		candidatesResolved bool
+	)
+	if c.Zone != "" && gamesDiskGB <= 0 {
+		// Fast path: when a concrete zone is already set and no persistent games disk
+		// needs cross-zone discovery, try c.Zone first without aggregated queries and
+		// only enumerate fallback zones if c.Zone hits a stockout.
+		candidates = []string{c.Zone}
+	} else {
+		var err error
+		candidates, existingDiskZone, accelByZone, err = c.resolveCandidateZones(ctx, name, mt, gpuType, gamesDiskGB > 0)
+		if err != nil {
+			return err
+		}
+		candidatesResolved = true
 	}
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
@@ -1277,7 +1355,8 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	var exhaustedZones []string
 	var lastStockoutErr error
 
-	for idx, zone := range candidates {
+	for idx := 0; idx < len(candidates); idx++ {
+		zone := candidates[idx]
 		if ctx.Err() != nil {
 			c.Zone = origZone
 			return ctx.Err()
@@ -1373,10 +1452,14 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			if gpuCount < 1 {
 				gpuCount = 1
 			}
-			if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
-				if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
-					gpuCount = info.MaxCards
-				}
+			maxCards := 0
+			if info, ok := accelByZone[c.Zone]; ok && info.MaxCards > 0 {
+				maxCards = info.MaxCards
+			} else if info, ok := c.getAcceleratorTypeInZone(ctx, c.Zone, gpuType); ok {
+				maxCards = info.MaxCards
+			}
+			if maxCards > 0 && gpuCount > maxCards {
+				gpuCount = maxCards
 			}
 			payload["guestAccelerators"] = []map[string]any{
 				{
@@ -1416,6 +1499,19 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		if IsStockoutError(createErr) {
 			exhaustedZones = append(exhaustedZones, zone)
 			lastStockoutErr = createErr
+			if !candidatesResolved {
+				candidatesResolved = true
+				c.Zone = origZone
+				if resolved, diskZone, accels, rErr := c.resolveCandidateZones(ctx, name, mt, gpuType, gamesDiskGB > 0); rErr == nil {
+					existingDiskZone = diskZone
+					accelByZone = accels
+					for _, z := range resolved {
+						if !slices.Contains(candidates, z) {
+							candidates = append(candidates, z)
+						}
+					}
+				}
+			}
 			continue
 		}
 

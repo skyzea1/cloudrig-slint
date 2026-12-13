@@ -6,14 +6,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
+
+const awsSpotCacheTTL = time.Hour
 
 // MachineOption describes an AWS GPU instance type discovered live with Spot pricing.
 type MachineOption struct {
@@ -380,5 +385,134 @@ func fetchSpotPrices(ctx context.Context, region string, offered []string) map[s
 			}
 		}
 	}
+	if len(best) > 0 {
+		saveAWSSpotCache(region, best)
+	}
 	return best
+}
+
+type awsSpotCacheEntry struct {
+	UpdatedAt time.Time          `json:"updated_at"`
+	Region    string             `json:"region"`
+	Spot      map[string]float64 `json:"spot"`
+}
+
+func awsSpotCachePath(region string) string {
+	safe := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return '_'
+	}, strings.ToLower(strings.TrimSpace(region)))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("cloudrig-aws-spot-%s.json", safe))
+}
+
+func loadAWSSpotCache(region string) (map[string]float64, bool) {
+	raw, err := os.ReadFile(awsSpotCachePath(region))
+	if err != nil {
+		return nil, false
+	}
+	var entry awsSpotCacheEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, false
+	}
+	if entry.Region != region || time.Since(entry.UpdatedAt) > awsSpotCacheTTL || len(entry.Spot) == 0 {
+		return nil, false
+	}
+	return entry.Spot, true
+}
+
+func saveAWSSpotCache(region string, spot map[string]float64) {
+	if len(spot) == 0 {
+		return
+	}
+	merged := map[string]float64{}
+	if existing, ok := loadAWSSpotCache(region); ok {
+		for k, v := range existing {
+			merged[k] = v
+		}
+	}
+	for k, v := range spot {
+		if v > 0 {
+			merged[k] = math.Round(v*100) / 100
+		}
+	}
+	entry := awsSpotCacheEntry{
+		UpdatedAt: time.Now().UTC(),
+		Region:    region,
+		Spot:      merged,
+	}
+	if b, err := json.Marshal(entry); err == nil {
+		_ = os.WriteFile(awsSpotCachePath(region), b, 0o600)
+	}
+}
+
+// estimateInstanceHourlyUSD returns the cached or live hourly USD estimate for an
+// AWS EC2 instance type, keeping status checks bounded under 3 seconds and
+// degrading gracefully to 0 if pricing APIs are unreachable.
+func estimateInstanceHourlyUSD(ctx context.Context, region, instanceType string, spot bool) float64 {
+	it := strings.TrimSpace(instanceType)
+	if it == "" || strings.TrimSpace(region) == "" {
+		return 0
+	}
+	if spot {
+		if cached, ok := loadAWSSpotCache(region); ok {
+			if p, found := cached[it]; found && p > 0 {
+				return math.Round(p*100) / 100
+			}
+		}
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		best := fetchSpotPrices(pctx, region, []string{it})
+		if p, ok := best[it]; ok && p > 0 {
+			return math.Round(p*100) / 100
+		}
+		return 0
+	}
+
+	// On-Demand: try a bounded query against AWS Pricing API (us-east-1), degrading to 0 on failure.
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := runAWSFunc(pctx, "us-east-1", "pricing", "get-products",
+		"--service-code", "AmazonEC2",
+		"--filters",
+		"Type=TERM_MATCH,Field=instanceType,Value="+it,
+		"Type=TERM_MATCH,Field=regionCode,Value="+region,
+		"Type=TERM_MATCH,Field=operatingSystem,Value=Linux",
+		"Type=TERM_MATCH,Field=tenancy,Value=Shared",
+		"Type=TERM_MATCH,Field=preInstalledSw,Value=NA",
+		"Type=TERM_MATCH,Field=capacitystatus,Value=Used",
+		"--max-results", "1",
+	)
+	if err != nil {
+		return 0
+	}
+	var resp struct {
+		PriceList []string `json:"PriceList"`
+	}
+	if json.Unmarshal(raw, &resp) != nil || len(resp.PriceList) == 0 {
+		return 0
+	}
+	var doc struct {
+		Terms struct {
+			OnDemand map[string]struct {
+				PriceDimensions map[string]struct {
+					PricePerUnit map[string]string `json:"pricePerUnit"`
+				} `json:"priceDimensions"`
+			} `json:"OnDemand"`
+		} `json:"terms"`
+	}
+	if json.Unmarshal([]byte(resp.PriceList[0]), &doc) != nil {
+		return 0
+	}
+	for _, term := range doc.Terms.OnDemand {
+		for _, dim := range term.PriceDimensions {
+			if rawUSD, ok := dim.PricePerUnit["USD"]; ok {
+				if p, err := strconv.ParseFloat(rawUSD, 64); err == nil && p > 0 {
+					return math.Round(p*100) / 100
+				}
+			}
+		}
+	}
+	return 0
 }
