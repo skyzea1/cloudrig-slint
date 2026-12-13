@@ -26,6 +26,12 @@ import (
 const (
 	maxDiscoveryResponseBytes = 32 << 20 // 32 MiB (Cloud Billing SKU catalog page)
 	billingCacheTTL           = 6 * time.Hour
+	billingCatalogFields      = "nextPageToken,skus(description,serviceRegions,category(resourceFamily,resourceGroup,usageType),pricingInfo(pricingExpression(tieredRates(unitPrice(units,nanos)))))"
+)
+
+var (
+	billingCatalogBaseURL = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
+	billingCacheDir       = ""
 )
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
@@ -450,25 +456,26 @@ func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []mach
 	return listZonalPages[machineInfo](ctx, c, zone, "machineTypes")
 }
 
-type billingCacheEntry struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Region    string             `json:"region"`
-	Spot      map[string]float64 `json:"spot"`
-	OnDemand  map[string]float64 `json:"ondemand"`
+type regionBillingRates struct {
+	Spot     map[string]float64 `json:"spot"`
+	OnDemand map[string]float64 `json:"ondemand"`
 }
 
-func billingCachePath(region string) string {
-	safe := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			return r
-		}
-		return '_'
-	}, strings.ToLower(strings.TrimSpace(region)))
-	return filepath.Join(os.TempDir(), fmt.Sprintf("cloudrig-gcp-billing-%s.json", safe))
+type billingCacheEntry struct {
+	UpdatedAt time.Time                     `json:"updated_at"`
+	Regions   map[string]regionBillingRates `json:"regions"`
+}
+
+func billingCachePath() string {
+	dir := billingCacheDir
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "cloudrig-gcp-billing-global.json")
 }
 
 func loadBillingCache(region string) (map[string]float64, map[string]float64, bool) {
-	raw, err := os.ReadFile(billingCachePath(region))
+	raw, err := os.ReadFile(billingCachePath())
 	if err != nil {
 		return nil, nil, false
 	}
@@ -476,25 +483,69 @@ func loadBillingCache(region string) (map[string]float64, map[string]float64, bo
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return nil, nil, false
 	}
-	if entry.Region != region || time.Since(entry.UpdatedAt) > billingCacheTTL || len(entry.Spot) == 0 {
+	if entry.UpdatedAt.IsZero() || time.Since(entry.UpdatedAt) > billingCacheTTL || len(entry.Regions) == 0 {
 		return nil, nil, false
 	}
-	return entry.Spot, entry.OnDemand, true
+	spot, ondemand := extractRegionRates(entry.Regions, region)
+	return spot, ondemand, true
 }
 
-func saveBillingCache(region string, spot, ondemand map[string]float64) {
-	if len(spot) == 0 && len(ondemand) == 0 {
+func saveBillingCache(regions map[string]regionBillingRates) {
+	if len(regions) == 0 {
 		return
 	}
 	entry := billingCacheEntry{
 		UpdatedAt: time.Now().UTC(),
-		Region:    region,
-		Spot:      spot,
-		OnDemand:  ondemand,
+		Regions:   regions,
 	}
-	if b, err := json.Marshal(entry); err == nil {
-		_ = os.WriteFile(billingCachePath(region), b, 0o600)
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
 	}
+	cachePath := billingCachePath()
+	tmp, err := os.CreateTemp(filepath.Dir(cachePath), "cloudrig-gcp-billing-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func hasRegionRates(allRegions map[string]regionBillingRates, region string) bool {
+	rr, ok := allRegions[region]
+	return ok && (len(rr.Spot) > 0 || len(rr.OnDemand) > 0)
+}
+
+func extractRegionRates(allRegions map[string]regionBillingRates, region string) (map[string]float64, map[string]float64) {
+	rr, ok := allRegions[region]
+	if !ok {
+		return map[string]float64{}, map[string]float64{}
+	}
+	spot := rr.Spot
+	if spot == nil {
+		spot = map[string]float64{}
+	}
+	ondemand := rr.OnDemand
+	if ondemand == nil {
+		ondemand = map[string]float64{}
+	}
+	return spot, ondemand
 }
 
 // fetchRegionBillingRates queries Google Cloud Billing Catalog API (paginated + locally cached)
@@ -507,18 +558,19 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 	bctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
-	spot := map[string]float64{}
-	ondemand := map[string]float64{}
+	allRegions := map[string]regionBillingRates{}
 	pageToken := ""
 	completed := false
+	encodedFields := url.QueryEscape(billingCatalogFields)
 
 	for page := 0; page < 25; page++ {
-		endpoint := "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=5000"
+		endpoint := billingCatalogBaseURL + "?currencyCode=USD&pageSize=5000&fields=" + encodedFields
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
 		req, err := http.NewRequestWithContext(bctx, http.MethodGet, endpoint, nil)
 		if err != nil {
+			spot, ondemand := extractRegionRates(allRegions, region)
 			return spot, ondemand, err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -527,7 +579,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		}
 		resp, err := hc.Do(req)
 		if err != nil {
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			return nil, nil, fmt.Errorf("billing catalog request failed: %w", err)
@@ -535,7 +587,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		if resp.StatusCode != http.StatusOK {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			if resp.StatusCode == http.StatusForbidden {
@@ -581,7 +633,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoveryResponseBytes)).Decode(&body)
 		resp.Body.Close()
 		if decErr != nil {
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			return nil, nil, fmt.Errorf("decode billing catalog: %w", decErr)
@@ -593,7 +645,10 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 			if !isSpot && !isOnDemand {
 				continue
 			}
-			if !slices.Contains(s.ServiceRegions, region) || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
+			if s.Category.ResourceFamily != "" && !strings.EqualFold(s.Category.ResourceFamily, "Compute") {
+				continue
+			}
+			if len(s.ServiceRegions) == 0 || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 				continue
 			}
 			// Pick the first non-zero tiered rate (some SKUs have a 0-price free tier first)
@@ -623,13 +678,28 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 				continue
 			}
 
-			target := spot
-			if isOnDemand {
-				target = ondemand
+			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
+			if key == "" {
+				continue
 			}
 
-			key := classifyBillingSKU(desc, strings.ToLower(s.Category.ResourceGroup))
-			if key != "" {
+			for _, reg := range s.ServiceRegions {
+				reg = strings.TrimSpace(reg)
+				if reg == "" {
+					continue
+				}
+				rr, ok := allRegions[reg]
+				if !ok {
+					rr = regionBillingRates{
+						Spot:     map[string]float64{},
+						OnDemand: map[string]float64{},
+					}
+					allRegions[reg] = rr
+				}
+				target := rr.Spot
+				if isOnDemand {
+					target = rr.OnDemand
+				}
 				// Keep the first / lowest valid standard rate if multiple match
 				if prev, exists := target[key]; !exists || price < prev {
 					target[key] = price
@@ -644,16 +714,33 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		pageToken = body.NextPageToken
 	}
 
-	if completed && (len(spot) > 0 || len(ondemand) > 0) {
-		saveBillingCache(region, spot, ondemand)
+	if completed && len(allRegions) > 0 {
+		saveBillingCache(allRegions)
 	}
+	spot, ondemand := extractRegionRates(allRegions, region)
 	return spot, ondemand, nil
+}
+
+type machineFamilyMatcher struct {
+	spacePattern string
+	dashPattern  string
+	cpuKey       string
+	ramKey       string
+}
+
+var billingMachineFamilyMatchers = [...]machineFamilyMatcher{
+	{spacePattern: "g4 ", dashPattern: "g4-", cpuKey: "g4_cpu", ramKey: "g4_ram"},
+	{spacePattern: "g2 ", dashPattern: "g2-", cpuKey: "g2_cpu", ramKey: "g2_ram"},
+	{spacePattern: "a4 ", dashPattern: "a4-", cpuKey: "a4_cpu", ramKey: "a4_ram"},
+	{spacePattern: "a3 ", dashPattern: "a3-", cpuKey: "a3_cpu", ramKey: "a3_ram"},
+	{spacePattern: "a2 ", dashPattern: "a2-", cpuKey: "a2_cpu", ramKey: "a2_ram"},
+	{spacePattern: "n1 ", dashPattern: "n1-", cpuKey: "n1_cpu", ramKey: "n1_ram"},
 }
 
 // classifyBillingSKU maps a Compute Engine billing SKU description to a normalized GPU or machine-family CPU/RAM key.
 func classifyBillingSKU(desc, resGroup string) string {
 	// GPU SKUs
-	if resGroup == "gpu" || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
+	if strings.EqualFold(resGroup, "gpu") || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
 		switch {
 		case strings.Contains(desc, "rtx pro 6000") || strings.Contains(desc, "rtx-pro-6000"):
 			return "nvidia-rtx-pro-6000"
@@ -690,13 +777,12 @@ func classifyBillingSKU(desc, resGroup string) string {
 	if !isCore && !isRam {
 		return ""
 	}
-	suffix := "_ram"
-	if isCore {
-		suffix = "_cpu"
-	}
-	for _, fam := range []string{"g4", "g2", "a4", "a3", "a2", "n1"} {
-		if strings.Contains(desc, fam+" ") || strings.HasPrefix(desc, fam+" ") || strings.Contains(desc, " "+fam+" ") || strings.Contains(desc, fam+"-") {
-			return fam + suffix
+	for _, m := range billingMachineFamilyMatchers {
+		if strings.Contains(desc, m.spacePattern) || strings.Contains(desc, m.dashPattern) {
+			if isCore {
+				return m.cpuKey
+			}
+			return m.ramKey
 		}
 	}
 	return ""
