@@ -20,6 +20,34 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
 
+func TestCreateInstanceRejectsLegacyDefaultCredentials(t *testing.T) {
+	linuxEnv := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "cloudrig-pass",
+		},
+	}
+	if err := CreateInstance(context.Background(), linuxEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default SUNSHINE_PASS")
+	}
+
+	winEnv := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":        "windows",
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "Str0ng!Pass#123456",
+			"WIN_PASSWORD":      "CloudRig2026!",
+		},
+	}
+	if err := CreateInstance(context.Background(), winEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default WIN_PASSWORD")
+	}
+}
+
 func TestBuildWindowsUserDataDefaultPassesHardenedBootstrap(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
@@ -89,6 +117,134 @@ func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args 
 	})
 }
 
+func makeDescribeResponse(instanceID, state, publicIP string) []byte {
+	payload := map[string]any{
+		"Reservations": []map[string]any{
+			{
+				"Instances": []map[string]any{
+					{
+						"InstanceId":        instanceID,
+						"InstanceType":      "g4dn.xlarge",
+						"PublicIpAddress":   publicIP,
+						"InstanceLifecycle": "spot",
+						"State":             map[string]any{"Name": state},
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+func TestStartInstanceWaitsUntilRunning(t *testing.T) {
+	origInterval := startWaitInterval
+	origTimeout := startWaitTimeout
+	t.Cleanup(func() {
+		startWaitInterval = origInterval
+		startWaitTimeout = origTimeout
+	})
+
+	startWaitInterval = 5 * time.Millisecond
+	startWaitTimeout = time.Second
+
+	describeCalls := 0
+	startCalls := 0
+	states := []string{"stopped", "pending", "pending", "running"}
+
+	stubExecAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
+			startCalls++
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			idx := describeCalls
+			if idx >= len(states) {
+				idx = len(states) - 1
+			}
+			describeCalls++
+			ip := ""
+			if states[idx] == "running" {
+				ip = "54.169.10.20"
+			}
+			return makeDescribeResponse("i-0123456789abcdef0", states[idx], ip), nil
+		}
+		return nil, errors.New("unexpected aws command")
+	})
+
+	if err := StartInstance(context.Background(), testAWSEnv(nil)); err != nil {
+		t.Fatalf("StartInstance returned unexpected error: %v", err)
+	}
+	if startCalls != 1 {
+		t.Fatalf("expected 1 start-instances call, got %d", startCalls)
+	}
+	if describeCalls != len(states) {
+		t.Fatalf("expected %d describe-instances calls, got %d", len(states), describeCalls)
+	}
+}
+
+func TestStartInstanceRespectsContextCancel(t *testing.T) {
+	origInterval := startWaitInterval
+	origTimeout := startWaitTimeout
+	t.Cleanup(func() {
+		startWaitInterval = origInterval
+		startWaitTimeout = origTimeout
+	})
+
+	startWaitInterval = 50 * time.Millisecond
+	startWaitTimeout = 5 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	describeCalls := 0
+	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			describeCalls++
+			if describeCalls == 2 {
+				cancel()
+			}
+			return makeDescribeResponse("i-0123456789abcdef0", "pending", ""), nil
+		}
+		return nil, errors.New("unexpected aws command")
+	})
+
+	err := StartInstance(ctx, testAWSEnv(nil))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestStartInstanceTimesOutIfNeverRunning(t *testing.T) {
+	origInterval := startWaitInterval
+	origTimeout := startWaitTimeout
+	t.Cleanup(func() {
+		startWaitInterval = origInterval
+		startWaitTimeout = origTimeout
+	})
+
+	startWaitInterval = 5 * time.Millisecond
+	startWaitTimeout = 30 * time.Millisecond
+
+	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "pending", ""), nil
+		}
+		return nil, errors.New("unexpected aws command")
+	})
+
+	err := StartInstance(context.Background(), testAWSEnv(nil))
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
 type awsCall struct {
 	region string
 	args   []string
@@ -146,7 +302,7 @@ func makeTestEnv(overrides map[string]string) *config.Env {
 		"AWS_CUSTOM_AMI":    "",
 		"VM_OS_MODE":        "linux",
 		"SUNSHINE_USER":     "cloudrig",
-		"SUNSHINE_PASS":     "cloudrig-pass",
+		"SUNSHINE_PASS":     "Str0ng!TestPass#2026",
 	}
 	for k, v := range overrides {
 		vals[k] = v
@@ -734,6 +890,7 @@ func TestStopInstanceByIDValidation(t *testing.T) {
 		t.Fatalf("unexpected aws stop args: got %v, want %v", calls, want)
 	}
 }
+
 func TestGetStatusOffline(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
@@ -821,10 +978,19 @@ func TestLifecycleHelpersOffline(t *testing.T) {
 	}
 
 	var calls []string
+	started := false
 	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, strings.Join(args, " "))
+		if len(args) >= 2 && args[1] == "start-instances" {
+			started = true
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[1] == "describe-instances" {
-			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"stopped"}}]}]}`), nil
+			state := "stopped"
+			if started {
+				state = "running"
+			}
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"` + state + `"}}]}]}`), nil
 		}
 		if len(args) >= 2 && args[1] == "describe-volumes" {
 			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef0"},{"VolumeId":"vol-0123456789abcdef1"}]}`), nil

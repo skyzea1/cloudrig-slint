@@ -201,7 +201,11 @@ func FindAWSCLI() string {
 
 const maxUserDataBytes = 16384
 
-var runAWSFunc = defaultRunAWS
+var (
+	runAWSFunc        = defaultRunAWS
+	startWaitInterval = 3 * time.Second
+	startWaitTimeout  = 5 * time.Minute
+)
 
 func redactAWSArgs(args []string) []string {
 	redacted := make([]string, len(args))
@@ -350,13 +354,16 @@ func buildWindowsUserData(env *config.Env, customAMI string) string {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	useSpot := env.Get("AWS_SPOT") != "0"
 	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
 	if diskType == "" {
@@ -512,7 +519,7 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -521,8 +528,50 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err := ValidateInstanceID(st.InstanceID); err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID)
-	return err
+	if _, err := runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	return waitForInstanceRunning(ctx, env)
+}
+
+func waitForInstanceRunning(ctx context.Context, env *config.Env) error {
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
+		defer cancel()
+	}
+
+	ticker := time.NewTicker(startWaitInterval)
+	defer ticker.Stop()
+
+	for {
+		st, err := GetStatus(waitCtx, env)
+		if err != nil {
+			if waitCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state: %w", env.Get("AWS_INSTANCE_NAME"), waitCtx.Err())
+			}
+			return fmt.Errorf("poll AWS instance status while starting: %w", err)
+		}
+		if !st.Exists {
+			return fmt.Errorf("AWS instance %q disappeared while waiting for RUNNING state", env.Get("AWS_INSTANCE_NAME"))
+		}
+		if st.Status == "RUNNING" {
+			return nil
+		}
+
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state (last status: %s)", env.Get("AWS_INSTANCE_NAME"), st.Status)
+		case <-ticker.C:
+		}
+	}
 }
 
 // StopInstance stops a running EC2 instance.

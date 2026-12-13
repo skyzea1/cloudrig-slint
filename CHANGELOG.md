@@ -2,6 +2,40 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.4) — 2026-12-13
+- **VM Script Hardening & End-to-End Log Secret Redaction (`#33`):**
+  - Added `umask 077` before creating `/var/log/cloudrig-reinstall.log` in `BuildWindowsReinstallScript`, paused/resumed PowerShell `Start-Transcript` around Tailscale auth-key and Sunshine credential invocations in `BuildWindowsBootstrapScript`, and restricted `/var/log/cloudrig-bootstrap.log` permissions (`umask 077`, `0600` pre-user / `0640 root:gamer` post-user) in `lib/bootstrap.sh`.
+  - Added zero-dependency `stream.RedactSecrets` (`internal/stream/redact.go`) and applied it across `parseSerialBootstrapStatus` (preserving `[cloudrig] Bootstrap complete` / `cloudrig-ready` detection) and `stream.FetchBootstrapLog` (including error output, without requiring `sudo`).
+  - Added `AppController::redact_secrets` in `gui/src/controller.rs` scrubbing active `.env` secrets (longest-first), CLI credential flags (`--password`, `--authkey`, `--creds`, `--user-data`), secret env assignments, and raw token prefixes (`tskey-`, `ghp_`, `github_pat_`) across live logs (`append_log`) and exported diagnostics bundles (`format_diagnostics_bundle`).
+- **GCP Compute Engine Field/Filter Projections & Streaming JSON Decode (`#24`):**
+  - Added explicit partial-response `fields` projections (and server-side `filter=status=UP` on zone listings) across Compute Engine `GET` endpoints (`GetStatus`, `waitOp`, `waitGlobalOp`, `TestConnection`, `GetSerialPortOutput`, `listZones`, `listAllInstances`, `listInstances`, `listAllDisks`, `listDisks`, `listFirewalls`, `listZonalPages`, `EnsureGamesDisk`, `ResizeDisk`, `ListSnapshots`, `CheckGPUQuotas`, `EnsureDailyStopSchedule`, `ListResourcePolicies`), retaining `lastStartTimestamp` and `guestAccelerators.acceleratorCount` for `#72` and `resourceFamily` for `#9`/`#15`.
+  - Updated `gcp.Client.doJSON` to stream 2xx JSON payloads directly via `json.NewDecoder(io.LimitReader(...))`, eliminating intermediate response buffering.
+- **Event-Driven GUI Wakeups & On-Demand 1 Hz Session Timer (`#39`):**
+  - Removed the 100ms (10 Hz) UI-thread polling timer in `gui/src/main.rs` and introduced `CoalescingEventQueue` with a blocking `backend-event-relay` thread waking the Slint UI via `slint::invoke_from_event_loop` (0 wakeups/sec while idle).
+  - Replaced polling-based toast and session timers with a `TimerMode::SingleShot` toast timer and an on-demand 1 Hz `session_timer` guarded by elapsed-second deduplication (`last_rendered_session_sec`) across both `running_started_unix` and `running_since`.
+
+## [v0.8.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.3) — 2026-12-13
+- **Deterministic Rust Lockfile & `--locked` CI Enforcement (`#11`):**
+  - Committed `gui/Cargo.lock` for the `cloudrig-gui` binary crate (including `sha2` and `ed25519-dalek` from `#50`) for deterministic dependency resolution and stable `Swatinem/rust-cache@v2` cache keys.
+  - Updated `.github/workflows/windows-build.yml` (`verify` and `build-windows`) to enforce `cargo clippy --locked`, `cargo test --locked`, and `cargo build --release --locked`, and documented `--locked` verification and lockfile refresh steps in `AGENTS.md` and `README.md`.
+- **Unified `open` Lifecycle Readiness Polling & Detached Layer 1 Auto-Stop (`#31`):**
+  - Updated `aws.StartInstance` to poll `GetStatus` until EC2 reaches `RUNNING` (matching `gcp.StartInstance`) and refreshed post-start public IP in both `handleGCP` and `handleAWS`.
+  - Split `cmd.Start()` / `cmd.Wait()` in `stream.LaunchMoonlightWithContext` with typed `*stream.MoonlightExitError` (`Err`, `Cancelled`) so pre-launch errors skip auto-stop while post-launch crashes and `SIGINT`/`SIGTERM` cancellations reliably stop the VM.
+  - Added `cmd/cloudrig/open.go` with bounded context-aware readiness polling (re-resolving Tailscale IP and probing TCP `47989` with periodic NDJSON progress events) and detached `context.WithoutCancel` Layer 1 auto-stop (`stopVMDetached`).
+- **GUI JSON Fetch Worker Consolidation (`#48`):**
+  - Consolidated the nine `fetch_*` worker functions in `gui/src/backend.rs` onto shared private `spawn_json_fetch` and `dispatch_json_result` helpers with explicit `JsonFetchErrorPolicy` handling and unit tests.
+
+## [v0.8.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.2) — 2026-12-13
+- **Generated VM Credentials & Tailscale-Scoped Firewall Rules (`#12`):**
+  - Removed hardcoded default passwords (`cloudrig-pass`, `CloudRig2026!`) from `.env.example`, `internal/config/config.go`, `internal/gcp/client.go`, `lib/bootstrap.sh`, and `lib/windows-bootstrap.ps1`.
+  - Added zero-dependency `crypto/rand` password generation (`config.GeneratePassword`, `IsLegacyDefaultPassword`, `(*Env).EnsureProvisioningCredentials`) that auto-generates and persists 24-character `SUNSHINE_PASS` / `WIN_PASSWORD` values to `0600` `.env` when empty and rejects legacy default passwords during provisioning.
+  - Hardened Sunshine Web UI defaults (`origin_web_ui_allowed = lan`, removed `csrf_allowed_origins = *`), scoped Windows Firewall rules (`CloudRig Sunshine TCP`, `CloudRig Sunshine UDP`, `CloudRig RDP (Tailscale)`) to Tailscale CGNAT (`100.64.0.0/10,fd7a:115c:a1e0::/48`, plus RFC 1918 LAN ranges in `lib/windows-bootstrap.ps1`), removed passwordless root `sudo` from the Linux `gamer` user (keeping `/var/log/cloudrig-bootstrap.log` readable via `root:gamer` `0640`), and removed `--no-lockout-threshold` from Windows DD reinstalls.
+- **Bounded Reverse-Scan Serial Log Parser (`#6`):**
+  - Replaced full-buffer copying, splitting, and per-line lowercasing in `parseSerialBootstrapStatus` (`cmd/cloudrig/main.go`) with a bounded reverse scan and zero-allocation `containsASCIIFold` matching (~13.1x faster, -99.96% allocations on 1 MiB serial logs) while preserving `C:\cloudrig-failed` / `cloudrig-ready` failure and readiness semantics.
+- **GUI Save-Then-Act Pipeline & Dirty-State Guards (`#64`):**
+  - Added `pending_action` sequencing in `gui/src/controller.rs` so actions triggered with unsaved edits save `.env` first and abort cleanly if saving fails, eliminating the Machine Wizard Stage 4 `save-all-settings()` + `create-box()` race.
+  - Added missing dirty-flag callbacks across disk, Windows image, and Tailscale inputs, included disk keys in `save_gcp_settings` / `save_aws_settings`, persisted non-Custom streaming presets immediately, protected unsaved dirty sections from being overwritten on background `ConfigLoaded`, and scoped `GCP_GPU_COUNT` writes strictly to GCP.
+
 ## [v0.8.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.1) — 2026-12-13
 - **GCP Parallel Aggregated Zone Resolution & `MaxCards` Reuse (`#20`):**
   - Replaced sequential per-zone discovery in `gcp.Client.ResolveZoneForMachine` with concurrent filtered Compute Engine aggregated queries (`/aggregated/machineTypes`, `/aggregated/acceleratorTypes`, and `/zones`), reducing `Any`-zone resolution to at most 3 HTTP calls (2 for built-in GPU families).

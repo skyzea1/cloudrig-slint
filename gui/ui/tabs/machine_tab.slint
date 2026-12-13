@@ -261,6 +261,7 @@ export component MachineTab inherits VerticalLayout {
                     height: 34px;
                     placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro ISO)";
                     text <=> AppState.win-dd-image-url;
+                    edited => { AppState.windows-dirty = true; }
                 }
             }
 
@@ -316,10 +317,20 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-games-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
@@ -336,7 +347,12 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
         }
 
         // Wizard Step Footer
@@ -999,7 +1015,6 @@ export component MachineTab inherits VerticalLayout {
                     variant: "success";
                     enabled: !AppState.busy && AppState.backend-ok;
                     clicked => {
-                        AppLogic.save-all-settings();
                         AppState.active-tab = 0;
                         AppLogic.create-box();
                     }

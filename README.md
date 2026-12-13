@@ -8,21 +8,21 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ## Key Features
 
-- **Windows Installer & Portable Single-File Slint App:** Install with **`cloudrig-setup-vX.Y.Z.exe`** (per-user Inno Setup installer, Start Menu & Desktop shortcuts, no admin UAC required) or run the portable **`cloudrig-slint-gui-vX.Y.Z.exe`** (atomically extracts bundled `cloudrig.exe` via `OnceLock` with stale binary pruning and concurrent subprocess pipe draining + bounded timeouts). Renders a hardware-accelerated WCAG AA dark slate UI powered by **Slint 1.19** (`fluent-dark`) with sidebar navigation, live KPI tiles, status pills, and per-card save toasts.
-- **100% Live Sync-Only Cloud Discovery & Regional Latency Probe:** No hardcoded GPU, machine preset, region/zone, GPU count, or pricing fallbacks. Queries live GCP zones (with parallel aggregated zone resolution), multi-GPU built-in (`g2-standard-*`, `a2-*`, `a3-*`) and attachable accelerator shapes, field-masked Cloud Billing Catalog API (`6F81-5844-456A`) Spot/On-Demand SKUs with a 6-hour atomic global region cache, VMs, disks, and snapshots — plus 2-stage parallel AWS regional GPU offerings, GPU counts, and Spot price history (with a 1-hour local Spot cache) — with real-time **USD / MYR (RM)** conversion and an on-demand TCP-443 **Test Latency** / **Use Fastest Region** picker (`cloudrig latency`).
+- **Windows Installer & Portable Single-File Slint App:** Install with **`cloudrig-setup-vX.Y.Z.exe`** (per-user Inno Setup installer, Start Menu & Desktop shortcuts, no admin UAC required) or run the portable **`cloudrig-slint-gui-vX.Y.Z.exe`** (atomically extracts bundled `cloudrig.exe` via `OnceLock` with stale binary pruning and concurrent subprocess pipe draining + bounded timeouts). Renders a hardware-accelerated WCAG AA dark slate UI powered by **Slint 1.19** (`fluent-dark`) with event-driven coalescing wakeups (0 idle wakeups/sec), an on-demand 1 Hz session timer, sidebar navigation, live KPI tiles, status pills, save-then-act dirty-state guards, and per-card save toasts.
+- **100% Live Sync-Only Cloud Discovery & Regional Latency Probe:** No hardcoded GPU, machine preset, region/zone, GPU count, or pricing fallbacks. Queries live GCP zones (with parallel aggregated zone resolution, explicit Compute Engine `fields`/`filter` partial responses, and streaming JSON decoding), multi-GPU built-in (`g2-standard-*`, `a2-*`, `a3-*`) and attachable accelerator shapes, field-masked Cloud Billing Catalog API (`6F81-5844-456A`) Spot/On-Demand SKUs with a 6-hour atomic global region cache, VMs, disks, and snapshots — plus 2-stage parallel AWS regional GPU offerings, GPU counts, and Spot price history (with a 1-hour local Spot cache) — with real-time **USD / MYR (RM)** conversion and an on-demand TCP-443 **Test Latency** / **Use Fastest Region** picker (`cloudrig latency`).
 - **3-Layer Cost Protection (Zero Surprise Bills):**
-  - **Layer 1 (Client):** Auto-stops your cloud VM immediately when you close Moonlight (`GAME_AUTO_STOP_ON_EXIT=1`), with context-aware cancellation.
+  - **Layer 1 (Client):** Polls cold-start readiness (AWS/GCP `RUNNING` state, fresh IP, Tailscale + Sunshine TCP `47989`) and auto-stops your cloud VM via a detached cleanup context when Moonlight closes, crashes, or receives `SIGINT`/`SIGTERM` (`GAME_AUTO_STOP_ON_EXIT=1`).
   - **Layer 2 (In-VM 3-Signal Watchdog):** Tracks Tailscale outbound stream traffic (`>= 200 KB/min`), WAN game downloads (`>= 10 MB/min`), and Steam unpacking/disk writes (with a 20-minute boot grace period and hard `GAME_MAX_SESSION_HOURS` cap).
   - **Layer 3 (Cloud-Side Schedule):** GCP Instance Schedule daily forced stop (`GCP_DAILY_STOP_CRON`, default `0 4 * * *` in `Asia/Kuala_Lumpur`).
 - **Live GPU Quota Checker & Multi-VM Inventory:** Verify GCP & AWS Spot GPU quotas directly from the **Safety** tab before launching a VM, track multiple cloud VMs and non-deleted disks/schedules from **Home**, and optionally purge attached disks on deletion.
 - **Own PC / Home Server Mode (`$0.00/hr`):** Launch Moonlight directly against your home gaming PC over LAN or Tailscale (`OWN_HOST`, optional Wake-on-LAN `OWN_MAC`).
 - **Moonlight Streaming Controls:** Configure Resolution, FPS, Bitrate, Display Mode (`fullscreen`, `borderless`, `windowed`), Video Codec (`auto`, `H.264`, `HEVC`, `AV1`), and Performance Overlay HUD (`GAME_PERF_OVERLAY`) plus automatic `--capture-system-keys always`.
 - **Linux & Windows 11 Pro VM Modes + Custom Image Baking:**
-  - **Linux (Default):** Automated Ubuntu 22.04 headless Xorg (`1920x1080`, Tailscale installed first via restricted `0600` auth-key temp files, single-quoted startup exports, persistent `/var/lib/cloudrig/cloudrig-ready` reboot guard, NVIDIA KMS disabled for flicker-free Sunshine X11 capture, `packet_size = 1024` for Tailscale MTU) + Steam + Sunshine.
-  - **Windows 11 Pro:** Zero-touch conversion from free Ubuntu 22.04 via `bin456789/reinstall` (DD image or official ISO) with native `SetupComplete.cmd` + `CloudRigBoot` first-boot handoff (supporting both GCP metadata and AWS EC2 IMDSv2/IMDSv1) and verified gaming drivers (NVIDIA GRID, pinned Virtual Display Driver `25.5.2`, VB-Audio, VC++/DirectX, Tailscale via ACL-restricted auth-key temp files, Sunshine, Steam). Once configured, click **Save Custom Image** (`cloudrig gcp image create`) to bake a reusable GCP Custom Image for ~1–2 minute future boots, or boot an existing AWS Windows AMI.
-  - **Live Bootstrap Diagnostics:** Click **Check Bootstrap** to inspect live GCP serial console output (with explicit `FAILED` / `C:\cloudrig-failed` detection) and SSH bootstrap logs directly from **Home**.
+  - **Linux (Default):** Automated Ubuntu 22.04 headless Xorg (`1920x1080`, Tailscale installed first via restricted `0600` auth-key temp files, single-quoted startup exports, persistent `/var/lib/cloudrig/cloudrig-ready` reboot guard, least-privilege non-sudo `gamer` user with `umask 077` / `0640 root:gamer` bootstrap logs, `origin_web_ui_allowed = lan`, NVIDIA KMS disabled for flicker-free Sunshine X11 capture, `packet_size = 1024` for Tailscale MTU) + Steam + Sunshine.
+  - **Windows 11 Pro:** Zero-touch conversion from free Ubuntu 22.04 via `bin456789/reinstall` (DD image or official ISO) with native `SetupComplete.cmd` + `CloudRigBoot` first-boot handoff (supporting both GCP metadata and AWS EC2 IMDSv2/IMDSv1), Tailscale-scoped Windows Firewall rules, `origin_web_ui_allowed = lan`, active account lockout protection, transcript pausing around credential steps, and verified gaming drivers (NVIDIA GRID, pinned Virtual Display Driver `25.5.2`, VB-Audio, VC++/DirectX, Tailscale via ACL-restricted auth-key temp files, Sunshine, Steam). Once configured, click **Save Custom Image** (`cloudrig gcp image create`) to bake a reusable GCP Custom Image for ~1–2 minute future boots, or boot an existing AWS Windows AMI.
+  - **Live Bootstrap Diagnostics:** Click **Check Bootstrap** to inspect live GCP serial console output (parsed via a bounded reverse scan with secret redaction and explicit `FAILED` / `C:\cloudrig-failed` detection) and redacted SSH bootstrap logs directly from **Home**.
 - **Windows Dependencies Manager with Live `%` Progress:** Automatically health-checks `moonlight`, `tailscale`, `gcloud`, `aws`, and `ssh`, detects broken shims (such as Python-based `aws.cmd`), forces clean `winget` reinstalls, and streams `0%–100%` download/install progress in the UI.
-- **Hardened Backend & Desktop Security:** Owner-only `.env` permissions (`0600` on Unix, protected Windows DACL) with exclusive temp files and load-time validation, secret-free stdin IPC (`cloudrig config set --stdin` rejecting secret keys on `argv`), restricted Tailscale auth-key temp files, centralized GCP path-traversal URL validation, typed JSON AWS CLI argument encoding and `0600` temp-file EC2 `--user-data` with error redaction, strict `PairSunshine` host parsing with redirect blocking, Win32 `ShellExecuteW` HTTPS-only URL launching, and safe `KEY=VALUE` watchdog config parsing.
+- **Hardened Backend & Desktop Security:** Owner-only `.env` permissions (`0600` on Unix, protected Windows DACL) with exclusive temp files and load-time validation, automatic `crypto/rand` VM credential generation (rejecting legacy default passwords), Tailscale-scoped Windows Firewall rules and least-privilege Linux `gamer` user, secret-free stdin IPC (`cloudrig config set --stdin` rejecting secret keys on `argv`), restricted Tailscale auth-key temp files, end-to-end secret redaction across CLI, SSH, serial console, and GUI diagnostic logs, centralized GCP path-traversal URL validation, typed JSON AWS CLI argument encoding and `0600` temp-file EC2 `--user-data` with error redaction, strict `PairSunshine` host parsing with redirect blocking, Win32 `ShellExecuteW` HTTPS-only URL launching, and safe `KEY=VALUE` watchdog config parsing.
 - **Spending, Live Telemetry & Egress Estimator:** Live provider-backed hourly VM pricing (`EstHourlyUSD`), UTC RFC 3339 launch timestamps (`last_start_time`) powering a restart-persistent session timer and accumulated spend tracker, interactive monthly cost calculator (Compute + Persistent Disk + Streaming Egress against GCP's 200 GiB/mo Standard Tier free allowance and AWS `$0.09/GB`), and live **AWS Cost Explorer** month-to-date spend.
 - **Signed In-App 1-Click Updater:** Checks GitHub Releases on `skyzea1/cloudrig-slint` (passing `GITHUB_TOKEN` to `curl` over stdin via `--config -`), validates GitHub HTTPS asset/redirect URLs, verifies Ed25519-signed `SHA256SUMS.txt` manifests, atomically replaces the executable via `MoveFileExW` with `.old` restart rollback, and ships GitHub SLSA build provenance attestations.
 
@@ -44,7 +44,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 | Layer | Where It Runs | What It Does | Key Setting(s) |
 | :--- | :--- | :--- | :--- |
-| **Layer 1** | Windows PC (CloudRig) | Waits for Moonlight to exit, then stops your cloud VM immediately. | `GAME_AUTO_STOP_ON_EXIT=1` |
+| **Layer 1** | Windows PC (CloudRig) | Polls boot/Sunshine readiness, launches Moonlight, and stops your cloud VM via a detached cleanup context on exit, crash, or `SIGINT`/`SIGTERM`. | `GAME_AUTO_STOP_ON_EXIT=1` |
 | **Layer 2** | Inside Cloud VM | 3-signal idle watchdog (stream + downloads + Steam unpacking) + hard session cap. | `GAME_IDLE_MIN=15`, `GAME_MAX_SESSION_HOURS=6` |
 | **Layer 3** | Google Cloud | Cloud-side daily forced stop even if the VM OS hangs. | `GCP_DAILY_STOP_CRON="0 4 * * *"`, `GCP_TIMEZONE=Asia/Kuala_Lumpur` |
 
@@ -124,21 +124,21 @@ See [docs/VM_TRANSITIONS_AND_STORAGE.md](docs/VM_TRANSITIONS_AND_STORAGE.md) for
 
 ## Diagnostic Logs
 
-The **Logs** tab uses a virtualized `ListView` backed by a 600-line ring buffer capturing both **frontend UI actions/state changes (`[UI]`)** and **backend CLI events** with UTC timestamps, level filters, and a Newest-First toggle. Use the **Copy** or **Download** buttons to export an ASCII-safe diagnostic bundle (app version, active provider, VM specs, and log history) for troubleshooting.
+The **Logs** tab uses a virtualized `ListView` backed by a 600-line ring buffer capturing both **frontend UI actions/state changes (`[UI]`)** and **backend CLI events** with UTC timestamps, level filters, automatic active-secret/flag/token redaction, and a Newest-First toggle. Use the **Copy** or **Download** buttons to export an ASCII-safe, redacted diagnostic bundle (app version, active provider, VM specs, and log history) for troubleshooting.
 
 ---
 
 ## Architecture
 
 - **Go Backend (`cmd/cloudrig/`, `internal/`, `lib/`):**
-  - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens, safe URL builder, parallel aggregated zone resolution, field-masked Cloud Billing Catalog SKU lookup with 6-hour global region cache, live hourly pricing & RFC 3339 launch timestamps, serial console logs, and custom image baking) and AWS CLI v2 wrapper with 2-stage parallel discovery, 1-hour Spot cache, quota checks, persistent games disk/snapshots, and Cost Explorer spend.
+  - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens, safe URL builder, explicit `fields`/`filter` partial-response projections, streaming JSON decode, parallel aggregated zone resolution, field-masked Cloud Billing Catalog SKU lookup with 6-hour global region cache, live hourly pricing & RFC 3339 launch timestamps, serial console logs, and custom image baking) and AWS CLI v2 wrapper with 2-stage parallel discovery, 1-hour Spot cache, quota checks, persistent games disk/snapshots, and Cost Explorer spend.
   - `internal/latency` — Zero-dependency concurrent TCP-443 regional latency probe for GCP and AWS.
   - `internal/fx` — Shared live USD→MYR exchange rate client.
-  - `internal/stream` — Native Moonlight launcher, Tailscale IP resolution, private/Tailscale-restricted Sunshine PIN pairing, and SSH bootstrap log inspection.
-  - `internal/config`, `internal/contract`, `internal/output` — Atomic owner-only `.env` batch persistence with input validation and `--stdin` secret IPC, CLI/GUI contract registry, and NDJSON stderr event streaming.
+  - `internal/stream` — Native Moonlight launcher (with typed post-launch exit classification), Tailscale IP resolution, private/Tailscale-restricted Sunshine PIN pairing, shared log secret redaction (`RedactSecrets`), and least-privilege SSH bootstrap log inspection.
+  - `internal/config`, `internal/contract`, `internal/output` — Atomic owner-only `.env` batch persistence with input validation, `crypto/rand` credential generation, and `--stdin` secret IPC, CLI/GUI contract registry, and NDJSON stderr event streaming.
 - **Rust + Slint Frontend (`gui/`):**
   - `gui/ui/` — Declarative Slint 1.19 UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular `tabs/*.slint` views).
-  - `gui/src/` — Rust host (`main.rs`, `controller.rs`, `backend.rs`, `settings.rs`, `state.rs`, `regions.rs`, `updater.rs`) bridging background Go CLI workers (with concurrent pipe draining, bounded timeouts, and atomic `OnceLock` binary extraction) to Slint via `mpsc` channels and a 100ms UI-thread timer.
+  - `gui/src/` & `gui/Cargo.lock` — Rust host (`main.rs`, `controller.rs`, `backend.rs`, `settings.rs`, `state.rs`, `regions.rs`, `updater.rs`) with committed lockfile (`--locked` builds) bridging background Go CLI workers (with concurrent pipe draining, bounded timeouts, consolidated JSON fetch helpers, and atomic `OnceLock` binary extraction) to Slint via an event-driven coalescing wakeup relay, save-then-act sequencing, single-shot toast timer, and on-demand 1 Hz session timer.
 - **Windows Packaging & Release Signing (`packaging/`, `scripts/`):**
   - `packaging/cloudrig.iss` — Inno Setup per-user Windows Installer script.
   - `scripts/release-sign` — Go helper for Ed25519 release public-key derivation and `SHA256SUMS.txt` signing.
@@ -147,7 +147,7 @@ The **Logs** tab uses a virtualized `ListView` backed by a 600-line ring buffer 
 
 ## Building from Source (Windows)
 
-GitHub Actions automatically verifies (`go vet`, `go test -race`, `cargo clippy -- -D warnings`, `cargo test`), builds, attests provenance, and publishes Windows x64 releases via `.github/workflows/windows-build.yml` (with automatic semantic version rollover capping `patch` and `minor` at `9`: `v0.6.9` → `v0.7.0`, `v0.9.9` → `v1.0.0`). To build locally on Windows (requires **Go 1.27+** and **Rust stable**):
+GitHub Actions automatically verifies (`go vet`, `go test -race`, `cargo clippy --locked -- -D warnings`, `cargo test --locked`), builds (`--locked`), attests provenance, and publishes Windows x64 releases via `.github/workflows/windows-build.yml` (with automatic semantic version rollover capping `patch` and `minor` at `9`: `v0.6.9` → `v0.7.0`, `v0.9.9` → `v1.0.0`). To build locally on Windows (requires **Go 1.27+** and **Rust stable**):
 
 ```powershell
 # 1. Vet, test, and build the Go backend
@@ -159,9 +159,9 @@ Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 
 # 2. Lint, test, and build the single-file Rust Slint GUI (embeds cloudrig.exe)
 Set-Location gui
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 ```
 

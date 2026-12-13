@@ -8,6 +8,12 @@
 set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
+(umask 077 && touch "$LOG")
+if getent group gamer >/dev/null 2>&1; then
+  chown root:gamer "$LOG" && chmod 0640 "$LOG"
+else
+  chmod 0600 "$LOG"
+fi
 exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
@@ -23,7 +29,7 @@ TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
 IDLE_MIN="${CLOUDRIG_IDLE_MIN:-15}"
 MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
 SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
-SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
+SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-}"
 GAME_RES="${CLOUDRIG_GAME_RES:-1920x1080}"
 
 if [[ ! "$IDLE_MIN" =~ ^[0-9]+$ ]]; then
@@ -86,12 +92,13 @@ apt-get install -y --no-install-recommends \
   xorg xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
 
-# 2. Create gaming user if missing
+# 2. Create gaming user if missing (restricted to non-root desktop/streaming groups)
 echo "[cloudrig] [2/8] Configuring gamer user..."
 if ! id -u gamer >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo,video,audio,render,input gamer
-  echo "gamer ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/gamer
+  useradd -m -s /bin/bash -G video,audio,render,input gamer
 fi
+# Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
+chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
 # 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
@@ -220,8 +227,7 @@ if command -v sunshine >/dev/null 2>&1; then
 capture = x11
 encoder = nvenc
 packet_size = 1024
-origin_web_ui_allowed = wan
-csrf_allowed_origins = *
+origin_web_ui_allowed = lan
 SUNCONF_EOF
   fi
   chown -R gamer:gamer /home/gamer/.config/sunshine
@@ -229,7 +235,7 @@ SUNCONF_EOF
   # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
   # runuser avoids intermediate shell parsing/quoting issues.
   if [ -n "$SUNSHINE_PASS" ]; then
-    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"
+    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
   else
     echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
   fi

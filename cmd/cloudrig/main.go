@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -182,70 +180,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func probeTCP(host, port string, timeout time.Duration) bool {
-	if host == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-
-	target := stream.ResolveTailscaleIP(ctx, tsHost)
-	viaTailscale := target != ""
-	if !viaTailscale {
-		target = fallbackIP
-	}
-
-	// Verify Sunshine (TCP 47989) is actually reachable before launching Moonlight.
-	// If first-boot bootstrap is still running, do NOT launch Moonlight or trigger Auto-Stop!
-	if !probeTCP(target, "47989", 3*time.Second) {
-		if !viaTailscale {
-			if tsKey == "" {
-				out.Die(fmt.Sprintf("Cannot reach Sunshine on %s:47989 and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config (or wait for first-boot setup) — %s was left running.", target, vmLabel))
-			} else {
-				out.Die(fmt.Sprintf("VM is running (%s), but Tailscale peer %q is not online yet. First-boot NVIDIA + Tailscale + Sunshine setup takes ~4-6 min (includes 1 reboot). Click 'Check Bootstrap' to monitor progress — %s was left running.", fallbackIP, tsHost, vmLabel))
-			}
-			return 1
-		}
-		out.Die(fmt.Sprintf("Tailscale connected (%s), but Sunshine is not listening on port 47989 yet. Wait 1-2 min for first-boot setup to finish and click 'Check Bootstrap' — %s was left running.", target, vmLabel))
-		return 1
-	}
-
-	autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
-	if autoStop {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
-	} else {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
-	}
-	startedAt := time.Now()
-	if err := launchMoonlightForEnv(ctx, env, target, autoStop); err != nil {
-		out.Fail(err)
-		return 1
-	}
-	out.OK("moonlight", "Moonlight session ended")
-	if autoStop {
-		if time.Since(startedAt) < 5*time.Second {
-			out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", vmLabel))
-			return 0
-		}
-		out.Step("auto-stop", fmt.Sprintf("Moonlight closed — auto-stopping %s to halt GPU billing...", vmLabel))
-		if err := stopFn(ctx); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		out.OK("auto-stop", fmt.Sprintf("%s stopped (GPU billing halted)", vmLabel))
-	}
-	return 0
-}
-
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
@@ -331,57 +265,127 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
-	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
-	var relevant []string
-	var nonEmpty []string
-	for _, l := range allLines {
-		t := strings.TrimSpace(l)
-		if t == "" {
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != first && b != firstUpper {
 			continue
 		}
-		nonEmpty = append(nonEmpty, t)
-		low := strings.ToLower(t)
-
-		isFailureLine := strings.Contains(low, "[cloudrig] bootstrap failed") ||
-			strings.Contains(low, "c:\\cloudrig-failed") ||
-			strings.Contains(low, "cloudrig-failed")
-		isReadyLine := strings.Contains(low, "[cloudrig] bootstrap complete") ||
-			((strings.Contains(low, "c:\\cloudrig-ready") || strings.Contains(low, "cloudrig-ready")) &&
-				!strings.Contains(low, "remove-item") &&
-				!strings.Contains(low, "if not exist") &&
-				!strings.Contains(low, "not created") &&
-				!strings.Contains(low, "skipping"))
-
-		if isFailureLine {
-			failed = true
-			ready = false
-		} else if isReadyLine {
-			ready = true
-			failed = false
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
 		}
-
-		if strings.Contains(low, "[cloudrig]") ||
-			strings.Contains(low, "cloudrig-failed") ||
-			strings.Contains(low, "startup-script") ||
-			strings.Contains(low, "reinstall") ||
-			strings.Contains(low, "setupcomplete") ||
-			strings.Contains(low, "tailscale") ||
-			strings.Contains(low, "sunshine") ||
-			strings.Contains(low, "nvidia") ||
-			strings.Contains(low, "gcemetadatascripts") {
-			relevant = append(relevant, t)
+		if matched {
+			return true
 		}
 	}
+	return false
+}
+
+func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
+	const maxLines = 40
+	var relevant []string
+	var nonEmpty []string
+	statusKnown := false
+
+	rem := raw
+	for {
+		var line string
+		if idx := strings.LastIndexByte(rem, '\n'); idx >= 0 {
+			line = rem[idx+1:]
+			rem = rem[:idx]
+		} else {
+			line = rem
+			rem = ""
+		}
+
+		t := strings.TrimSpace(line)
+		if t != "" {
+			if strings.IndexByte(t, '\r') >= 0 {
+				t = strings.ReplaceAll(t, "\r", "")
+			}
+
+			if !statusKnown && containsASCIIFold(t, "cloudrig") {
+				isFailureLine := containsASCIIFold(t, "[cloudrig] bootstrap failed") ||
+					containsASCIIFold(t, "cloudrig-failed")
+				isReadyLine := !isFailureLine && (containsASCIIFold(t, "[cloudrig] bootstrap complete") ||
+					(containsASCIIFold(t, "cloudrig-ready") &&
+						!containsASCIIFold(t, "remove-item") &&
+						!containsASCIIFold(t, "if not exist") &&
+						!containsASCIIFold(t, "not created") &&
+						!containsASCIIFold(t, "skipping")))
+				if isFailureLine {
+					failed = true
+					statusKnown = true
+				} else if isReadyLine {
+					ready = true
+					statusKnown = true
+				}
+			}
+
+			if len(relevant) < maxLines {
+				if containsASCIIFold(t, "[cloudrig]") ||
+					containsASCIIFold(t, "cloudrig-failed") ||
+					containsASCIIFold(t, "startup-script") ||
+					containsASCIIFold(t, "reinstall") ||
+					containsASCIIFold(t, "setupcomplete") ||
+					containsASCIIFold(t, "tailscale") ||
+					containsASCIIFold(t, "sunshine") ||
+					containsASCIIFold(t, "nvidia") ||
+					containsASCIIFold(t, "gcemetadatascripts") {
+					if relevant == nil {
+						relevant = make([]string, 0, maxLines)
+					}
+					relevant = append(relevant, t)
+				} else if len(relevant) == 0 && len(nonEmpty) < maxLines {
+					if nonEmpty == nil {
+						nonEmpty = make([]string, 0, maxLines)
+					}
+					nonEmpty = append(nonEmpty, t)
+				}
+			}
+
+			if len(relevant) == maxLines && statusKnown {
+				break
+			}
+		}
+
+		if len(rem) == 0 {
+			break
+		}
+	}
+
 	chosen := relevant
 	if len(chosen) == 0 {
 		chosen = nonEmpty
 	}
-	if len(chosen) > 40 {
-		chosen = chosen[len(chosen)-40:]
-	}
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+	} else {
+		slices.Reverse(chosen)
+	}
+	for i, line := range chosen {
+		chosen[i] = stream.RedactSecrets(line)
 	}
 	if failed {
 		ready = false
@@ -603,16 +607,34 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", name))
 			return 1
 		}
+		startedVM := false
 		if st.Status != "RUNNING" {
 			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s in %s...", name, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, name); err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "GCP VM "+name, defaultStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", name),
+						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, name) })
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}
+			startedVM = true
 			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running in %s", name, c.Zone))
+			if refreshed, err := c.GetStatus(ctx, name); err == nil && refreshed != nil {
+				st = refreshed
+			}
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+name, st.ExternalIP, func(stopCtx context.Context) error {
+			refreshIP := func(rctx context.Context) (string, error) {
+				refreshed, err := c.GetStatus(rctx, name)
+				if err != nil {
+					return "", err
+				}
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, "GCP VM "+name, st.ExternalIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, name)
 			})
 		}
@@ -946,16 +968,34 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
 			return 1
 		}
+		startedVM := false
 		if st.Status != "RUNNING" {
 			out.Step("aws-start", "Starting AWS EC2 VM...")
 			if err := aws.StartInstance(ctx, env); err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "AWS EC2 VM", defaultStopTimeout,
+						"Startup cancelled — auto-stopping AWS EC2 VM to halt GPU billing...",
+						func(stopCtx context.Context) error { return aws.StopInstance(stopCtx, env) })
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}
-			out.OK("aws-start", "AWS EC2 VM started")
+			startedVM = true
+			out.OK("aws-start", "AWS EC2 VM is running")
+			if refreshed, err := aws.GetStatus(ctx, env); err == nil && refreshed != nil {
+				st = refreshed
+			}
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", st.ExternalIP, func(stopCtx context.Context) error {
+			refreshIP := func(rctx context.Context) (string, error) {
+				refreshed, err := aws.GetStatus(rctx, env)
+				if err != nil {
+					return "", err
+				}
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", st.ExternalIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return aws.StopInstance(stopCtx, env)
 			})
 		}
