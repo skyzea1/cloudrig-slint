@@ -46,7 +46,6 @@ type blockDeviceMapping struct {
 	DeviceName string         `json:"DeviceName"`
 	Ebs        ebsBlockDevice `json:"Ebs"`
 }
-
 type ec2Tag struct {
 	Key   string `json:"Key"`
 	Value string `json:"Value"`

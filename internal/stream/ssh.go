@@ -16,6 +16,19 @@ type BootstrapStatus struct {
 	Lines  []string `json:"lines"`
 }
 
+const bootstrapLogRemoteCmd = "if [ -f /var/lib/cloudrig/cloudrig-ready ] || [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
+
+var runSSHOutput = func(ctx context.Context, target, remoteCmd string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ssh",
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "ConnectTimeout=6",
+		"-o", "BatchMode=yes",
+		target,
+		remoteCmd,
+	)
+	return cmd.CombinedOutput()
+}
+
 // buildBootstrapLogSSHSpec returns the SSH target user and remote command for
 // inspecting bootstrap readiness and recent log lines on Linux or Windows VMs.
 func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
@@ -23,8 +36,7 @@ func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
 		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-failed') { Write-Output '__FAILED__' } elseif (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
 		return "Administrator@" + host, remoteCmd
 	}
-	remoteCmd = "if [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
-	return "gamer@" + host, remoteCmd
+	return "gamer@" + host, bootstrapLogRemoteCmd
 }
 
 func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
@@ -55,21 +67,15 @@ func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 
 // FetchBootstrapLog queries the cloud VM over Tailscale SSH for bootstrap
 // readiness and recent log lines. When osMode is "windows", it inspects
-// C:\cloudrig-ready and C:\cloudrig-bootstrap.log; otherwise it inspects
-// /var/run/cloudrig-ready and /var/log/cloudrig-bootstrap.log.
+// C:\cloudrig-failed, C:\cloudrig-ready, and C:\cloudrig-bootstrap.log;
+// otherwise it inspects /var/lib/cloudrig/cloudrig-ready (or legacy
+// /var/run/cloudrig-ready) and /var/log/cloudrig-bootstrap.log.
 func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStatus, error) {
 	if host == "" {
 		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
 	}
 	target, remoteCmd := buildBootstrapLogSSHSpec(host, osMode)
-	cmd := exec.CommandContext(ctx, "ssh",
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "ConnectTimeout=6",
-		"-o", "BatchMode=yes",
-		target,
-		remoteCmd,
-	)
-	out, err := cmd.CombinedOutput()
+	out, err := runSSHOutput(ctx, target, remoteCmd)
 	if err != nil {
 		return nil, fmt.Errorf("ssh to %s failed (VM may still be booting): %s: %w", target, strings.TrimSpace(string(out)), err)
 	}
