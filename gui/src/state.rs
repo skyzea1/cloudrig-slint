@@ -83,6 +83,8 @@ pub struct BoxStatus {
     pub sunshine_ready: bool,
     #[serde(default)]
     pub est_hourly_usd: f64,
+    #[serde(default)]
+    pub last_start_time: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
