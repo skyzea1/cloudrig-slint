@@ -388,6 +388,14 @@ func listEligibleAvailabilityZones(ctx context.Context, region, instType string)
 	return out, nil
 }
 
+func buildWindowsUserData(env *config.Env, customAMI string) string {
+	if strings.TrimSpace(customAMI) == "" {
+		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
+		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript)
+	}
+	return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+}
+
 // CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
 // Spot capacity fallback.
 func CreateInstance(ctx context.Context, env *config.Env) error {
@@ -438,12 +446,12 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			userData = gcp.BuildWindowsReinstallScript(env, false)
+			userData = buildWindowsUserData(env, "")
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			userData = "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+			userData = buildWindowsUserData(env, amiID)
 		}
 	} else {
 		script, err := gcp.BuildStartupScript(env)
