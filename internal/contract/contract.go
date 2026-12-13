@@ -17,7 +17,7 @@ type Command struct {
 // Registry lists every top-level command exposed by cloudrig.
 var Registry = []Command{
 	{Path: []string{"gcp"}, Summary: "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota", JSON: true},
-	{Path: []string{"aws"}, Summary: "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, quota, spend, watchdog", JSON: true},
+	{Path: []string{"aws"}, Summary: "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, quota, spend", JSON: true},
 	{Path: []string{"own"}, Summary: "stream to your own home PC / server via Tailscale or LAN (zero cloud cost): status, open", JSON: true},
 	{Path: []string{"status"}, Summary: "show status of the active cloud provider (GCP or AWS)", JSON: true},
 	{Path: []string{"open"}, Summary: "start the active cloud box if stopped and launch Moonlight (auto-stops on exit when enabled)", JSON: true},

@@ -138,36 +138,7 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.aws-spend-error != "" : Rectangle {
-            background: Theme.accent-red-soft;
-            border-color: Theme.accent-red;
-            border-width: 1px;
-            border-radius: Theme.radius-md;
-
-            HorizontalLayout {
-                padding: Theme.space-md;
-                spacing: Theme.space-sm;
-                alignment: start;
-
-                Text {
-                    text: "!";
-                    color: Theme.accent-red;
-                    font-size: Theme.font-body;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: AppState.aws-spend-error;
-                    color: #FCA5A5;
-                    font-size: Theme.font-sm;
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        if !AppState.has-aws-spend && AppState.aws-spend-error == "" : Text {
+        if !AppState.has-aws-spend : Text {
             text: "Click 'Refresh Live AWS Spend' to query your AWS Cost Explorer unblended month-to-date spend.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;

@@ -2,9 +2,11 @@ package aws
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -434,5 +436,65 @@ func TestDiscoverCriticalPathTwoStages(t *testing.T) {
 	// Two stages should take ~2*stageDelay (120ms); four serial stages would take >=4*stageDelay (240ms).
 	if elapsed >= 3*stageDelay {
 		t.Fatalf("Discover took %v, expected < %v (2-stage critical path instead of 4)", elapsed, 3*stageDelay)
+	}
+}
+
+func TestEstimateInstanceHourlyUSDFromSpotCache(t *testing.T) {
+	region := "test-aws-spot-cache"
+	defer os.Remove(awsSpotCachePath(region))
+
+	saveAWSSpotCache(region, map[string]float64{
+		"g4dn.xlarge": 0.194,
+	})
+
+	// Ensure cache hit does not invoke AWS CLI.
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected AWS CLI invocation on cache hit: %v", args)
+			return nil, nil
+		},
+		func(ctx context.Context, _ *http.Client) float64 { return 0 },
+	)
+
+	got := estimateInstanceHourlyUSD(context.Background(), region, "g4dn.xlarge", true)
+	if got != 0.19 {
+		t.Fatalf("estimateInstanceHourlyUSD(cached spot) = %.2f, want 0.19", got)
+	}
+}
+
+func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
+	if got := normalizeRFC3339("2026-12-12T10:15:30.123-08:00"); got != "2026-12-12T18:15:30Z" {
+		t.Fatalf("normalizeRFC3339 = %q, want 2026-12-12T18:15:30Z", got)
+	}
+	if got := normalizeRFC3339("  "); got != "" {
+		t.Fatalf("normalizeRFC3339(blank) = %q, want empty", got)
+	}
+
+	st := InstanceStatus{
+		Provider:      "aws",
+		Exists:        true,
+		InstanceID:    "i-123456",
+		Name:          "cloudrig-box",
+		Region:        "ap-southeast-1",
+		MachineType:   "g4dn.xlarge",
+		Spot:          true,
+		Status:        "RUNNING",
+		EstHourlyUSD:  0.19,
+		LastStartTime: "2026-12-12T18:15:30Z",
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("json.Marshal(InstanceStatus) failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if decoded["last_start_time"] != "2026-12-12T18:15:30Z" {
+		t.Fatalf("last_start_time = %v, want 2026-12-12T18:15:30Z", decoded["last_start_time"])
+	}
+	if decoded["est_hourly_usd"] != 0.19 {
+		t.Fatalf("est_hourly_usd = %v, want 0.19", decoded["est_hourly_usd"])
 	}
 }

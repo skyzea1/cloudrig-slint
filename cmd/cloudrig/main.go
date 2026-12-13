@@ -777,28 +777,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
-		cronExpr := env.Get("GCP_DAILY_STOP_CRON")
-		tz := env.Get("GCP_TIMEZONE")
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--cron":
-				if i+1 < len(args) {
-					cronExpr = args[i+1]
-					i++
-				}
-			case "--timezone":
-				if i+1 < len(args) {
-					tz = args[i+1]
-					i++
-				}
-			}
-		}
 		out.Step("gcp-watchdog", "Attaching GCP cloud-side daily stop schedule...")
-		if err := c.AttachDailyStopSchedule(ctx, name, cronExpr, tz); err != nil {
+		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", cronExpr, tz))
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
@@ -928,42 +912,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
 			}
-			if err := aws.DeleteDailyStopSchedule(ctx, env); err != nil {
-				out.Warn("Could not delete AWS daily stop schedule: " + err.Error())
-			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
 		return 0
-	case "watchdog":
-		cronOverride := ""
-		tzOverride := ""
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--cron":
-				if i+1 < len(args) {
-					cronOverride = args[i+1]
-					i++
-				}
-			case "--timezone":
-				if i+1 < len(args) {
-					tzOverride = args[i+1]
-					i++
-				}
-			}
-		}
-		out.Step("aws-watchdog", "Configuring AWS EventBridge Scheduler daily forced stop...")
-		info, err := aws.EnsureDailyStopSchedule(ctx, env, cronOverride, tzOverride)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		if out.JSON {
-			return printJSONOrFail(out, info)
-		}
-		out.OK("aws-watchdog", fmt.Sprintf("AWS EventBridge daily stop armed: %s (%s %s)", info.Name, info.Schedule, info.TimeZone))
-		return 0
 	default:
-		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|quota|spend|watchdog]")
+		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|quota|spend]")
 		return 1
 	}
 }

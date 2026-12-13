@@ -655,48 +655,13 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_arm_daily_stop(move || {
+            logic.on_arm_gcp_daily_stop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let state = ui.global::<AppState>();
-                    let mut c = ctrl.borrow_mut();
-                    match c.provider {
-                        Provider::Gcp => {
-                            let cron = state.get_gcp_daily_stop_cron().trim().to_string();
-                            let tz = state.get_gcp_timezone().trim().to_string();
-                            c.config.insert("GCP_DAILY_STOP_CRON".into(), cron.clone());
-                            c.config.insert("GCP_TIMEZONE".into(), tz.clone());
-                            c.start_action(
-                                &ui,
-                                vec![
-                                    "gcp".into(),
-                                    "watchdog".into(),
-                                    "--cron".into(),
-                                    cron,
-                                    "--timezone".into(),
-                                    tz,
-                                ],
-                                "Arm GCP Daily Stop",
-                            );
-                        }
-                        Provider::Aws => {
-                            let cron = state.get_aws_daily_stop_cron().trim().to_string();
-                            let tz = state.get_aws_timezone().trim().to_string();
-                            c.config.insert("AWS_DAILY_STOP_CRON".into(), cron.clone());
-                            c.config.insert("AWS_TIMEZONE".into(), tz.clone());
-                            c.start_action(
-                                &ui,
-                                vec![
-                                    "aws".into(),
-                                    "watchdog".into(),
-                                    "--cron".into(),
-                                    cron,
-                                    "--timezone".into(),
-                                    tz,
-                                ],
-                                "Arm AWS Daily Stop",
-                            );
-                        }
-                    }
+                    ctrl.borrow_mut().start_action(
+                        &ui,
+                        vec!["gcp".into(), "watchdog".into()],
+                        "Arm GCP Daily Stop",
+                    );
                 }
             });
         }
@@ -707,9 +672,7 @@ impl AppController {
             logic.on_check_quotas(move || {
                 if let Some(ui) = weak.upgrade() {
                     let c = ctrl.borrow();
-                    let state = ui.global::<AppState>();
-                    state.set_checking_quota(true);
-                    state.set_quota_error(SharedString::default());
+                    ui.global::<AppState>().set_checking_quota(true);
                     backend::fetch_quota(c.tx.clone(), c.provider);
                 }
             });
@@ -777,9 +740,7 @@ impl AppController {
             logic.on_refresh_aws_spend(move || {
                 if let Some(ui) = weak.upgrade() {
                     let c = ctrl.borrow();
-                    let state = ui.global::<AppState>();
-                    state.set_checking_spend(true);
-                    state.set_aws_spend_error(SharedString::default());
+                    ui.global::<AppState>().set_checking_spend(true);
                     backend::fetch_aws_spend(c.tx.clone());
                 }
             });
@@ -1251,42 +1212,14 @@ impl AppController {
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
                 BackendEvent::QuotaLoaded(rep) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_quota(false);
-                    state.set_quota_error(SharedString::default());
+                    ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
                 }
-                BackendEvent::QuotaError(err) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_quota(false);
-                    let msg = format!(
-                        "Quota check failed: {err}. Re-authenticate or check network and click Check Live GPU Quotas to retry."
-                    );
-                    state.set_quota_error(msg.clone().into());
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
-                    self.show_toast(ui, false, msg.clone());
-                    self.push_ui_log(ui, "warn", msg);
-                }
                 BackendEvent::AwsSpendLoaded(rep) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_spend(false);
-                    state.set_aws_spend_error(SharedString::default());
+                    ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
-                }
-                BackendEvent::AwsSpendError(err) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_spend(false);
-                    let msg = format!(
-                        "AWS spend check failed: {err}. Verify AWS credentials or Cost Explorer access and click Refresh Live AWS Spend to retry."
-                    );
-                    state.set_aws_spend_error(msg.clone().into());
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
-                    self.show_toast(ui, false, msg.clone());
-                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::UpdateChecked(info) => {
                     self.update_info = Some(info);
@@ -1423,9 +1356,6 @@ impl AppController {
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
-        state.set_quota_error(SharedString::default());
-        state.set_aws_spend_error(SharedString::default());
-        state.set_active_daily_stop_schedule(SharedString::default());
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -1935,8 +1865,6 @@ impl AppController {
             max_session_hours: state.get_game_max_session_hours().to_string(),
             gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
             gcp_timezone: state.get_gcp_timezone().to_string(),
-            aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
-            aws_timezone: state.get_aws_timezone().to_string(),
         }
     }
 
@@ -1986,7 +1914,7 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries = settings::serialize_safety_settings(
             &Self::safety_settings_from_state(&state),
-            Some(self.provider),
+            self.provider == Provider::Gcp,
         );
         self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
@@ -2109,8 +2037,6 @@ impl AppController {
         state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
         state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
         state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
-        state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
-        state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -3012,34 +2938,9 @@ impl AppController {
                             warn: unattached,
                         });
                     }
-                    for sc in &disc.schedules {
-                        res_rows.push(ResourceRow {
-                            kind: "Schedule".into(),
-                            name: sc.name.clone().into(),
-                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone).into(),
-                            status: "Armed".into(),
-                            warn: false,
-                        });
-                    }
                 }
             }
         }
-
-        let active_schedule = match self.provider {
-            Provider::Gcp => self
-                .gcp_disc
-                .as_ref()
-                .and_then(|d| d.schedules.first())
-                .map(|sc| format!("{} — {} ({})", sc.name, sc.schedule, sc.time_zone))
-                .unwrap_or_default(),
-            Provider::Aws => self
-                .aws_disc
-                .as_ref()
-                .and_then(|d| d.schedules.first())
-                .map(|sc| format!("{} — {} ({})", sc.name, sc.schedule, sc.time_zone))
-                .unwrap_or_default(),
-        };
-        state.set_active_daily_stop_schedule(active_schedule.into());
 
         state.set_active_vm_count(running_count);
         state.set_active_vms(ModelRc::new(VecModel::from(vm_rows)));
@@ -3727,28 +3628,11 @@ mod tests {
     }
 
     #[test]
-    fn test_controller_error_recovery_and_session_timer_restoration() {
+    fn test_controller_session_timer_restoration() {
         let ui = AppWindow::new().expect("create AppWindow");
         let mut ctrl = AppController::new();
 
-        // 1. Verify QuotaError and AwsSpendError reset checking flags and surface banners/toasts
-        let state = ui.global::<AppState>();
-        state.set_checking_quota(true);
-        state.set_checking_spend(true);
-
-        let _ = ctrl.tx.send(BackendEvent::QuotaError("AWS credentials expired".into()));
-        let _ = ctrl.tx.send(BackendEvent::AwsSpendError("Cost Explorer AccessDenied".into()));
-        ctrl.poll_events(&ui);
-
-        assert!(!state.get_checking_quota());
-        assert!(state.get_quota_error().as_str().contains("AWS credentials expired"));
-
-        assert!(!state.get_checking_spend());
-        assert!(state.get_aws_spend_error().as_str().contains("Cost Explorer AccessDenied"));
-        assert!(!state.get_banner_ok());
-        assert!(state.get_toast_visible());
-
-        // 2. Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
+        // Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
         ctrl.currency = Currency::Usd;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

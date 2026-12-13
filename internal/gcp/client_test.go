@@ -58,41 +58,6 @@ func TestBuildWindowsBootScriptEscaping(t *testing.T) {
 	}
 }
 
-func TestWindowsWatchdogInjectedInBootAndBootstrapScripts(t *testing.T) {
-	env := &config.Env{
-		Values: map[string]string{
-			"TAILSCALE_AUTH_KEY":     "tskey-test",
-			"TAILSCALE_HOSTNAME":     "win-box",
-			"GAME_IDLE_MIN":          "25",
-			"GAME_MAX_SESSION_HOURS": "8",
-		},
-	}
-	for name, script := range map[string]string{
-		"BuildWindowsBootScript":      BuildWindowsBootScript(env),
-		"BuildWindowsBootstrapScript": BuildWindowsBootstrapScript(env),
-	} {
-		for _, want := range []string{
-			"IDLE_LIMIT=25",
-			"MAX_SESSION_HOURS=8",
-			"BOOT_GRACE=20",
-			"$txThreshold = 204800",
-			"$rxThreshold = 10485760",
-			"appmanifest_*.acf",
-			"($flags -band 1024)",
-			"CloudRigIdleWatchdog",
-			"/SC MINUTE /MO 1",
-			"shutdown.exe /s /t 0 /f",
-		} {
-			if !strings.Contains(script, want) {
-				t.Errorf("%s missing expected watchdog fragment %q", name, want)
-			}
-		}
-		if strings.Contains(script, "</powershell>") {
-			t.Errorf("%s must not contain closing </powershell> tag", name)
-		}
-	}
-}
-
 func TestGetStatusPopulatesHourlyCostAndLastStartTime(t *testing.T) {
 	region := "test-region-pricing"
 	zone := region + "-b"

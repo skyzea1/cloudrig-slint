@@ -56,7 +56,6 @@ type DiscoveryResult struct {
 	Presets   []MachineOption `json:"presets"`
 	Instances []VMInfo        `json:"instances"`
 	Disks     []DiskInfo      `json:"disks"`
-	Schedules []ScheduleInfo  `json:"schedules"`
 	USDToMYR  float64         `json:"usd_to_myr,omitempty"`
 	Warnings  []string        `json:"warnings,omitempty"`
 }
@@ -83,10 +82,9 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		livePresets []MachineOption
 		instances   []VMInfo
 		disks       []DiskInfo
-		schedules   []ScheduleInfo
 		wg          sync.WaitGroup
 	)
-	wg.Add(6)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		fxRate = fetchUSDToMYRFunc(ctx, nil)
@@ -109,10 +107,6 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	go func() {
 		defer wg.Done()
 		disks = listVolumes(discoverCtx, region)
-	}()
-	go func() {
-		defer wg.Done()
-		schedules = ListDailyStopSchedules(discoverCtx, region)
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
@@ -144,7 +138,6 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}
 	res.Instances = instances
 	res.Disks = disks
-	res.Schedules = schedules
 
 	return res
 }
