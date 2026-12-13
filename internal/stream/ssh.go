@@ -60,7 +60,7 @@ func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 		if trimmed == "__INSTALLING__" {
 			continue
 		}
-		lines = append(lines, strings.TrimRight(l, "\r"))
+		lines = append(lines, RedactSecrets(strings.TrimRight(l, "\r")))
 	}
 	return &BootstrapStatus{Host: host, Ready: ready && !failed, Failed: failed, Lines: lines}
 }
@@ -77,7 +77,7 @@ func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStat
 	target, remoteCmd := buildBootstrapLogSSHSpec(host, osMode)
 	out, err := runSSHOutput(ctx, target, remoteCmd)
 	if err != nil {
-		return nil, fmt.Errorf("ssh to %s failed (VM may still be booting): %s: %w", target, strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("ssh to %s failed (VM may still be booting): %s: %w", target, RedactSecrets(strings.TrimSpace(string(out))), err)
 	}
 	return parseBootstrapLogOutput(host, string(out)), nil
 }
