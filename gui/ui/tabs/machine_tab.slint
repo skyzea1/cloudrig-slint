@@ -491,6 +491,12 @@ export component MachineTab inherits VerticalLayout {
             HorizontalLayout {
                 spacing: Theme.space-sm;
                 ActionButton {
+                    text: AppState.testing-latency ? "Testing..." : "Test Latency";
+                    compact: true;
+                    enabled: !AppState.testing-latency && AppState.backend-ok;
+                    clicked => { AppLogic.test-latency(); }
+                }
+                ActionButton {
                     text: "Refresh Catalog";
                     compact: true;
                     enabled: !AppState.busy && AppState.backend-ok;
@@ -518,6 +524,12 @@ export component MachineTab inherits VerticalLayout {
                 label: AppState.provider-index == 0 ? "Region" : "AWS Region";
                 required: true;
                 stacked: true;
+                label-trailing: AppState.testing-latency ? "Probing regions..."
+                    : (AppState.has-latency-report ? "Sorted by lowest latency" : "");
+                label-trailing-color: AppState.testing-latency ? Theme.accent-sky : Theme.text-muted;
+                hint: AppState.testing-latency ? "Probing regions..."
+                    : (AppState.has-latency-report ? "Sorted by lowest latency" : "");
+                show-hint: false;
                 input-height: 36px;
                 horizontal-stretch: 1;
                 model: AppState.region-options;
@@ -529,11 +541,86 @@ export component MachineTab inherits VerticalLayout {
                 label: "Zone";
                 required: true;
                 stacked: true;
+                label-trailing: "Auto-selects best availability";
+                hint: "Auto-selects best availability";
+                show-hint: false;
                 input-height: 36px;
                 horizontal-stretch: 1;
                 model: AppState.zone-options;
                 current-index <=> AppState.selected-zone-index;
                 selected => { AppLogic.select-zone(self.current-index); }
+            }
+        }
+
+        // Slim Recessed Latency Recommendation & Status Strip
+        if AppState.testing-latency || AppState.has-latency-report : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                if AppState.testing-latency : HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: "Testing...";
+                            accent: Theme.accent-sky;
+                            bg: Theme.accent-sky-soft;
+                        }
+                    }
+                    Text {
+                        text: "Measuring TCP round-trip latency across \{AppState.provider-short} regions...";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if !AppState.testing-latency && AppState.has-latency-report : HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    if AppState.fastest-region-label != "" : VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: AppState.fastest-region-label;
+                            accent: Theme.accent-green;
+                            bg: Theme.accent-green-soft;
+                        }
+                    }
+
+                    if AppState.selected-region-latency-text != "" : VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: AppState.selected-region-latency-text;
+                            accent: AppState.selected-region-latency-tier == "good" ? Theme.accent-green
+                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber
+                                : Theme.accent-red;
+                            bg: AppState.selected-region-latency-tier == "good" ? Theme.accent-green-soft
+                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber-soft
+                                : Theme.accent-red-soft;
+                        }
+                    }
+                }
+
+                if !AppState.testing-latency && AppState.can-use-fastest-region : ActionButton {
+                    text: "Use Fastest Region";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { AppLogic.use-fastest-region(); }
+                }
             }
         }
 

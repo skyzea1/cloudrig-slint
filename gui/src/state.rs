@@ -131,8 +131,7 @@ pub struct GcpPreset {
     pub built_in_gpu: bool,
     #[serde(default)]
     pub gpu_count: f64,
-    #[serde(default)]
-    pub gpu_count_label: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
@@ -143,8 +142,6 @@ pub struct GcpPreset {
     pub est_ondemand_usd_per_hour: f64,
     #[serde(default)]
     pub live_price: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub zones: Vec<String>,
 }
 
 impl GcpPreset {
@@ -173,22 +170,6 @@ impl GcpPreset {
             return self.effective_gpu_count().ceil().max(1.0) as i32;
         }
         self.max_gpu_count.max(1)
-    }
-
-    pub fn effective_gpu_count_label(&self) -> String {
-        if !self.gpu_count_label.trim().is_empty() {
-            return self.gpu_count_label.trim().to_string();
-        }
-        let c = self.effective_gpu_count();
-        if (c - 0.125).abs() < 0.001 {
-            "1/8".into()
-        } else if (c - 0.25).abs() < 0.001 {
-            "1/4".into()
-        } else if (c - 0.5).abs() < 0.001 {
-            "1/2".into()
-        } else {
-            (c.round().max(1.0) as i32).to_string()
-        }
     }
 }
 
@@ -338,8 +319,7 @@ pub struct QuotaItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuotaReport {
-    #[serde(default)]
-    pub provider: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub all_ok: bool,
     #[serde(default)]
@@ -368,6 +348,36 @@ pub struct AwsSpendReport {
     pub note: String,
     #[serde(default)]
     pub console_url: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RegionLatency {
+    #[serde(default)]
+    pub region: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub median_ms: i32,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LatencyReport {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub recommended_region: String,
+    #[serde(default)]
+    pub recommended_ms: i32,
+    #[serde(default)]
+    pub duration_ms: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub regions: Vec<RegionLatency>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -412,6 +422,8 @@ pub enum BackendEvent {
     AwsDiscovered(AwsDiscovery),
     QuotaLoaded(QuotaReport),
     AwsSpendLoaded(AwsSpendReport),
+    LatencyLoaded(LatencyReport),
+    LatencyError(String),
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
@@ -435,4 +447,155 @@ pub enum BackendEvent {
         message: String,
         error_hint: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_shared_aws_discovery_fixture() {
+        let raw = include_str!("../../testdata/fixtures/aws_discovery.json");
+        let disc: AwsDiscovery =
+            serde_json::from_str(raw).expect("aws_discovery.json should deserialize");
+
+        assert_eq!(disc.regions, vec!["ap-southeast-1", "us-east-1"]);
+        assert_eq!(disc.presets.len(), 1);
+        assert_eq!(disc.presets[0].machine_type, "g4dn.xlarge");
+        assert!((disc.presets[0].est_spot_usd_per_hour - 0.16).abs() < 1e-9);
+        assert!(disc.presets[0].live_price);
+
+        assert_eq!(disc.instances.len(), 2);
+        assert_eq!(disc.instances[0].name, "cloudrig-spot");
+        assert_eq!(disc.instances[0].instance_id, "i-0abc1234567890def");
+        assert_eq!(disc.instances[0].status, "RUNNING");
+        assert_eq!(disc.instances[0].machine_type, "g4dn.xlarge");
+        assert_eq!(disc.instances[0].external_ip, "198.51.100.10");
+        assert!(disc.instances[0].spot);
+
+        assert_eq!(disc.instances[1].name, "i-0fed0987654321cba");
+        assert_eq!(disc.instances[1].status, "STOPPED");
+        assert!(!disc.instances[1].spot);
+
+        assert_eq!(disc.disks.len(), 1);
+        assert_eq!(disc.disks[0].size_gb, "100");
+        assert!((disc.usd_to_myr - 4.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deserializes_shared_gcp_quota_report_fixture() {
+        let raw = include_str!("../../testdata/fixtures/gcp_quota_report.json");
+        let rep: QuotaReport =
+            serde_json::from_str(raw).expect("gcp_quota_report.json should deserialize");
+
+        assert!(rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj"
+        );
+        assert_eq!(rep.quotas.len(), 2);
+        assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
+        assert_eq!(rep.quotas[0].scope, "global");
+        assert!((rep.quotas[0].limit - 2.0).abs() < 1e-9);
+        assert!((rep.quotas[0].usage - 1.0).abs() < 1e-9);
+        assert!(rep.quotas[0].ok);
+        assert_eq!(rep.quotas[1].metric, "PREEMPTIBLE_NVIDIA_T4_GPUS");
+        assert!(rep.quotas[1].ok);
+    }
+
+    #[test]
+    fn deserializes_shared_ndjson_events_fixture() {
+        let raw = include_str!("../../testdata/fixtures/ndjson_events.jsonl");
+        let events: Vec<NdjsonEvent> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("ndjson event line should deserialize"))
+            .collect();
+
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].t, "step");
+        assert_eq!(events[0].state, "running");
+        assert_eq!(events[0].text, "Starting GCP VM...");
+        assert_eq!(events[1].t, "step");
+        assert_eq!(events[1].state, "ok");
+        assert_eq!(events[2].t, "warn");
+        assert_eq!(events[3].t, "error");
+        assert_eq!(events[4].t, "end");
+    }
+
+    #[test]
+    fn deserializes_null_slices_as_empty_vecs() {
+        let raw = r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
+        let disc: AwsDiscovery =
+            serde_json::from_str(raw).expect("null slices should default to empty vecs");
+        assert!(disc.regions.is_empty());
+        assert!(disc.presets.is_empty());
+        assert!(disc.instances.is_empty());
+        assert!(disc.disks.is_empty());
+        assert!(disc.warnings.is_empty());
+    }
+
+    #[test]
+    fn gcp_preset_ignores_backend_gpu_count_label_and_zones() {
+        let raw = r#"{
+            "machine_type": "g2-standard-4",
+            "gpu_type": "nvidia-l4",
+            "gpu_label": "NVIDIA L4",
+            "built_in_gpu": true,
+            "gpu_count": 1.0,
+            "gpu_count_label": "1",
+            "max_gpu_count": 1,
+            "gpu_spot_usd_per_hour": 0.25,
+            "est_spot_usd_per_hour": 0.35,
+            "est_ondemand_usd_per_hour": 0.85,
+            "live_price": true,
+            "zones": ["asia-southeast1-a", "asia-southeast1-b"]
+        }"#;
+
+        let preset: GcpPreset = serde_json::from_str(raw).expect("GcpPreset should deserialize");
+        assert_eq!(preset.machine_type, "g2-standard-4");
+        assert_eq!(preset.gpu_type, "nvidia-l4");
+        assert_eq!(preset.gpu_label, "NVIDIA L4");
+        assert!(preset.built_in_gpu);
+        assert_eq!(preset.gpu_count, 1.0);
+        assert_eq!(preset.max_gpu_count, 1);
+        assert!(preset.live_price);
+        assert!(preset.effective_built_in());
+        assert_eq!(preset.effective_gpu_count(), 1.0);
+        assert_eq!(preset.effective_max_gpu_count(), 1);
+    }
+
+    #[test]
+    fn quota_report_ignores_backend_provider_field() {
+        let raw = r#"{
+            "provider": "gcp",
+            "all_ok": true,
+            "console_url": "https://console.cloud.google.com/iam-admin/quotas",
+            "warnings": ["Heads up"],
+            "quotas": [
+                {
+                    "metric": "NVIDIA_L4_GPUS",
+                    "code": "L4",
+                    "name": "NVIDIA L4 GPUs",
+                    "scope": "asia-southeast1",
+                    "unit": "GPUs",
+                    "limit": 4.0,
+                    "usage": 1.0,
+                    "ok": true,
+                    "note": ""
+                }
+            ]
+        }"#;
+
+        let report: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        assert!(report.all_ok);
+        assert_eq!(
+            report.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas"
+        );
+        assert_eq!(report.warnings, vec!["Heads up"]);
+        assert_eq!(report.quotas.len(), 1);
+        assert_eq!(report.quotas[0].metric, "NVIDIA_L4_GPUS");
+        assert!(report.quotas[0].ok);
+    }
 }

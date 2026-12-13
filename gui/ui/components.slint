@@ -68,7 +68,7 @@ export component ActionButton inherits Rectangle {
     property <color> hover-bg:
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
-        : root.variant == "danger" ? #4D1B22
+        : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
 
@@ -420,6 +420,8 @@ export component LabeledComboBox inherits VerticalLayout {
     in property <color> label-color: Theme.text-secondary;
     in property <length> label-font-size: root.stacked ? Theme.font-xs : Theme.font-sm;
     in property <int> label-font-weight: 600;
+    in property <string> label-trailing: "";
+    in property <color> label-trailing-color: Theme.text-muted;
     in property <length> row-spacing: Theme.space-md;
     in property <length> input-height: 34px;
     in property <length> input-width: 0px;
@@ -442,11 +444,21 @@ export component LabeledComboBox inherits VerticalLayout {
         spacing: 2px;
         alignment: start;
 
-        Text {
-            text: root.required ? "\{root.label} *" : root.label;
-            color: root.label-color;
-            font-size: root.label-font-size;
-            font-weight: root.label-font-weight;
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-xs;
+
+            Text {
+                text: root.required ? "\{root.label} *" : root.label;
+                color: root.label-color;
+                font-size: root.label-font-size;
+                font-weight: root.label-font-weight;
+            }
+            if root.label-trailing != "" : Text {
+                text: root.label-trailing;
+                color: root.label-trailing-color;
+                font-size: Theme.font-xs;
+            }
         }
         if root.show-hint && root.hint != "" : Text {
             text: root.hint;
