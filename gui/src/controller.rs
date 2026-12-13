@@ -22,6 +22,25 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+const PRESET_TIMEZONES: &[&str] = &[
+    "Asia/Kuala_Lumpur",
+    "Asia/Singapore",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Hong_Kong",
+    "Asia/Bangkok",
+    "Asia/Jakarta",
+    "Asia/Kolkata",
+    "Australia/Sydney",
+    "Europe/London",
+    "Europe/Berlin",
+    "America/New_York",
+    "America/Chicago",
+    "America/Los_Angeles",
+    "UTC",
+];
+const CUSTOM_TIMEZONE_INDEX: i32 = 15;
+
 pub struct AppController {
     provider: Provider,
     currency: Currency,
@@ -148,6 +167,7 @@ impl AppController {
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
+            ctrl.sync_safety_schedule_preview(ui);
             let startup_level = if ctrl.backend_ok { "ui" } else { "error" };
             let startup_msg = format!(
                 "CloudRig {} started (provider={}, backend={}, bin={})",
@@ -394,7 +414,7 @@ impl AppController {
                             "Moonlight PIN Pairing",
                         );
                     } else {
-                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
+                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
                         let state = ui.global::<AppState>();
                         state.set_banner_ok(false);
                         state.set_banner_text(msg.into());
@@ -519,9 +539,14 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let val = if idx == 1 { "windows" } else { "linux" };
+                    let os_label = if idx == 1 {
+                        "Windows 11 Pro (Automated Setup)"
+                    } else {
+                        "Linux (Ubuntu 22.04 + Steam)"
+                    };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
-                    c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
+                    c.push_ui_log(&ui, "ui", format!("Operating system set to {os_label}"));
                     c.sync_vm_specs(&ui);
                     c.save_entries(&ui, "machine", "VM OS Mode", vec![("VM_OS_MODE".into(), val.into())], false);
                 }
@@ -534,31 +559,31 @@ impl AppController {
             logic.on_select_disk_type(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let (key, val) = match c.provider {
+                    let (key, val, tier_label) = match c.provider {
                         Provider::Gcp => {
-                            let v = match idx {
-                                1 => "pd-ssd",
-                                2 => "pd-standard",
-                                _ => "pd-balanced",
+                            let (v, label) = match idx {
+                                1 => ("pd-ssd", "Fast Performance SSD"),
+                                2 => ("pd-standard", "Budget HDD"),
+                                _ => ("pd-balanced", "Balanced SSD"),
                             };
                             ui.global::<AppState>().set_gcp_disk_type_index(idx);
-                            ("GCP_DISK_TYPE", v)
+                            ("GCP_DISK_TYPE", v, label)
                         }
                         Provider::Aws => {
-                            let v = match idx {
-                                1 => "gp2",
-                                2 => "io2",
-                                _ => "gp3",
+                            let (v, label) = match idx {
+                                1 => ("gp2", "Standard SSD"),
+                                2 => ("io2", "High-Speed IOPS SSD"),
+                                _ => ("gp3", "General Purpose SSD"),
                             };
                             ui.global::<AppState>().set_aws_disk_type_index(idx);
-                            ("AWS_DISK_TYPE", v)
+                            ("AWS_DISK_TYPE", v, label)
                         }
                     };
                     c.config.insert(key.into(), val.into());
-                    c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
+                    c.push_ui_log(&ui, "ui", format!("Storage tier changed to {tier_label}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(&ui, "machine", "Disk Type", vec![(key.into(), val.into())], false);
+                    c.save_entries(&ui, "machine", "Storage Tier", vec![(key.into(), val.into())], false);
                 }
             });
         }
@@ -646,6 +671,71 @@ impl AppController {
         }
 
         // Safety actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_daily_stop_time(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let hour = idx.clamp(0, 23);
+                    let state = ui.global::<AppState>();
+                    state.set_gcp_daily_stop_time_index(hour);
+                    state.set_gcp_daily_stop_cron(format!("0 {hour} * * *").into());
+                    state.set_safety_dirty(true);
+                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_gcp_timezone(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_gcp_timezone_index(idx);
+                    if let Some(&tz) = PRESET_TIMEZONES.get(idx as usize) {
+                        state.set_gcp_timezone(tz.into());
+                    }
+                    state.set_safety_dirty(true);
+                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_custom_cron(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_gcp_use_custom_cron(enabled);
+                    if !enabled {
+                        let raw_cron = state.get_gcp_daily_stop_cron().to_string();
+                        if let Some(hour) = parse_standard_daily_hour(&raw_cron) {
+                            state.set_gcp_daily_stop_time_index(hour);
+                        } else {
+                            let hour = state.get_gcp_daily_stop_time_index().clamp(0, 23);
+                            state.set_gcp_daily_stop_cron(format!("0 {hour} * * *").into());
+                        }
+                        let raw_tz = state.get_gcp_timezone().to_string();
+                        state.set_gcp_timezone_index(timezone_index_from_iana(&raw_tz));
+                    }
+                    state.set_safety_dirty(true);
+                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_update_schedule_preview(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                }
+            });
+        }
+
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
@@ -1772,16 +1862,30 @@ impl AppController {
                     self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
                     entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
-                entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
-                entries.push(("GCP_GPU_TYPE".into(), gpu_type));
+                entries.push(("GCP_MACHINE_TYPE".into(), machine_type.clone()));
+                entries.push(("GCP_GPU_TYPE".into(), gpu_type.clone()));
             }
             Provider::Aws => {
                 self.config
                     .insert("AWS_INSTANCE_TYPE".into(), machine_type.clone());
-                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type));
+                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type.clone()));
             }
         }
-        self.push_ui_log(ui, "ui", format!("Selected machine preset: {entries:?}"));
+        let log_msg = match self.provider {
+            Provider::Gcp => {
+                let gpu_clean = gpu_type.trim();
+                if gpu_clean.is_empty() {
+                    format!("Selected machine: {machine_type}")
+                } else if Self::gpu_count_eq(self.selected_gpu_count, 1.0) {
+                    format!("Selected machine: {machine_type} ({gpu_clean})")
+                } else {
+                    let cnt = Self::format_gpu_count(self.selected_gpu_count);
+                    format!("Selected machine: {machine_type} ({cnt}x {gpu_clean})")
+                }
+            }
+            Provider::Aws => format!("Selected instance: {machine_type}"),
+        };
+        self.push_ui_log(ui, "ui", log_msg);
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
@@ -1923,8 +2027,22 @@ impl AppController {
             ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
         ];
         if self.provider == Provider::Gcp {
-            entries.push(("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()));
-            entries.push(("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()));
+            let cron = state.get_gcp_daily_stop_cron().trim().to_string();
+            let tz = state.get_gcp_timezone().trim().to_string();
+            if let Err(err) = validate_cron_expr(&cron) {
+                state.set_banner_ok(false);
+                state.set_banner_text(err.clone().into());
+                self.show_toast(ui, false, err);
+                return;
+            }
+            if let Err(err) = validate_iana_timezone(&tz) {
+                state.set_banner_ok(false);
+                state.set_banner_text(err.clone().into());
+                self.show_toast(ui, false, err);
+                return;
+            }
+            entries.push(("GCP_DAILY_STOP_CRON".into(), cron));
+            entries.push(("GCP_TIMEZONE".into(), tz));
         }
         for (k, v) in &entries {
             self.config.insert(k.clone(), v.clone());
@@ -1955,6 +2073,22 @@ impl AppController {
             3 => "AV1",
             _ => "auto",
         };
+        let gcp_cron = state.get_gcp_daily_stop_cron().trim().to_string();
+        let gcp_tz = state.get_gcp_timezone().trim().to_string();
+        if self.provider == Provider::Gcp {
+            if let Err(err) = validate_cron_expr(&gcp_cron) {
+                state.set_banner_ok(false);
+                state.set_banner_text(err.clone().into());
+                self.show_toast(ui, false, err);
+                return;
+            }
+            if let Err(err) = validate_iana_timezone(&gcp_tz) {
+                state.set_banner_ok(false);
+                state.set_banner_text(err.clone().into());
+                self.show_toast(ui, false, err);
+                return;
+            }
+        }
 
         let entries: Vec<(String, String)> = vec![
             ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
@@ -2128,8 +2262,18 @@ impl AppController {
         ));
         state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
         state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
-        state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
-        state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+        let cron_val = get("GCP_DAILY_STOP_CRON", "0 4 * * *");
+        let tz_val = get("GCP_TIMEZONE", "Asia/Kuala_Lumpur");
+        state.set_gcp_daily_stop_cron(cron_val.clone().into());
+        state.set_gcp_timezone(tz_val.clone().into());
+        if let Some(hour) = parse_standard_daily_hour(&cron_val) {
+            state.set_gcp_use_custom_cron(false);
+            state.set_gcp_daily_stop_time_index(hour);
+        } else {
+            state.set_gcp_use_custom_cron(true);
+        }
+        state.set_gcp_timezone_index(timezone_index_from_iana(&tz_val));
+        self.sync_safety_schedule_preview(ui);
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -2188,18 +2332,26 @@ impl AppController {
         )
     }
 
+    fn sync_safety_schedule_preview(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let cron = state.get_gcp_daily_stop_cron().to_string();
+        let tz = state.get_gcp_timezone().to_string();
+        let preview = format_schedule_preview(&cron, &tz);
+        state.set_gcp_schedule_preview(preview.into());
+    }
+
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
         let state = ui.global::<AppState>();
         match self.provider {
             Provider::Gcp => match state.get_gcp_disk_type_index() {
-                1 => (0.17, "pd-ssd"),
-                2 => (0.04, "pd-standard"),
-                _ => (0.10, "pd-balanced"),
+                1 => (0.17, "Fast Performance SSD"),
+                2 => (0.04, "Budget HDD"),
+                _ => (0.10, "Balanced SSD"),
             },
             Provider::Aws => match state.get_aws_disk_type_index() {
-                1 => (0.10, "gp2"),
-                2 => (0.125, "io2"),
-                _ => (0.08, "gp3"),
+                1 => (0.10, "Standard SSD"),
+                2 => (0.125, "High-Speed IOPS SSD"),
+                _ => (0.08, "General Purpose SSD"),
             },
         }
     }
@@ -2745,9 +2897,9 @@ impl AppController {
         let os_text = if is_win {
             let dd_url = state.get_win_dd_image_url().trim().to_string();
             let reinstall_label = if dd_url.is_empty() {
-                "Windows 11 Pro (reinstall.sh ISO + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Automated Setup + Gaming Drivers)".to_string()
             } else {
-                "Windows 11 Pro (reinstall.sh DD + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Custom Image + Gaming Drivers)".to_string()
             };
             match self.provider {
                 Provider::Gcp => {
@@ -3626,5 +3778,169 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+fn parse_standard_daily_hour(cron: &str) -> Option<i32> {
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let min: u32 = parts[0].parse().ok()?;
+    let hour: i32 = parts[1].parse().ok()?;
+    if min == 0 && (0..=23).contains(&hour) && parts[2] == "*" && parts[3] == "*" && parts[4] == "*" {
+        Some(hour)
+    } else {
+        None
+    }
+}
+
+fn timezone_index_from_iana(tz: &str) -> i32 {
+    let trimmed = tz.trim();
+    PRESET_TIMEZONES
+        .iter()
+        .position(|&p| p.eq_ignore_ascii_case(trimmed))
+        .map(|i| i as i32)
+        .unwrap_or(CUSTOM_TIMEZONE_INDEX)
+}
+
+fn format_12h_time(hour: i32, minute: u32) -> String {
+    let h24 = hour.rem_euclid(24);
+    let (h12, meridiem) = match h24 {
+        0 => (12, "AM"),
+        1..=11 => (h24, "AM"),
+        12 => (12, "PM"),
+        _ => (h24 - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {meridiem}")
+}
+
+fn validate_cron_expr(cron: &str) -> Result<(), String> {
+    let trimmed = cron.trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 5 {
+        return Err(
+            "Invalid daily stop schedule: enter a 5-field cron expression (e.g. \"0 4 * * *\")."
+                .into(),
+        );
+    }
+    for part in &parts {
+        if part.is_empty()
+            || !part
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '*' | '/' | '-' | ','))
+        {
+            return Err(
+                "Invalid daily stop schedule: use numbers and *, /, -, , only (e.g. \"0 4 * * *\")."
+                    .into(),
+            );
+        }
+    }
+    if let Ok(m) = parts[0].parse::<u32>() {
+        if m > 59 {
+            return Err("Invalid daily stop schedule: minute must be between 0 and 59.".into());
+        }
+    }
+    if let Ok(h) = parts[1].parse::<u32>() {
+        if h > 23 {
+            return Err("Invalid daily stop schedule: hour must be between 0 and 23.".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_iana_timezone(tz: &str) -> Result<(), String> {
+    let trimmed = tz.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        || (!trimmed.eq_ignore_ascii_case("UTC") && !trimmed.contains('/'))
+    {
+        return Err(
+            "Invalid timezone: pick a timezone or enter an IANA name like \"Asia/Kuala_Lumpur\"."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn format_schedule_preview(cron: &str, tz: &str) -> String {
+    let tz_clean = tz.trim();
+    let tz_display = if tz_clean.is_empty() {
+        "timezone not set"
+    } else {
+        tz_clean
+    };
+    let trimmed = cron.trim();
+    if validate_cron_expr(trimmed).is_err() {
+        return "Schedule preview: Enter a valid 5-field cron expression (e.g. 0 4 * * *).".into();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if let (Ok(min), Ok(hour)) = (parts[0].parse::<u32>(), parts[1].parse::<i32>()) {
+        if parts[2] == "*" && parts[3] == "*" && parts[4] == "*" && min <= 59 && (0..=23).contains(&hour) {
+            let t = format_12h_time(hour, min);
+            return format!("Schedule preview: Stops your GCP VM every day at {t} ({tz_display}).");
+        }
+    }
+    format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_hourly_daily_cron() {
+        assert_eq!(parse_standard_daily_hour("0 4 * * *"), Some(4));
+        assert_eq!(parse_standard_daily_hour("0 0 * * *"), Some(0));
+        assert_eq!(parse_standard_daily_hour("0 23 * * *"), Some(23));
+        assert_eq!(parse_standard_daily_hour("30 4 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("0 4 * * 1-5"), None);
+        assert_eq!(parse_standard_daily_hour("0 24 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("invalid"), None);
+    }
+
+    #[test]
+    fn maps_preset_and_custom_timezones() {
+        assert_eq!(timezone_index_from_iana("Asia/Kuala_Lumpur"), 0);
+        assert_eq!(timezone_index_from_iana("UTC"), 14);
+        assert_eq!(timezone_index_from_iana("America/New_York"), 11);
+        assert_eq!(timezone_index_from_iana("Europe/Paris"), CUSTOM_TIMEZONE_INDEX);
+    }
+
+    #[test]
+    fn formats_schedule_preview_for_standard_and_custom_cron() {
+        assert_eq!(
+            format_schedule_preview("0 4 * * *", "Asia/Kuala_Lumpur"),
+            "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur)."
+        );
+        assert_eq!(
+            format_schedule_preview("30 22 * * *", "America/Los_Angeles"),
+            "Schedule preview: Stops your GCP VM every day at 10:30 PM (America/Los_Angeles)."
+        );
+        assert_eq!(
+            format_schedule_preview("0 3 * * 1-5", "UTC"),
+            "Schedule preview: Custom schedule (0 3 * * 1-5) in UTC."
+        );
+        assert!(format_schedule_preview("bad", "UTC").contains("valid 5-field cron"));
+    }
+
+    #[test]
+    fn validates_cron_and_timezone_inputs() {
+        assert!(validate_cron_expr("0 4 * * *").is_ok());
+        assert!(validate_cron_expr("15 2 * * 1-5").is_ok());
+        assert!(validate_cron_expr("0 4 * *").is_err());
+        assert!(validate_cron_expr("60 4 * * *").is_err());
+        assert!(validate_cron_expr("0 25 * * *").is_err());
+        assert!(validate_cron_expr("0 4 * * MON;rm").is_err());
+
+        assert!(validate_iana_timezone("Asia/Kuala_Lumpur").is_ok());
+        assert!(validate_iana_timezone("UTC").is_ok());
+        assert!(validate_iana_timezone("America/Argentina/Buenos_Aires").is_ok());
+        assert!(validate_iana_timezone("").is_err());
+        assert!(validate_iana_timezone("Kuala Lumpur").is_err());
+        assert!(validate_iana_timezone("PST").is_err());
     }
 }

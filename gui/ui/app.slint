@@ -35,7 +35,7 @@ export {
 
 export component AppWindow inherits Window {
     in property <image> window-icon;
-    title: "CloudRig Slint \{AppState.app-version} — Spot Cloud Gaming";
+    title: "CloudRig \{AppState.app-version} — Cloud Gaming";
     icon: root.window-icon;
     preferred-width: 1140px;
     preferred-height: 760px;
@@ -74,7 +74,7 @@ export component AppWindow inherits Window {
                             font-weight: 800;
                         }
                         Text {
-                            text: "Slint \{AppState.app-version}";
+                            text: AppState.app-version;
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
                         }
@@ -134,9 +134,9 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         padding: 10px;
-                        spacing: 3px;
+                        spacing: 4px;
                         Text {
-                            text: "ACTIVE ENGINE";
+                            text: "ACTIVE CLOUD";
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
                             font-weight: 700;
@@ -148,10 +148,26 @@ export component AppWindow inherits Window {
                             font-size: Theme.font-sm;
                             font-weight: 700;
                         }
-                        Text {
-                            text: "Rust (Slint) + Go";
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: 4px;
+                                border-radius: 3px;
+                                background: !AppState.backend-ok ? Theme.accent-red
+                                    : AppState.setup-incomplete ? Theme.accent-amber
+                                    : Theme.accent-green;
+                            }
+                            Text {
+                                text: !AppState.backend-ok ? "Offline"
+                                    : AppState.setup-incomplete ? "Setup needed"
+                                    : "Connected";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                            }
                         }
                     }
                 }

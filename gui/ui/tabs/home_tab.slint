@@ -286,6 +286,44 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+
+                Text {
+                    text: "How to pair Moonlight:";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "1. Start your cloud VM and wait until Bootstrap Ready appears above.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "2. Open Moonlight on your PC and click your CloudRig host to view its 4-digit PIN.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "3. Type the 4-digit PIN below and click Pair Moonlight.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: start;
@@ -305,7 +343,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             ActionButton {
-                text: "Pair Sunshine";
+                text: "Pair Moonlight";
                 variant: "primary";
                 compact: true;
                 enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";

@@ -16,6 +16,7 @@ component SettingLabel inherits VerticalLayout {
         color: Theme.text-primary;
         font-size: Theme.font-sm;
         font-weight: 600;
+        wrap: word-wrap;
     }
     Text {
         text: root.hint;
@@ -162,9 +163,9 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
                         title: "Windows Custom Image";
-                        hint: "Optional pre-baked GCP image; leave blank for reinstall.sh.";
+                        hint: "Optional pre-baked GCP image; leave blank for automated setup.";
                     }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for reinstall.sh)"; text <=> AppState.gcp-custom-image; edited => { AppState.gcp-dirty = true; } }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)"; text <=> AppState.gcp-custom-image; edited => { AppState.gcp-dirty = true; } }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
@@ -232,9 +233,9 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
                         title: "Windows Custom AMI";
-                        hint: "Optional pre-baked AMI ID (ami-...); blank uses reinstall.sh.";
+                        hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
                     }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for reinstall.sh)"; text <=> AppState.aws-windows-ami; edited => { AppState.aws-dirty = true; } }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)"; text <=> AppState.aws-windows-ami; edited => { AppState.aws-dirty = true; } }
                 }
             }
 
@@ -257,7 +258,7 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        // Windows 11 Pro (bin456789/reinstall) Card
+        // Windows 11 Pro (Automated Setup) Card
         if AppState.vm-os-mode-index == 1 : Card {
             HorizontalLayout {
                 alignment: space-between;
@@ -265,9 +266,9 @@ export component ConfigTab inherits VerticalLayout {
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Windows 11 Pro (bin456789/reinstall DD / ISO)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text { text: "Windows 11 Pro (Automated Setup)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
                     Text {
-                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         wrap: word-wrap;
@@ -294,27 +295,27 @@ export component ConfigTab inherits VerticalLayout {
 
                 Row {
                     SettingLabel {
-                        title: "Win 11 DD Image URL";
-                        hint: "Direct raw/vhd/gz/xz/zst image URL; blank auto-installs official ISO.";
+                        title: "Custom Windows Image URL (optional)";
+                        hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
                     }
                     LineEdit {
                         height: 34px;
-                        placeholder-text: "https://.../win11pro.raw.gz (optional — empty = official Win 11 Pro ISO)";
+                        placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
                         text <=> AppState.win-dd-image-url;
                         edited => { AppState.windows-dirty = true; }
                     }
                 }
                 Row {
                     SettingLabel {
-                        title: "Win 11 Admin Password";
-                        hint: "Windows Administrator & reinstall.sh SSH password (defaults to SUNSHINE_PASS).";
+                        title: "Windows Admin Password";
+                        hint: "Windows Administrator login password (defaults to your Sunshine password).";
                     }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         LineEdit {
                             horizontal-stretch: 1;
                             height: 34px;
-                            placeholder-text: "Defaults to SUNSHINE_PASS if empty";
+                            placeholder-text: "Defaults to your Sunshine password if empty";
                             input-type: AppState.show-win-password ? InputType.text : InputType.password;
                             text <=> AppState.win-password;
                             edited => { AppState.windows-dirty = true; }
