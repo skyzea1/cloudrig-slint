@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 const (
@@ -56,7 +58,7 @@ func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.T
 }
 
 func tokenFromGcloud(ctx context.Context) (string, error) {
-	cmd := exec.CommandContext(ctx, "gcloud", "auth", "print-access-token")
+	cmd := exec.CommandContext(ctx, toolpath.Command("gcloud"), "auth", "print-access-token")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`: %w", err)
