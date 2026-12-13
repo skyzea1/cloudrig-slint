@@ -166,12 +166,12 @@ fn validate_download_redirect_url(url: &str) -> Result<(), String> {
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err("Hex string must have an even number of characters.".to_string());
     }
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);
@@ -406,7 +406,7 @@ struct GhRelease {
 }
 
 fn hidden_cmd(program: &str) -> Command {
-    #[allow(unused_mut)]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
