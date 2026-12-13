@@ -14,8 +14,15 @@ import (
 	"testing"
 )
 
-func TestWithQueryParams(t *testing.T) {
-	got := withQueryParams("https://compute.googleapis.com/compute/v1/projects/p/zones/z/instances/vm/serialPort?port=1", fieldsSerialPortOutput, "")
+func TestComputeURLWithQueryProjections(t *testing.T) {
+	c := &Client{Project: "demo-proj", Zone: "us-central1-a"}
+	got, err := c.computeURLWithQuery(
+		url.Values{"port": {"1"}, "fields": {fieldsSerialPortOutput}},
+		"projects", c.Project, "zones", c.Zone, "instances", "vm-1", "serialPort",
+	)
+	if err != nil {
+		t.Fatalf("computeURLWithQuery serialPort: %v", err)
+	}
 	u, err := url.Parse(got)
 	if err != nil {
 		t.Fatalf("parse url: %v", err)
@@ -27,7 +34,13 @@ func TestWithQueryParams(t *testing.T) {
 		t.Fatalf("expected fields=%q, got %q", fieldsSerialPortOutput, u.Query().Get("fields"))
 	}
 
-	got2 := withQueryParams("https://compute.googleapis.com/compute/v1/projects/p/zones", fieldsItemsNameOnly, "status=UP")
+	got2, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsItemsNameOnly}, "filter": {"status=UP"}},
+		"projects", c.Project, "zones",
+	)
+	if err != nil {
+		t.Fatalf("computeURLWithQuery zones: %v", err)
+	}
 	u2, err := url.Parse(got2)
 	if err != nil {
 		t.Fatalf("parse url2: %v", err)

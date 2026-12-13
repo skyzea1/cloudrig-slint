@@ -33,7 +33,7 @@ const (
 	fieldsInstanceStatus       = "name,status,machineType,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible)"
 	fieldsSerialPortOutput     = "contents"
 	fieldsAggregatedInstances  = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
-	fieldsZoneInstances        = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)))"
+	fieldsZoneInstances        = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsAggregatedDisks      = "items/*/disks(name,sizeGb,type,status,users)"
 	fieldsZoneDisks            = "items(name,sizeGb,type,status,users)"
 	fieldsFirewallsList        = "items(name,network,allowed(IPProtocol,ports))"
@@ -141,24 +141,6 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 	}
 	c.setToken(tok, exp)
 	return tok, nil
-}
-
-// withQueryParams appends URL-encoded fields and optional filter query parameters
-// to a Compute Engine endpoint while preserving any existing query parameters.
-func withQueryParams(endpoint, fields, filter string) string {
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return endpoint
-	}
-	q := u.Query()
-	if fields != "" {
-		q.Set("fields", fields)
-	}
-	if filter != "" {
-		q.Set("filter", filter)
-	}
-	u.RawQuery = q.Encode()
-	return u.String()
 }
 
 func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any, out any) (int, error) {
@@ -464,21 +446,21 @@ func BuildStartupScript(env *config.Env) (string, error) {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
 	header := fmt.Sprintf(`#!/usr/bin/env bash
-export CLOUDRIG_TS_AUTH_KEY=%q
-export CLOUDRIG_TS_HOSTNAME=%q
-export CLOUDRIG_IDLE_MIN=%q
-export CLOUDRIG_MAX_SESSION_HOURS=%q
-export CLOUDRIG_SUNSHINE_USER=%q
-export CLOUDRIG_SUNSHINE_PASS=%q
-export CLOUDRIG_GAME_RES=%q
+export CLOUDRIG_TS_AUTH_KEY=%s
+export CLOUDRIG_TS_HOSTNAME=%s
+export CLOUDRIG_IDLE_MIN=%s
+export CLOUDRIG_MAX_SESSION_HOURS=%s
+export CLOUDRIG_SUNSHINE_USER=%s
+export CLOUDRIG_SUNSHINE_PASS=%s
+export CLOUDRIG_GAME_RES=%s
 `,
-		env.Get("TAILSCALE_AUTH_KEY"),
-		env.Get("TAILSCALE_HOSTNAME"),
-		env.Get("GAME_IDLE_MIN"),
-		env.Get("GAME_MAX_SESSION_HOURS"),
-		env.Get("SUNSHINE_USER"),
-		env.Get("SUNSHINE_PASS"),
-		env.Get("GAME_RES"),
+		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
+		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
+		shellSingleQuote(env.Get("GAME_IDLE_MIN")),
+		shellSingleQuote(env.Get("GAME_MAX_SESSION_HOURS")),
+		shellSingleQuote(env.Get("SUNSHINE_USER")),
+		shellSingleQuote(env.Get("SUNSHINE_PASS")),
+		shellSingleQuote(env.Get("GAME_RES")),
 	)
 	return header + "\n" + string(raw), nil
 }
