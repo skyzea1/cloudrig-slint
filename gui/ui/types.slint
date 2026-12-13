@@ -80,6 +80,8 @@ export global AppState {
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
+    in-out property <bool> toast-paused: false;
+    in-out property <int> toast-timeout-index: 0; // 0=4s, 1=10s, 2=20s, 3=Off (Manual dismiss)
     in-out property <string> last-saved-section: "";
     in-out property <string> env-path: ".env";
     in-out property <bool> gcp-dirty: false;
@@ -252,6 +254,8 @@ export global AppLogic {
     callback open-releases();
     callback dismiss-error-hint();
     callback dismiss-toast();
+    callback set-toast-paused(bool);
+    callback select-toast-timeout(int);
 
     // Home actions
     callback start-and-play();

@@ -1,7 +1,7 @@
 import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
+import { Card, StatusPill, ActionButton, SegmentedOption, ProgressBar } from "../components.slint";
 
 component SettingLabel inherits VerticalLayout {
     in property <string> title;
@@ -677,6 +677,41 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
+        // Notifications & Accessibility Card
+        Card {
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Notifications & Accessibility";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Control how long success toast notifications stay visible. Error notifications always remain until dismissed.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+            }
+
+            GridLayout {
+                spacing: Theme.space-sm;
+                Row {
+                    SettingLabel {
+                        title: "Success Toast Auto-Dismiss";
+                        hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
+                    }
+                    ComboBox {
+                        height: 34px;
+                        model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
+                        current-index <=> AppState.toast-timeout-index;
+                        selected => { AppLogic.select-toast-timeout(AppState.toast-timeout-index); }
+                    }
+                }
+            }
+        }
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -891,22 +926,14 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                Rectangle {
+                ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    background: Theme.bg-input;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.update-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
+                    progress: AppState.update-progress;
+                    percent: AppState.update-progress-percent;
+                    label: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update";
                 }
             }
 
@@ -960,22 +987,14 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                Rectangle {
+                ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    background: Theme.bg-input;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.dep-install-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
+                    progress: AppState.dep-install-progress;
+                    percent: AppState.dep-install-percent;
+                    label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}";
                 }
             }
 
