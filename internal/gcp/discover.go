@@ -21,6 +21,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 const (
@@ -950,7 +951,7 @@ func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string
 }
 
 func fetchProjectsGcloud(ctx context.Context) []string {
-	out, err := exec.CommandContext(ctx, "gcloud", "projects", "list", "--format=value(projectId)").Output()
+	out, err := exec.CommandContext(ctx, toolpath.Command("gcloud"), "projects", "list", "--format=value(projectId)").Output()
 	if err != nil {
 		return nil
 	}

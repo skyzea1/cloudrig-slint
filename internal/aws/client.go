@@ -7,14 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
@@ -34,21 +33,20 @@ type InstanceStatus struct {
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
 // Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
 func FindAWSCLI() string {
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return "aws"
+	return toolpath.Command("aws")
 }
 
+var (
+	execAWS           = runAWSCommand
+	startPollInterval = 3 * time.Second
+	startWaitTimeout  = 3 * time.Minute
+)
+
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return execAWS(ctx, region, args...)
+}
+
+func runAWSCommand(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -198,14 +196,80 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// StartInstance starts a stopped EC2 instance and waits until it reaches the
+// running state.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
-	return err
+	region := env.Get("AWS_REGION")
+	if _, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	return waitForRunning(ctx, region, st.InstanceID)
+}
+
+func waitForRunning(ctx context.Context, region, instanceID string) error {
+	deadline := time.Now().Add(startWaitTimeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state, err := describeInstanceState(ctx, region, instanceID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		switch strings.ToLower(state) {
+		case "running":
+			return nil
+		case "terminated", "shutting-down":
+			return fmt.Errorf("AWS instance %s entered %s state while starting", instanceID, state)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timed out waiting for AWS instance %s to reach running state (last state: %s)", instanceID, state)
+		}
+		wait := startPollInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func describeInstanceState(ctx context.Context, region, instanceID string) (string, error) {
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances", "--instance-ids", instanceID)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Reservations []struct {
+			Instances []struct {
+				State struct {
+					Name string `json:"Name"`
+				} `json:"State"`
+			} `json:"Instances"`
+		} `json:"Reservations"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", err
+	}
+	for _, r := range resp.Reservations {
+		for _, inst := range r.Instances {
+			return inst.State.Name, nil
+		}
+	}
+	return "", fmt.Errorf("AWS instance %s not found while waiting for running state", instanceID)
 }
 
 // StopInstance stops a running EC2 instance.
