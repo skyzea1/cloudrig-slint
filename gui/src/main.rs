@@ -22,11 +22,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = AppWindow::new()?;
     const ICON_RGBA_64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloudrig_icon_64.rgba"));
-    let icon_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-        ICON_RGBA_64,
-        64,
-        64,
-    );
+    let icon_buf =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(ICON_RGBA_64, 64, 64);
     ui.set_window_icon(slint::Image::from_rgba8(icon_buf));
     let controller = controller::AppController::init_and_bind(&ui);
 
@@ -34,15 +31,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let poll_timer = Timer::default();
     let ui_weak = ui.as_weak();
     let ctrl_ref = Rc::clone(&controller);
-    poll_timer.start(
-        TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            if let Some(window) = ui_weak.upgrade() {
-                ctrl_ref.borrow_mut().poll_events(&window);
-            }
-        },
-    );
+    poll_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        if let Some(window) = ui_weak.upgrade() {
+            ctrl_ref.borrow_mut().poll_events(&window);
+        }
+    });
 
     ui.run()
 }

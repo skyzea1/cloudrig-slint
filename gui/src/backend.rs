@@ -18,11 +18,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
+#[cfg(windows)]
 fn hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+fn hidden_command(program: &Path) -> Command {
+    Command::new(program)
 }
 
 #[cfg(all(windows, has_bundled_backend))]
@@ -36,13 +41,12 @@ fn extract_embedded_backend() -> Option<PathBuf> {
     let dir = base.join("CloudRig").join("bin");
     let _ = std::fs::create_dir_all(&dir);
     let target = dir.join(format!("cloudrig-{}.exe", crate::APP_VERSION));
-    if !target.exists()
+    if (!target.exists()
         || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0)
-            != EMBEDDED_BACKEND.len() as u64
+            != EMBEDDED_BACKEND.len() as u64)
+        && std::fs::write(&target, EMBEDDED_BACKEND).is_err()
     {
-        if std::fs::write(&target, EMBEDDED_BACKEND).is_err() {
-            return None;
-        }
+        return None;
     }
     Some(target)
 }
@@ -82,7 +86,6 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
-
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -91,7 +94,9 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
@@ -211,9 +216,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
             let l_unit = l_parts[l_parts.len() - 1];
             let r_val = r_parts[0];
             let r_unit = r_parts[1];
-            if let (Some(done), Some(total)) =
-                (parse_size_bytes(l_val, l_unit), parse_size_bytes(r_val, r_unit))
-            {
+            if let (Some(done), Some(total)) = (
+                parse_size_bytes(l_val, l_unit),
+                parse_size_bytes(r_val, r_unit),
+            ) {
                 if total > 0.0 {
                     let dl_pct = ((done / total) * 100.0).clamp(0.0, 100.0) as u32;
                     let mapped = 15u8.saturating_add(((dl_pct * 65) / 100) as u8);
@@ -228,7 +234,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
 
     // 3. Stage transitions
     if lower.contains("successfully installed") {
-        return Some((98u8.max(current_pct), format!("Verifying {tool_name} installation...")));
+        return Some((
+            98u8.max(current_pct),
+            format!("Verifying {tool_name} installation..."),
+        ));
     }
     if lower.contains("starting package install") || lower.contains("installing") {
         return Some((
@@ -237,13 +246,19 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
         ));
     }
     if lower.contains("successfully verified installer hash") || lower.contains("verifying") {
-        return Some((82u8.max(current_pct), format!("Verified {tool_name} installer hash...")));
+        return Some((
+            82u8.max(current_pct),
+            format!("Verified {tool_name} installer hash..."),
+        ));
     }
     if lower.contains("downloading ") {
         return Some((15u8.max(current_pct), format!("Downloading {tool_name}...")));
     }
     if lower.contains("found ") {
-        return Some((10u8.max(current_pct), format!("Found {tool_name}, preparing download...")));
+        return Some((
+            10u8.max(current_pct),
+            format!("Found {tool_name}, preparing download..."),
+        ));
     }
 
     None
@@ -329,7 +344,9 @@ pub fn run_winget_install(
                             let raw_line: String = pending.drain(..=pos).collect();
                             let clean = strip_ansi_codes(&raw_line).trim().to_string();
                             if clean.is_empty()
-                                || clean.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░'))
+                                || clean.chars().all(|c| {
+                                    matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░')
+                                })
                             {
                                 continue;
                             }
@@ -431,12 +448,18 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
         #[cfg(windows)]
         {
             let aws_cmd = [
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
-                std::env::var("ProgramFiles(x86)")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
+                std::env::var("ProgramFiles").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
+                std::env::var("ProgramFiles(x86)").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
             ]
             .into_iter()
             .flatten()
@@ -504,7 +527,12 @@ pub fn clean_log_message(raw: &str) -> String {
     }
     if let Some(idx) = raw.find("Traceback (most recent call last):") {
         let prefix = raw[..idx].trim().trim_end_matches(':');
-        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let last = raw
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
         if !prefix.is_empty() && !last.is_empty() {
             return format!("{prefix}: {last}");
         }
@@ -542,7 +570,6 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
     let label = label.into();
     let bin = find_backend();
     thread::spawn(move || {
-
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json")
             .args(&args)
@@ -646,23 +673,23 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
 }
 
 pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
-    thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
-        Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
-            Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
-            }
+    thread::spawn(
+        move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
+            Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
+                Ok(st) => {
+                    let _ = tx.send(BackendEvent::StatusLoaded(st));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[WARN] Could not parse status JSON: {e}"
+                    )));
+                }
+            },
             Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse status JSON: {e}"
-                )));
+                let _ = tx.send(BackendEvent::LogLine(format!("[WARN] [BACKEND] {e}")));
             }
         },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
+    );
 }
 
 pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
@@ -678,9 +705,7 @@ pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
             }
         },
         Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
+            let _ = tx.send(BackendEvent::LogLine(format!("[WARN] [BACKEND] {e}")));
         }
     });
 }
@@ -698,9 +723,7 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
             }
         },
         Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
+            let _ = tx.send(BackendEvent::LogLine(format!("[WARN] [BACKEND] {e}")));
         }
     });
 }
@@ -759,21 +782,19 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
 }
 
 pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
-    thread::spawn(move || {
-        match run_json_cmd(&["bootstrap-log", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
-                Ok(bs) => {
-                    let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
-                    )));
-                }
-            },
-            Err(err) => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
+    thread::spawn(move || match run_json_cmd(&["bootstrap-log", "--json"]) {
+        Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
+            Ok(bs) => {
+                let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
             }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::BootstrapError(format!(
+                    "Could not parse bootstrap status: {e}"
+                )));
+            }
+        },
+        Err(err) => {
+            let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
         }
     });
 }
@@ -869,7 +890,11 @@ pub fn save_config_batch(
                 let clean = extract_clean_stderr(&stderr);
                 if out.status.success() {
                     let detail = if clean.is_empty() {
-                        format!("Saved {} key(s) [{}]", entries.len(), key_summary.join(", "))
+                        format!(
+                            "Saved {} key(s) [{}]",
+                            entries.len(),
+                            key_summary.join(", ")
+                        )
                     } else {
                         format!("{clean} [{}]", key_summary.join(", "))
                     };
@@ -890,7 +915,10 @@ pub fn save_config_batch(
                         section,
                         ok: false,
                         message: format!("Failed to save {section_label}: {reason}"),
-                        detail: format!("Save failed ({reason}) for keys: {}", key_summary.join(", ")),
+                        detail: format!(
+                            "Save failed ({reason}) for keys: {}",
+                            key_summary.join(", ")
+                        ),
                         refresh_cloud: false,
                     });
                 }

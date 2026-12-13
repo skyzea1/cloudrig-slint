@@ -57,15 +57,27 @@ jobs:
       - name: Test & build Go backend (cloudrig.exe)
         shell: pwsh
         run: |
+          $unformatted = @(gofmt -l . | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($unformatted.Count -gt 0) {
+            Write-Host "Unformatted Go files:"
+            $unformatted | ForEach-Object { Write-Host "  $_" }
+            exit 1
+          }
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
           go build -ldflags="-s -w -X main.version=${{ steps.ver.outputs.tag }}" -o dist/cloudrig.exe ./cmd/cloudrig
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -78,7 +90,12 @@ jobs:
         env:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
         run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets

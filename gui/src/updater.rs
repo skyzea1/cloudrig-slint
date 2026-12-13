@@ -55,14 +55,17 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
+#[cfg(windows)]
 fn hidden_cmd(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    cmd.creation_flags(0x0800_0000);
     cmd
+}
+
+#[cfg(not(windows))]
+fn hidden_cmd(program: &str) -> Command {
+    Command::new(program)
 }
 
 fn curl_bin() -> &'static str {
@@ -246,10 +249,8 @@ pub fn check_for_updates(
                             }
                             info.release_notes = rel.body;
                             info.update_available = is_newer(&current_version, &rel.tag_name);
-                            if let Some(asset) = rel
-                                .assets
-                                .iter()
-                                .find(|a| is_gui_exe_asset(&a.name))
+                            if let Some(asset) =
+                                rel.assets.iter().find(|a| is_gui_exe_asset(&a.name))
                             {
                                 info.asset_api_url = asset.url.clone();
                                 info.asset_size = asset.size;
@@ -378,8 +379,7 @@ pub fn apply_update(
             if downloaded != last_reported_bytes {
                 last_reported_bytes = downloaded;
                 let pct = if expected_size > 0 {
-                    (((downloaded as f64) / (expected_size as f64)) * 100.0)
-                        .clamp(0.0, 99.0) as u8
+                    (((downloaded as f64) / (expected_size as f64)) * 100.0).clamp(0.0, 99.0) as u8
                 } else {
                     0
                 };
@@ -420,7 +420,9 @@ pub fn apply_update(
             return;
         }
 
-        let final_size = fs::metadata(&new_path).map(|m| m.len()).unwrap_or(expected_size);
+        let final_size = fs::metadata(&new_path)
+            .map(|m| m.len())
+            .unwrap_or(expected_size);
         let _ = tx.send(BackendEvent::UpdateProgress {
             percent: 100,
             downloaded_bytes: final_size,
@@ -435,8 +437,9 @@ pub fn apply_update(
             let _ = fs::remove_file(&new_path);
             let _ = tx.send(BackendEvent::UpdateApplied {
                 ok: false,
-                message: "Downloaded file was not a valid Windows executable (check token/network)."
-                    .to_string(),
+                message:
+                    "Downloaded file was not a valid Windows executable (check token/network)."
+                        .to_string(),
                 restart_exe: None,
             });
             return;

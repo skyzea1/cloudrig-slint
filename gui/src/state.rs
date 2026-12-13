@@ -103,7 +103,11 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
-    #[serde(default, alias = "lines", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        default,
+        alias = "lines",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub last_lines: Vec<String>,
 }
 
@@ -132,8 +136,6 @@ pub struct GcpPreset {
     #[serde(default)]
     pub gpu_count: f64,
     #[serde(default)]
-    pub gpu_count_label: String,
-    #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
     pub gpu_spot_usd_per_hour: f64,
@@ -143,8 +145,6 @@ pub struct GcpPreset {
     pub est_ondemand_usd_per_hour: f64,
     #[serde(default)]
     pub live_price: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub zones: Vec<String>,
 }
 
 impl GcpPreset {
@@ -173,22 +173,6 @@ impl GcpPreset {
             return self.effective_gpu_count().ceil().max(1.0) as i32;
         }
         self.max_gpu_count.max(1)
-    }
-
-    pub fn effective_gpu_count_label(&self) -> String {
-        if !self.gpu_count_label.trim().is_empty() {
-            return self.gpu_count_label.trim().to_string();
-        }
-        let c = self.effective_gpu_count();
-        if (c - 0.125).abs() < 0.001 {
-            "1/8".into()
-        } else if (c - 0.25).abs() < 0.001 {
-            "1/4".into()
-        } else if (c - 0.5).abs() < 0.001 {
-            "1/2".into()
-        } else {
-            (c.round().max(1.0) as i32).to_string()
-        }
     }
 }
 
@@ -338,8 +322,6 @@ pub struct QuotaItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuotaReport {
-    #[serde(default)]
-    pub provider: String,
     #[serde(default)]
     pub all_ok: bool,
     #[serde(default)]

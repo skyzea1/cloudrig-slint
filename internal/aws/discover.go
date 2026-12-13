@@ -65,10 +65,10 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	// 1. Fetch FX rate and live enabled regions concurrently.
 	var (
-		fxRate    float64
-		rawReg    []byte
-		regErr    error
-		initWG    sync.WaitGroup
+		fxRate float64
+		rawReg []byte
+		regErr error
+		initWG sync.WaitGroup
 	)
 	initWG.Add(2)
 	go func() {
