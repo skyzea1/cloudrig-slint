@@ -23,7 +23,15 @@ if (-not (Test-Path "C:\Program Files\Tailscale\tailscale.exe")) {
 Set-Service -Name "Tailscale" -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
 if ($TailscaleAuthKey -ne "") {
-    & "C:\Program Files\Tailscale\tailscale.exe" up --authkey="$TailscaleAuthKey" --hostname="$TailscaleHostname" --unattended
+    $tsKeyFile = Join-Path $env:SystemRoot ("Temp\cloudrig-tskey-" + [guid]::NewGuid().ToString('N') + ".tmp")
+    try {
+        New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null
+        icacls $tsKeyFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
+        [System.IO.File]::WriteAllText($tsKeyFile, $TailscaleAuthKey, (New-Object System.Text.UTF8Encoding($false)))
+        & "C:\Program Files\Tailscale\tailscale.exe" up "--authkey=file:$tsKeyFile" --hostname="$TailscaleHostname" --unattended
+    } finally {
+        Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # 2. Install Sunshine (Moonlight Host)
