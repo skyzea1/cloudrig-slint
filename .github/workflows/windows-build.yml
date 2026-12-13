@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-windows:
@@ -79,75 +81,19 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RELEASE_SIGNING_KEY)) {
-            throw "RELEASE_SIGNING_KEY secret is not configured. Generate an Ed25519 private key (32-byte seed hex/base64, 64-byte private key hex/base64, or PKCS#8 PEM) and add it to repository Actions secrets as RELEASE_SIGNING_KEY."
+            if ($env:GITHUB_REF -like "refs/tags/v*") {
+              throw "RELEASE_SIGNING_KEY secret is required for tagged releases (v*). Generate an Ed25519 private key (32-byte seed hex/base64, 64-byte private key hex/base64, or PKCS#8 PEM) and add it to repository Actions secrets as RELEASE_SIGNING_KEY."
+            }
+            Write-Host "::warning::RELEASE_SIGNING_KEY secret is not configured; building without an embedded Ed25519 release public key and skipping SHA256SUMS.txt.sig signing. Configure RELEASE_SIGNING_KEY in GitHub Actions secrets before cutting a signed release."
+            "has_key=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "pubkey=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            return
           }
-          $script = @'
-          package main
-
-          import (
-          	"crypto/ed25519"
-          	"crypto/x509"
-          	"encoding/base64"
-          	"encoding/hex"
-          	"encoding/pem"
-          	"fmt"
-          	"os"
-          	"strings"
-          )
-
-          func parseKey(raw string) (ed25519.PrivateKey, error) {
-          	s := strings.TrimSpace(raw)
-          	if strings.Contains(s, "BEGIN ") {
-          		block, _ := pem.Decode([]byte(s))
-          		if block == nil {
-          			return nil, fmt.Errorf("invalid PEM block")
-          		}
-          		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-          		if err != nil {
-          			return nil, err
-          		}
-          		priv, ok := k.(ed25519.PrivateKey)
-          		if !ok {
-          			return nil, fmt.Errorf("PEM key is not Ed25519")
-          		}
-          		return priv, nil
-          	}
-          	if b, err := hex.DecodeString(s); err == nil {
-          		if len(b) == ed25519.SeedSize {
-          			return ed25519.NewKeyFromSeed(b), nil
-          		}
-          		if len(b) == ed25519.PrivateKeySize {
-          			return ed25519.PrivateKey(b), nil
-          		}
-          	}
-          	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-          		if len(b) == ed25519.SeedSize {
-          			return ed25519.NewKeyFromSeed(b), nil
-          		}
-          		if len(b) == ed25519.PrivateKeySize {
-          			return ed25519.PrivateKey(b), nil
-          		}
-          	}
-          	return nil, fmt.Errorf("unsupported Ed25519 private key format")
-          }
-
-          func main() {
-          	priv, err := parseKey(os.Getenv("RELEASE_SIGNING_KEY"))
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "parse RELEASE_SIGNING_KEY: %v\n", err)
-          		os.Exit(1)
-          	}
-          	pub := priv.Public().(ed25519.PublicKey)
-          	fmt.Print(hex.EncodeToString(pub))
-          }
-          '@
-          $tmpGo = Join-Path $env:RUNNER_TEMP "derive_pubkey.go"
-          [System.IO.File]::WriteAllText($tmpGo, $script, [System.Text.UTF8Encoding]::new($false))
-          $pubkey = (go run $tmpGo).Trim()
-          Remove-Item $tmpGo -Force -ErrorAction SilentlyContinue
+          $pubkey = (go run ./scripts/release-sign pubkey).Trim()
           if ($LASTEXITCODE -ne 0 -or $pubkey.Length -ne 64) {
             throw "Failed to derive 64-char Ed25519 public key hex from RELEASE_SIGNING_KEY."
           }
+          "has_key=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "pubkey=$pubkey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Embedded Ed25519 release public key: $pubkey"
 
@@ -209,9 +155,11 @@ jobs:
       - name: Generate and sign SHA256SUMS.txt
         shell: pwsh
         env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           $assets = @(
             "cloudrig-setup-$tag.exe",
             "cloudrig-slint-gui-$tag.exe",
@@ -234,90 +182,23 @@ jobs:
           Write-Host "Generated SHA256SUMS.txt:"
           Get-Content $manifestPath
 
-          $script = @'
-          package main
-
-          import (
-          	"crypto/ed25519"
-          	"crypto/x509"
-          	"encoding/base64"
-          	"encoding/hex"
-          	"encoding/pem"
-          	"fmt"
-          	"os"
-          	"strings"
-          )
-
-          func parseKey(raw string) (ed25519.PrivateKey, error) {
-          	s := strings.TrimSpace(raw)
-          	if strings.Contains(s, "BEGIN ") {
-          		block, _ := pem.Decode([]byte(s))
-          		if block == nil {
-          			return nil, fmt.Errorf("invalid PEM block")
-          		}
-          		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-          		if err != nil {
-          			return nil, err
-          		}
-          		priv, ok := k.(ed25519.PrivateKey)
-          		if !ok {
-          			return nil, fmt.Errorf("PEM key is not Ed25519")
-          		}
-          		return priv, nil
-          	}
-          	if b, err := hex.DecodeString(s); err == nil {
-          		if len(b) == ed25519.SeedSize {
-          			return ed25519.NewKeyFromSeed(b), nil
-          		}
-          		if len(b) == ed25519.PrivateKeySize {
-          			return ed25519.PrivateKey(b), nil
-          		}
-          	}
-          	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-          		if len(b) == ed25519.SeedSize {
-          			return ed25519.NewKeyFromSeed(b), nil
-          		}
-          		if len(b) == ed25519.PrivateKeySize {
-          			return ed25519.PrivateKey(b), nil
-          		}
-          	}
-          	return nil, fmt.Errorf("unsupported Ed25519 private key format")
+          if ($env:HAS_SIGNING_KEY -ne "true") {
+            Write-Host "::warning::Skipping Ed25519 signature generation because RELEASE_SIGNING_KEY is not configured."
+            return
           }
-
-          func main() {
-          	if len(os.Args) != 3 {
-          		fmt.Fprintf(os.Stderr, "usage: sign <manifest> <sig_out>\n")
-          		os.Exit(1)
-          	}
-          	priv, err := parseKey(os.Getenv("RELEASE_SIGNING_KEY"))
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "parse RELEASE_SIGNING_KEY: %v\n", err)
-          		os.Exit(1)
-          	}
-          	data, err := os.ReadFile(os.Args[1])
-          	if err != nil {
-          		fmt.Fprintf(os.Stderr, "read manifest: %v\n", err)
-          		os.Exit(1)
-          	}
-          	sig := ed25519.Sign(priv, data)
-          	pub := priv.Public().(ed25519.PublicKey)
-          	if !ed25519.Verify(pub, data, sig) {
-          		fmt.Fprintf(os.Stderr, "self-verification of Ed25519 signature failed\n")
-          		os.Exit(1)
-          	}
-          	if err := os.WriteFile(os.Args[2], []byte(hex.EncodeToString(sig)+"\n"), 0644); err != nil {
-          		fmt.Fprintf(os.Stderr, "write signature: %v\n", err)
-          		os.Exit(1)
-          	}
-          }
-          '@
-          $tmpGo = Join-Path $env:RUNNER_TEMP "sign_manifest.go"
-          [System.IO.File]::WriteAllText($tmpGo, $script, [System.Text.UTF8Encoding]::new($false))
-          go run $tmpGo $manifestPath $sigPath
-          Remove-Item $tmpGo -Force -ErrorAction SilentlyContinue
+          go run ./scripts/release-sign sign $manifestPath $sigPath
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sigPath)) {
             throw "Failed to sign SHA256SUMS.txt."
           }
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/cloudrig-setup-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
 
       - name: Upload Windows portable bundle (Actions artifact)
         uses: actions/upload-artifact@v4
@@ -335,9 +216,12 @@ jobs:
 
       - name: Generate Release Summary
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $repo = "${{ github.repository }}"
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
           $prev = git tag -l "v*.*.*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
           $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
@@ -382,7 +266,23 @@ jobs:
           $lines += '- **Portable Single-File Slint GUI:** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
           $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
-          $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
+          if ($env:HAS_SIGNING_KEY -eq 'true') {
+            $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
+          } else {
+            $lines += '- **SHA-256 Checksums:** `SHA256SUMS.txt`'
+          }
+          $lines += ''
+          $lines += '### Verification'
+          $lines += 'Verify a downloaded file against `SHA256SUMS.txt` in PowerShell:'
+          $lines += '```powershell'
+          $lines += "Get-FileHash -Algorithm SHA256 .\cloudrig-setup-$tag.exe"
+          $lines += 'Get-Content .\SHA256SUMS.txt'
+          $lines += '```'
+          $lines += ''
+          $lines += 'Verify GitHub build provenance attestation with the GitHub CLI:'
+          $lines += '```powershell'
+          $lines += "gh attestation verify .\cloudrig-setup-$tag.exe --repo $repo"
+          $lines += '```'
           $lines += ''
           if ($prev) {
             $lines += "**Full Changelog:** https://github.com/$repo/compare/$prev...$tag"
