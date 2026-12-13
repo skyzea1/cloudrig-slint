@@ -5,7 +5,6 @@ package stream
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -57,28 +56,6 @@ func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
-}
-
-// LaunchMoonlight starts Moonlight detached against the target host.
-// Optional environment overrides GAME_DISPLAY_MODE, GAME_VIDEO_CODEC, and
-// GAME_PERF_OVERLAY are applied automatically when set.
-func LaunchMoonlight(host, res string, fps, bitrateKbps int) error {
-	perfRaw := strings.ToLower(strings.TrimSpace(os.Getenv("GAME_PERF_OVERLAY")))
-	return LaunchMoonlightWithOptions(LaunchOptions{
-		Host:        host,
-		Resolution:  res,
-		FPS:         fps,
-		BitrateKbps: bitrateKbps,
-		DisplayMode: strings.TrimSpace(os.Getenv("GAME_DISPLAY_MODE")),
-		VideoCodec:  strings.TrimSpace(os.Getenv("GAME_VIDEO_CODEC")),
-		PerfOverlay: perfRaw == "1" || perfRaw == "true" || perfRaw == "yes",
-	})
-}
-
-// LaunchMoonlightWithOptions starts Moonlight Qt with full display, codec,
-// performance overlay, and system-key capture flags.
-func LaunchMoonlightWithOptions(opts LaunchOptions) error {
-	return LaunchMoonlightWithContext(context.Background(), opts)
 }
 
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation

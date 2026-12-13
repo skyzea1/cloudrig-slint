@@ -43,14 +43,6 @@ type tokenResponse struct {
 	ErrorDesc   string `json:"error_description"`
 }
 
-// AccessToken obtains a Google Cloud OAuth2 Bearer token either from a Service
-// Account JSON key file (pure Go RS256 JWT, zero external deps) or by falling
-// back to `gcloud auth print-access-token`.
-func AccessToken(ctx context.Context, credFile string) (string, error) {
-	tok, _, err := accessTokenWithExpiry(ctx, credFile)
-	return tok, err
-}
-
 func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.Time, error) {
 	if credFile == "" {
 		credFile = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")

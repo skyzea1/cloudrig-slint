@@ -1,0 +1,593 @@
+package aws
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/config"
+)
+
+func stubFX(t *testing.T, rate float64) {
+	t.Helper()
+	orig := fetchUSDToMYRFunc
+	fetchUSDToMYRFunc = func(_ context.Context, _ *http.Client) float64 {
+		return rate
+	}
+	t.Cleanup(func() {
+		fetchUSDToMYRFunc = orig
+	})
+}
+
+func TestListInstancesMapsSpotFlag(t *testing.T) {
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{
+			"Reservations": [{
+				"Instances": [
+					{
+						"InstanceId": "i-0abc1234567890def",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.10",
+						"InstanceLifecycle": "spot",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "cloudrig-spot"}]
+					},
+					{
+						"InstanceId": "i-0fed0987654321cba",
+						"InstanceType": "g4dn.xlarge",
+						"State": {"Name": "stopped"}
+					}
+				]
+			}]
+		}`), nil
+	})
+
+	vms := listInstances(context.Background(), "ap-southeast-1")
+	if len(vms) != 2 {
+		t.Fatalf("expected 2 instances, got %d", len(vms))
+	}
+	if vms[0].Name != "cloudrig-spot" || !vms[0].Spot || vms[0].Status != "RUNNING" {
+		t.Fatalf("unexpected spot VMInfo: %+v", vms[0])
+	}
+	if vms[1].Name != "i-0fed0987654321cba" || vms[1].Spot || vms[1].Status != "STOPPED" {
+		t.Fatalf("unexpected on-demand VMInfo: %+v", vms[1])
+	}
+}
+
+func TestDiscoverOfflineMatchesSharedFixture(t *testing.T) {
+	stubFX(t, 4.45)
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) < 2 {
+			return nil, errors.New("missing aws subcommand")
+		}
+		switch args[1] {
+		case "describe-regions":
+			return []byte(`{"Regions":[{"RegionName":"us-east-1"},{"RegionName":"ap-southeast-1"}]}`), nil
+		case "describe-instance-type-offerings":
+			return []byte(`{"InstanceTypeOfferings":[{"InstanceType":"g4dn.xlarge"},{"InstanceType":"g4dn.metal"}]}`), nil
+		case "describe-instance-types":
+			return []byte(`{
+				"InstanceTypes": [{
+					"InstanceType": "g4dn.xlarge",
+					"VCpuInfo": {"DefaultVCpus": 4},
+					"MemoryInfo": {"SizeInMiB": 16384},
+					"GpuInfo": {
+						"Gpus": [{
+							"Name": "T4",
+							"Manufacturer": "NVIDIA",
+							"Count": 1,
+							"MemoryInfo": {"SizeInMiB": 16384}
+						}]
+					}
+				}]
+			}`), nil
+		case "describe-spot-price-history":
+			return []byte(`{
+				"SpotPriceHistory": [
+					{"InstanceType": "g4dn.xlarge", "SpotPrice": "0.1810"},
+					{"InstanceType": "g4dn.xlarge", "SpotPrice": "0.1580"}
+				]
+			}`), nil
+		case "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [
+						{
+							"InstanceId": "i-0abc1234567890def",
+							"InstanceType": "g4dn.xlarge",
+							"PublicIpAddress": "198.51.100.10",
+							"InstanceLifecycle": "spot",
+							"State": {"Name": "running"},
+							"Tags": [{"Key": "Name", "Value": "cloudrig-spot"}]
+						},
+						{
+							"InstanceId": "i-0fed0987654321cba",
+							"InstanceType": "g4dn.xlarge",
+							"State": {"Name": "stopped"}
+						}
+					]
+				}]
+			}`), nil
+		case "describe-volumes":
+			return []byte(`{
+				"Volumes": [{
+					"VolumeId": "vol-0123456789abcdef0",
+					"Size": 100,
+					"VolumeType": "gp3",
+					"State": "in-use"
+				}]
+			}`), nil
+		default:
+			return nil, errors.New("unexpected aws command: " + args[1])
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	res := Discover(context.Background(), env)
+
+	gotRaw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal DiscoveryResult: %v", err)
+	}
+	fixturePath := filepath.Join("..", "..", "testdata", "fixtures", "aws_discovery.json")
+	wantRaw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared fixture %s: %v", fixturePath, err)
+	}
+
+	var gotObj, wantObj any
+	if err := json.Unmarshal(gotRaw, &gotObj); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal(wantRaw, &wantObj); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if !reflect.DeepEqual(gotObj, wantObj) {
+		t.Fatalf("Discover JSON mismatch with shared fixture:\ngot:  %s\nwant: %s", gotRaw, wantRaw)
+	}
+}
+
+func TestDiscoverHandlesRegionError(t *testing.T) {
+	stubFX(t, 4.45)
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, errors.New("aws cli not configured")
+	})
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	res := Discover(context.Background(), env)
+	if len(res.Warnings) != 1 || res.USDToMYR != 4.45 {
+		t.Fatalf("expected 1 warning and fx rate 4.45, got %+v", res)
+	}
+}
+
+func stubDiscoverDeps(
+	t *testing.T,
+	awsFn func(ctx context.Context, region string, args ...string) ([]byte, error),
+	fxFn func(ctx context.Context, hc *http.Client) float64,
+) {
+	t.Helper()
+	origAWS := runAWSFunc
+	origFX := fetchUSDToMYRFunc
+	runAWSFunc = awsFn
+	fetchUSDToMYRFunc = fxFn
+	t.Cleanup(func() {
+		runAWSFunc = origAWS
+		fetchUSDToMYRFunc = origFX
+	})
+}
+
+func fixtureAWSResponses() map[string][]byte {
+	return map[string][]byte{
+		"describe-regions": []byte(`{
+			"Regions": [
+				{"RegionName": "us-west-2"},
+				{"RegionName": ""},
+				{"RegionName": "ap-southeast-1"},
+				{"RegionName": "eu-central-1"}
+			]
+		}`),
+		"describe-instances": []byte(`{
+			"Reservations": [
+				{
+					"Instances": [
+						{
+							"InstanceId": "i-111",
+							"InstanceType": "g4dn.xlarge",
+							"PublicIpAddress": "1.2.3.4",
+							"State": {"Name": "running"},
+							"Tags": [{"Key": "Name", "Value": "gaming-rig"}]
+						},
+						{
+							"InstanceId": "i-222",
+							"InstanceType": "g5.xlarge",
+							"State": {"Name": "stopped"},
+							"Tags": [{"Key": "Env", "Value": "dev"}]
+						}
+					]
+				}
+			]
+		}`),
+		"describe-volumes": []byte(`{
+			"Volumes": [
+				{"VolumeId": "vol-abc", "Size": 100, "VolumeType": "gp3", "State": "in-use"},
+				{"VolumeId": "vol-def", "Size": 80, "VolumeType": "gp2", "State": "available"}
+			]
+		}`),
+		"describe-instance-type-offerings": []byte(`{
+			"InstanceTypeOfferings": [
+				{"InstanceType": "g5.xlarge"},
+				{"InstanceType": "g4dn.metal"},
+				{"InstanceType": "g5.24xlarge"},
+				{"InstanceType": "g5.48xlarge"},
+				{"InstanceType": "g4dn.xlarge"},
+				{"InstanceType": "g6.xlarge"},
+				{"InstanceType": "g6e.xlarge"}
+			]
+		}`),
+		"describe-instance-types": []byte(`{
+			"InstanceTypes": [
+				{
+					"InstanceType": "g4dn.xlarge",
+					"VCpuInfo": {"DefaultVCpus": 4},
+					"MemoryInfo": {"SizeInMiB": 16384},
+					"GpuInfo": {"Gpus": [{"Name": "T4", "Manufacturer": "NVIDIA", "Count": 1, "MemoryInfo": {"SizeInMiB": 16384}}]}
+				},
+				{
+					"InstanceType": "g5.xlarge",
+					"VCpuInfo": {"DefaultVCpus": 4},
+					"MemoryInfo": {"SizeInMiB": 16384},
+					"GpuInfo": {"Gpus": [{"Name": "A10G", "Manufacturer": "NVIDIA", "Count": 1, "MemoryInfo": {"SizeInMiB": 24576}}]}
+				},
+				{
+					"InstanceType": "g6.xlarge",
+					"VCpuInfo": {"DefaultVCpus": 4},
+					"MemoryInfo": {"SizeInMiB": 16384},
+					"GpuInfo": {"Gpus": [{"Name": "L4", "Manufacturer": "NVIDIA", "Count": 0, "MemoryInfo": {"SizeInMiB": 24576}}]}
+				},
+				{
+					"InstanceType": "g6e.xlarge",
+					"VCpuInfo": {"DefaultVCpus": 4},
+					"MemoryInfo": {"SizeInMiB": 32768},
+					"GpuInfo": {"Gpus": []}
+				}
+			]
+		}`),
+		"describe-spot-price-history": []byte(`{
+			"SpotPriceHistory": [
+				{"InstanceType": "g5.xlarge", "SpotPrice": "0.419"},
+				{"InstanceType": "g5.xlarge", "SpotPrice": "0.354"},
+				{"InstanceType": "g4dn.xlarge", "SpotPrice": "0.214"},
+				{"InstanceType": "g4dn.xlarge", "SpotPrice": "0.0"},
+				{"InstanceType": "g6e.xlarge", "SpotPrice": "0.999"},
+				{"InstanceType": "unknown.type", "SpotPrice": "0.100"}
+			]
+		}`),
+	}
+}
+
+func subcommandFromArgs(args []string) string {
+	if len(args) >= 2 {
+		return args[1]
+	}
+	return ""
+}
+
+func TestDiscoverConcurrentStages(t *testing.T) {
+	fixtures := fixtureAWSResponses()
+
+	// Stage 1 has 5 concurrent tasks: FX + 4 AWS CLI commands.
+	// Release them only after all 5 have entered concurrently.
+	var stage1Count atomic.Int32
+	stage1Ready := make(chan struct{})
+	var stage1Once sync.Once
+
+	waitStage1 := func(ctx context.Context) error {
+		if stage1Count.Add(1) == 5 {
+			stage1Once.Do(func() { close(stage1Ready) })
+		}
+		select {
+		case <-stage1Ready:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return errors.New("timed out waiting for Stage 1 tasks to run concurrently")
+		}
+	}
+
+	// Stage 2 has 2 concurrent AWS CLI commands: describe-instance-types and
+	// describe-spot-price-history. Release them only after both have entered.
+	var stage2Count atomic.Int32
+	stage2Ready := make(chan struct{})
+	var stage2Once sync.Once
+
+	waitStage2 := func(ctx context.Context) error {
+		if stage2Count.Add(1) == 2 {
+			stage2Once.Do(func() { close(stage2Ready) })
+		}
+		select {
+		case <-stage2Ready:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+			return errors.New("timed out waiting for Stage 2 tasks to run concurrently")
+		}
+	}
+
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			cmd := subcommandFromArgs(args)
+			switch cmd {
+			case "describe-regions", "describe-instances", "describe-volumes", "describe-instance-type-offerings":
+				if err := waitStage1(ctx); err != nil {
+					return nil, err
+				}
+			case "describe-instance-types", "describe-spot-price-history":
+				if err := waitStage2(ctx); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("unexpected aws command: %v", args)
+			}
+			return fixtures[cmd], nil
+		},
+		func(ctx context.Context, _ *http.Client) float64 {
+			if err := waitStage1(ctx); err != nil {
+				return 0
+			}
+			return 4.32
+		},
+	)
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	res := Discover(context.Background(), env)
+
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	if res.USDToMYR != 4.32 {
+		t.Fatalf("USDToMYR = %v, want 4.32", res.USDToMYR)
+	}
+	if len(res.Presets) != 3 {
+		t.Fatalf("len(Presets) = %d, want 3", len(res.Presets))
+	}
+}
+
+func TestDiscoverOutputParity(t *testing.T) {
+	fixtures := fixtureAWSResponses()
+
+	var seenRegions []string
+	var mu sync.Mutex
+
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			mu.Lock()
+			seenRegions = append(seenRegions, region)
+			mu.Unlock()
+			cmd := subcommandFromArgs(args)
+			raw, ok := fixtures[cmd]
+			if !ok {
+				return nil, fmt.Errorf("unexpected aws command: %v", args)
+			}
+			return raw, nil
+		},
+		func(ctx context.Context, _ *http.Client) float64 {
+			return 4.41
+		},
+	)
+
+	// Empty AWS_REGION should default to ap-southeast-1.
+	env := &config.Env{Values: map[string]string{}}
+	got := Discover(context.Background(), env)
+
+	for _, r := range seenRegions {
+		if r != "ap-southeast-1" {
+			t.Errorf("expected default region ap-southeast-1, got %q", r)
+		}
+	}
+
+	want := &DiscoveryResult{
+		Provider: "aws",
+		Regions:  []string{"ap-southeast-1", "eu-central-1", "us-west-2"},
+		Presets: []MachineOption{
+			{
+				MachineType: "g4dn.xlarge",
+				GPULabel:    "NVIDIA T4 (16 GB VRAM, 4 vCPU / 16 GB)",
+				GPUCount:    1,
+				VCPU:        4,
+				RAMGB:       16,
+				EstSpotHour: 0.21,
+				LivePrice:   true,
+				InRegion:    true,
+			},
+			{
+				MachineType: "g5.xlarge",
+				GPULabel:    "NVIDIA A10G (24 GB VRAM, 4 vCPU / 16 GB)",
+				GPUCount:    1,
+				VCPU:        4,
+				RAMGB:       16,
+				EstSpotHour: 0.35,
+				LivePrice:   true,
+				InRegion:    true,
+			},
+			{
+				MachineType: "g6.xlarge",
+				GPULabel:    "NVIDIA L4 (24 GB VRAM, 4 vCPU / 16 GB)",
+				GPUCount:    1,
+				VCPU:        4,
+				RAMGB:       16,
+				EstSpotHour: 0,
+				LivePrice:   false,
+				InRegion:    true,
+			},
+		},
+		Instances: []VMInfo{
+			{
+				Name:        "gaming-rig",
+				InstanceID:  "i-111",
+				Status:      "RUNNING",
+				MachineType: "g4dn.xlarge",
+				ExternalIP:  "1.2.3.4",
+			},
+			{
+				Name:        "i-222",
+				InstanceID:  "i-222",
+				Status:      "STOPPED",
+				MachineType: "g5.xlarge",
+			},
+		},
+		Disks: []DiskInfo{
+			{Name: "vol-abc", SizeGB: "100", Type: "gp3", Status: "in-use"},
+			{Name: "vol-def", SizeGB: "80", Type: "gp2", Status: "available"},
+		},
+		USDToMYR: 4.41,
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Discover() mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestDiscoverDescribeRegionsErrorCancelsSiblings(t *testing.T) {
+	var cancelledCount atomic.Int32
+	siblingsStarted := make(chan struct{}, 3)
+
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			cmd := subcommandFromArgs(args)
+			if cmd == "describe-regions" {
+				// Wait until sibling commands are in flight so we can observe cancellation.
+				for range 3 {
+					select {
+					case <-siblingsStarted:
+					case <-time.After(2 * time.Second):
+						t.Error("timed out waiting for sibling commands to start")
+					}
+				}
+				return nil, errors.New("expired credentials")
+			}
+
+			siblingsStarted <- struct{}{}
+			select {
+			case <-ctx.Done():
+				cancelledCount.Add(1)
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("sibling context was not cancelled")
+			}
+		},
+		func(ctx context.Context, _ *http.Client) float64 {
+			return 4.50
+		},
+	)
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "us-east-1"}}
+	res := Discover(context.Background(), env)
+
+	if cancelledCount.Load() != 3 {
+		t.Fatalf("expected 3 sibling commands to be cancelled, got %d", cancelledCount.Load())
+	}
+	if res.Provider != "aws" {
+		t.Errorf("Provider = %q, want aws", res.Provider)
+	}
+	if res.USDToMYR != 4.50 {
+		t.Errorf("USDToMYR = %v, want 4.50", res.USDToMYR)
+	}
+	if !slices.Equal(res.Warnings, []string{"expired credentials"}) {
+		t.Errorf("Warnings = %v, want [expired credentials]", res.Warnings)
+	}
+	if len(res.Regions) != 0 || len(res.Presets) != 0 || len(res.Instances) != 0 || len(res.Disks) != 0 {
+		t.Errorf("expected no partial resources on describe-regions error, got %+v", res)
+	}
+}
+
+func TestDiscoverSpotPricingFailureDegradesGracefully(t *testing.T) {
+	fixtures := fixtureAWSResponses()
+
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			cmd := subcommandFromArgs(args)
+			if cmd == "describe-spot-price-history" {
+				return nil, errors.New("spot API unavailable")
+			}
+			return fixtures[cmd], nil
+		},
+		func(ctx context.Context, _ *http.Client) float64 {
+			return 4.45
+		},
+	)
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	res := Discover(context.Background(), env)
+
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	if len(res.Presets) != 3 {
+		t.Fatalf("len(Presets) = %d, want 3", len(res.Presets))
+	}
+	wantTypes := []string{"g4dn.xlarge", "g5.xlarge", "g6.xlarge"}
+	for i, p := range res.Presets {
+		if p.MachineType != wantTypes[i] {
+			t.Errorf("Presets[%d].MachineType = %q, want %q", i, p.MachineType, wantTypes[i])
+		}
+		if p.LivePrice {
+			t.Errorf("Presets[%d].LivePrice = true, want false", i)
+		}
+		if p.EstSpotHour != 0 {
+			t.Errorf("Presets[%d].EstSpotHour = %v, want 0", i, p.EstSpotHour)
+		}
+	}
+}
+
+func TestDiscoverCriticalPathTwoStages(t *testing.T) {
+	fixtures := fixtureAWSResponses()
+	const stageDelay = 60 * time.Millisecond
+
+	stubDiscoverDeps(
+		t,
+		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			select {
+			case <-time.After(stageDelay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return fixtures[subcommandFromArgs(args)], nil
+		},
+		func(ctx context.Context, _ *http.Client) float64 {
+			select {
+			case <-time.After(stageDelay):
+			case <-ctx.Done():
+			}
+			return 4.45
+		},
+	)
+
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	start := time.Now()
+	res := Discover(context.Background(), env)
+	elapsed := time.Since(start)
+
+	if len(res.Presets) != 3 {
+		t.Fatalf("len(Presets) = %d, want 3", len(res.Presets))
+	}
+	// Two stages should take ~2*stageDelay (120ms); four serial stages would take >=4*stageDelay (240ms).
+	if elapsed >= 3*stageDelay {
+		t.Fatalf("Discover took %v, expected < %v (2-stage critical path instead of 4)", elapsed, 3*stageDelay)
+	}
+}

@@ -37,16 +37,12 @@ func FindAWSCLI() string {
 }
 
 var (
-	execAWS           = runAWSCommand
+	runAWSFunc        = defaultRunAWS
 	startPollInterval = 3 * time.Second
 	startWaitTimeout  = 3 * time.Minute
 )
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
-	return execAWS(ctx, region, args...)
-}
-
-func runAWSCommand(ctx context.Context, region string, args ...string) ([]byte, error) {
+func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -54,6 +50,10 @@ func runAWSCommand(ctx context.Context, region string, args ...string) ([]byte, 
 		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return runAWSFunc(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
