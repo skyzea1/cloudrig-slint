@@ -50,9 +50,7 @@ pub fn validate_asset_api_url(url: &str) -> Result<(), String> {
 
     let expected_prefix = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/");
     let Some(asset_id) = url.strip_prefix(&expected_prefix) else {
-        return Err(format!(
-            "Asset URL must start with {expected_prefix}."
-        ));
+        return Err(format!("Asset URL must start with {expected_prefix}."));
     };
 
     if asset_id.is_empty() || !asset_id.bytes().all(|b| b.is_ascii_digit()) {
@@ -77,7 +75,12 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
     {
         return Err("Release URL contains whitespace or control characters.".to_string());
     }
-    if url.contains("..") || url.contains('\\') || url.contains('@') || url.contains('?') || url.contains('#') {
+    if url.contains("..")
+        || url.contains('\\')
+        || url.contains('@')
+        || url.contains('?')
+        || url.contains('#')
+    {
         return Err("Release URL contains disallowed characters.".to_string());
     }
 
@@ -87,9 +90,7 @@ pub fn validate_release_url(url: &str) -> Result<(), String> {
 
     let expected_prefix = format!("{RELEASES_PAGE_URL}/");
     let Some(rest) = url.strip_prefix(&expected_prefix) else {
-        return Err(format!(
-            "Release URL must start with {expected_prefix}."
-        ));
+        return Err(format!("Release URL must start with {expected_prefix}."));
     };
 
     if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') || rest.contains("//") {
@@ -257,8 +258,7 @@ pub fn verify_manifest_signature(
         let text = std::str::from_utf8(sig_bytes)
             .map_err(|_| "Signature must be 64 raw bytes or 128 hex characters.".to_string())?
             .trim();
-        let decoded = decode_hex(text)
-            .map_err(|e| format!("Malformed hex signature: {e}"))?;
+        let decoded = decode_hex(text).map_err(|e| format!("Malformed hex signature: {e}"))?;
         decoded
             .try_into()
             .map_err(|_| "Decoded Ed25519 signature must be exactly 64 bytes.".to_string())?
@@ -791,8 +791,7 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
             }
             let token_user = &*(buf.as_ptr() as *const TokenUser);
             let mut sid_ptr: *mut u16 = null_mut();
-            if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null()
-            {
+            if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
                 return Err(format!(
                     "convert SID to string: {}",
                     std::io::Error::last_os_error()
@@ -828,18 +827,11 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
                 let mut dacl_present: i32 = 0;
                 let mut dacl: *mut c_void = null_mut();
                 let mut dacl_defaulted: i32 = 0;
-                if GetSecurityDescriptorDacl(
-                    sd,
-                    &mut dacl_present,
-                    &mut dacl,
-                    &mut dacl_defaulted,
-                ) == 0
+                if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+                    == 0
                     || dacl_present == 0
                 {
-                    return Err(format!(
-                        "extract DACL: {}",
-                        std::io::Error::last_os_error()
-                    ));
+                    return Err(format!("extract DACL: {}", std::io::Error::last_os_error()));
                 }
 
                 let mut path_w: Vec<u16> = path
@@ -1030,8 +1022,8 @@ fn download_small_asset(
         }
     }
 
-    let meta = fs::metadata(dest_path)
-        .map_err(|e| format!("Failed to inspect downloaded asset: {e}"))?;
+    let meta =
+        fs::metadata(dest_path).map_err(|e| format!("Failed to inspect downloaded asset: {e}"))?;
     if meta.len() as usize > max_bytes {
         let _ = fs::remove_file(dest_path);
         return Err(format!(
@@ -1082,10 +1074,8 @@ pub fn check_for_updates(
                             info.release_notes = rel.body;
                             info.update_available = is_newer(&current_version, &rel.tag_name);
 
-                            if let Some(asset) = rel
-                                .assets
-                                .iter()
-                                .find(|a| is_gui_exe_asset(&a.name))
+                            if let Some(asset) =
+                                rel.assets.iter().find(|a| is_gui_exe_asset(&a.name))
                             {
                                 match validate_asset_api_url(&asset.url) {
                                     Ok(()) => {
@@ -1101,10 +1091,8 @@ pub fn check_for_updates(
                                 }
                             }
 
-                            if let Some(sums) = rel
-                                .assets
-                                .iter()
-                                .find(|a| a.name == CHECKSUMS_ASSET_NAME)
+                            if let Some(sums) =
+                                rel.assets.iter().find(|a| a.name == CHECKSUMS_ASSET_NAME)
                             {
                                 match validate_asset_api_url(&sums.url) {
                                     Ok(()) => info.checksums_api_url = sums.url.clone(),
@@ -1290,7 +1278,9 @@ pub fn apply_update(
         ) {
             Ok(b) => b,
             Err(e) => {
-                send_error(format!("Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"));
+                send_error(format!(
+                    "Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"
+                ));
                 return;
             }
         };
@@ -1377,8 +1367,8 @@ pub fn apply_update(
                 if downloaded != last_reported_bytes {
                     last_reported_bytes = downloaded;
                     let pct = if expected_size > 0 {
-                        (((downloaded as f64) / (expected_size as f64)) * 100.0)
-                            .clamp(0.0, 99.0) as u8
+                        (((downloaded as f64) / (expected_size as f64)) * 100.0).clamp(0.0, 99.0)
+                            as u8
                     } else {
                         0
                     };
@@ -1862,7 +1852,10 @@ mod tests {
         assert!(content.contains("GITHUB_TOKEN=MARKER_TOK"));
 
         let decoy_content = fs::read_to_string(&decoy).expect("read decoy");
-        assert_eq!(decoy_content, "untouched", "predictable .tmp symlink was followed");
+        assert_eq!(
+            decoy_content, "untouched",
+            "predictable .tmp symlink was followed"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1885,7 +1878,11 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "expected mode 0600 after direct write, got {:o}", mode);
+        assert_eq!(
+            mode, 0o600,
+            "expected mode 0600 after direct write, got {:o}",
+            mode
+        );
         assert_eq!(
             fs::read_to_string(&env_path).expect("read .env"),
             "GITHUB_TOKEN=DIRECT_TOK\n"

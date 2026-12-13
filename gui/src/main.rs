@@ -22,11 +22,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = AppWindow::new()?;
     const ICON_RGBA_64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloudrig_icon_64.rgba"));
-    let icon_buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-        ICON_RGBA_64,
-        64,
-        64,
-    );
+    let icon_buf =
+        slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(ICON_RGBA_64, 64, 64);
     ui.set_window_icon(slint::Image::from_rgba8(icon_buf));
     let _controller = controller::AppController::init_and_bind(&ui);
 

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -409,35 +410,197 @@ func newTestClient(fn roundTripFunc) *Client {
 }
 
 func TestBuildWindowsBootScriptEscaping(t *testing.T) {
-	env := &config.Env{
-		Values: map[string]string{
-			"TAILSCALE_AUTH_KEY":     "tskey-auth-'evil'\nwhoami",
-			"TAILSCALE_HOSTNAME":     "box'01\r\n",
-			"GAME_IDLE_MIN":          "25",
-			"GAME_MAX_SESSION_HOURS": "8",
+	cases := []struct {
+		name      string
+		authKey   string
+		hostname  string
+		wantKey   string
+		wantHost  string
+		forbidden []string
+	}{
+		{
+			name:     "ascii_quotes_and_newlines",
+			authKey:  "tskey-auth-'evil'\nwhoami",
+			hostname: "box'01\r\n",
+			wantKey:  "tskey-auth-'evil'\nwhoami",
+			wantHost: "box'01",
+			forbidden: []string{
+				"\nwhoami",
+				"--authkey='",
+				"--hostname='",
+			},
+		},
+		{
+			name:     "unicode_single_quotes_u2018_u2019_u201a_u201b",
+			authKey:  "tskey\u2018; Write-Output key_marker; #",
+			hostname: "box\u2019\u201a\u201b; Write-Output cloudrig_marker; #",
+			wantKey:  "tskey\u2018; Write-Output key_marker; #",
+			wantHost: "box\u2019\u201a\u201b; Write-Output cloudrig_marker; #",
+			forbidden: []string{
+				"Write-Output key_marker",
+				"Write-Output cloudrig_marker",
+				"--authkey='",
+				"--hostname='",
+			},
+		},
+		{
+			name:     "ec2_closing_powershell_tag",
+			authKey:  "tskey-auth-123",
+			hostname: "box</powershell><script>echo cloudrig_marker</script><powershell>",
+			wantKey:  "tskey-auth-123",
+			wantHost: "box</powershell><script>echo cloudrig_marker</script><powershell>",
+			forbidden: []string{
+				"</powershell>",
+				"<script>",
+				"cloudrig_marker",
+			},
+		},
+		{
+			name:     "normal_ascii_values",
+			authKey:  "tskey-auth-abc123",
+			hostname: "my-gaming-rig",
+			wantKey:  "tskey-auth-abc123",
+			wantHost: "my-gaming-rig",
+			forbidden: []string{
+				"--authkey='",
+				"--hostname='",
+			},
 		},
 	}
-	script := BuildWindowsBootScript(env)
-	if strings.Contains(script, "\nwhoami") {
-		t.Fatalf("newline injection was not stripped:\n%s", script)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &config.Env{
+				Values: map[string]string{
+					"TAILSCALE_AUTH_KEY": tc.authKey,
+					"TAILSCALE_HOSTNAME": tc.hostname,
+				},
+			}
+			script := BuildWindowsBootScript(env)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(strings.ToLower(script), strings.ToLower(bad)) {
+					t.Fatalf("script must not contain %q:\n%s", bad, script)
+				}
+			}
+			wantKeyLine := fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+				base64.StdEncoding.EncodeToString([]byte(tc.wantKey)))
+			wantHostLine := fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+				base64.StdEncoding.EncodeToString([]byte(tc.wantHost)))
+			if !strings.Contains(script, wantKeyLine) {
+				t.Fatalf("expected Base64 $tsKey assignment %q, got:\n%s", wantKeyLine, script)
+			}
+			if !strings.Contains(script, wantHostLine) {
+				t.Fatalf("expected Base64 $tsHost assignment %q, got:\n%s", wantHostLine, script)
+			}
+			if !strings.Contains(script, "[System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))") {
+				t.Fatalf("expected $tsKey to be written to restricted temp file, got:\n%s", script)
+			}
+			if !strings.Contains(script, `"--authkey=file:$tsKeyFile" --hostname=$tsHost --unattended`) {
+				t.Fatalf("expected tailscale.exe to receive --authkey=file:$tsKeyFile and $tsHost, got:\n%s", script)
+			}
+			if !strings.Contains(script, "icacls $tsKeyFile /inheritance:r") || !strings.Contains(script, "Remove-Item -LiteralPath $tsKeyFile") {
+				t.Fatalf("expected restricted ACL and finally cleanup of temp authkey file, got:\n%s", script)
+			}
+		})
 	}
-	if strings.Contains(script, "--authkey='tskey-auth-") {
-		t.Fatalf("raw authkey should not be passed directly on argv:\n%s", script)
+
+	t.Run("empty_auth_key_omits_tailscale_up", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY": "   ",
+				"TAILSCALE_HOSTNAME": "box\u2019; Write-Output cloudrig_marker; #",
+			},
+		}
+		script := BuildWindowsBootScript(env)
+		if strings.Contains(script, "tailscale.exe") || strings.Contains(script, "$tsKey") || strings.Contains(script, "$tsHost") {
+			t.Fatalf("expected tailscale.exe up to be omitted when TAILSCALE_AUTH_KEY is empty, got:\n%s", script)
+		}
+	})
+
+	t.Run("writes_updated_watchdog_config", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY":     "tskey-auth-abc123",
+				"TAILSCALE_HOSTNAME":     "my-gaming-rig",
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "8",
+			},
+		}
+		script := BuildWindowsBootScript(env)
+		if !strings.Contains(script, `"IDLE_LIMIT":25,"MAX_SESSION_HOURS":8,"BOOT_GRACE":20`) {
+			t.Fatalf("expected BuildWindowsBootScript to write updated watchdog.json, got:\n%s", script)
+		}
+	})
+}
+
+func TestBuildWindowsBootstrapScriptEscaping(t *testing.T) {
+	authKey := "tskey\u2018\u2019; Write-Output key_marker; #"
+	hostname := "box\u201a\u201b</powershell><script>echo host_marker</script>"
+	sunUser := "admin\u2019; Write-Output user_marker; #"
+	sunPass := "p@ss'\u2018\nWrite-Output pass_marker</PowerShell>"
+
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": authKey,
+			"TAILSCALE_HOSTNAME": hostname,
+			"SUNSHINE_USER":      sunUser,
+			"SUNSHINE_PASS":      sunPass,
+		},
 	}
-	if !strings.Contains(script, `"--authkey=file:$tsKeyFile"`) {
-		t.Fatalf("expected --authkey=file:$tsKeyFile in boot script, got:\n%s", script)
+	script := BuildWindowsBootstrapScript(env)
+
+	for _, bad := range []string{
+		"key_marker",
+		"host_marker",
+		"user_marker",
+		"pass_marker",
+		"</powershell><script>",
+		"pass_marker</powershell>",
+		"--authkey='",
+		"--hostname='",
+		"--creds '",
+	} {
+		if strings.Contains(strings.ToLower(script), strings.ToLower(bad)) {
+			t.Fatalf("bootstrap script must not contain %q:\n%s", bad, script)
+		}
 	}
-	if !strings.Contains(script, "'tskey-auth-''evil''whoami'") {
-		t.Fatalf("expected single quotes escaped in authkey file write, got:\n%s", script)
+
+	wantLines := []string{
+		fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(authKey))),
+		fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(hostname))),
+		"  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))",
+		"  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null",
+		fmt.Sprintf("  $sunUser = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(sunUser))),
+		fmt.Sprintf("  $sunPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(sunPass))),
+		"  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null",
 	}
-	if !strings.Contains(script, "--hostname='box''01'") {
-		t.Fatalf("expected single quotes escaped in hostname, got:\n%s", script)
+	for _, want := range wantLines {
+		if !strings.Contains(script, want) {
+			t.Fatalf("bootstrap script missing expected line %q", want)
+		}
 	}
-	if !strings.Contains(script, "Remove-Item -LiteralPath $tsKeyFile") {
-		t.Fatalf("expected cleanup of temp authkey file in finally block, got:\n%s", script)
-	}
-	if !strings.Contains(script, `"IDLE_LIMIT":25,"MAX_SESSION_HOURS":8,"BOOT_GRACE":20`) {
-		t.Fatalf("expected BuildWindowsBootScript to write updated watchdog.json, got:\n%s", script)
+
+	t.Run("empty_auth_key_omits_tailscale_up", func(t *testing.T) {
+		emptyEnv := &config.Env{Values: map[string]string{}}
+		s := BuildWindowsBootstrapScript(emptyEnv)
+		if strings.Contains(s, "tailscale.exe' up") || strings.Contains(s, "$tsKey") {
+			t.Fatalf("expected tailscale.exe up to be omitted when TAILSCALE_AUTH_KEY is empty")
+		}
+		if !strings.Contains(s, "--creds $sunUser $sunPass") {
+			t.Fatalf("expected sunshine --creds $sunUser $sunPass to still be present")
+		}
+	})
+}
+
+func TestEscapePowerShellSingleQuoted(t *testing.T) {
+	in := "a'b\u2018c\u2019d\u201ae\u201bf\rg\nh\x00i\u0085j\u2028k\u2029l"
+	want := "a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bfghijkl"
+	if got := escapePowerShellSingleQuoted(in); got != want {
+		t.Fatalf("escapePowerShellSingleQuoted(%q) = %q, want %q", in, got, want)
 	}
 }
 
@@ -793,15 +956,30 @@ func TestBuildWindowsBootstrapScriptHardening(t *testing.T) {
 		}
 	}
 
-	// Secret escaping & no secret printing
+	// Secret encoding & no secret printing
 	if strings.Contains(script, "\nwhoami") || strings.Contains(script, "\nid") {
-		t.Fatalf("newline injection in secrets was not stripped")
+		t.Fatalf("newline injection in secrets was not encoded")
 	}
-	if !strings.Contains(script, "'tskey-auth-''s3cr3t''whoami'") || !strings.Contains(script, `"--authkey=file:$tsKeyFile"`) {
-		t.Fatalf("expected escaped TAILSCALE_AUTH_KEY written to temp file and passed via --authkey=file:")
-	}
-	if !strings.Contains(script, "--creds 'user''1' 'pass''2id'") {
-		t.Fatalf("expected escaped SUNSHINE_USER and SUNSHINE_PASS")
+	wantKeyLine := fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("tskey-auth-'s3cr3t'\nwhoami")))
+	wantHostLine := fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("rig'01")))
+	wantUserLine := fmt.Sprintf("  $sunUser = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("user'1")))
+	wantPassLine := fmt.Sprintf("  $sunPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("pass'2\r\nid")))
+	for _, want := range []string{
+		wantKeyLine,
+		wantHostLine,
+		"  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))",
+		"  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null",
+		wantUserLine,
+		wantPassLine,
+		"  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected Base64-decoded secret handling containing %q", want)
+		}
 	}
 	// Ensure Write-CloudRigLog never interpolates secret values
 	for _, line := range strings.Split(script, "\n") {
@@ -1366,10 +1544,14 @@ func TestBuildWindowsBootstrapScriptTranscriptScoping(t *testing.T) {
 		},
 	}
 	script := BuildWindowsBootstrapScript(env)
+	tsKeyB64 := base64.StdEncoding.EncodeToString([]byte("MARKER_TS_KEY_67890"))
+	sunPassB64 := base64.StdEncoding.EncodeToString([]byte("MARKER_SUN_PASS_54321"))
 
 	transcriptActive := false
-	sawTS := false
-	sawSun := false
+	sawTSKey := false
+	sawTSCmd := false
+	sawSunPass := false
+	sawSunCmd := false
 	for _, line := range strings.Split(script, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "Start-Transcript") {
@@ -1377,21 +1559,36 @@ func TestBuildWindowsBootstrapScriptTranscriptScoping(t *testing.T) {
 		} else if strings.HasPrefix(trimmed, "Stop-Transcript") {
 			transcriptActive = false
 		}
-		if strings.Contains(trimmed, "MARKER_TS_KEY_67890") {
-			sawTS = true
+		if strings.Contains(trimmed, "$tsKey =") && strings.Contains(trimmed, tsKeyB64) {
+			sawTSKey = true
 			if transcriptActive {
-				t.Fatalf("Start-Transcript was active during tailscale --authkey line: %s", trimmed)
+				t.Fatalf("Start-Transcript was active during Base64 $tsKey assignment: %s", trimmed)
 			}
 		}
-		if strings.Contains(trimmed, "MARKER_SUN_PASS_54321") {
-			sawSun = true
+		if strings.Contains(trimmed, "tailscale.exe' up") {
+			sawTSCmd = true
 			if transcriptActive {
-				t.Fatalf("Start-Transcript was active during sunshine --creds line: %s", trimmed)
+				t.Fatalf("Start-Transcript was active during tailscale.exe up line: %s", trimmed)
+			}
+		}
+		if strings.Contains(trimmed, "$sunPass =") && strings.Contains(trimmed, sunPassB64) {
+			sawSunPass = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during Base64 $sunPass assignment: %s", trimmed)
+			}
+		}
+		if strings.Contains(trimmed, "sunshine.exe' --creds") {
+			sawSunCmd = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during sunshine.exe --creds line: %s", trimmed)
 			}
 		}
 	}
-	if !sawTS || !sawSun {
-		t.Fatalf("expected both Tailscale and Sunshine credential invocations in script (sawTS=%v, sawSun=%v)", sawTS, sawSun)
+	if !sawTSKey || !sawTSCmd || !sawSunPass || !sawSunCmd {
+		t.Fatalf(
+			"expected Tailscale and Sunshine Base64 assignments and invocations in script (sawTSKey=%v, sawTSCmd=%v, sawSunPass=%v, sawSunCmd=%v)",
+			sawTSKey, sawTSCmd, sawSunPass, sawSunCmd,
+		)
 	}
 }
 

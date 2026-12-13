@@ -59,7 +59,10 @@ func TestBuildWindowsUserDataDefaultPassesHardenedBootstrap(t *testing.T) {
 		},
 	}
 
-	userData := buildWindowsUserData(env, "")
+	userData, err := buildWindowsUserData(env, "")
+	if err != nil {
+		t.Fatalf("buildWindowsUserData returned unexpected error: %v", err)
+	}
 	if strings.Contains(userData, "--force-boot-mode bios") {
 		t.Fatalf("AWS reinstall script should not pass GCP-only --force-boot-mode bios")
 	}
@@ -99,7 +102,10 @@ func TestBuildWindowsUserDataCustomAMI(t *testing.T) {
 		},
 	}
 
-	userData := buildWindowsUserData(env, "ami-1234567890abcdef0")
+	userData, err := buildWindowsUserData(env, "ami-1234567890abcdef0")
+	if err != nil {
+		t.Fatalf("buildWindowsUserData returned unexpected error: %v", err)
+	}
 	if !strings.HasPrefix(userData, "<powershell>\n") || !strings.HasSuffix(userData, "</powershell>\n") {
 		t.Fatalf("expected custom AMI user-data wrapped in <powershell>, got:\n%s", userData)
 	}
@@ -115,6 +121,114 @@ func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args 
 	t.Cleanup(func() {
 		runAWSFunc = orig
 	})
+}
+
+func TestWrapEC2PowerShellUserDataRejectsClosingTag(t *testing.T) {
+	cases := []string{
+		"Write-Output 'ok'\n</powershell><script>echo pwn</script>\n",
+		"Write-Output 'ok'\n</PowerShell>\n",
+		"Write-Output 'ok'\n</POWERSHELL>\n",
+	}
+	for _, script := range cases {
+		if _, err := wrapEC2PowerShellUserData(script); err == nil {
+			t.Fatalf("expected error for script containing closing powershell tag: %q", script)
+		}
+	}
+
+	got, err := wrapEC2PowerShellUserData("Start-Service -Name 'Tailscale'")
+	if err != nil {
+		t.Fatalf("unexpected error for valid script: %v", err)
+	}
+	want := "<powershell>\nStart-Service -Name 'Tailscale'\n</powershell>\n"
+	if got != want {
+		t.Fatalf("wrapEC2PowerShellUserData got %q, want %q", got, want)
+	}
+}
+
+func TestCreateInstanceWindowsCustomAMIUserData(t *testing.T) {
+	cases := []struct {
+		name      string
+		authKey   string
+		hostname  string
+		forbidden []string
+	}{
+		{
+			name:     "unicode_quotes_u2018_u2019_u201a_u201b",
+			authKey:  "tskey\u2018\u201a; Write-Output key_marker; #",
+			hostname: "box\u2019\u201b; Write-Output cloudrig_marker; #",
+			forbidden: []string{
+				"--hostname='",
+				"--authkey='",
+				"Write-Output cloudrig_marker",
+				"Write-Output key_marker",
+			},
+		},
+		{
+			name:     "ec2_closing_powershell_tag",
+			authKey:  "tskey-auth-123",
+			hostname: "box</powershell><script>echo cloudrig_marker</script><powershell>",
+			forbidden: []string{
+				"</powershell><script>",
+				"<script>",
+				"cloudrig_marker",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotUserData string
+			stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				udArg, ok := findArgValue(args, "--user-data")
+				if !ok {
+					t.Fatalf("expected --user-data argument in aws args: %v", args)
+				}
+				if !strings.HasPrefix(udArg, "file://") {
+					t.Fatalf("expected --user-data to use file:// temp file, got %q", udArg)
+				}
+				raw, err := os.ReadFile(strings.TrimPrefix(udArg, "file://"))
+				if err != nil {
+					t.Fatalf("failed to read user-data temp file: %v", err)
+				}
+				gotUserData = string(raw)
+				return []byte(`{}`), nil
+			})
+
+			env := &config.Env{
+				Values: map[string]string{
+					"AWS_REGION":         "us-east-1",
+					"AWS_INSTANCE_NAME":  "cloudrig-test",
+					"AWS_INSTANCE_TYPE":  "g5.xlarge",
+					"AWS_DISK_GB":        "80",
+					"AWS_SPOT":           "1",
+					"VM_OS_MODE":         "windows",
+					"AWS_CUSTOM_AMI":     "ami-0123456789abcdef0",
+					"TAILSCALE_AUTH_KEY": tc.authKey,
+					"TAILSCALE_HOSTNAME": tc.hostname,
+				},
+			}
+
+			if err := CreateInstance(context.Background(), env); err != nil {
+				t.Fatalf("CreateInstance returned unexpected error: %v", err)
+			}
+
+			if !strings.HasPrefix(gotUserData, "<powershell>\n") || !strings.HasSuffix(gotUserData, "</powershell>\n") {
+				t.Fatalf("user-data missing <powershell> wrapper:\n%s", gotUserData)
+			}
+			if count := strings.Count(strings.ToLower(gotUserData), "</powershell>"); count != 1 {
+				t.Fatalf("expected exactly one </powershell> tag, got %d:\n%s", count, gotUserData)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(strings.ToLower(gotUserData), strings.ToLower(bad)) {
+					t.Fatalf("user-data must not contain %q:\n%s", bad, gotUserData)
+				}
+			}
+			if !strings.Contains(gotUserData, "[System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))") ||
+				!strings.Contains(gotUserData, `"--authkey=file:$tsKeyFile" --hostname=$tsHost --unattended`) {
+				t.Fatalf("expected Base64-decoded temp-file variable invocation in user-data:\n%s", gotUserData)
+			}
+		})
+	}
 }
 
 func makeDescribeResponse(instanceID, state, publicIP string) []byte {
@@ -1058,8 +1172,13 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			},
 			wantSSM: true,
 			wantAMI: "ami-0123456789abcdef0",
-			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
-				return buildWindowsUserData(env, "")
+			wantScriptFunc: func(t *testing.T, env *config.Env) string {
+				t.Helper()
+				s, err := buildWindowsUserData(env, "")
+				if err != nil {
+					t.Fatalf("buildWindowsUserData: %v", err)
+				}
+				return s
 			},
 			wantPrefix: "#!/usr/bin/env bash\n",
 		},
