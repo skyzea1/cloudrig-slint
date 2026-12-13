@@ -10,9 +10,10 @@ import (
 
 // BootstrapStatus reports live VM bootstrap readiness and recent log lines.
 type BootstrapStatus struct {
-	Host  string   `json:"host"`
-	Ready bool     `json:"ready"`
-	Lines []string `json:"lines"`
+	Host   string   `json:"host"`
+	Ready  bool     `json:"ready"`
+	Failed bool     `json:"failed,omitempty"`
+	Lines  []string `json:"lines"`
 }
 
 const bootstrapLogRemoteCmd = "if [ -f /var/lib/cloudrig/cloudrig-ready ] || [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
