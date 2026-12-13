@@ -1,7 +1,7 @@
 import { CheckBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, Divider, StatusPill, ActionButton } from "../components.slint";
+import { Card, Divider, StatusPill, ActionButton, SaveStatusPills } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -21,18 +21,9 @@ export component SafetyTab inherits VerticalLayout {
                 vertical-alignment: center;
             }
 
-            HorizontalLayout {
-                spacing: 6px;
-                if AppState.safety-dirty : StatusPill {
-                    text: "● Unsaved";
-                    accent: Theme.accent-amber;
-                    bg: Theme.accent-amber-soft;
-                }
-                if !AppState.safety-dirty && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
-                }
+            SaveStatusPills {
+                dirty: AppState.safety-dirty;
+                saved: AppState.last-saved-section == "safety" || AppState.last-saved-section == "all";
             }
         }
 

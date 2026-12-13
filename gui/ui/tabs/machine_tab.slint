@@ -1,7 +1,8 @@
 import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
+import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
+import { MonthlyCostStrip } from "../domain_widgets.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -819,32 +820,7 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-
-            MetricTile {
-                label: "GPU COMPUTE";
-                value: AppState.monthly-compute-text;
-                subtext: AppState.monthly-compute-sub;
-            }
-            MetricTile {
-                label: "PERSISTENT DISK";
-                value: AppState.monthly-disk-text;
-                subtext: AppState.monthly-disk-sub;
-            }
-            MetricTile {
-                label: "STREAM EGRESS";
-                value: AppState.monthly-egress-text;
-                subtext: AppState.monthly-egress-sub;
-                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
-            }
-            MetricTile {
-                label: "EST. MONTHLY TOTAL";
-                value: AppState.monthly-total-text;
-                subtext: AppState.fx-rate-sub;
-                value-color: Theme.accent-sky;
-            }
-        }
+        MonthlyCostStrip { }
 
         HorizontalLayout {
             alignment: space-between;

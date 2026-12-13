@@ -1,7 +1,7 @@
 import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption } from "../components.slint";
+import { Card, StatusPill, ActionButton, SegmentedOption, SaveStatusPills, ProgressBar } from "../components.slint";
 
 component SettingLabel inherits VerticalLayout {
     in property <string> title;
@@ -94,18 +94,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.gcp-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.gcp-dirty && (AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStatusPills {
+                    dirty: AppState.gcp-dirty;
+                    saved: AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -204,18 +195,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.aws-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.aws-dirty && (AppState.last-saved-section == "aws" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStatusPills {
+                    dirty: AppState.aws-dirty;
+                    saved: AppState.last-saved-section == "aws" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -274,18 +256,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.windows-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStatusPills {
+                    dirty: AppState.windows-dirty;
+                    saved: AppState.last-saved-section == "windows" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -357,18 +330,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.own-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStatusPills {
+                    dirty: AppState.own-dirty;
+                    saved: AppState.last-saved-section == "own" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -420,18 +384,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.streaming-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStatusPills {
+                    dirty: AppState.streaming-dirty;
+                    saved: AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -872,42 +827,10 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            if AppState.updating : VerticalLayout {
-                spacing: 6px;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "\{AppState.update-progress-percent}%";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                    }
-                }
-
-                Rectangle {
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.update-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
-                }
+            if AppState.updating : ProgressBar {
+                label: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update...";
+                percent: AppState.update-progress-percent;
+                progress: AppState.update-progress;
             }
 
             if AppState.update-available : HorizontalLayout {
@@ -941,42 +864,10 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            if AppState.dep-installing : VerticalLayout {
-                spacing: 6px;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "\{AppState.dep-install-percent}%";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                    }
-                }
-
-                Rectangle {
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.dep-install-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
-                }
+            if AppState.dep-installing : ProgressBar {
+                label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
+                percent: AppState.dep-install-percent;
+                progress: AppState.dep-install-progress;
             }
 
             Rectangle {

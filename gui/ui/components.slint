@@ -286,3 +286,63 @@ export component CalloutBanner inherits Rectangle {
         }
     }
 }
+
+export component SaveStatusPills inherits HorizontalLayout {
+    in property <bool> dirty: false;
+    in property <bool> saved: false;
+
+    spacing: 6px;
+
+    if root.dirty : StatusPill {
+        text: "● Unsaved";
+        accent: Theme.accent-amber;
+        bg: Theme.accent-amber-soft;
+    }
+    if !root.dirty && root.saved : StatusPill {
+        text: "✓ Saved";
+        accent: Theme.accent-green;
+        bg: Theme.accent-green-soft;
+    }
+}
+
+export component ProgressBar inherits VerticalLayout {
+    in property <string> label;
+    in property <int> percent: 0;
+    in property <float> progress: 0.0;
+
+    spacing: 6px;
+
+    HorizontalLayout {
+        alignment: space-between;
+        Text {
+            text: root.label;
+            color: Theme.accent-sky;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+        }
+        Text {
+            text: "\{root.percent}%";
+            color: Theme.accent-sky;
+            font-size: Theme.font-xs;
+            font-weight: 700;
+        }
+    }
+
+    Rectangle {
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.bg-input;
+        border-color: Theme.border-subtle;
+        border-width: 1px;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            height: 100%;
+            width: parent.width * root.progress;
+            border-radius: 4px;
+            background: Theme.accent-sky;
+        }
+    }
+}
