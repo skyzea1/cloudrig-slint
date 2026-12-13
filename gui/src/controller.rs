@@ -1,10 +1,12 @@
 use crate::backend;
 use crate::regions::{
-    aws_region_label, gcp_region_from_zone, gcp_region_label, gcp_zone_label,
+    aws_region_label, format_region_label_with_latency, gcp_region_from_zone, gcp_region_label,
+    gcp_zone_label, latency_tier, sort_regions_by_latency,
 };
+use crate::settings;
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
-    GcpDiscovery, GcpPreset, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
+    GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::{
@@ -30,8 +32,7 @@ pub struct AppController {
     copying_logs: bool,
     busy: bool,
     updating: bool,
-    checking_quota: bool,
-    checking_spend: bool,
+    testing_latency: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
@@ -49,6 +50,8 @@ pub struct AppController {
     aws_disc: Option<AwsDiscovery>,
     quota_report: Option<QuotaReport>,
     aws_spend: Option<AwsSpendReport>,
+    gcp_latency: Option<LatencyReport>,
+    aws_latency: Option<LatencyReport>,
     update_info: Option<UpdateInfo>,
 
     gcp_all_zones: Vec<String>,
@@ -78,8 +81,7 @@ impl AppController {
             copying_logs: false,
             busy: false,
             updating: false,
-            checking_quota: false,
-            checking_spend: false,
+            testing_latency: false,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
@@ -96,6 +98,8 @@ impl AppController {
             aws_disc: None,
             quota_report: None,
             aws_spend: None,
+            gcp_latency: None,
+            aws_latency: None,
             update_info: None,
             gcp_all_zones: Vec::new(),
             region_codes: Vec::new(),
@@ -223,7 +227,7 @@ impl AppController {
                     .update_info
                     .as_ref()
                     .map(|u| u.release_url.as_str())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| updater::validate_release_url(s).is_ok())
                     .unwrap_or(updater::RELEASES_PAGE_URL);
                 backend::open_url(url);
             });
@@ -398,7 +402,7 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("Checking live VM bootstrap logs...".into());
                     c.push_ui_log(&ui, "ui", "Checking live VM bootstrap status...");
-                    backend::fetch_bootstrap(c.tx.clone(), c.provider);
+                    backend::fetch_bootstrap(c.tx.clone());
                 }
             });
         }
@@ -434,6 +438,26 @@ impl AppController {
             logic.on_select_zone(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().select_zone(&ui, idx);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_test_latency(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().test_latency(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_use_fastest_region(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().use_fastest_region(&ui);
                 }
             });
         }
@@ -501,7 +525,7 @@ impl AppController {
             logic.on_select_vm_os_mode(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let val = if idx == 1 { "windows" } else { "linux" };
+                    let val = settings::vm_os_mode_to_env(idx);
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
                     c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
@@ -517,26 +541,12 @@ impl AppController {
             logic.on_select_disk_type(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let (key, val) = match c.provider {
-                        Provider::Gcp => {
-                            let v = match idx {
-                                1 => "pd-ssd",
-                                2 => "pd-standard",
-                                _ => "pd-balanced",
-                            };
-                            ui.global::<AppState>().set_gcp_disk_type_index(idx);
-                            ("GCP_DISK_TYPE", v)
-                        }
-                        Provider::Aws => {
-                            let v = match idx {
-                                1 => "gp2",
-                                2 => "io2",
-                                _ => "gp3",
-                            };
-                            ui.global::<AppState>().set_aws_disk_type_index(idx);
-                            ("AWS_DISK_TYPE", v)
-                        }
-                    };
+                    let key = settings::disk_type_key(c.provider);
+                    let val = settings::disk_type_to_env(c.provider, idx);
+                    match c.provider {
+                        Provider::Gcp => ui.global::<AppState>().set_gcp_disk_type_index(idx),
+                        Provider::Aws => ui.global::<AppState>().set_aws_disk_type_index(idx),
+                    }
                     c.config.insert(key.into(), val.into());
                     c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
                     c.sync_vm_specs(&ui);
@@ -552,11 +562,8 @@ impl AppController {
             logic.on_toggle_spot(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    let key = match c.provider {
-                        Provider::Gcp => "GCP_SPOT",
-                        Provider::Aws => "AWS_SPOT",
-                    };
-                    let val = if enabled { "1" } else { "0" };
+                    let key = settings::spot_key(c.provider);
+                    let val = settings::bool_to_env(enabled);
                     c.config.insert(key.into(), val.into());
                     ui.global::<AppState>().set_use_spot(enabled);
                     c.push_ui_log(&ui, "ui", format!("Provisioning model set to {}", if enabled { "Spot" } else { "On-Demand" }));
@@ -672,8 +679,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_quotas(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.checking_quota = true;
+                    let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_quota(true);
                     backend::fetch_quota(c.tx.clone(), c.provider);
                 }
@@ -741,8 +747,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_refresh_aws_spend(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.checking_spend = true;
+                    let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_spend(true);
                     backend::fetch_aws_spend(c.tx.clone());
                 }
@@ -1271,16 +1276,61 @@ impl AppController {
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
                 BackendEvent::QuotaLoaded(rep) => {
-                    self.checking_quota = false;
                     ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
                 }
                 BackendEvent::AwsSpendLoaded(rep) => {
-                    self.checking_spend = false;
                     ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
+                }
+                BackendEvent::LatencyLoaded(rep) => {
+                    self.testing_latency = false;
+                    let state = ui.global::<AppState>();
+                    state.set_testing_latency(false);
+                    let rep_provider = if rep.provider.eq_ignore_ascii_case("aws") {
+                        Provider::Aws
+                    } else {
+                        Provider::Gcp
+                    };
+                    let rec = rep.recommended_region.clone();
+                    let rec_ms = rep.recommended_ms;
+                    let reachable_count = rep.regions.iter().filter(|r| r.reachable).count();
+                    let total_count = rep.regions.len();
+                    let dur_ms = rep.duration_ms;
+
+                    match rep_provider {
+                        Provider::Gcp => self.gcp_latency = Some(rep),
+                        Provider::Aws => self.aws_latency = Some(rep),
+                    }
+                    if rep_provider == self.provider {
+                        self.sync_region_model(ui);
+                    }
+                    let msg = if !rec.is_empty() {
+                        format!(
+                            "{} latency test complete ({reachable_count}/{total_count} reachable in {dur_ms} ms) — fastest: {rec} ({rec_ms} ms).",
+                            rep_provider.short_label()
+                        )
+                    } else {
+                        format!(
+                            "{} latency test complete ({total_count} regions timed out in {dur_ms} ms).",
+                            rep_provider.short_label()
+                        )
+                    };
+                    state.set_banner_ok(reachable_count > 0);
+                    state.set_banner_text(msg.clone().into());
+                    self.push_ui_log(ui, if reachable_count > 0 { "ok" } else { "warn" }, msg);
+                }
+                BackendEvent::LatencyError(err) => {
+                    self.testing_latency = false;
+                    let state = ui.global::<AppState>();
+                    state.set_testing_latency(false);
+                    let msg = format!("Latency test failed: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::UpdateChecked(info) => {
                     self.update_info = Some(info);
@@ -1331,8 +1381,22 @@ impl AppController {
                     );
                     if ok {
                         if let Some(exe) = restart_exe {
-                            let _ = std::process::Command::new(exe).spawn();
-                            let _ = ui.hide();
+                            let exe_path = std::path::PathBuf::from(&exe);
+                            match restart_or_rollback(&exe_path, |p| {
+                                std::process::Command::new(p).spawn().map(|_| ())
+                            }) {
+                                Ok(()) => {
+                                    let _ = ui.hide();
+                                }
+                                Err(err_msg) => {
+                                    state.set_update_progress(0.0);
+                                    state.set_update_progress_percent(0);
+                                    state.set_update_progress_text(SharedString::default());
+                                    state.set_banner_ok(false);
+                                    state.set_banner_text(err_msg.clone().into());
+                                    self.push_log(ui, format!("[ERROR] {err_msg}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1472,9 +1536,20 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
+        let Some((
+            asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
+            release_url,
+            latest_ver,
+            asset_size,
+        )) = self.update_info.as_ref().map(|info| {
             (
                 info.asset_api_url.clone(),
+                info.asset_name.clone(),
+                info.checksums_api_url.clone(),
+                info.signature_api_url.clone(),
                 info.release_url.clone(),
                 info.latest_version.clone(),
                 info.asset_size,
@@ -1483,7 +1558,12 @@ impl AppController {
             return;
         };
         if asset_url.is_empty() {
-            backend::open_url(&release_url);
+            let safe_url = if updater::validate_release_url(&release_url).is_ok() {
+                release_url.as_str()
+            } else {
+                updater::RELEASES_PAGE_URL
+            };
+            backend::open_url(safe_url);
             return;
         }
         self.updating = true;
@@ -1496,10 +1576,17 @@ impl AppController {
         state.set_banner_ok(true);
         state.set_banner_text(init_msg.into());
         let token = state.get_github_token().to_string();
-        self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Starting verified update download for CloudRig {latest_ver}..."),
+        );
         updater::apply_update(
             self.tx.clone(),
             asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
             latest_ver,
             asset_size,
             token,
@@ -1695,8 +1782,7 @@ impl AppController {
             let snapped = counts
                 .iter()
                 .copied()
-                .filter(|&c| c <= self.selected_gpu_count + 0.001)
-                .last()
+                .rfind(|&c| c <= self.selected_gpu_count + 0.001)
                 .unwrap_or(counts[0]);
             self.selected_gpu_count = snapped;
             self.config
@@ -1744,6 +1830,7 @@ impl AppController {
                 self.config.insert("GCP_ZONE".into(), String::new());
                 self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (Zone: Any)"));
                 self.sync_zone_dropdown(ui, &code, "");
+                self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
                 self.save_entries(
                     ui,
@@ -1760,6 +1847,7 @@ impl AppController {
                 self.config.insert("AWS_REGION".into(), code.clone());
                 self.push_ui_log(ui, "ui", format!("AWS Region changed to {code}"));
                 ui.global::<AppState>().set_selected_region_index(idx);
+                self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
                 self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], true);
             }
@@ -1867,24 +1955,71 @@ impl AppController {
         );
     }
 
-    fn save_gcp_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let net_tier = if state.get_gcp_network_tier_index() == 1 {
-            "PREMIUM"
-        } else {
-            "STANDARD"
-        };
-        let entries: Vec<(String, String)> = vec![
-            ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
-            ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
-            ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
-            ("GCP_NETWORK_TIER".into(), net_tier.into()),
-            ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
-            ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
-        ];
-        for (k, v) in &entries {
+    fn apply_config_entries(&mut self, entries: &[(String, String)]) {
+        for (k, v) in entries {
             self.config.insert(k.clone(), v.clone());
         }
+    }
+
+    fn gcp_settings_from_state(state: &AppState<'_>) -> settings::GcpSettings {
+        settings::GcpSettings {
+            credentials_file: state.get_gcp_credentials_file().to_string(),
+            project: state.get_gcp_project().to_string(),
+            instance_name: state.get_gcp_instance_name().to_string(),
+            network_tier_index: state.get_gcp_network_tier_index(),
+            custom_image: state.get_gcp_custom_image().to_string(),
+            vws_gpu: state.get_gcp_vws_gpu(),
+        }
+    }
+
+    fn aws_settings_from_state(state: &AppState<'_>) -> settings::AwsSettings {
+        settings::AwsSettings {
+            instance_name: state.get_aws_instance_name().to_string(),
+            custom_ami: state.get_aws_windows_ami().to_string(),
+        }
+    }
+
+    fn windows_settings_from_state(state: &AppState<'_>) -> settings::WindowsSettings {
+        settings::WindowsSettings {
+            dd_image_url: state.get_win_dd_image_url().to_string(),
+            password: state.get_win_password().to_string(),
+        }
+    }
+
+    fn own_pc_settings_from_state(state: &AppState<'_>) -> settings::OwnPcSettings {
+        settings::OwnPcSettings {
+            host: state.get_own_host().to_string(),
+            mac: state.get_own_mac().to_string(),
+        }
+    }
+
+    fn streaming_settings_from_state(state: &AppState<'_>) -> settings::StreamingSettings {
+        settings::StreamingSettings {
+            tailscale_auth_key: state.get_tailscale_auth_key().to_string(),
+            tailscale_hostname: state.get_tailscale_hostname().to_string(),
+            game_res: state.get_game_res().to_string(),
+            game_fps: state.get_game_fps().to_string(),
+            game_bitrate_kbps: state.get_game_bitrate_kbps().to_string(),
+            display_mode_index: state.get_display_mode_index(),
+            video_codec_index: state.get_video_codec_index(),
+            perf_overlay: state.get_game_perf_overlay(),
+        }
+    }
+
+    fn safety_settings_from_state(state: &AppState<'_>) -> settings::SafetySettings {
+        settings::SafetySettings {
+            auto_stop_on_exit: state.get_auto_stop_on_exit(),
+            idle_min: state.get_game_idle_min().to_string(),
+            max_session_hours: state.get_game_max_session_hours().to_string(),
+            gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
+            gcp_timezone: state.get_gcp_timezone().to_string(),
+        }
+    }
+
+    fn save_gcp_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
+        self.apply_config_entries(&entries);
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
@@ -1893,68 +2028,31 @@ impl AppController {
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
-            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
     }
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
-            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
     }
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries: Vec<(String, String)> = vec![
-            ("OWN_HOST".into(), state.get_own_host().trim().into()),
-            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
+        self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let display_mode = match state.get_display_mode_index() {
-            1 => "borderless",
-            2 => "windowed",
-            _ => "fullscreen",
-        };
-        let codec = match state.get_video_codec_index() {
-            1 => "H.264",
-            2 => "HEVC",
-            3 => "AV1",
-            _ => "auto",
-        };
-        let entries: Vec<(String, String)> = vec![
-            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
-            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
-            ("GAME_RES".into(), state.get_game_res().trim().into()),
-            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
-            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
-            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
-            ("GAME_VIDEO_CODEC".into(), codec.into()),
-            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
-        ];
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
+        self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
@@ -1962,109 +2060,37 @@ impl AppController {
 
     fn save_safety_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let mut entries: Vec<(String, String)> = vec![
-            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
-            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
-            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
-        ];
-        if self.provider == Provider::Gcp {
-            entries.push(("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()));
-            entries.push(("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()));
-        }
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
+        let entries = settings::serialize_safety_settings(
+            &Self::safety_settings_from_state(&state),
+            self.provider == Provider::Gcp,
+        );
+        self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
-            "windows"
-        } else {
-            "linux"
-        };
-        let net_tier = if state.get_gcp_network_tier_index() == 1 {
-            "PREMIUM"
-        } else {
-            "STANDARD"
-        };
-        let display_mode = match state.get_display_mode_index() {
-            1 => "borderless",
-            2 => "windowed",
-            _ => "fullscreen",
-        };
-        let codec = match state.get_video_codec_index() {
-            1 => "H.264",
-            2 => "HEVC",
-            3 => "AV1",
-            _ => "auto",
-        };
-
-        let entries: Vec<(String, String)> = vec![
-            ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
-            ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
-            ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
-            ("GCP_NETWORK_TIER".into(), net_tier.into()),
-            ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
-            ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
-            ("GCP_GPU_COUNT".into(), Self::format_gpu_count(self.selected_gpu_count)),
-            ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
-            ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
-            (
-                "GCP_DISK_TYPE".into(),
-                match state.get_gcp_disk_type_index() {
-                    1 => "pd-ssd",
-                    2 => "pd-standard",
-                    _ => "pd-balanced",
-                }
-                .into(),
-            ),
-            ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
-            ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
-            ("AWS_DISK_GB".into(), state.get_aws_disk_gb().trim().into()),
-            (
-                "AWS_DISK_TYPE".into(),
-                match state.get_aws_disk_type_index() {
-                    1 => "gp2",
-                    2 => "io2",
-                    _ => "gp3",
-                }
-                .into(),
-            ),
-            (
-                match self.provider {
-                    Provider::Gcp => "GCP_SPOT",
-                    Provider::Aws => "AWS_SPOT",
-                }
-                .into(),
-                if state.get_use_spot() { "1" } else { "0" }.into(),
-            ),
-            ("VM_OS_MODE".into(), vm_os_mode.into()),
-            ("WIN_DD_IMAGE_URL".into(), state.get_win_dd_image_url().trim().into()),
-            ("WIN_PASSWORD".into(), state.get_win_password().trim().into()),
-            ("OWN_HOST".into(), state.get_own_host().trim().into()),
-            ("OWN_MAC".into(), state.get_own_mac().trim().into()),
-            ("TAILSCALE_AUTH_KEY".into(), state.get_tailscale_auth_key().trim().into()),
-            ("TAILSCALE_HOSTNAME".into(), state.get_tailscale_hostname().trim().into()),
-            ("GAME_RES".into(), state.get_game_res().trim().into()),
-            ("GAME_FPS".into(), state.get_game_fps().trim().into()),
-            ("GAME_BITRATE_KBPS".into(), state.get_game_bitrate_kbps().trim().into()),
-            ("GAME_DISPLAY_MODE".into(), display_mode.into()),
-            ("GAME_VIDEO_CODEC".into(), codec.into()),
-            ("GAME_PERF_OVERLAY".into(), if state.get_game_perf_overlay() { "1" } else { "0" }.into()),
-            ("GAME_AUTO_STOP_ON_EXIT".into(), if state.get_auto_stop_on_exit() { "1" } else { "0" }.into()),
-            ("GAME_IDLE_MIN".into(), state.get_game_idle_min().trim().into()),
-            ("GAME_MAX_SESSION_HOURS".into(), state.get_game_max_session_hours().trim().into()),
-            ("GCP_DAILY_STOP_CRON".into(), state.get_gcp_daily_stop_cron().trim().into()),
-            ("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()),
-            ("GITHUB_TOKEN".into(), updater::sanitize_token(&state.get_github_token())),
-        ];
-
-        for (k, v) in &entries {
-            self.config.insert(k.clone(), v.clone());
-        }
         let clean_gh = updater::sanitize_token(&state.get_github_token());
+        let all = settings::AllSettings {
+            provider: self.provider,
+            gcp: Self::gcp_settings_from_state(&state),
+            gcp_gpu_count: Self::format_gpu_count(self.selected_gpu_count),
+            gcp_disk_gb: state.get_gcp_disk_gb().to_string(),
+            gcp_games_disk_gb: state.get_gcp_games_disk_gb().to_string(),
+            gcp_disk_type_index: state.get_gcp_disk_type_index(),
+            aws: Self::aws_settings_from_state(&state),
+            aws_disk_gb: state.get_aws_disk_gb().to_string(),
+            aws_disk_type_index: state.get_aws_disk_type_index(),
+            use_spot: state.get_use_spot(),
+            vm_os_mode_index: state.get_vm_os_mode_index(),
+            windows: Self::windows_settings_from_state(&state),
+            own_pc: Self::own_pc_settings_from_state(&state),
+            streaming: Self::streaming_settings_from_state(&state),
+            safety: Self::safety_settings_from_state(&state),
+            github_token: clean_gh.clone(),
+        };
+        let entries = settings::serialize_all_settings(&all);
+        self.apply_config_entries(&entries);
         state.set_github_token(clean_gh.into());
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
@@ -2085,13 +2111,10 @@ impl AppController {
         state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
         state.set_gcp_project(get("GCP_PROJECT", "").into());
         state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
-        state.set_gcp_network_tier_index(
-            if get("GCP_NETWORK_TIER", "STANDARD").eq_ignore_ascii_case("PREMIUM") {
-                1
-            } else {
-                0
-            },
-        );
+        state.set_gcp_network_tier_index(settings::gcp_network_tier_from_env(&get(
+            "GCP_NETWORK_TIER",
+            "STANDARD",
+        )));
         state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
         state.set_gcp_vws_gpu(matches!(
             get("GCP_VWS_GPU", "0").as_str(),
@@ -2106,29 +2129,21 @@ impl AppController {
         state.set_selected_gpu_count_index(cnt_idx);
         state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
         state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
-        state.set_gcp_disk_type_index(match get("GCP_DISK_TYPE", "pd-balanced").to_ascii_lowercase().as_str() {
-            "pd-ssd" => 1,
-            "pd-standard" => 2,
-            _ => 0,
-        });
+        state.set_gcp_disk_type_index(settings::gcp_disk_type_from_env(&get(
+            "GCP_DISK_TYPE",
+            "pd-balanced",
+        )));
 
         state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
         state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
         state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
-        state.set_aws_disk_type_index(match get("AWS_DISK_TYPE", "gp3").to_ascii_lowercase().as_str() {
-            "gp2" => 1,
-            "io2" => 2,
-            _ => 0,
-        });
+        state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
+            "AWS_DISK_TYPE",
+            "gp3",
+        )));
         state.set_use_spot(self.is_spot_enabled());
 
-        state.set_vm_os_mode_index(
-            if get("VM_OS_MODE", "linux").eq_ignore_ascii_case("windows") {
-                1
-            } else {
-                0
-            },
-        );
+        state.set_vm_os_mode_index(settings::vm_os_mode_from_env(&get("VM_OS_MODE", "linux")));
         state.set_win_dd_image_url(get("WIN_DD_IMAGE_URL", "").into());
         state.set_win_password(get("WIN_PASSWORD", "").into());
 
@@ -2149,19 +2164,14 @@ impl AppController {
         let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
         state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
 
-        let dm = get("GAME_DISPLAY_MODE", "fullscreen").to_ascii_lowercase();
-        state.set_display_mode_index(match dm.as_str() {
-            "borderless" => 1,
-            "windowed" => 2,
-            _ => 0,
-        });
-        let codec = get("GAME_VIDEO_CODEC", "auto").to_ascii_uppercase();
-        state.set_video_codec_index(match codec.as_str() {
-            "H.264" | "H264" => 1,
-            "HEVC" | "H.265" | "H265" => 2,
-            "AV1" => 3,
-            _ => 0,
-        });
+        state.set_display_mode_index(settings::game_display_mode_from_env(&get(
+            "GAME_DISPLAY_MODE",
+            "fullscreen",
+        )));
+        state.set_video_codec_index(settings::game_video_codec_from_env(&get(
+            "GAME_VIDEO_CODEC",
+            "auto",
+        )));
         state.set_game_perf_overlay(matches!(
             get("GAME_PERF_OVERLAY", "0").as_str(),
             "1" | "true" | "TRUE" | "yes"
@@ -2223,67 +2233,27 @@ impl AppController {
     }
 
     fn is_spot_enabled(&self) -> bool {
-        let key = match self.provider {
-            Provider::Gcp => "GCP_SPOT",
-            Provider::Aws => "AWS_SPOT",
-        };
-        !matches!(
-            self.config.get(key).map(|s| s.trim()).unwrap_or("1"),
-            "0" | "false" | "FALSE" | "no"
-        )
+        settings::is_spot_enabled(self.provider, &self.config)
     }
 
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
         let state = ui.global::<AppState>();
-        match self.provider {
-            Provider::Gcp => match state.get_gcp_disk_type_index() {
-                1 => (0.17, "pd-ssd"),
-                2 => (0.04, "pd-standard"),
-                _ => (0.10, "pd-balanced"),
-            },
-            Provider::Aws => match state.get_aws_disk_type_index() {
-                1 => (0.10, "gp2"),
-                2 => (0.125, "io2"),
-                _ => (0.08, "gp3"),
-            },
-        }
+        let idx = match self.provider {
+            Provider::Gcp => state.get_gcp_disk_type_index(),
+            Provider::Aws => state.get_aws_disk_type_index(),
+        };
+        settings::disk_rate_and_label(self.provider, idx)
     }
 
     fn estimate_vm_hourly_usd(&self, machine_type: &str, gpu_type: &str, spot: bool) -> f64 {
-        match self.provider {
-            Provider::Gcp => {
-                if let Some(disc) = &self.gcp_disc {
-                    let matched = disc
-                        .presets
-                        .iter()
-                        .find(|p| {
-                            p.machine_type == machine_type
-                                && (gpu_type.is_empty() || p.gpu_type == gpu_type)
-                        })
-                        .or_else(|| disc.presets.iter().find(|p| p.machine_type == machine_type));
-                    if let Some(p) = matched {
-                        return if spot {
-                            p.est_spot_usd_per_hour
-                        } else {
-                            p.est_ondemand_usd_per_hour
-                        };
-                    }
-                }
-                0.0
-            }
-            Provider::Aws => {
-                if let Some(disc) = &self.aws_disc {
-                    if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
-                        return if spot {
-                            p.est_spot_usd_per_hour
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                0.0
-            }
-        }
+        estimate_vm_hourly_usd(
+            self.provider,
+            self.gcp_disc.as_ref(),
+            self.aws_disc.as_ref(),
+            machine_type,
+            gpu_type,
+            spot,
+        )
     }
 
     fn current_spot_usd_per_hr(&self) -> f64 {
@@ -2479,7 +2449,113 @@ impl AppController {
         state.set_selected_zone_index(selected_idx);
     }
 
+    fn active_latency_report(&self) -> Option<&LatencyReport> {
+        match self.provider {
+            Provider::Gcp => self.gcp_latency.as_ref(),
+            Provider::Aws => self.aws_latency.as_ref(),
+        }
+    }
+
+    fn test_latency(&mut self, ui: &AppWindow) {
+        if !self.backend_ok || self.testing_latency {
+            return;
+        }
+        self.testing_latency = true;
+        let state = ui.global::<AppState>();
+        state.set_testing_latency(true);
+        let msg = format!(
+            "Testing TCP latency across {} regions...",
+            self.provider.short_label()
+        );
+        state.set_banner_ok(true);
+        state.set_banner_text(msg.clone().into());
+        self.push_ui_log(ui, "ui", msg);
+        backend::fetch_latency(self.tx.clone(), self.provider, self.region_codes.clone());
+    }
+
+    fn use_fastest_region(&mut self, ui: &AppWindow) {
+        let Some(fastest) = self
+            .active_latency_report()
+            .map(|r| r.recommended_region.clone())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if let Some(pos) = self.region_codes.iter().position(|r| r == &fastest) {
+            self.select_region(ui, pos as i32);
+        }
+    }
+
+    fn sync_latency_ui(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(rep) = self.active_latency_report() else {
+            state.set_has_latency_report(false);
+            state.set_fastest_region_label(SharedString::default());
+            state.set_selected_region_latency_text(SharedString::default());
+            state.set_selected_region_latency_tier(SharedString::default());
+            state.set_can_use_fastest_region(false);
+            return;
+        };
+
+        state.set_has_latency_report(true);
+
+        let is_gcp = self.provider == Provider::Gcp;
+        if !rep.recommended_region.is_empty() {
+            let place = if is_gcp {
+                gcp_region_label(&rep.recommended_region)
+            } else {
+                aws_region_label(&rep.recommended_region)
+            };
+            state.set_fastest_region_label(
+                format!("Fastest: {place} · {} ms", rep.recommended_ms).into(),
+            );
+        } else {
+            state.set_fastest_region_label("No reachable regions".into());
+        }
+
+        let sel_idx = state.get_selected_region_index();
+        let active_region = self
+            .region_codes
+            .get(sel_idx as usize)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(entry) = rep.regions.iter().find(|r| r.region == active_region) {
+            let (tier, tier_label) = latency_tier(entry.reachable, entry.median_ms);
+            let text = if entry.reachable {
+                format!("Current: {} ms ({tier_label})", entry.median_ms)
+            } else {
+                "Current: Timeout".to_string()
+            };
+            state.set_selected_region_latency_text(text.into());
+            state.set_selected_region_latency_tier(tier.into());
+        } else {
+            state.set_selected_region_latency_text(SharedString::default());
+            state.set_selected_region_latency_tier(SharedString::default());
+        }
+
+        let can_use_fastest = !rep.recommended_region.is_empty()
+            && !active_region.is_empty()
+            && active_region != rep.recommended_region
+            && self.region_codes.iter().any(|r| r == &rep.recommended_region);
+        state.set_can_use_fastest_region(can_use_fastest);
+    }
+
     fn sync_region_model(&mut self, ui: &AppWindow) {
+        let latency_map: HashMap<String, (bool, i32)> = self
+            .active_latency_report()
+            .map(|rep| {
+                rep.regions
+                    .iter()
+                    .map(|r| (r.region.clone(), (r.reachable, r.median_ms)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let best_region = self
+            .active_latency_report()
+            .map(|rep| rep.recommended_region.clone())
+            .unwrap_or_default();
+
         match self.provider {
             Provider::Gcp => {
                 let mut zones = self
@@ -2511,11 +2587,26 @@ impl AppController {
                         regions.push(r);
                     }
                 }
+                if regions.is_empty() {
+                    if let Some(rep) = &self.gcp_latency {
+                        for r in &rep.regions {
+                            if !regions.iter().any(|x| x == &r.region) {
+                                regions.push(r.region.clone());
+                            }
+                        }
+                    }
+                }
                 let cfg_region = self
                     .config
                     .get("GCP_REGION")
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
+                if !cfg_region.is_empty() && !regions.iter().any(|r| r == &cfg_region) {
+                    regions.push(cfg_region.clone());
+                }
+                if !latency_map.is_empty() {
+                    sort_regions_by_latency(&mut regions, &latency_map);
+                }
                 let cur_region = if !cur_zone.is_empty() {
                     gcp_region_from_zone(&cur_zone)
                 } else if !cfg_region.is_empty() {
@@ -2533,7 +2624,11 @@ impl AppController {
                 };
                 let region_labels: Vec<SharedString> = regions
                     .iter()
-                    .map(|r| SharedString::from(gcp_region_label(r)))
+                    .map(|r| {
+                        let lat = latency_map.get(r).copied();
+                        let is_best = !best_region.is_empty() && r == &best_region;
+                        SharedString::from(format_region_label_with_latency(true, r, lat, is_best))
+                    })
                     .collect();
                 self.region_codes = regions;
 
@@ -2542,6 +2637,7 @@ impl AppController {
                 state.set_selected_region_index(selected_region_idx);
 
                 self.sync_zone_dropdown(ui, &cur_region, &cur_zone);
+                self.sync_latency_ui(ui);
             }
             Provider::Aws => {
                 let mut list = self
@@ -2549,6 +2645,15 @@ impl AppController {
                     .as_ref()
                     .map(|d| d.regions.clone())
                     .unwrap_or_default();
+                if list.is_empty() {
+                    if let Some(rep) = &self.aws_latency {
+                        for r in &rep.regions {
+                            if !list.iter().any(|x| x == &r.region) {
+                                list.push(r.region.clone());
+                            }
+                        }
+                    }
+                }
                 let current = self
                     .config
                     .get("AWS_REGION")
@@ -2557,6 +2662,9 @@ impl AppController {
                 if !current.is_empty() && !list.iter().any(|c| c == &current) {
                     list.insert(0, current.clone());
                 }
+                if !latency_map.is_empty() {
+                    sort_regions_by_latency(&mut list, &latency_map);
+                }
                 let selected_idx = if list.is_empty() {
                     -1
                 } else {
@@ -2564,7 +2672,11 @@ impl AppController {
                 };
                 let labels: Vec<SharedString> = list
                     .iter()
-                    .map(|c| SharedString::from(aws_region_label(c)))
+                    .map(|c| {
+                        let lat = latency_map.get(c).copied();
+                        let is_best = !best_region.is_empty() && c == &best_region;
+                        SharedString::from(format_region_label_with_latency(false, c, lat, is_best))
+                    })
                     .collect();
                 self.region_codes = list;
                 self.zone_codes.clear();
@@ -2574,6 +2686,7 @@ impl AppController {
                 state.set_selected_region_index(selected_idx);
                 state.set_zone_options(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
                 state.set_selected_zone_index(-1);
+                self.sync_latency_ui(ui);
             }
         }
     }
@@ -2880,11 +2993,7 @@ impl AppController {
             Provider::Aws => format!("{} GB Root EBS ({disk_type_lbl})", state.get_aws_disk_gb()),
         };
 
-        let tier = if state.get_gcp_network_tier_index() == 1 {
-            "PREMIUM"
-        } else {
-            "STANDARD"
-        };
+        let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
         let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
         state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
         let stream_text = format!(
@@ -3498,8 +3607,7 @@ impl AppController {
     }
 
     fn ascii_safe(s: &str) -> String {
-        s.replace('—', "-")
-            .replace('–', "-")
+        s.replace(['—', '–'], "-")
             .replace('·', "|")
             .replace('•', "*")
     }
@@ -3578,15 +3686,7 @@ impl AppController {
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
-        let has_ts = line.starts_with('[')
-            && line.len() >= 10
-            && line.as_bytes()[3] == b':'
-            && line.as_bytes()[6] == b':';
-        let body = if has_ts {
-            line[10..].trim().to_string()
-        } else {
-            line.trim().to_string()
-        };
+        let (has_ts, body) = parse_log_line(&line);
         if body.is_empty() {
             return;
         }
@@ -3672,9 +3772,105 @@ impl AppController {
     }
 }
 
+fn restart_or_rollback(
+    exe_path: &std::path::Path,
+    spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match spawn_fn(exe_path) {
+        Ok(()) => Ok(()),
+        Err(spawn_err) => {
+            let old_path = std::path::PathBuf::from(format!("{}.old", exe_path.display()));
+            if old_path.exists() {
+                match updater::replace_file_atomic(&old_path, exe_path) {
+                    Ok(()) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}). Restored previous binary."
+                    )),
+                    Err(rb_err) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}) and failed to restore backup ({rb_err})."
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "Failed to restart updated CloudRig ({spawn_err}); no .old backup found."
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_log_line(line: &str) -> (bool, String) {
+    let bytes = line.as_bytes();
+    let has_ts = bytes.len() >= 10
+        && bytes[0] == b'['
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b':'
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_digit()
+        && bytes[6] == b':'
+        && bytes[7].is_ascii_digit()
+        && bytes[8].is_ascii_digit()
+        && bytes[9] == b']'
+        && line.is_char_boundary(10);
+    let body = if has_ts {
+        line.get(10..).unwrap_or("").trim().to_string()
+    } else {
+        line.trim().to_string()
+    };
+    (has_ts, body)
+}
+
+pub(crate) fn estimate_vm_hourly_usd(
+    provider: Provider,
+    gcp_disc: Option<&GcpDiscovery>,
+    aws_disc: Option<&AwsDiscovery>,
+    machine_type: &str,
+    gpu_type: &str,
+    spot: bool,
+) -> f64 {
+    match provider {
+        Provider::Gcp => {
+            if let Some(disc) = gcp_disc {
+                let matched = disc
+                    .presets
+                    .iter()
+                    .find(|p| {
+                        p.machine_type == machine_type
+                            && (gpu_type.is_empty() || p.gpu_type == gpu_type)
+                    })
+                    .or_else(|| disc.presets.iter().find(|p| p.machine_type == machine_type));
+                if let Some(p) = matched {
+                    return if spot {
+                        p.est_spot_usd_per_hour
+                    } else {
+                        p.est_ondemand_usd_per_hour
+                    };
+                }
+            }
+            0.0
+        }
+        Provider::Aws => {
+            if let Some(disc) = aws_disc {
+                if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
+                    return if spot {
+                        p.est_spot_usd_per_hour
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            0.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{AwsPreset, GcpPreset};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn app_controller_new_is_non_blocking_and_initializes_async_fields() {
@@ -3691,5 +3887,204 @@ mod tests {
         assert!(ctrl.backend_bin_path.is_empty());
         assert!(!ctrl.copying_logs);
     }
-}
 
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-controller-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restart_or_rollback_restores_old_binary_on_spawn_error() {
+        let dir = unique_temp_dir("rollback");
+        let exe = dir.join("cloudrig-gui.exe");
+        let old = dir.join("cloudrig-gui.exe.old");
+        fs::write(&exe, b"broken-new-binary").unwrap();
+        fs::write(&old, b"working-old-binary").unwrap();
+
+        let err = restart_or_rollback(&exe, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated spawn failure",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("simulated spawn failure"));
+        assert!(err.contains("Restored previous binary"));
+        assert_eq!(fs::read(&exe).unwrap(), b"working-old-binary");
+        assert!(!old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_log_line_handles_standard_ascii_timestamp() {
+        let (has_ts, body) = parse_log_line("[12:34:56] [OK] VM started");
+        assert!(has_ts);
+        assert_eq!(body, "[OK] VM started");
+    }
+
+    #[test]
+    fn parse_log_line_handles_utf8_after_timestamp() {
+        let (has_ts, body) = parse_log_line("[08:05:09] 🚀 Ready — 连接成功");
+        assert!(has_ts);
+        assert_eq!(body, "🚀 Ready — 连接成功");
+    }
+
+    #[test]
+    fn parse_log_line_does_not_panic_when_utf8_crosses_byte_10() {
+        // Byte 0='[', 3=':', 6=':', and '🔥' spans bytes 8..12 so byte 10 is mid-codepoint.
+        let line = "[00:00:0🔥] multi-byte payload";
+        let (has_ts, body) = parse_log_line(line);
+        assert!(!has_ts);
+        assert_eq!(body, line);
+
+        // Em-dash '—' is 3 bytes (8..11), also crossing byte 10.
+        let line2 = "[12:34:5—] another log";
+        let (has_ts2, body2) = parse_log_line(line2);
+        assert!(!has_ts2);
+        assert_eq!(body2, line2);
+    }
+
+    #[test]
+    fn parse_log_line_handles_plain_and_empty_lines() {
+        let (has_ts, body) = parse_log_line("   plain message   ");
+        assert!(!has_ts);
+        assert_eq!(body, "plain message");
+
+        let (has_ts_empty, body_empty) = parse_log_line("[12:34:56]   ");
+        assert!(has_ts_empty);
+        assert!(body_empty.is_empty());
+    }
+
+    #[test]
+    fn estimate_vm_hourly_usd_gcp_spot_and_ondemand() {
+        let gcp_disc = GcpDiscovery {
+            presets: vec![
+                GcpPreset {
+                    machine_type: "n1-standard-4".into(),
+                    gpu_type: "nvidia-tesla-t4".into(),
+                    est_spot_usd_per_hour: 0.22,
+                    est_ondemand_usd_per_hour: 0.55,
+                    ..Default::default()
+                },
+                GcpPreset {
+                    machine_type: "g2-standard-4".into(),
+                    gpu_type: "nvidia-l4".into(),
+                    est_spot_usd_per_hour: 0.35,
+                    est_ondemand_usd_per_hour: 0.85,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "n1-standard-4",
+                "nvidia-tesla-t4",
+                true
+            ) - 0.22)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "n1-standard-4",
+                "nvidia-tesla-t4",
+                false
+            ) - 0.55)
+                .abs()
+                < 1e-9
+        );
+        // Fallback by machine_type when gpu_type is empty
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "g2-standard-4",
+                "",
+                true
+            ) - 0.35)
+                .abs()
+                < 1e-9
+        );
+        // Unknown machine returns 0.0
+        assert_eq!(
+            estimate_vm_hourly_usd(Provider::Gcp, Some(&gcp_disc), None, "unknown", "", true),
+            0.0
+        );
+    }
+
+    #[test]
+    fn estimate_vm_hourly_usd_aws_uses_spot_flag_from_discovery_fixture() {
+        let raw = include_str!("../../testdata/fixtures/aws_discovery.json");
+        let aws_disc: AwsDiscovery =
+            serde_json::from_str(raw).expect("aws_discovery.json should deserialize");
+
+        let spot_vm = &aws_disc.instances[0];
+        assert!(spot_vm.spot);
+        let spot_rate = estimate_vm_hourly_usd(
+            Provider::Aws,
+            None,
+            Some(&aws_disc),
+            &spot_vm.machine_type,
+            &spot_vm.gpu_type,
+            spot_vm.spot,
+        );
+        assert!((spot_rate - 0.16).abs() < 1e-9);
+
+        let ondemand_vm = &aws_disc.instances[1];
+        assert!(!ondemand_vm.spot);
+        let ondemand_rate = estimate_vm_hourly_usd(
+            Provider::Aws,
+            None,
+            Some(&aws_disc),
+            &ondemand_vm.machine_type,
+            &ondemand_vm.gpu_type,
+            ondemand_vm.spot,
+        );
+        assert_eq!(ondemand_rate, 0.0);
+
+        // Missing discovery returns 0.0
+        let manual_disc = AwsDiscovery {
+            presets: vec![AwsPreset {
+                machine_type: "g5.xlarge".into(),
+                est_spot_usd_per_hour: 0.31,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            estimate_vm_hourly_usd(Provider::Aws, None, None, "g5.xlarge", "", true),
+            0.0
+        );
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Aws,
+                None,
+                Some(&manual_disc),
+                "g5.xlarge",
+                "",
+                true
+            ) - 0.31)
+                .abs()
+                < 1e-9
+        );
+    }
+}
