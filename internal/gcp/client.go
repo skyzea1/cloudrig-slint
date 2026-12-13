@@ -526,6 +526,7 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	header := fmt.Sprintf(`#!/usr/bin/env bash
 export CLOUDRIG_TS_AUTH_KEY=%s
 export CLOUDRIG_TS_HOSTNAME=%s
@@ -623,13 +624,12 @@ func BuildWindowsSetupCompleteCmd() string {
 
 func gzipBase64(s string) string {
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
-		// BestCompression is a valid constant; fallback safely if ever unreachable.
-		zw = gzip.NewWriter(&buf)
+		gz = gzip.NewWriter(&buf)
 	}
-	_, _ = zw.Write([]byte(s))
-	_ = zw.Close()
+	_, _ = gz.Write([]byte(s))
+	_ = gz.Close()
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
@@ -649,11 +649,9 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	bootTaskScript := BuildWindowsBootTaskScript()
 	setupCompleteCmd := BuildWindowsSetupCompleteCmd()
 
-	// Gzip-compress bootstrap.ps1 before base64-encoding so the full Linux
-	// startup script stays well below EC2's 16,384-byte raw user-data limit.
-	bootstrapGzB64 := gzipBase64(bootstrapScript)
-	bootTaskB64 := base64.StdEncoding.EncodeToString([]byte(bootTaskScript))
-	setupCompleteB64 := base64.StdEncoding.EncodeToString([]byte(setupCompleteCmd))
+	bootstrapB64 := gzipBase64(bootstrapScript)
+	bootTaskB64 := gzipBase64(bootTaskScript)
+	setupCompleteB64 := gzipBase64(setupCompleteCmd)
 
 	ddURL := strings.TrimSpace(env.Get("WIN_DD_IMAGE_URL"))
 	isoURL := strings.TrimSpace(env.Get("WIN_ISO_URL"))
@@ -678,9 +676,9 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	b.WriteString("OEM_DIR=\"$HANDOFF_DIR/oem\"\n")
 	b.WriteString("mkdir -p \"$HANDOFF_DIR\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig' \"$OEM_DIR\"'/$$/Setup/Scripts'\n")
 	b.WriteString("chmod 700 \"$HANDOFF_DIR\"\n")
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOTSTRAP_B64' | gzip -dc > \"$HANDOFF_DIR/bootstrap.ps1\"\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapGzB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOT_B64' > \"$HANDOFF_DIR/boot.ps1\"\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_SETUPCOMPLETE_B64' > \"$HANDOFF_DIR/SetupComplete.cmd\"\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOTSTRAP_B64' | gzip -d > \"$HANDOFF_DIR/bootstrap.ps1\"\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOT_B64' | gzip -d > \"$HANDOFF_DIR/boot.ps1\"\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_SETUPCOMPLETE_B64' | gzip -d > \"$HANDOFF_DIR/SetupComplete.cmd\"\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
 	b.WriteString("cp -f \"$HANDOFF_DIR/bootstrap.ps1\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig/bootstrap.ps1'\n")
 	b.WriteString("cp -f \"$HANDOFF_DIR/boot.ps1\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig/boot.ps1'\n")
 	b.WriteString("cp -f \"$HANDOFF_DIR/SetupComplete.cmd\" \"$OEM_DIR\"'/$$/Setup/Scripts/SetupComplete.cmd'\n")
@@ -774,6 +772,30 @@ reboot
 	return b.String()
 }
 
+// writePowerShellTailscaleUp writes PowerShell statements that store the
+// Tailscale auth key in a restricted temporary file under %SystemRoot%\Temp,
+// invoke `tailscale.exe up --authkey=file:<path>`, and delete the file in a
+// finally block so the raw key never appears on the tailscale.exe command line.
+func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkExit bool) {
+	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
+	b.WriteString("try {\n")
+	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
+	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
+	fmt.Fprintf(b, "  [System.IO.File]::WriteAllText($tsKeyFile, '%s', (New-Object System.Text.UTF8Encoding($false)))\n", tsKey)
+	if checkExit {
+		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended *>$null\n", tsHost)
+		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
+		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
+		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
+		b.WriteString("  }\n")
+	} else {
+		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended 2>$null\n", tsHost)
+	}
+	b.WriteString("} finally {\n")
+	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
@@ -782,7 +804,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	return b.String()
@@ -896,7 +918,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  # 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine)\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\IddSampleDriver')) {\n")
 	b.WriteString("    $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
-	b.WriteString("    Invoke-CloudRigDownload -Step 'virtual-display-driver' -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/v24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe' -OutFile $vddExe\n")
+	b.WriteString("    Invoke-CloudRigDownload -Step 'virtual-display-driver' -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe' -OutFile $vddExe\n")
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n")
 	b.WriteString("  }\n")
 
@@ -941,11 +963,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
-		fmt.Fprintf(&b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended *>$null\n", tsKey, tsHost)
-		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
-		b.WriteString("  }\n")
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")
