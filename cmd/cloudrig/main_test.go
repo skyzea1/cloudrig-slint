@@ -4,394 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
-	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 )
-
-type fakeGCPController struct {
-	statuses    []*gcp.InstanceStatus
-	statusCalls int
-	startCalls  int
-	stopCalls   int
-}
-
-func (f *fakeGCPController) GetStatus(ctx context.Context, name string) (*gcp.InstanceStatus, error) {
-	idx := f.statusCalls
-	f.statusCalls++
-	if idx >= len(f.statuses) {
-		idx = len(f.statuses) - 1
-	}
-	return f.statuses[idx], nil
-}
-
-func (f *fakeGCPController) StartInstance(ctx context.Context, name string) error {
-	f.startCalls++
-	return nil
-}
-
-func (f *fakeGCPController) StopInstance(ctx context.Context, name string) error {
-	f.stopCalls++
-	return nil
-}
-
-func saveAndRestoreMainHooks(t *testing.T) {
-	t.Helper()
-	origResolve := resolveTailscaleIPFn
-	origProbe := probeTCPFn
-	origLaunch := launchMoonlightFn
-	origWait := coldStartWaitTimeout
-	origPoll := coldStartPollInterval
-	origProbeTimeout := probeTimeout
-	origNewGCP := newGCPVMController
-	origAWSGet := awsGetStatusFn
-	origAWSStart := awsStartInstanceFn
-	origAWSStop := awsStopInstanceFn
-
-	t.Cleanup(func() {
-		resolveTailscaleIPFn = origResolve
-		probeTCPFn = origProbe
-		launchMoonlightFn = origLaunch
-		coldStartWaitTimeout = origWait
-		coldStartPollInterval = origPoll
-		probeTimeout = origProbeTimeout
-		newGCPVMController = origNewGCP
-		awsGetStatusFn = origAWSGet
-		awsStartInstanceFn = origAWSStart
-		awsStopInstanceFn = origAWSStop
-	})
-}
-
-func newTestOut() (*output.Out, *bytes.Buffer, *bytes.Buffer) {
-	var stdout, stderr bytes.Buffer
-	return &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, &stdout, &stderr
-}
-
-type ndjsonEvent struct {
-	Type  string `json:"t"`
-	ID    string `json:"id"`
-	State string `json:"state"`
-	Text  string `json:"text"`
-}
-
-func parseEvents(t *testing.T, raw string) []ndjsonEvent {
-	t.Helper()
-	var evs []ndjsonEvent
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var ev ndjsonEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("unmarshal event %q: %v", line, err)
-		}
-		evs = append(evs, ev)
-	}
-	return evs
-}
-
-func TestHandleGCPColdStartRefreshesExternalIP(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 200 * time.Millisecond
-	coldStartPollInterval = 5 * time.Millisecond
-	probeTimeout = 20 * time.Millisecond
-
-	fake := &fakeGCPController{
-		statuses: []*gcp.InstanceStatus{
-			{Exists: true, Name: "rig-1", Status: "TERMINATED", ExternalIP: ""},
-			{Exists: true, Name: "rig-1", Status: "RUNNING", ExternalIP: "34.10.20.30"},
-		},
-	}
-	newGCPVMController = func(env *config.Env) (gcpVMController, error) {
-		return fake, nil
-	}
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string { return "" }
-
-	var probedHosts []string
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probedHosts = append(probedHosts, host)
-		return len(probedHosts) >= 2 && host == "34.10.20.30" && port == "47989"
-	}
-
-	var launchedTarget string
-	launchMoonlightFn = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		launchedTarget = target
-		return nil
-	}
-
-	env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "rig-1"}}
-	out, _, _ := newTestOut()
-
-	rc := handleGCP(context.Background(), env, []string{"open"}, out)
-	if rc != 0 {
-		t.Fatalf("handleGCP(open) rc = %d, want 0", rc)
-	}
-	if fake.startCalls != 1 {
-		t.Fatalf("StartInstance calls = %d, want 1", fake.startCalls)
-	}
-	if fake.statusCalls != 2 {
-		t.Fatalf("GetStatus calls = %d, want 2 (before and after StartInstance)", fake.statusCalls)
-	}
-	if launchedTarget != "34.10.20.30" {
-		t.Fatalf("launched target = %q, want refreshed IP 34.10.20.30", launchedTarget)
-	}
-	if len(probedHosts) < 2 {
-		t.Fatalf("expected cold-start polling retries, got %v", probedHosts)
-	}
-}
-
-func TestHandleAWSColdStartRefreshesExternalIP(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 200 * time.Millisecond
-	coldStartPollInterval = 5 * time.Millisecond
-	probeTimeout = 20 * time.Millisecond
-
-	statusCalls := 0
-	startCalls := 0
-	awsGetStatusFn = func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error) {
-		statusCalls++
-		if statusCalls == 1 {
-			return &aws.InstanceStatus{Exists: true, InstanceID: "i-abc", Status: "STOPPED", ExternalIP: ""}, nil
-		}
-		return &aws.InstanceStatus{Exists: true, InstanceID: "i-abc", Status: "RUNNING", ExternalIP: "54.11.22.33"}, nil
-	}
-	awsStartInstanceFn = func(ctx context.Context, env *config.Env) error {
-		startCalls++
-		return nil
-	}
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string { return "" }
-
-	probes := 0
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probes++
-		return probes >= 2 && host == "54.11.22.33" && port == "47989"
-	}
-
-	var launchedTarget string
-	launchMoonlightFn = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		launchedTarget = target
-		return nil
-	}
-
-	env := &config.Env{Values: map[string]string{"AWS_INSTANCE_NAME": "rig-aws", "AWS_REGION": "ap-southeast-1"}}
-	out, _, _ := newTestOut()
-
-	rc := handleAWS(context.Background(), env, []string{"open"}, out)
-	if rc != 0 {
-		t.Fatalf("handleAWS(open) rc = %d, want 0", rc)
-	}
-	if startCalls != 1 {
-		t.Fatalf("aws.StartInstance calls = %d, want 1", startCalls)
-	}
-	if statusCalls != 2 {
-		t.Fatalf("aws.GetStatus calls = %d, want 2", statusCalls)
-	}
-	if launchedTarget != "54.11.22.33" {
-		t.Fatalf("launched target = %q, want refreshed IP 54.11.22.33", launchedTarget)
-	}
-}
-
-func TestOpenWithMoonlightColdStartRetriesTailscaleAndEmitsProgress(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 500 * time.Millisecond
-	coldStartPollInterval = 5 * time.Millisecond
-	probeTimeout = 20 * time.Millisecond
-
-	tsCalls := 0
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string {
-		tsCalls++
-		if tsCalls >= 3 {
-			return "100.64.0.42"
-		}
-		return ""
-	}
-
-	probeCalls := 0
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probeCalls++
-		return host == "100.64.0.42" && port == "47989"
-	}
-
-	var launchedTarget string
-	launchMoonlightFn = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		launchedTarget = target
-		return nil
-	}
-
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME": "cloudrig-vm",
-		"TAILSCALE_AUTH_KEY": "tskey-test",
-	}}
-	out, _, stderr := newTestOut()
-
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM rig-1", "34.10.20.30", true, func(context.Context) error {
-		t.Fatalf("stopFn should not be called")
-		return nil
-	})
-	if rc != 0 {
-		t.Fatalf("openWithMoonlight rc = %d, want 0", rc)
-	}
-	if tsCalls != 3 || probeCalls != 3 {
-		t.Fatalf("expected 3 Tailscale lookups and 3 probes, got tsCalls=%d probeCalls=%d", tsCalls, probeCalls)
-	}
-	if launchedTarget != "100.64.0.42" {
-		t.Fatalf("launched target = %q, want 100.64.0.42", launchedTarget)
-	}
-
-	evs := parseEvents(t, stderr.String())
-	sawStep, sawInfo, sawOK := false, false, false
-	for _, ev := range evs {
-		if ev.Type == "step" && ev.ID == "wait-sunshine" && ev.State == "running" {
-			sawStep = true
-		}
-		if ev.Type == "info" && strings.Contains(ev.Text, "47989") {
-			sawInfo = true
-		}
-		if ev.Type == "step" && ev.ID == "wait-sunshine" && ev.State == "ok" {
-			sawOK = true
-		}
-	}
-	if !sawStep || !sawInfo || !sawOK {
-		t.Fatalf("expected wait-sunshine step, info progress, and ok events; got %+v", evs)
-	}
-}
-
-func TestOpenWithMoonlightColdStartTimeoutDoesNotAutoStop(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 40 * time.Millisecond
-	coldStartPollInterval = 10 * time.Millisecond
-	probeTimeout = 10 * time.Millisecond
-
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string { return "" }
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool { return false }
-
-	launched := false
-	launchMoonlightFn = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		launched = true
-		return nil
-	}
-
-	stopCalled := false
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME":     "cloudrig-vm",
-		"TAILSCALE_AUTH_KEY":     "tskey-test",
-		"GAME_AUTO_STOP_ON_EXIT": "1",
-	}}
-	out, _, stderr := newTestOut()
-
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM rig-1", "34.10.20.30", true, func(context.Context) error {
-		stopCalled = true
-		return nil
-	})
-	if rc != 1 {
-		t.Fatalf("expected rc=1 on timeout, got %d", rc)
-	}
-	if launched {
-		t.Fatalf("Moonlight must not launch after readiness timeout")
-	}
-	if stopCalled {
-		t.Fatalf("GAME_AUTO_STOP_ON_EXIT must never trigger on readiness timeout")
-	}
-	if !strings.Contains(stderr.String(), "Check Bootstrap") || !strings.Contains(stderr.String(), "left running") {
-		t.Fatalf("expected timeout error mentioning Check Bootstrap and left running, got: %s", stderr.String())
-	}
-}
-
-func TestOpenWithMoonlightColdStartCancellationExitsPromptlyWithoutAutoStop(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 10 * time.Second
-	coldStartPollInterval = 500 * time.Millisecond
-	probeTimeout = 10 * time.Millisecond
-
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string { return "" }
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool { return false }
-	launchMoonlightFn = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		t.Fatalf("Moonlight must not launch on cancellation")
-		return nil
-	}
-
-	stopCalled := false
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME":     "cloudrig-vm",
-		"GAME_AUTO_STOP_ON_EXIT": "1",
-	}}
-	out, _, _ := newTestOut()
-
-	start := time.Now()
-	rc := openWithMoonlight(ctx, env, out, "AWS EC2 VM", "54.11.22.33", true, func(context.Context) error {
-		stopCalled = true
-		return nil
-	})
-	elapsed := time.Since(start)
-	if rc != 1 {
-		t.Fatalf("expected rc=1 on cancellation, got %d", rc)
-	}
-	if stopCalled {
-		t.Fatalf("GAME_AUTO_STOP_ON_EXIT must never trigger on cancellation")
-	}
-	if elapsed > 300*time.Millisecond {
-		t.Fatalf("expected prompt exit on cancellation, took %v", elapsed)
-	}
-}
-
-func TestOpenWithMoonlightWarmStartFailsFast(t *testing.T) {
-	saveAndRestoreMainHooks(t)
-	coldStartWaitTimeout = 10 * time.Second
-	coldStartPollInterval = 500 * time.Millisecond
-	probeTimeout = 3 * time.Second
-
-	tsCalls := 0
-	resolveTailscaleIPFn = func(ctx context.Context, hostname string) string {
-		tsCalls++
-		return "100.64.0.99"
-	}
-
-	probeCalls := 0
-	probeTCPFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probeCalls++
-		return false
-	}
-
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME":     "cloudrig-vm",
-		"GAME_AUTO_STOP_ON_EXIT": "1",
-	}}
-	out, _, stderr := newTestOut()
-
-	start := time.Now()
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM rig-1", "34.10.20.30", false, func(context.Context) error {
-		t.Fatalf("stopFn should not be called on warm-start failure")
-		return nil
-	})
-	elapsed := time.Since(start)
-
-	if rc != 1 {
-		t.Fatalf("expected rc=1 on warm-start failure, got %d", rc)
-	}
-	if tsCalls != 1 || probeCalls != 1 {
-		t.Fatalf("warm start must probe only once, got tsCalls=%d probeCalls=%d", tsCalls, probeCalls)
-	}
-	if elapsed > 200*time.Millisecond {
-		t.Fatalf("warm start should fail fast, took %v", elapsed)
-	}
-	if !strings.Contains(stderr.String(), "47989") {
-		t.Fatalf("expected actionable error about port 47989, got: %s", stderr.String())
-	}
-}
 
 func TestHandleConfigSetStdinKV(t *testing.T) {
 	envPath := filepath.Join(t.TempDir(), ".env")
@@ -538,74 +160,6 @@ func TestHandleConfigSetNonSecretArgvBackwardCompat(t *testing.T) {
 	if got := reloaded.Get("GAME_FPS"); got != "120" {
 		t.Fatalf("GAME_FPS = %q, want 120", got)
 	}
-}
-
-func TestExtractSerialBootstrapLines(t *testing.T) {
-	t.Run("installing", func(t *testing.T) {
-		raw := "[cloudrig] Downloading nvidia-driver...\n[cloudrig] Installing nvidia-driver...\n"
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("expected ready=false while installing")
-		}
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 relevant lines, got %d: %v", len(lines), lines)
-		}
-	})
-
-	t.Run("ready", func(t *testing.T) {
-		raw := "[cloudrig] Installing steam...\n[cloudrig] Bootstrap complete\n"
-		ready, failed, lines := parseSerialBootstrapStatus(raw)
-		if !ready || failed {
-			t.Fatalf("expected ready=true failed=false, got ready=%v failed=%v", ready, failed)
-		}
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 relevant lines, got %d", len(lines))
-		}
-	})
-
-	t.Run("failed_marker_prevents_ready", func(t *testing.T) {
-		raw := strings.Join([]string{
-			"[cloudrig] Downloading virtual-display-driver...",
-			"Remove-Item -Path 'C:\\cloudrig-ready' -Force",
-			"[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=404 error=Download failed",
-		}, "\n")
-		ready, failed, lines := parseSerialBootstrapStatus(raw)
-		if ready {
-			t.Fatalf("expected ready=false on bootstrap failure")
-		}
-		if !failed {
-			t.Fatalf("expected failed=true on bootstrap failure")
-		}
-		gotReady, _ := extractSerialBootstrapLines(raw)
-		if gotReady {
-			t.Fatalf("extractSerialBootstrapLines must return ready=false when bootstrap failed")
-		}
-		foundFailure := false
-		for _, l := range lines {
-			if strings.Contains(l, "Bootstrap failed") {
-				foundFailure = true
-			}
-		}
-		if !foundFailure {
-			t.Fatalf("expected failure line to be included in extracted lines: %v", lines)
-		}
-	})
-
-	t.Run("cloudrig_failed_file_prevents_ready", func(t *testing.T) {
-		raw := "[cloudrig] Bootstrap complete\nWrote C:\\cloudrig-failed due to installer exit code 1603\n"
-		ready, failed, _ := parseSerialBootstrapStatus(raw)
-		if ready || !failed {
-			t.Fatalf("expected ready=false failed=true when C:\\cloudrig-failed appears after ready, got ready=%v failed=%v", ready, failed)
-		}
-	})
-
-	t.Run("cleanup_line_does_not_trigger_ready", func(t *testing.T) {
-		raw := "if not exist \"C:\\cloudrig-ready\" (\n  powershell.exe -File bootstrap.ps1\n)\n"
-		ready, failed, _ := parseSerialBootstrapStatus(raw)
-		if ready || failed {
-			t.Fatalf("expected ready=false failed=false for SetupComplete.cmd check, got ready=%v failed=%v", ready, failed)
-		}
-	})
 }
 
 func setupTestEnvFile(t *testing.T, initial map[string]string) string {
@@ -838,5 +392,267 @@ func TestRunLatencyBypassesUnrelatedEnvValidation(t *testing.T) {
 	}
 	if rc := run(context.Background(), []string{"latency", "--provider", "invalid"}); rc != 1 {
 		t.Fatalf("expected latency with invalid provider to return rc=1, got %d", rc)
+	}
+}
+
+func TestContainsASCIIFold(t *testing.T) {
+	tests := []struct {
+		s      string
+		needle string
+		want   bool
+	}{
+		{"", "", true},
+		{"abc", "", true},
+		{"", "a", false},
+		{"short", "longer-needle", false},
+		{"[CloudRig] Starting", "[cloudrig]", true},
+		{"[CLOUDRIG] Starting", "[cloudrig]", true},
+		{"running Startup-Script now", "startup-script", true},
+		{"ReInstall driver", "reinstall", true},
+		{"TailScale connected", "tailscale", true},
+		{"SUNSHINE service ready", "sunshine", true},
+		{"NVIDIA GeForce RTX", "nvidia", true},
+		{"GCEMetadataScripts: finished", "gcemetadatascripts", true},
+		{"unrelated boot line", "[cloudrig]", false},
+		{"partial cloudrig without brackets", "[cloudrig]", false},
+		{"utf8 ✓ NVIDIA driver", "nvidia", true},
+		{"suffix match tailscale", "tailscale", true},
+	}
+
+	for _, tc := range tests {
+		got := containsASCIIFold(tc.s, tc.needle)
+		if got != tc.want {
+			t.Errorf("containsASCIIFold(%q, %q) = %v, want %v", tc.s, tc.needle, got, tc.want)
+		}
+	}
+}
+
+func TestExtractSerialBootstrapLines(t *testing.T) {
+	const waitingMsg = "VM is booting — waiting for first-boot startup script output on Serial Port 1..."
+
+	t.Run("installing", func(t *testing.T) {
+		raw := "[cloudrig] Downloading nvidia-driver...\n[cloudrig] Installing nvidia-driver...\n"
+		ready, lines := extractSerialBootstrapLines(raw)
+		if ready {
+			t.Fatalf("expected ready=false while installing")
+		}
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 relevant lines, got %d: %v", len(lines), lines)
+		}
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		raw := "[cloudrig] Installing steam...\n[cloudrig] Bootstrap complete\n"
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if !ready || failed {
+			t.Fatalf("expected ready=true failed=false, got ready=%v failed=%v", ready, failed)
+		}
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 relevant lines, got %d", len(lines))
+		}
+	})
+
+	t.Run("failed_marker_prevents_ready", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"[cloudrig] Downloading virtual-display-driver...",
+			"Remove-Item -Path 'C:\\cloudrig-ready' -Force",
+			"[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=404 error=Download failed",
+		}, "\n")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready {
+			t.Fatalf("expected ready=false on bootstrap failure")
+		}
+		if !failed {
+			t.Fatalf("expected failed=true on bootstrap failure")
+		}
+		gotReady, _ := extractSerialBootstrapLines(raw)
+		if gotReady {
+			t.Fatalf("extractSerialBootstrapLines must return ready=false when bootstrap failed")
+		}
+		foundFailure := false
+		for _, l := range lines {
+			if strings.Contains(l, "Bootstrap failed") {
+				foundFailure = true
+			}
+		}
+		if !foundFailure {
+			t.Fatalf("expected failure line to be included in extracted lines: %v", lines)
+		}
+	})
+
+	t.Run("cloudrig_failed_file_prevents_ready", func(t *testing.T) {
+		raw := "[cloudrig] Bootstrap complete\nWrote C:\\cloudrig-failed due to installer exit code 1603\n"
+		ready, failed, _ := parseSerialBootstrapStatus(raw)
+		if ready || !failed {
+			t.Fatalf("expected ready=false failed=true when C:\\cloudrig-failed appears after ready, got ready=%v failed=%v", ready, failed)
+		}
+	})
+
+	t.Run("cleanup_line_does_not_trigger_ready", func(t *testing.T) {
+		raw := "if not exist \"C:\\cloudrig-ready\" (\n  powershell.exe -File bootstrap.ps1\n)\n"
+		ready, failed, _ := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("expected ready=false failed=false for SetupComplete.cmd check, got ready=%v failed=%v", ready, failed)
+		}
+	})
+
+	t.Run("empty and whitespace-only inputs", func(t *testing.T) {
+		for _, raw := range []string{"", "   ", "\n\n\r\n  \t \r\n", "\r\r\r"} {
+			ready, lines := extractSerialBootstrapLines(raw)
+			if ready {
+				t.Errorf("raw=%q: got ready=true, want false", raw)
+			}
+			want := []string{waitingMsg}
+			if !slices.Equal(lines, want) {
+				t.Errorf("raw=%q: got lines=%q, want %q", raw, lines, want)
+			}
+		}
+	})
+
+	t.Run("readiness markers", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{"bootstrap complete", "[cloudrig] Bootstrap complete\n", true},
+			{"windows path ready marker", "Created C:\\cloudrig-ready\n", true},
+			{"plain ready marker", "marker: cloudrig-ready\n", true},
+			{"not ready", "[cloudrig] Installing drivers...\n", false},
+		}
+		for _, tc := range cases {
+			ready, _ := extractSerialBootstrapLines(tc.raw)
+			if ready != tc.want {
+				t.Errorf("%s: got ready=%v, want %v", tc.name, ready, tc.want)
+			}
+		}
+	})
+
+	t.Run("readiness marker earlier than last 40 relevant lines", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("Created C:\\cloudrig-ready\n")
+		for i := 1; i <= 50; i++ {
+			fmt.Fprintf(&b, "[cloudrig] step %d\n", i)
+		}
+		ready, lines := extractSerialBootstrapLines(b.String())
+		if !ready {
+			t.Fatalf("got ready=false, want true when marker precedes last 40 relevant lines")
+		}
+		if len(lines) != 40 {
+			t.Fatalf("got %d lines, want 40", len(lines))
+		}
+		if lines[0] != "[cloudrig] step 11" || lines[39] != "[cloudrig] step 50" {
+			t.Fatalf("got range [%q .. %q], want [[cloudrig] step 11 .. [cloudrig] step 50]", lines[0], lines[39])
+		}
+	})
+
+	t.Run("mixed-case keywords and filtering", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"BIOS POST OK",
+			"  [CloudRig] init  ",
+			"random noise",
+			"Running STARTUP-SCRIPT phase 1",
+			"Attempting ReInstall of display adapter",
+			"TailScale up succeeded",
+			"SUNSHINE listening on 47989",
+			"NVIDIA SMI OK",
+			"GCEMetadataScripts: done",
+			"more noise",
+		}, "\n")
+
+		ready, lines := extractSerialBootstrapLines(raw)
+		if ready {
+			t.Fatalf("got ready=true, want false")
+		}
+		want := []string{
+			"[CloudRig] init",
+			"Running STARTUP-SCRIPT phase 1",
+			"Attempting ReInstall of display adapter",
+			"TailScale up succeeded",
+			"SUNSHINE listening on 47989",
+			"NVIDIA SMI OK",
+			"GCEMetadataScripts: done",
+		}
+		if !slices.Equal(lines, want) {
+			t.Fatalf("got lines=%q, want %q", lines, want)
+		}
+	})
+
+	t.Run("CRLF and interior carriage returns", func(t *testing.T) {
+		raw := "  [cloudrig] downloading 10%\r50%\r100%  \r\n" +
+			"progress\r\rupdate\r\n" +
+			"  NVIDIA\r driver\r installed\r\n\r\n"
+
+		ready, lines := extractSerialBootstrapLines(raw)
+		if ready {
+			t.Fatalf("got ready=true, want false")
+		}
+		want := []string{
+			"[cloudrig] downloading 10%50%100%",
+			"NVIDIA driver installed",
+		}
+		if !slices.Equal(lines, want) {
+			t.Fatalf("got lines=%q, want %q", lines, want)
+		}
+	})
+
+	t.Run("fallback non-empty lines truncated to last 40 in chronological order", func(t *testing.T) {
+		var b strings.Builder
+		for i := 1; i <= 55; i++ {
+			fmt.Fprintf(&b, "boot message %d\r\n", i)
+		}
+		b.WriteString("\n  \r\n")
+
+		ready, lines := extractSerialBootstrapLines(b.String())
+		if ready {
+			t.Fatalf("got ready=true, want false")
+		}
+		if len(lines) != 40 {
+			t.Fatalf("got %d lines, want 40", len(lines))
+		}
+		if lines[0] != "boot message 16" || lines[39] != "boot message 55" {
+			t.Fatalf("got range [%q .. %q], want [boot message 16 .. boot message 55]", lines[0], lines[39])
+		}
+	})
+
+	t.Run("early relevant line still wins over more than 40 trailing non-empty lines", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("GCEMetadataScripts: starting\n")
+		for i := 1; i <= 60; i++ {
+			fmt.Fprintf(&b, "generic kernel line %d\n", i)
+		}
+		ready, lines := extractSerialBootstrapLines(b.String())
+		if ready {
+			t.Fatalf("got ready=true, want false")
+		}
+		want := []string{"GCEMetadataScripts: starting"}
+		if !slices.Equal(lines, want) {
+			t.Fatalf("got lines=%q, want %q", lines, want)
+		}
+	})
+}
+
+func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
+	var sb strings.Builder
+	sb.Grow(1024 * 1024)
+	for i := 0; sb.Len() < 1024*1024; i++ {
+		switch i % 25 {
+		case 0:
+			fmt.Fprintf(&sb, "2026-01-01T00:00:00Z [CloudRig] Bootstrap step %05d: checking NVIDIA / Tailscale / Sunshine status\r\n", i)
+		case 12:
+			fmt.Fprintf(&sb, "2026-01-01T00:00:00Z GCEMetadataScripts: windows-startup-script-ps1 progress %05d\r\n", i)
+		default:
+			fmt.Fprintf(&sb, "2026-01-01T00:00:00Z kernel: pci 0000:00:%02x.0: generic serial console boot line payload %05d\r\n", i%32, i)
+		}
+	}
+	raw := sb.String()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ready, lines := extractSerialBootstrapLines(raw)
+		if ready || len(lines) != 40 {
+			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
+		}
 	}
 }

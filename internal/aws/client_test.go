@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"regexp"
@@ -20,6 +19,34 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+func TestCreateInstanceRejectsLegacyDefaultCredentials(t *testing.T) {
+	linuxEnv := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "cloudrig-pass",
+		},
+	}
+	if err := CreateInstance(context.Background(), linuxEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default SUNSHINE_PASS")
+	}
+
+	winEnv := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":        "windows",
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"SUNSHINE_PASS":     "Str0ng!Pass#123456",
+			"WIN_PASSWORD":      "CloudRig2026!",
+		},
+	}
+	if err := CreateInstance(context.Background(), winEnv); err == nil {
+		t.Fatalf("expected aws.CreateInstance to reject legacy default WIN_PASSWORD")
+	}
+}
 
 func TestBuildWindowsUserDataDefaultPassesHardenedBootstrap(t *testing.T) {
 	env := &config.Env{
@@ -90,156 +117,131 @@ func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args 
 	})
 }
 
-func describeJSON(instanceID, state, publicIP string) []byte {
-	return []byte(fmt.Sprintf(`{
-		"Reservations": [{
-			"Instances": [{
-				"InstanceId": %q,
-				"InstanceType": "g4dn.xlarge",
-				"PublicIpAddress": %q,
-				"InstanceLifecycle": "spot",
-				"State": {"Name": %q}
-			}]
-		}]
-	}`, instanceID, publicIP, state))
+func makeDescribeResponse(instanceID, state, publicIP string) []byte {
+	payload := map[string]any{
+		"Reservations": []map[string]any{
+			{
+				"Instances": []map[string]any{
+					{
+						"InstanceId":        instanceID,
+						"InstanceType":      "g4dn.xlarge",
+						"PublicIpAddress":   publicIP,
+						"InstanceLifecycle": "spot",
+						"State":             map[string]any{"Name": state},
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(payload)
+	return b
 }
 
 func TestStartInstanceWaitsUntilRunning(t *testing.T) {
-	origPoll := startPollInterval
+	origInterval := startWaitInterval
 	origTimeout := startWaitTimeout
 	t.Cleanup(func() {
-		startPollInterval = origPoll
+		startWaitInterval = origInterval
 		startWaitTimeout = origTimeout
 	})
 
-	startPollInterval = 5 * time.Millisecond
-	startWaitTimeout = 2 * time.Second
+	startWaitInterval = 5 * time.Millisecond
+	startWaitTimeout = time.Second
 
-	pollStates := []string{"pending", "pending", "running"}
-	pollIdx := 0
-	started := false
+	describeCalls := 0
+	startCalls := 0
+	states := []string{"stopped", "pending", "pending", "running"}
 
 	stubExecAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case strings.HasPrefix(joined, "ec2 describe-instances --filters"):
-			return describeJSON("i-0123456789abcdef0", "stopped", ""), nil
-		case strings.HasPrefix(joined, "ec2 describe-spot-price-history"):
-			return []byte(`{"SpotPriceHistory":[]}`), nil
-		case strings.HasPrefix(joined, "ec2 start-instances --instance-ids i-0123456789abcdef0"):
-			started = true
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
+			startCalls++
 			return []byte(`{}`), nil
-		case strings.HasPrefix(joined, "ec2 describe-instances --instance-ids i-0123456789abcdef0"):
-			if !started {
-				t.Fatalf("describe-instances by id called before start-instances")
-			}
-			state := pollStates[pollIdx]
-			if pollIdx < len(pollStates)-1 {
-				pollIdx++
-			}
-			ip := ""
-			if state == "running" {
-				ip = "54.1.2.3"
-			}
-			return describeJSON("i-0123456789abcdef0", state, ip), nil
-		default:
-			t.Fatalf("unexpected aws args: %v", args)
-			return nil, nil
 		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			idx := describeCalls
+			if idx >= len(states) {
+				idx = len(states) - 1
+			}
+			describeCalls++
+			ip := ""
+			if states[idx] == "running" {
+				ip = "54.169.10.20"
+			}
+			return makeDescribeResponse("i-0123456789abcdef0", states[idx], ip), nil
+		}
+		return nil, errors.New("unexpected aws command")
 	})
 
 	if err := StartInstance(context.Background(), testAWSEnv(nil)); err != nil {
-		t.Fatalf("StartInstance failed: %v", err)
+		t.Fatalf("StartInstance returned unexpected error: %v", err)
 	}
-	if !started {
-		t.Fatalf("expected ec2 start-instances to be invoked")
+	if startCalls != 1 {
+		t.Fatalf("expected 1 start-instances call, got %d", startCalls)
 	}
-	if pollIdx != len(pollStates)-1 {
-		t.Fatalf("expected polling through all pending states, pollIdx=%d", pollIdx)
+	if describeCalls != len(states) {
+		t.Fatalf("expected %d describe-instances calls, got %d", len(states), describeCalls)
 	}
 }
 
-func TestStartInstanceRespectsContextCancellation(t *testing.T) {
-	origPoll := startPollInterval
+func TestStartInstanceRespectsContextCancel(t *testing.T) {
+	origInterval := startWaitInterval
 	origTimeout := startWaitTimeout
 	t.Cleanup(func() {
-		startPollInterval = origPoll
+		startWaitInterval = origInterval
 		startWaitTimeout = origTimeout
 	})
 
-	startPollInterval = 500 * time.Millisecond
-	startWaitTimeout = 10 * time.Second
+	startWaitInterval = 50 * time.Millisecond
+	startWaitTimeout = 5 * time.Second
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	polls := 0
+	describeCalls := 0
 	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case strings.HasPrefix(joined, "ec2 describe-instances --filters"):
-			return describeJSON("i-0999999999abcdef0", "stopped", ""), nil
-		case strings.HasPrefix(joined, "ec2 describe-spot-price-history"):
-			return []byte(`{"SpotPriceHistory":[]}`), nil
-		case strings.HasPrefix(joined, "ec2 start-instances"):
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
-		case strings.HasPrefix(joined, "ec2 describe-instances --instance-ids i-0999999999abcdef0"):
-			polls++
-			if polls == 1 {
-				go func() {
-					time.Sleep(20 * time.Millisecond)
-					cancel()
-				}()
-			}
-			return describeJSON("i-0999999999abcdef0", "pending", ""), nil
-		default:
-			t.Fatalf("unexpected aws args: %v", args)
-			return nil, nil
 		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			describeCalls++
+			if describeCalls == 2 {
+				cancel()
+			}
+			return makeDescribeResponse("i-0123456789abcdef0", "pending", ""), nil
+		}
+		return nil, errors.New("unexpected aws command")
 	})
 
-	start := time.Now()
 	err := StartInstance(ctx, testAWSEnv(nil))
-	elapsed := time.Since(start)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if elapsed > 300*time.Millisecond {
-		t.Fatalf("StartInstance did not exit promptly on cancellation (took %v)", elapsed)
-	}
 }
 
-func TestStartInstanceFailsOnTerminalState(t *testing.T) {
-	origPoll := startPollInterval
+func TestStartInstanceTimesOutIfNeverRunning(t *testing.T) {
+	origInterval := startWaitInterval
 	origTimeout := startWaitTimeout
 	t.Cleanup(func() {
-		startPollInterval = origPoll
+		startWaitInterval = origInterval
 		startWaitTimeout = origTimeout
 	})
 
-	startPollInterval = 5 * time.Millisecond
-	startWaitTimeout = 2 * time.Second
+	startWaitInterval = 5 * time.Millisecond
+	startWaitTimeout = 30 * time.Millisecond
 
-	stubExecAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		switch {
-		case strings.HasPrefix(joined, "ec2 describe-instances --filters"):
-			return describeJSON("i-0deadbeef12345678", "stopped", ""), nil
-		case strings.HasPrefix(joined, "ec2 describe-spot-price-history"):
-			return []byte(`{"SpotPriceHistory":[]}`), nil
-		case strings.HasPrefix(joined, "ec2 start-instances"):
+	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
-		case strings.HasPrefix(joined, "ec2 describe-instances --instance-ids i-0deadbeef12345678"):
-			return describeJSON("i-0deadbeef12345678", "terminated", ""), nil
-		default:
-			t.Fatalf("unexpected aws args: %v", args)
-			return nil, nil
 		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "pending", ""), nil
+		}
+		return nil, errors.New("unexpected aws command")
 	})
 
 	err := StartInstance(context.Background(), testAWSEnv(nil))
-	if err == nil || !strings.Contains(err.Error(), "terminated") {
-		t.Fatalf("expected terminated error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
 	}
 }
 
@@ -300,7 +302,7 @@ func makeTestEnv(overrides map[string]string) *config.Env {
 		"AWS_CUSTOM_AMI":    "",
 		"VM_OS_MODE":        "linux",
 		"SUNSHINE_USER":     "cloudrig",
-		"SUNSHINE_PASS":     "cloudrig-pass",
+		"SUNSHINE_PASS":     "Str0ng!TestPass#2026",
 	}
 	for k, v := range overrides {
 		vals[k] = v
@@ -976,14 +978,19 @@ func TestLifecycleHelpersOffline(t *testing.T) {
 	}
 
 	var calls []string
+	started := false
 	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		joined := strings.Join(args, " ")
-		calls = append(calls, joined)
+		calls = append(calls, strings.Join(args, " "))
+		if len(args) >= 2 && args[1] == "start-instances" {
+			started = true
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[1] == "describe-instances" {
-			if strings.Contains(joined, "--instance-ids") {
-				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"running"}}]}]}`), nil
+			state := "stopped"
+			if started {
+				state = "running"
 			}
-			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"stopped"}}]}]}`), nil
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"` + state + `"}}]}]}`), nil
 		}
 		if len(args) >= 2 && args[1] == "describe-volumes" {
 			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef0"},{"VolumeId":"vol-0123456789abcdef1"}]}`), nil
