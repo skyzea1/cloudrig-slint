@@ -28,8 +28,6 @@ pub struct AppController {
     backend_ok: bool,
     busy: bool,
     updating: bool,
-    checking_quota: bool,
-    checking_spend: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
@@ -75,8 +73,6 @@ impl AppController {
             backend_ok,
             busy: false,
             updating: false,
-            checking_quota: false,
-            checking_spend: false,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
@@ -415,7 +411,7 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("Checking live VM bootstrap logs...".into());
                     c.push_ui_log(&ui, "ui", "Checking live VM bootstrap status...");
-                    backend::fetch_bootstrap(c.tx.clone(), c.provider);
+                    backend::fetch_bootstrap(c.tx.clone());
                 }
             });
         }
@@ -689,8 +685,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_quotas(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.checking_quota = true;
+                    let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_quota(true);
                     backend::fetch_quota(c.tx.clone(), c.provider);
                 }
@@ -758,8 +753,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_refresh_aws_spend(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.checking_spend = true;
+                    let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_spend(true);
                     backend::fetch_aws_spend(c.tx.clone());
                 }
@@ -1226,13 +1220,11 @@ impl AppController {
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
                 BackendEvent::QuotaLoaded(rep) => {
-                    self.checking_quota = false;
                     ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
                 }
                 BackendEvent::AwsSpendLoaded(rep) => {
-                    self.checking_spend = false;
                     ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
