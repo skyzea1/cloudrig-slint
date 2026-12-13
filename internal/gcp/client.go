@@ -162,25 +162,24 @@ type gceOperation struct {
 	} `json:"error"`
 }
 
-func (c *Client) waitOp(ctx context.Context, opName string) error {
+func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time.Duration, errPrefix string) error {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		if _, err := c.doJSON(ctx, http.MethodGet, opURL, nil, &op); err != nil {
 			return err
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp operation %s failed (%s): %s", opName, e.Code, e.Message)
+				return fmt.Errorf("%s %s failed (%s): %s", errPrefix, opName, e.Code, e.Message)
 			}
 			return nil
 		}
@@ -190,6 +189,19 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (c *Client) postAndWait(ctx context.Context, url string, payload any, wait func(context.Context, string) error) error {
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+		return err
+	}
+	return wait(ctx, op.Name)
+}
+
+func (c *Client) waitOp(ctx context.Context, opName string) error {
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
+	return c.pollOp(ctx, url, opName, 3*time.Second, "gcp operation")
 }
 
 type gceInstanceResp struct {
@@ -778,31 +790,19 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, payload, c.waitOp)
 }
 
 // StartInstance boots a stopped GCP VM.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
@@ -821,33 +821,8 @@ func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 }
 
 func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
-		defer cancel()
-	}
 	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", computeBaseURL, c.Project, opName)
-	ticker := time.NewTicker(4 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
-			return err
-		}
-		if op.Status == "DONE" {
-			if op.Error != nil && len(op.Error.Errors) > 0 {
-				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp global operation %s failed (%s): %s", opName, e.Code, e.Message)
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	return c.pollOp(ctx, url, opName, 4*time.Second, "gcp global operation")
 }
 
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
@@ -896,11 +871,7 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 		},
 	}
 	url := fmt.Sprintf("%s/projects/%s/global/images", computeBaseURL, c.Project)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitGlobalOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, url, payload, c.waitGlobalOp); err != nil {
 		return "", err
 	}
 	return imageName, nil
