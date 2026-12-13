@@ -70,6 +70,21 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseDescribeInstancesStatus(raw, name, region)
+}
+
+// GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID.
+func GetStatusByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+		"--instance-ids", instanceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return parseDescribeInstancesStatus(raw, instanceID, region)
+}
+
+func parseDescribeInstancesStatus(raw []byte, fallbackName, region string) (*InstanceStatus, error) {
 	var resp struct {
 		Reservations []struct {
 			Instances []struct {
@@ -80,6 +95,10 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				State             struct {
 					Name string `json:"Name"`
 				} `json:"State"`
+				Tags []struct {
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Tags"`
 			} `json:"Instances"`
 		} `json:"Reservations"`
 	}
@@ -88,6 +107,13 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}
 	for _, r := range resp.Reservations {
 		for _, inst := range r.Instances {
+			name := fallbackName
+			for _, t := range inst.Tags {
+				if t.Key == "Name" && strings.TrimSpace(t.Value) != "" {
+					name = strings.TrimSpace(t.Value)
+					break
+				}
+			}
 			return &InstanceStatus{
 				Provider:     "aws",
 				Exists:       true,
@@ -105,7 +131,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	return &InstanceStatus{
 		Provider: "aws",
 		Exists:   false,
-		Name:     name,
+		Name:     fallbackName,
 		Region:   region,
 		Status:   "NOT_FOUND",
 	}, nil
@@ -204,7 +230,12 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
+	return StartInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
+}
+
+// StartInstanceByID starts a specific EC2 instance by ID.
+func StartInstanceByID(ctx context.Context, region, instanceID string) error {
+	_, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", instanceID)
 	return err
 }
 
@@ -229,7 +260,12 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
+	return DeleteInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
+}
+
+// DeleteInstanceByID terminates a specific EC2 instance by ID.
+func DeleteInstanceByID(ctx context.Context, region, instanceID string) error {
+	_, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", instanceID)
 	return err
 }
 

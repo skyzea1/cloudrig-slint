@@ -649,18 +649,20 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
     thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
             Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
+                let _ = tx.send(BackendEvent::StatusLoaded(provider, st));
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse status JSON: {e}"
                 )));
+                let _ = tx.send(BackendEvent::StatusFailed(provider));
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
+            let _ = tx.send(BackendEvent::StatusFailed(provider));
         }
     });
 }
@@ -675,12 +677,14 @@ pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse GCP discovery JSON: {e}"
                 )));
+                let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Gcp));
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
+            let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Gcp));
         }
     });
 }
@@ -695,12 +699,14 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[WARN] Could not parse AWS discovery JSON: {e}"
                 )));
+                let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Aws));
             }
         },
         Err(e) => {
             let _ = tx.send(BackendEvent::LogLine(format!(
                 "[WARN] [BACKEND] {e}"
             )));
+            let _ = tx.send(BackendEvent::DiscoveryFailed(Provider::Aws));
         }
     });
 }
@@ -758,9 +764,12 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider, target_args: Vec<String>) {
     thread::spawn(move || {
-        match run_json_cmd(&["bootstrap-log", "--json"]) {
+        let mut owned_args: Vec<String> = vec!["bootstrap-log".into(), "--json".into()];
+        owned_args.extend(target_args);
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+        match run_json_cmd(&arg_refs) {
             Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
                 Ok(bs) => {
                     let _ = tx.send(BackendEvent::BootstrapLoaded(bs));

@@ -103,7 +103,7 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "pair":
 		return handlePair(ctx, env, rest, out)
 	case "logs", "bootstrap-log":
-		return handleLogs(ctx, env, out)
+		return handleLogs(ctx, env, rest, out)
 	case "ssh":
 		host := resolveActiveHost(ctx, env)
 		if err := stream.OpenSSH(ctx, host); err != nil {
@@ -342,33 +342,119 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 	return ready, chosen
 }
 
-func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
-	tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
-	if tsIP != "" {
-		if bs, err := stream.FetchBootstrapLog(ctx, tsIP); err == nil {
-			if out.JSON {
-				return printJSONOrFail(out, bs)
+type targetFlags struct {
+	Name       string
+	Zone       string
+	InstanceID string
+	ImageName  string
+	IncludeAll bool
+}
+
+func parseTargetFlags(args []string) targetFlags {
+	var f targetFlags
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--name":
+			if i+1 < len(args) {
+				f.Name = strings.TrimSpace(args[i+1])
+				i++
 			}
-			state := "INSTALLING"
-			if bs.Ready {
-				state = "READY"
+		case "--zone":
+			if i+1 < len(args) {
+				f.Zone = strings.TrimSpace(args[i+1])
+				i++
 			}
-			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-			for _, l := range bs.Lines {
-				fmt.Println(l)
+		case "--instance-id":
+			if i+1 < len(args) {
+				f.InstanceID = strings.TrimSpace(args[i+1])
+				i++
 			}
-			return 0
+		case "--image-name":
+			if i+1 < len(args) {
+				f.ImageName = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--include-disks", "--all", "--purge":
+			f.IncludeAll = true
+		}
+	}
+	return f
+}
+
+func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	flags := parseTargetFlags(args)
+	explicitGCP := flags.Name != "" || flags.Zone != ""
+	explicitAWS := flags.InstanceID != ""
+
+	if !explicitGCP && !explicitAWS {
+		tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		if tsIP != "" {
+			if bs, err := stream.FetchBootstrapLog(ctx, tsIP); err == nil {
+				if out.JSON {
+					return printJSONOrFail(out, bs)
+				}
+				state := "INSTALLING"
+				if bs.Ready {
+					state = "READY"
+				}
+				fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+				for _, l := range bs.Lines {
+					fmt.Println(l)
+				}
+				return 0
+			}
 		}
 	}
 
-	// Fallback to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
-	if env.Get("CLOUD_PROVIDER") != "aws" {
+	// AWS explicit instance target
+	if explicitAWS {
+		st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
+			return 1
+		}
+		host := st.ExternalIP
+		if host == "" {
+			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", flags.InstanceID))
+			return 1
+		}
+		bs, err := stream.FetchBootstrapLog(ctx, host)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if out.JSON {
+			return printJSONOrFail(out, bs)
+		}
+		state := "INSTALLING"
+		if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+		return 0
+	}
+
+	// Fallback (or explicit GCP target) to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
+	if explicitGCP || env.Get("CLOUD_PROVIDER") != "aws" {
 		c, err := gcp.NewClient(env)
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		name := env.Get("GCP_INSTANCE_NAME")
+		if flags.Name != "" {
+			name = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
 		st, err := c.GetStatus(ctx, name)
 		if err != nil {
 			out.Fail(err)
@@ -538,26 +624,34 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-create", "GCP GPU VM created! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.")
 		return 0
 	case "start", "open":
-		st, err := c.GetStatus(ctx, name)
+		flags := parseTargetFlags(args[1:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if !st.Exists {
-			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", name))
+			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", targetName))
 			return 1
 		}
 		if st.Status != "RUNNING" {
-			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s...", name))
-			if err := c.StartInstance(ctx, name); err != nil {
+			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, c.Zone))
+			if err := c.StartInstance(ctx, targetName); err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("gcp-start", "GCP VM is running")
+			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running", targetName))
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+name, st.ExternalIP, func(stopCtx context.Context) error {
-				return c.StopInstance(stopCtx, name)
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, st.ExternalIP, func(stopCtx context.Context) error {
+				return c.StopInstance(stopCtx, targetName)
 			})
 		}
 		return 0
@@ -640,18 +734,20 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			action = args[1]
 		}
 		if action != "create" {
-			out.Die("usage: cloudrig gcp image create [--name <image-name>]")
+			out.Die("usage: cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>]")
 			return 1
 		}
-		imgName := ""
-		for i := 2; i < len(args); i++ {
-			if args[i] == "--name" && i+1 < len(args) {
-				imgName = strings.TrimSpace(args[i+1])
-				i++
-			}
+		flags := parseTargetFlags(args[2:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
 		}
-		out.Step("gcp-image", fmt.Sprintf("Stopping %s (if running) and baking reusable GCP Custom Image from boot disk...", name))
-		created, err := c.CreateImageFromBootDisk(ctx, name, imgName)
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		imgName := flags.ImageName
+		out.Step("gcp-image", fmt.Sprintf("Stopping %s in %s (if running) and baking reusable GCP Custom Image from boot disk...", targetName, c.Zone))
+		created, err := c.CreateImageFromBootDisk(ctx, targetName, imgName)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -851,41 +947,62 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-create", "AWS EC2 GPU VM launched")
 		return 0
 	case "start", "open":
-		st, err := aws.GetStatus(ctx, env)
+		flags := parseTargetFlags(args[1:])
+		var (
+			st  *aws.InstanceStatus
+			err error
+		)
+		if flags.InstanceID != "" {
+			st, err = aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		} else {
+			st, err = aws.GetStatus(ctx, env)
+		}
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if !st.Exists {
-			out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
+			if flags.InstanceID != "" {
+				out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
+			} else {
+				out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
+			}
 			return 1
 		}
+		vmLabel := "AWS EC2 VM"
+		if st.Name != "" {
+			vmLabel = "AWS EC2 VM " + st.Name
+		} else if flags.InstanceID != "" {
+			vmLabel = "AWS EC2 VM " + flags.InstanceID
+		}
 		if st.Status != "RUNNING" {
-			out.Step("aws-start", "Starting AWS EC2 VM...")
-			if err := aws.StartInstance(ctx, env); err != nil {
+			out.Step("aws-start", fmt.Sprintf("Starting %s...", vmLabel))
+			if flags.InstanceID != "" {
+				err = aws.StartInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+			} else {
+				err = aws.StartInstance(ctx, env)
+			}
+			if err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("aws-start", "AWS EC2 VM started")
+			out.OK("aws-start", fmt.Sprintf("%s started", vmLabel))
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", st.ExternalIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, vmLabel, st.ExternalIP, func(stopCtx context.Context) error {
+				if flags.InstanceID != "" {
+					return aws.StopInstanceByID(stopCtx, env.Get("AWS_REGION"), flags.InstanceID)
+				}
 				return aws.StopInstance(stopCtx, env)
 			})
 		}
 		return 0
 	case "stop":
-		instID := ""
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--instance-id" && i+1 < len(args) {
-				instID = args[i+1]
-				i++
-			}
-		}
+		flags := parseTargetFlags(args[1:])
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
 		var stopErr error
-		if instID != "" {
-			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), instID)
+		if flags.InstanceID != "" {
+			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
 		} else {
 			stopErr = aws.StopInstance(ctx, env)
 		}
@@ -896,19 +1013,19 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":
-		includeResources := false
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--include-disks", "--all", "--purge":
-				includeResources = true
-			}
-		}
+		flags := parseTargetFlags(args[1:])
 		out.Step("aws-destroy", "Terminating AWS EC2 VM...")
-		if err := aws.DeleteInstance(ctx, env); err != nil {
-			out.Fail(err)
+		var delErr error
+		if flags.InstanceID != "" {
+			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		} else {
+			delErr = aws.DeleteInstance(ctx, env)
+		}
+		if delErr != nil {
+			out.Fail(delErr)
 			return 1
 		}
-		if includeResources {
+		if flags.IncludeAll {
 			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
 			}
