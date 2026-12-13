@@ -39,19 +39,20 @@ type Client struct {
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	Name         string  `json:"name"`
-	Project      string  `json:"project"`
-	Zone         string  `json:"zone"`
-	MachineType  string  `json:"machine_type"`
-	GPUType      string  `json:"gpu_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	InternalIP   string  `json:"internal_ip,omitempty"`
-	NetworkTier  string  `json:"network_tier,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	Name          string  `json:"name"`
+	Project       string  `json:"project"`
+	Zone          string  `json:"zone"`
+	MachineType   string  `json:"machine_type"`
+	GPUType       string  `json:"gpu_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	InternalIP    string  `json:"internal_ip,omitempty"`
+	NetworkTier   string  `json:"network_tier,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
+	LastStartTime string  `json:"last_start_time,omitempty"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
@@ -193,10 +194,11 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 }
 
 type gceInstanceResp struct {
-	Name              string `json:"name"`
-	Status            string `json:"status"`
-	MachineType       string `json:"machineType"`
-	NetworkInterfaces []struct {
+	Name               string `json:"name"`
+	Status             string `json:"status"`
+	MachineType        string `json:"machineType"`
+	LastStartTimestamp string `json:"lastStartTimestamp"`
+	NetworkInterfaces  []struct {
 		NetworkIP     string `json:"networkIP"`
 		AccessConfigs []struct {
 			NatIP       string `json:"natIP"`
@@ -204,7 +206,8 @@ type gceInstanceResp struct {
 		} `json:"accessConfigs"`
 	} `json:"networkInterfaces"`
 	GuestAccelerators []struct {
-		AcceleratorType string `json:"acceleratorType"`
+		AcceleratorType  string `json:"acceleratorType"`
+		AcceleratorCount int    `json:"acceleratorCount"`
 	} `json:"guestAccelerators"`
 	Scheduling struct {
 		ProvisioningModel string `json:"provisioningModel"`
@@ -337,8 +340,10 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""
+	gpuCount := 0
 	if len(inst.GuestAccelerators) > 0 {
 		gpu = shortName(inst.GuestAccelerators[0].AcceleratorType)
+		gpuCount = inst.GuestAccelerators[0].AcceleratorCount
 	}
 	var extIP, intIP, netTier string
 	if len(inst.NetworkInterfaces) > 0 {
@@ -348,21 +353,36 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			netTier = inst.NetworkInterfaces[0].AccessConfigs[0].NetworkTier
 		}
 	}
+	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
+	lastStart := normalizeRFC3339(inst.LastStartTimestamp)
+	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
 	return &InstanceStatus{
-		Provider:     "gcp",
-		Exists:       true,
-		Name:         inst.Name,
-		Project:      c.Project,
-		Zone:         c.Zone,
-		MachineType:  mt,
-		GPUType:      gpu,
-		Spot:         inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible,
-		Status:       inst.Status,
-		ExternalIP:   extIP,
-		InternalIP:   intIP,
-		NetworkTier:  netTier,
-		EstHourlyUSD: 0,
+		Provider:      "gcp",
+		Exists:        true,
+		Name:          inst.Name,
+		Project:       c.Project,
+		Zone:          c.Zone,
+		MachineType:   mt,
+		GPUType:       gpu,
+		Spot:          isSpot,
+		Status:        inst.Status,
+		ExternalIP:    extIP,
+		InternalIP:    intIP,
+		NetworkTier:   netTier,
+		EstHourlyUSD:  estHourly,
+		LastStartTime: lastStart,
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
@@ -472,8 +492,184 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 	return b.String()
 }
 
+// buildWindowsWatchdogInstallSnippet renders a PowerShell snippet that installs
+// CloudRig's Layer-2 3-signal idle & max-session watchdog script and registers
+// the 1-minute `CloudRigIdleWatchdog` Windows scheduled task.
+//
+// Mirrors lib/bootstrap.sh:
+//   - Boot grace window: 20 minutes (resets idle counter while warming up)
+//   - Hard max-session cap: GAME_MAX_SESSION_HOURS (0 disables)
+//   - Signal 1 (Streaming):   Tailscale outbound delta >= 204800 bytes/min (200 KB/min)
+//   - Signal 2 (Downloading): WAN default-route inbound delta >= 10485760 bytes/min (10 MB/min)
+//   - Signal 3 (Installing):  Steam appmanifest StateFlags & 1024 with writes in last 10 min
+func buildWindowsWatchdogInstallSnippet(env *config.Env) string {
+	idleMin := env.GetInt("GAME_IDLE_MIN", 15)
+	if idleMin < 0 {
+		idleMin = 0
+	}
+	maxHours := env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+	if maxHours < 0 {
+		maxHours = 0
+	}
+
+	var b strings.Builder
+	b.WriteString("# Install CloudRig Layer-2 3-signal idle & max-session watchdog\n")
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	fmt.Fprintf(&b, "Set-Content -Path (Join-Path $crDir 'watchdog.conf') -Value @('IDLE_LIMIT=%d','MAX_SESSION_HOURS=%d','BOOT_GRACE=20') -Encoding UTF8\n", idleMin, maxHours)
+	b.WriteString("$watchdogScript = @'\n")
+	b.WriteString("$ErrorActionPreference = 'SilentlyContinue'\n")
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("$stateDir = Join-Path $crDir 'watchdog-state'\n")
+	b.WriteString("$logFile = Join-Path $crDir 'watchdog.log'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $stateDir | Out-Null\n")
+	b.WriteString("$idleLimit = 15\n")
+	b.WriteString("$maxSessionHours = 6\n")
+	b.WriteString("$bootGrace = 20\n")
+	b.WriteString("$txThreshold = 204800\n")
+	b.WriteString("$rxThreshold = 10485760\n")
+	b.WriteString("$steamQuietMin = 10\n")
+	b.WriteString("$confPath = Join-Path $crDir 'watchdog.conf'\n")
+	b.WriteString("if (Test-Path $confPath) {\n")
+	b.WriteString("  foreach ($line in Get-Content $confPath) {\n")
+	b.WriteString("    if ($line -match '^IDLE_LIMIT=(\\d+)$') { $idleLimit = [int]$Matches[1] }\n")
+	b.WriteString("    elseif ($line -match '^MAX_SESSION_HOURS=(\\d+)$') { $maxSessionHours = [int]$Matches[1] }\n")
+	b.WriteString("    elseif ($line -match '^BOOT_GRACE=(\\d+)$') { $bootGrace = [int]$Matches[1] }\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	b.WriteString("function Write-WatchdogLog([string]$msg) {\n")
+	b.WriteString("  $ts = (Get-Date).ToUniversalTime().ToString('o')\n")
+	b.WriteString("  Add-Content -Path $logFile -Value \"[$ts] $msg\" -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+	b.WriteString("# Hard max-session cap\n")
+	b.WriteString("$uptimeSec = 0\n")
+	b.WriteString("try {\n")
+	b.WriteString("  $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop\n")
+	b.WriteString("  $uptimeSec = [int][Math]::Floor(((Get-Date) - $os.LastBootUpTime).TotalSeconds)\n")
+	b.WriteString("} catch {\n")
+	b.WriteString("  $uptimeSec = [int][Math]::Floor([Environment]::TickCount64 / 1000.0)\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($uptimeSec -lt 0) { $uptimeSec = 0 }\n")
+	b.WriteString("$uptimeMin = [int][Math]::Floor($uptimeSec / 60.0)\n")
+	b.WriteString("if ($maxSessionHours -gt 0 -and $uptimeSec -ge ($maxSessionHours * 3600)) {\n")
+	b.WriteString("  Write-WatchdogLog \"Max session limit (${maxSessionHours}h) reached. Powering off.\"\n")
+	b.WriteString("  & shutdown.exe /s /t 0 /f /c 'cloudrig max session cap'\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("}\n")
+	b.WriteString("# 20-minute boot grace period\n")
+	b.WriteString("if ($uptimeMin -lt $bootGrace) {\n")
+	b.WriteString("  Set-Content -Path (Join-Path $stateDir 'idle.txt') -Value '0' -Encoding Ascii\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($idleLimit -le 0) { exit 0 }\n")
+	b.WriteString("function Get-Delta([string]$key, [Int64]$nowVal) {\n")
+	b.WriteString("  $p = Join-Path $stateDir ($key + '.txt')\n")
+	b.WriteString("  $prev = $nowVal\n")
+	b.WriteString("  if (Test-Path $p) {\n")
+	b.WriteString("    $raw = (Get-Content $p -Raw).Trim()\n")
+	b.WriteString("    [Int64]$parsed = 0\n")
+	b.WriteString("    if ([Int64]::TryParse($raw, [ref]$parsed)) { $prev = $parsed }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  Set-Content -Path $p -Value ([string]$nowVal) -Encoding Ascii\n")
+	b.WriteString("  $d = $nowVal - $prev\n")
+	b.WriteString("  if ($d -lt 0) { $d = 0 }\n")
+	b.WriteString("  return $d\n")
+	b.WriteString("}\n")
+	b.WriteString("# Signal 1: Tailscale outbound streaming bytes\n")
+	b.WriteString("[Int64]$txNow = 0\n")
+	b.WriteString("$tsAdapters = Get-NetAdapter | Where-Object { $_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*' }\n")
+	b.WriteString("foreach ($ad in $tsAdapters) {\n")
+	b.WriteString("  $st = Get-NetAdapterStatistics -Name $ad.Name\n")
+	b.WriteString("  if ($st) { $txNow += [Int64]$st.SentBytes }\n")
+	b.WriteString("}\n")
+	b.WriteString("# Signal 2: WAN default-route inbound download bytes\n")
+	b.WriteString("[Int64]$rxNow = 0\n")
+	b.WriteString("$defRoute = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1\n")
+	b.WriteString("if ($defRoute) {\n")
+	b.WriteString("  $wanAd = Get-NetAdapter -InterfaceIndex $defRoute.InterfaceIndex\n")
+	b.WriteString("  if ($wanAd) {\n")
+	b.WriteString("    $st = Get-NetAdapterStatistics -Name $wanAd.Name\n")
+	b.WriteString("    if ($st) { $rxNow = [Int64]$st.ReceivedBytes }\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($rxNow -eq 0) {\n")
+	b.WriteString("  $wanFallback = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' }\n")
+	b.WriteString("  foreach ($ad in $wanFallback) {\n")
+	b.WriteString("    $st = Get-NetAdapterStatistics -Name $ad.Name\n")
+	b.WriteString("    if ($st -and [Int64]$st.ReceivedBytes -gt $rxNow) { $rxNow = [Int64]$st.ReceivedBytes }\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	b.WriteString("# Signal 3: Active Steam downloads/unpacking (StateFlags & 1024 + recent file writes)\n")
+	b.WriteString("function Test-SteamWorking {\n")
+	b.WriteString("  $libs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)\n")
+	b.WriteString("  foreach ($cand in @('C:\\Program Files (x86)\\Steam','C:\\Program Files\\Steam')) {\n")
+	b.WriteString("    if (Test-Path $cand) { [void]$libs.Add($cand) }\n")
+	b.WriteString("    $vdf = Join-Path $cand 'steamapps\\libraryfolders.vdf'\n")
+	b.WriteString("    if (-not (Test-Path $vdf)) { $vdf = Join-Path $cand 'config\\libraryfolders.vdf' }\n")
+	b.WriteString("    if (Test-Path $vdf) {\n")
+	b.WriteString("      foreach ($l in Get-Content $vdf) {\n")
+	b.WriteString("        if ($l -match '\"path\"\\s+\"([^\"]+)\"') {\n")
+	b.WriteString("          $p = $Matches[1] -replace '\\\\\\\\', '\\'\n")
+	b.WriteString("          if (Test-Path $p) { [void]$libs.Add($p) }\n")
+	b.WriteString("        }\n")
+	b.WriteString("      }\n")
+	b.WriteString("    }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  foreach ($drv in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -ne 'C:\\' })) {\n")
+	b.WriteString("    foreach ($sub in @('SteamLibrary','Games','Steam')) {\n")
+	b.WriteString("      $p = Join-Path $drv.Root $sub\n")
+	b.WriteString("      if (Test-Path $p) { [void]$libs.Add($p) }\n")
+	b.WriteString("    }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  $cutoff = (Get-Date).AddMinutes(-$steamQuietMin)\n")
+	b.WriteString("  foreach ($lib in $libs) {\n")
+	b.WriteString("    $appsDir = Join-Path $lib 'steamapps'\n")
+	b.WriteString("    if (-not (Test-Path $appsDir)) { continue }\n")
+	b.WriteString("    foreach ($acf in (Get-ChildItem -Path $appsDir -Filter 'appmanifest_*.acf' -File)) {\n")
+	b.WriteString("      $raw = Get-Content -Path $acf.FullName -Raw\n")
+	b.WriteString("      if ($raw -match '\"StateFlags\"\\s+\"(\\d+)\"') {\n")
+	b.WriteString("        $flags = [int]$Matches[1]\n")
+	b.WriteString("        if (($flags -band 1024) -ne 0) {\n")
+	b.WriteString("          foreach ($subDir in @('downloading','common')) {\n")
+	b.WriteString("            $target = Join-Path $appsDir $subDir\n")
+	b.WriteString("            if (Test-Path $target) {\n")
+	b.WriteString("              $recent = Get-ChildItem -Path $target -Recurse -File | Where-Object { $_.LastWriteTime -ge $cutoff } | Select-Object -First 1\n")
+	b.WriteString("              if ($recent) { return $true }\n")
+	b.WriteString("            }\n")
+	b.WriteString("          }\n")
+	b.WriteString("        }\n")
+	b.WriteString("      }\n")
+	b.WriteString("    }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  return $false\n")
+	b.WriteString("}\n")
+	b.WriteString("$txDelta = Get-Delta 'tx' $txNow\n")
+	b.WriteString("$rxDelta = Get-Delta 'rx' $rxNow\n")
+	b.WriteString("$streaming = $txDelta -ge $txThreshold\n")
+	b.WriteString("$downloading = $rxDelta -ge $rxThreshold\n")
+	b.WriteString("$installing = Test-SteamWorking\n")
+	b.WriteString("$idleFile = Join-Path $stateDir 'idle.txt'\n")
+	b.WriteString("$idle = 0\n")
+	b.WriteString("if (Test-Path $idleFile) {\n")
+	b.WriteString("  [int]$parsedIdle = 0\n")
+	b.WriteString("  if ([int]::TryParse((Get-Content $idleFile -Raw).Trim(), [ref]$parsedIdle)) { $idle = $parsedIdle }\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($streaming -or $downloading -or $installing) { $idle = 0 } else { $idle++ }\n")
+	b.WriteString("Set-Content -Path $idleFile -Value ([string]$idle) -Encoding Ascii\n")
+	b.WriteString("Write-WatchdogLog \"tx=${txDelta}B rx=${rxDelta}B streaming=$streaming downloading=$downloading installing=$installing idle=${idle}/${idleLimit}\"\n")
+	b.WriteString("if ($idle -ge $idleLimit) {\n")
+	b.WriteString("  Write-WatchdogLog \"Idle limit (${idleLimit}m) reached with no stream, download, or Steam install. Powering off.\"\n")
+	b.WriteString("  & shutdown.exe /s /t 0 /f /c 'cloudrig idle watchdog'\n")
+	b.WriteString("}\n")
+	b.WriteString("'@\n")
+	b.WriteString("Set-Content -Path (Join-Path $crDir 'idle-watchdog.ps1') -Value $watchdogScript -Encoding UTF8\n")
+	b.WriteString("schtasks /Create /TN 'CloudRigIdleWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\idle-watchdog.ps1' 2>$null | Out-Null\n")
+	return b.String()
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
-// pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
+// pre-baked Windows gaming images to ensure Tailscale, Sunshine, and the
+// Layer-2 3-signal idle/max-session watchdog are running.
 func BuildWindowsBootScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
@@ -483,6 +679,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString(buildWindowsWatchdogInstallSnippet(env))
 	return b.String()
 }
 
@@ -613,6 +810,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("'@\n")
 	b.WriteString("Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
 	b.WriteString("schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
+
+	b.WriteString("# 12. Install 3-signal idle & max-session watchdog scheduled task\n")
+	b.WriteString(buildWindowsWatchdogInstallSnippet(env))
 
 	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
 	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")

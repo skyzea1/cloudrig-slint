@@ -63,6 +63,8 @@ var Registry = []Setting{
 	{Key: "AWS_DISK_TYPE", Kind: "choice", Default: "gp3", Rule: "gp3,gp2,io2", Label: "AWS Disk Type", Group: "AWS", Note: "gp3 (General Purpose SSD, recommended), gp2 (SSD), or io2 (Provisioned IOPS SSD)."},
 	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
 	{Key: "AWS_KEY_NAME", Kind: "text", Default: "", Label: "AWS EC2 Key Pair", Group: "AWS", Note: "Optional EC2 SSH key pair name."},
+	{Key: "AWS_DAILY_STOP_CRON", Kind: "text", Default: "0 4 * * *", Label: "AWS Cloud-Side Daily Stop", Group: "Guards", Note: "AWS EventBridge Scheduler daily stop cron (5-field Unix cron e.g. 0 4 * * * or EventBridge cron(...) expression)."},
+	{Key: "AWS_TIMEZONE", Kind: "text", Default: "Asia/Kuala_Lumpur", Label: "AWS Schedule Timezone", Group: "Guards", Note: "IANA timezone for AWS EventBridge daily stop schedule (e.g. Asia/Kuala_Lumpur, UTC)."},
 
 	// Own PC / Home Server (zero cloud cost)
 	{Key: "OWN_HOST", Kind: "text", Default: "", Label: "Own PC Host / Tailscale Name", Group: "Own PC", Note: "Tailscale hostname or LAN IP of your own PC running Sunshine (zero cloud cost)."},

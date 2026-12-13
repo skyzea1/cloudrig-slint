@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -19,16 +20,17 @@ import (
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	InstanceID   string  `json:"instance_id,omitempty"`
-	Name         string  `json:"name"`
-	Region       string  `json:"region"`
-	MachineType  string  `json:"machine_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"`
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	InstanceID    string  `json:"instance_id,omitempty"`
+	Name          string  `json:"name"`
+	Region        string  `json:"region"`
+	MachineType   string  `json:"machine_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"`
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
+	LastStartTime string  `json:"last_start_time,omitempty"`
 }
 
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
@@ -77,6 +79,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				InstanceType      string `json:"InstanceType"`
 				PublicIpAddress   string `json:"PublicIpAddress"`
 				InstanceLifecycle string `json:"InstanceLifecycle"`
+				LaunchTime        string `json:"LaunchTime"`
 				State             struct {
 					Name string `json:"Name"`
 				} `json:"State"`
@@ -88,17 +91,19 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}
 	for _, r := range resp.Reservations {
 		for _, inst := range r.Instances {
+			isSpot := inst.InstanceLifecycle == "spot"
 			return &InstanceStatus{
-				Provider:     "aws",
-				Exists:       true,
-				InstanceID:   inst.InstanceId,
-				Name:         name,
-				Region:       region,
-				MachineType:  inst.InstanceType,
-				Spot:         inst.InstanceLifecycle == "spot",
-				Status:       strings.ToUpper(inst.State.Name),
-				ExternalIP:   inst.PublicIpAddress,
-				EstHourlyUSD: 0,
+				Provider:      "aws",
+				Exists:        true,
+				InstanceID:    inst.InstanceId,
+				Name:          name,
+				Region:        region,
+				MachineType:   inst.InstanceType,
+				Spot:          isSpot,
+				Status:        strings.ToUpper(inst.State.Name),
+				ExternalIP:    inst.PublicIpAddress,
+				EstHourlyUSD:  estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot),
+				LastStartTime: normalizeRFC3339(inst.LaunchTime),
 			}, nil
 		}
 	}
@@ -109,6 +114,17 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 		Region:   region,
 		Status:   "NOT_FOUND",
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 // CreateInstance launches either:

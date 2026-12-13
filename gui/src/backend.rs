@@ -718,15 +718,17 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
                     let _ = tx.send(BackendEvent::QuotaLoaded(rep));
                 }
                 Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse quota JSON: {e}"
-                    )));
+                    let msg = format!("Could not parse quota JSON: {e}");
+                    let _ = tx.send(BackendEvent::LogLine(format!("[WARN] {msg}")));
+                    let _ = tx.send(BackendEvent::QuotaError(msg));
                 }
             },
             Err(e) => {
+                let clean = clean_log_message(&e);
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] Quota check: {e}"
+                    "[WARN] [BACKEND] Quota check: {clean}"
                 )));
+                let _ = tx.send(BackendEvent::QuotaError(clean));
             }
         }
     });
@@ -744,15 +746,17 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
                     let _ = tx.send(BackendEvent::AwsSpendLoaded(rep));
                 }
                 Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse AWS spend JSON: {e}"
-                    )));
+                    let msg = format!("Could not parse AWS spend JSON: {e}");
+                    let _ = tx.send(BackendEvent::LogLine(format!("[WARN] {msg}")));
+                    let _ = tx.send(BackendEvent::AwsSpendError(msg));
                 }
             },
             Err(e) => {
+                let clean = clean_log_message(&e);
                 let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] AWS spend check: {e}"
+                    "[WARN] [BACKEND] AWS spend check: {clean}"
                 )));
+                let _ = tx.send(BackendEvent::AwsSpendError(clean));
             }
         }
     });

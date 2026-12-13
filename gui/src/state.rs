@@ -81,6 +81,8 @@ pub struct BoxStatus {
     pub tailscale_ip: String,
     #[serde(default)]
     pub est_hourly_usd: f64,
+    #[serde(default)]
+    pub last_start_time: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -308,6 +310,8 @@ pub struct AwsDiscovery {
     pub instances: Vec<CloudVmInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<AwsDiskInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub schedules: Vec<ScheduleInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -411,7 +415,9 @@ pub enum BackendEvent {
     GcpDiscovered(GcpDiscovery),
     AwsDiscovered(AwsDiscovery),
     QuotaLoaded(QuotaReport),
+    QuotaError(String),
     AwsSpendLoaded(AwsSpendReport),
+    AwsSpendError(String),
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
