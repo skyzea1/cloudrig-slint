@@ -145,6 +145,7 @@ type InstanceStatus struct {
 	Status                string   `json:"status"`
 	ExternalIP            string   `json:"external_ip,omitempty"`
 	EstHourlyUSD          float64  `json:"est_hourly_usd"`
+	LastStartTime         string   `json:"last_start_time,omitempty"`
 }
 
 var (
@@ -267,6 +268,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				PublicIpAddress       string `json:"PublicIpAddress"`
 				InstanceLifecycle     string `json:"InstanceLifecycle"`
 				SpotInstanceRequestId string `json:"SpotInstanceRequestId"`
+				LaunchTime            string `json:"LaunchTime"`
 				State                 struct {
 					Name string `json:"Name"`
 				} `json:"State"`
@@ -296,6 +298,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				seenVol[volID] = struct{}{}
 				volumeIDs = append(volumeIDs, volID)
 			}
+			isSpot := inst.InstanceLifecycle == "spot"
 			return &InstanceStatus{
 				Provider:              "aws",
 				Exists:                true,
@@ -305,10 +308,11 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				Name:                  name,
 				Region:                region,
 				MachineType:           inst.InstanceType,
-				Spot:                  inst.InstanceLifecycle == "spot",
+				Spot:                  isSpot,
 				Status:                strings.ToUpper(inst.State.Name),
 				ExternalIP:            inst.PublicIpAddress,
-				EstHourlyUSD:          0,
+				EstHourlyUSD:          estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot),
+				LastStartTime:         normalizeRFC3339(inst.LaunchTime),
 			}, nil
 		}
 	}
@@ -319,6 +323,17 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 		Region:   region,
 		Status:   "NOT_FOUND",
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 func buildWindowsUserData(env *config.Env, customAMI string) string {
@@ -335,13 +350,16 @@ func buildWindowsUserData(env *config.Env, customAMI string) string {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	useSpot := env.Get("AWS_SPOT") != "0"
 	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
 	if diskType == "" {

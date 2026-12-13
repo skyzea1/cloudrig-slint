@@ -2,6 +2,28 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.2) — 2026-12-13
+- **Generated VM Credentials & Tailscale-Scoped Firewall Rules (`#12`):**
+  - Removed hardcoded default passwords (`cloudrig-pass`, `CloudRig2026!`) from `.env.example`, `internal/config/config.go`, `internal/gcp/client.go`, `lib/bootstrap.sh`, and `lib/windows-bootstrap.ps1`.
+  - Added zero-dependency `crypto/rand` password generation (`config.GeneratePassword`, `IsLegacyDefaultPassword`, `(*Env).EnsureProvisioningCredentials`) that auto-generates and persists 24-character `SUNSHINE_PASS` / `WIN_PASSWORD` values to `0600` `.env` when empty and rejects legacy default passwords during provisioning.
+  - Hardened Sunshine Web UI defaults (`origin_web_ui_allowed = lan`, removed `csrf_allowed_origins = *`), scoped Windows Firewall rules (`CloudRig Sunshine TCP`, `CloudRig Sunshine UDP`, `CloudRig RDP (Tailscale)`) to Tailscale CGNAT (`100.64.0.0/10,fd7a:115c:a1e0::/48`, plus RFC 1918 LAN ranges in `lib/windows-bootstrap.ps1`), removed passwordless root `sudo` from the Linux `gamer` user (keeping `/var/log/cloudrig-bootstrap.log` readable via `root:gamer` `0640`), and removed `--no-lockout-threshold` from Windows DD reinstalls.
+- **Bounded Reverse-Scan Serial Log Parser (`#6`):**
+  - Replaced full-buffer copying, splitting, and per-line lowercasing in `parseSerialBootstrapStatus` (`cmd/cloudrig/main.go`) with a bounded reverse scan and zero-allocation `containsASCIIFold` matching (~13.1x faster, -99.96% allocations on 1 MiB serial logs) while preserving `C:\cloudrig-failed` / `cloudrig-ready` failure and readiness semantics.
+- **GUI Save-Then-Act Pipeline & Dirty-State Guards (`#64`):**
+  - Added `pending_action` sequencing in `gui/src/controller.rs` so actions triggered with unsaved edits save `.env` first and abort cleanly if saving fails, eliminating the Machine Wizard Stage 4 `save-all-settings()` + `create-box()` race.
+  - Added missing dirty-flag callbacks across disk, Windows image, and Tailscale inputs, included disk keys in `save_gcp_settings` / `save_aws_settings`, persisted non-Custom streaming presets immediately, protected unsaved dirty sections from being overwritten on background `ConfigLoaded`, and scoped `GCP_GPU_COUNT` writes strictly to GCP.
+
+## [v0.8.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.1) — 2026-12-13
+- **GCP Parallel Aggregated Zone Resolution & `MaxCards` Reuse (`#20`):**
+  - Replaced sequential per-zone discovery in `gcp.Client.ResolveZoneForMachine` with concurrent filtered Compute Engine aggregated queries (`/aggregated/machineTypes`, `/aggregated/acceleratorTypes`, and `/zones`), reducing `Any`-zone resolution to at most 3 HTTP calls (2 for built-in GPU families).
+  - Reused resolved `MaxCards` during `CreateInstance` GPU count clamping and switched pre-set zone lookups to targeted `GET /zones/{zone}/acceleratorTypes/{gpuType}` requests.
+- **Live Hourly Pricing, Launch Timestamps & Persistent Session Timer (`#72`):**
+  - Populated live `EstHourlyUSD` and UTC RFC 3339 `last_start_time` in both `gcp.Client.GetStatus` and `aws.GetStatus` (backed by the local GCP billing cache and a new 1-hour local AWS Spot pricing cache with bounded 2-second live fallbacks), and printed `| ~$X.XX/h` in `cloudrig aws status`.
+  - Anchored the Rust GUI session timer and accumulated spend calculation to `last_start_time` (`parse_rfc3339_to_unix_secs`) so elapsed session duration and cost persist across desktop restarts.
+- **Backend Subprocess Pipe Hardening, Timeouts & Atomic Extraction (`#51`):**
+  - Updated `gui/src/backend.rs` (`run_action`, `run_json_cmd`) to drain child `stdout` and `stderr` concurrently on worker threads with bounded timeouts (`20m` for VM actions, `60s` for JSON queries) and automatic termination of stalled subprocesses.
+  - Synchronized `find_backend` via `OnceLock` and made embedded `cloudrig.exe` extraction atomic (unique temp file + rename + best-effort pruning of older versioned binaries) while preserving `#28`'s HTTPS-only `ShellExecuteW` URL launcher.
+
 ## [v0.8.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.0) — 2026-12-13
 - **Stdin & Restricted-File Secret Handling (`#47`):**
   - Added `cloudrig config set --stdin` (supporting both `KEY=VALUE` lines and JSON objects) and `config.IsSecretKey`, rejecting secret keys (`GITHUB_TOKEN`, `TAILSCALE_AUTH_KEY`, `SUNSHINE_PASS`, `WIN_PASSWORD`) passed via CLI positional arguments so credentials never appear in process `argv`.

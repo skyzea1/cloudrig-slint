@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	computeBaseURL      = "https://compute.googleapis.com/compute/v1"
-	maxGCPResponseBytes = 8 << 20 // 8 MiB
-	defaultOpTimeout    = 15 * time.Minute
-	managedByLabelValue = "cloudrig-slint"
+	computeBaseURL         = "https://compute.googleapis.com/compute/v1"
+	maxGCPResponseBytes    = 8 << 20 // 8 MiB
+	defaultOpTimeout       = 15 * time.Minute
+	managedByLabelValue    = "cloudrig-slint"
+	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 )
 
 // Client talks directly to Google Compute Engine v1 REST API.
@@ -159,19 +160,20 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	Name         string  `json:"name"`
-	Project      string  `json:"project"`
-	Zone         string  `json:"zone"`
-	MachineType  string  `json:"machine_type"`
-	GPUType      string  `json:"gpu_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	InternalIP   string  `json:"internal_ip,omitempty"`
-	NetworkTier  string  `json:"network_tier,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	Name          string  `json:"name"`
+	Project       string  `json:"project"`
+	Zone          string  `json:"zone"`
+	MachineType   string  `json:"machine_type"`
+	GPUType       string  `json:"gpu_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	InternalIP    string  `json:"internal_ip,omitempty"`
+	NetworkTier   string  `json:"network_tier,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
+	LastStartTime string  `json:"last_start_time,omitempty"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
@@ -354,10 +356,11 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 }
 
 type gceInstanceResp struct {
-	Name              string `json:"name"`
-	Status            string `json:"status"`
-	MachineType       string `json:"machineType"`
-	NetworkInterfaces []struct {
+	Name               string `json:"name"`
+	Status             string `json:"status"`
+	MachineType        string `json:"machineType"`
+	LastStartTimestamp string `json:"lastStartTimestamp"`
+	NetworkInterfaces  []struct {
 		NetworkIP     string `json:"networkIP"`
 		AccessConfigs []struct {
 			NatIP       string `json:"natIP"`
@@ -365,7 +368,8 @@ type gceInstanceResp struct {
 		} `json:"accessConfigs"`
 	} `json:"networkInterfaces"`
 	GuestAccelerators []struct {
-		AcceleratorType string `json:"acceleratorType"`
+		AcceleratorType  string `json:"acceleratorType"`
+		AcceleratorCount int    `json:"acceleratorCount"`
 	} `json:"guestAccelerators"`
 	Scheduling struct {
 		ProvisioningModel string `json:"provisioningModel"`
@@ -410,10 +414,49 @@ func (c *Client) TestConnection(ctx context.Context) error {
 // ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
 // picking the first live zone in c.Region that actually supports the requested machine & GPU.
 func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	zone, _, err := c.resolveZoneForMachine(ctx, machineType, gpuType)
+	return zone, err
+}
+
+func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, int, error) {
 	if c.Zone != "" {
-		return c.Zone, nil
+		return c.Zone, 0, nil
 	}
-	zones := c.listZones(ctx)
+	if _, err := c.getToken(ctx); err != nil {
+		return "", 0, err
+	}
+
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
+
+	var (
+		zones      []string
+		mtZones    map[string]bool
+		accelZones map[string]accelInfo
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		zones = c.listZones(ctx)
+	}()
+	if mtLower != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mtZones = c.listZonesWithMachineType(ctx, mtLower)
+		}()
+	}
+	if needAccelCheck {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			accelZones = c.listZonesWithAcceleratorType(ctx, gpuLower)
+		}()
+	}
+	wg.Wait()
+
 	var candidates []string
 	for _, z := range zones {
 		if c.Region == "" || RegionFromZone(z) == c.Region {
@@ -421,36 +464,25 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 		}
 	}
 	if len(candidates) == 0 {
-		return "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
+		return "", 0, fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
 	}
-	mtLower := strings.ToLower(strings.TrimSpace(machineType))
-	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	for _, z := range candidates {
-		if mtLower != "" {
-			machines := c.listMachineTypesInZone(ctx, z)
-			hasMT := false
-			for _, m := range machines {
-				if strings.EqualFold(m.Name, mtLower) {
-					hasMT = true
-					break
-				}
-			}
-			if !hasMT {
-				continue
-			}
+		if mtLower != "" && !mtZones[z] {
+			continue
 		}
+		maxCards := 0
 		if needAccelCheck {
-			accels := c.listAcceleratorTypesInZone(ctx, z)
-			if _, ok := accels[gpuLower]; !ok {
+			info, ok := accelZones[z]
+			if !ok {
 				continue
 			}
+			maxCards = info.MaxCards
 		}
 		c.Zone = z
-		return z, nil
+		return z, maxCards, nil
 	}
 	c.Zone = candidates[0]
-	return c.Zone, nil
+	return c.Zone, 0, nil
 }
 
 // GetStatus returns the live Compute Engine instance status.
@@ -492,8 +524,10 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""
+	gpuCount := 0
 	if len(inst.GuestAccelerators) > 0 {
 		gpu = shortName(inst.GuestAccelerators[0].AcceleratorType)
+		gpuCount = inst.GuestAccelerators[0].AcceleratorCount
 	}
 	var extIP, intIP, netTier string
 	if len(inst.NetworkInterfaces) > 0 {
@@ -503,25 +537,43 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			netTier = inst.NetworkInterfaces[0].AccessConfigs[0].NetworkTier
 		}
 	}
+	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
+	lastStart := normalizeRFC3339(inst.LastStartTimestamp)
+	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
 	return &InstanceStatus{
-		Provider:     "gcp",
-		Exists:       true,
-		Name:         inst.Name,
-		Project:      c.Project,
-		Zone:         c.Zone,
-		MachineType:  mt,
-		GPUType:      gpu,
-		Spot:         inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible,
-		Status:       inst.Status,
-		ExternalIP:   extIP,
-		InternalIP:   intIP,
-		NetworkTier:  netTier,
-		EstHourlyUSD: 0,
+		Provider:      "gcp",
+		Exists:        true,
+		Name:          inst.Name,
+		Project:       c.Project,
+		Zone:          c.Zone,
+		MachineType:   mt,
+		GPUType:       gpu,
+		Spot:          isSpot,
+		Status:        inst.Status,
+		ExternalIP:    extIP,
+		InternalIP:    intIP,
+		NetworkTier:   netTier,
+		EstHourlyUSD:  estHourly,
+		LastStartTime: lastStart,
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
 func BuildStartupScript(env *config.Env) (string, error) {
+	if err := env.EnsureProvisioningCredentials(false); err != nil {
+		return "", err
+	}
 	raw, err := cloudrig.Files.ReadFile("lib/bootstrap.sh")
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
@@ -565,6 +617,20 @@ func shellSingleQuote(s string) string {
 		return r
 	}, s)
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func resolveNonDefaultPassword(env *config.Env, key string, needWin bool) string {
+	if env != nil {
+		_ = env.EnsureProvisioningCredentials(needWin)
+		p := strings.TrimSpace(env.Get(key))
+		if p != "" && !config.IsLegacyDefaultPassword(p) {
+			return p
+		}
+	}
+	if gen, err := config.GeneratePassword(24); err == nil {
+		return gen
+	}
+	return ""
 }
 
 // BuildWindowsBootTaskScript returns the C:\ProgramData\CloudRig\boot.ps1 script
@@ -655,11 +721,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	ddURL := strings.TrimSpace(env.Get("WIN_DD_IMAGE_URL"))
 	isoURL := strings.TrimSpace(env.Get("WIN_ISO_URL"))
-	winPass := cmp.Or(
-		strings.TrimSpace(env.Get("WIN_PASSWORD")),
-		strings.TrimSpace(env.Get("SUNSHINE_PASS")),
-		"CloudRig2026!",
-	)
+	winPass := resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -691,13 +753,12 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
 		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
-		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping --no-lockout-threshold\n",
+		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping\n",
 			shellSingleQuote(ddURL),
 			shellSingleQuote(winPass),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
-		// Note: --no-lockout-threshold is DD-only in bin456789/reinstall and must NOT be passed to windows mode.
 		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
 		args := []string{
 			"windows",
@@ -825,7 +886,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
 	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+	sunPass := escapePowerShellSingleQuoted(resolveNonDefaultPassword(env, "SUNSHINE_PASS", false))
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
@@ -896,16 +957,16 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  powercfg /change standby-timeout-ac 0 2>$null\n")
 	b.WriteString("  powercfg /h off 2>$null\n")
 
-	b.WriteString("  # 2. Open Windows Firewall for Sunshine/Moonlight & RDP\n")
+	b.WriteString("  # 2. Open Windows Firewall for Sunshine/Moonlight & RDP (scoped to Tailscale CGNAT IPv4/IPv6)\n")
 	b.WriteString("  $script:CurrentStep = 'firewall'\n")
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -Action Allow | Out-Null\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort '47998-48010' -Action Allow | Out-Null\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort '47998-48010' -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
-	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig RDP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow | Out-Null\n")
+	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -ErrorAction SilentlyContinue)) {\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
 
 	b.WriteString("  # 3. Install NVIDIA GPU / GRID Driver for Windows 11 if missing\n")
@@ -979,7 +1040,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  $sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
 	b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
@@ -1043,14 +1104,21 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 //     with full Windows 11 Pro gaming drivers bootstrap metadata
 //   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
 func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	name := env.Get("GCP_INSTANCE_NAME")
 	if err := validateGCPName("instance", name); err != nil {
 		return err
 	}
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
+	resolvedMaxCards := 0
 	if c.Zone == "" {
-		if _, err := c.ResolveZoneForMachine(ctx, mt, gpuType); err != nil {
+		var err error
+		_, resolvedMaxCards, err = c.resolveZoneForMachine(ctx, mt, gpuType)
+		if err != nil {
 			return err
 		}
 	}
@@ -1059,7 +1127,6 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	diskType := env.Get("GCP_DISK_TYPE")
 	netTier := env.Get("GCP_NETWORK_TIER")
 	useSpot := env.Get("GCP_SPOT") != "0"
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
@@ -1178,10 +1245,14 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if gpuCount < 1 {
 			gpuCount = 1
 		}
-		if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
-			if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
-				gpuCount = info.MaxCards
+		maxCards := resolvedMaxCards
+		if maxCards <= 0 {
+			if info, ok := c.getAcceleratorTypeInZone(ctx, c.Zone, gpuType); ok {
+				maxCards = info.MaxCards
 			}
+		}
+		if maxCards > 0 && gpuCount > maxCards {
+			gpuCount = maxCards
 		}
 		payload["guestAccelerators"] = []map[string]any{
 			{

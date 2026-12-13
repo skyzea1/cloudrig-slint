@@ -822,6 +822,7 @@ export component ConfigTab inherits VerticalLayout {
                     placeholder-text: "tskey-auth-...";
                     input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
                     text <=> AppState.tailscale-auth-key;
+                    edited => { AppState.streaming-dirty = true; }
                 }
                 ActionButton {
                     text: AppState.show-tailscale-key ? "Hide" : "Show";
