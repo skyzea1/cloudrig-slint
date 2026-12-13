@@ -124,17 +124,31 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 
 // AttachDailyStopSchedule attaches the cloud-side daily stop schedule to an existing VM.
 func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) error {
+	if strings.TrimSpace(cronExpr) == "" {
+		return nil
+	}
+	zone, found, err := c.resolveInstanceZone(ctx, instanceName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %q", instanceName, c.Project)
+	}
 	policyRef, err := c.EnsureDailyStopSchedule(ctx, instanceName, cronExpr, timeZone)
 	if err != nil || policyRef == "" {
 		return err
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/addResourcePolicies", computeBaseURL, c.Project, c.Zone, instanceName)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/addResourcePolicies", computeBaseURL, c.Project, zone, instanceName)
 	payload := map[string]any{
 		"resourcePolicies": []string{policyRef},
 	}
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+	code, err := c.doJSON(ctx, http.MethodPost, url, payload, &op)
+	if err != nil {
 		return err
+	}
+	if code == http.StatusNotFound {
+		return fmt.Errorf("GCP instance %q not found in zone %s", instanceName, zone)
 	}
 	return c.waitOp(ctx, op.Name)
 }

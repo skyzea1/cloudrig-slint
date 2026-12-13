@@ -577,12 +577,20 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 		}
-		out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s in %s (halts GPU billing)...", targetName, c.Zone))
+		if c.Zone != "" {
+			out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s in %s (halts GPU billing)...", targetName, c.Zone))
+		} else {
+			out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s (halts GPU billing)...", targetName))
+		}
 		if err := c.StopInstance(ctx, targetName); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped", targetName))
+		if c.Zone != "" {
+			out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped in %s", targetName, c.Zone))
+		} else {
+			out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped", targetName))
+		}
 		return 0
 	case "destroy", "delete":
 		includeResources := false
@@ -629,9 +637,17 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			if err := c.DeleteDailyStopSchedule(ctx, targetName); err != nil {
 				out.Warn("Could not delete daily stop schedule: " + err.Error())
 			}
-			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted", targetName))
+			if c.Zone != "" {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted (zone %s)", targetName, c.Zone))
+			} else {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted", targetName))
+			}
 		} else {
-			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
+			if c.Zone != "" {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted in %s", targetName, c.Zone))
+			} else {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
+			}
 		}
 		return 0
 	case "image":
@@ -693,7 +709,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					}
 				}
 			}
-			out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
+			if c.Zone != "" {
+				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
+			} else {
+				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s to %d GB...", diskName, newSize))
+			}
 			if err := c.ResizeDisk(ctx, diskName, newSize); err != nil {
 				out.Fail(err)
 				return 1
@@ -701,7 +721,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			if configKey != "" {
 				_ = env.Set(configKey, strconv.Itoa(newSize))
 			}
-			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, newSize))
+			if c.Zone != "" {
+				out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s in %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, c.Zone, newSize))
+			} else {
+				out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, newSize))
+			}
 			return 0
 		case "restore":
 			if len(args) < 3 {
@@ -717,7 +741,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 			diskType := env.Get("GCP_DISK_TYPE")
-			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", gcp.GamesDiskName(name), c.Zone, snapName))
+			if c.Zone != "" {
+				out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", gcp.GamesDiskName(name), c.Zone, snapName))
+			} else {
+				out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s from snapshot %s...", gcp.GamesDiskName(name), snapName))
+			}
 			ref, err := c.RestoreGamesDiskFromSnapshot(ctx, name, snapName, sizeGB, diskType)
 			if err != nil {
 				out.Fail(err)
@@ -726,7 +754,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			if sizeGB > 0 {
 				_ = env.Set("GCP_GAMES_DISK_GB", strconv.Itoa(sizeGB))
 			}
-			out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
+			if c.Zone != "" {
+				out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
+			} else {
+				out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s", ref))
+			}
 			return 0
 		default:
 			out.Die("usage: cloudrig gcp disk [resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
@@ -758,7 +790,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				out.Fail(err)
 				return 1
 			}
-			out.OK("gcp-snap", "Created snapshot: "+snapName)
+			if c.Zone != "" {
+				out.OK("gcp-snap", fmt.Sprintf("Created snapshot: %s (zone %s)", snapName, c.Zone))
+			} else {
+				out.OK("gcp-snap", "Created snapshot: "+snapName)
+			}
 			return 0
 		case "delete":
 			if len(args) < 3 {
@@ -782,7 +818,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		if c.Zone != "" {
+			out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed in %s (%s %s)", c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		} else {
+			out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		}
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")

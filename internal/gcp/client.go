@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,20 +163,123 @@ type gceOperation struct {
 	} `json:"error"`
 }
 
+func (c *Client) normalizedZone() string {
+	zone := strings.TrimSpace(c.Zone)
+	if strings.EqualFold(zone, "any") {
+		return ""
+	}
+	return zone
+}
+
+func selectSingleZone(resourceKind, name, region string, zones []string) (string, bool, error) {
+	if len(zones) == 0 {
+		return "", false, nil
+	}
+	unique := make([]string, 0, len(zones))
+	for _, z := range zones {
+		if z = strings.TrimSpace(z); z != "" {
+			unique = append(unique, z)
+		}
+	}
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+	if len(unique) == 0 {
+		return "", false, nil
+	}
+	if region = strings.TrimSpace(region); region != "" {
+		var inRegion []string
+		for _, z := range unique {
+			if RegionFromZone(z) == region {
+				inRegion = append(inRegion, z)
+			}
+		}
+		if len(inRegion) == 1 {
+			return inRegion[0], true, nil
+		}
+		if len(inRegion) > 1 {
+			return "", false, fmt.Errorf("multiple GCP %ss named %q found in region %s (%s); specify --zone to disambiguate", resourceKind, name, region, strings.Join(inRegion, ", "))
+		}
+	}
+	if len(unique) == 1 {
+		return unique[0], true, nil
+	}
+	return "", false, fmt.Errorf("multiple GCP %ss named %q found across zones (%s); specify --zone to disambiguate", resourceKind, name, strings.Join(unique, ", "))
+}
+
+func (c *Client) resolveInstanceZone(ctx context.Context, name string) (string, bool, error) {
+	if zone := c.normalizedZone(); zone != "" {
+		c.Zone = zone
+		return zone, true, nil
+	}
+	c.Zone = ""
+	vms, err := c.listAllInstances(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	var zones []string
+	for _, vm := range vms {
+		if vm.Name == name {
+			zones = append(zones, vm.Zone)
+		}
+	}
+	zone, found, err := selectSingleZone("instance", name, c.Region, zones)
+	if err != nil || !found {
+		return "", found, err
+	}
+	c.Zone = zone
+	return zone, true, nil
+}
+
+func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, bool, error) {
+	if zone := c.normalizedZone(); zone != "" {
+		c.Zone = zone
+		return zone, true, nil
+	}
+	c.Zone = ""
+	disks, err := c.listAllDisks(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	var zones []string
+	for _, d := range disks {
+		if d.Name == diskName {
+			zones = append(zones, d.Zone)
+		}
+	}
+	zone, found, err := selectSingleZone("disk", diskName, c.Region, zones)
+	if err != nil || !found {
+		return "", found, err
+	}
+	c.Zone = zone
+	return zone, true, nil
+}
+
 func (c *Client) waitOp(ctx context.Context, opName string) error {
+	zone := c.normalizedZone()
+	if zone == "" {
+		return fmt.Errorf("cannot wait for GCP zonal operation %q: zone is empty", opName)
+	}
+	opName = strings.TrimSpace(opName)
+	if opName == "" {
+		return fmt.Errorf("cannot wait for GCP zonal operation in zone %s: operation name is empty", zone)
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, zone, opName)
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		code, err := c.doJSON(ctx, http.MethodGet, url, nil, &op)
+		if err != nil {
 			return err
+		}
+		if code == http.StatusNotFound {
+			return fmt.Errorf("gcp operation %q not found in zone %s", opName, zone)
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
@@ -289,26 +393,12 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 
 // GetStatus returns the live Compute Engine instance status.
 func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, error) {
-	if c.Zone == "" {
-		vms, err := c.listAllInstances(ctx)
+	if c.normalizedZone() == "" {
+		_, found, err := c.resolveInstanceZone(ctx, name)
 		if err != nil {
 			return nil, err
 		}
-		for _, vm := range vms {
-			if vm.Name == name && (c.Region == "" || RegionFromZone(vm.Zone) == c.Region) {
-				c.Zone = vm.Zone
-				break
-			}
-		}
-		if c.Zone == "" {
-			for _, vm := range vms {
-				if vm.Name == name {
-					c.Zone = vm.Zone
-					break
-				}
-			}
-		}
-		if c.Zone == "" {
+		if !found {
 			return &InstanceStatus{
 				Provider: "gcp",
 				Exists:   false,
@@ -787,20 +877,42 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 
 // StartInstance boots a stopped GCP VM.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	zone, found, err := c.resolveInstanceZone(ctx, name)
+	if err != nil {
 		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %q", name, c.Project)
+	}
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, zone, name)
+	var op gceOperation
+	code, err := c.doJSON(ctx, http.MethodPost, url, nil, &op)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return fmt.Errorf("GCP instance %q not found in zone %s", name, zone)
 	}
 	return c.waitOp(ctx, op.Name)
 }
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	zone, found, err := c.resolveInstanceZone(ctx, name)
+	if err != nil {
 		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %q", name, c.Project)
+	}
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, zone, name)
+	var op gceOperation
+	code, err := c.doJSON(ctx, http.MethodPost, url, nil, &op)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return fmt.Errorf("GCP instance %q not found in zone %s", name, zone)
 	}
 	return c.waitOp(ctx, op.Name)
 }
@@ -808,19 +920,30 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
 // persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	zone, found, err := c.resolveInstanceZone(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, zone, name)
 	var op gceOperation
 	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
 	if err != nil {
 		return err
 	}
-	if code == http.StatusNotFound || op.Name == "" {
+	if code == http.StatusNotFound {
 		return nil
 	}
 	return c.waitOp(ctx, op.Name)
 }
 
 func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
+	opName = strings.TrimSpace(opName)
+	if opName == "" {
+		return fmt.Errorf("cannot wait for GCP global operation in project %s: operation name is empty", c.Project)
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
@@ -832,8 +955,12 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		code, err := c.doJSON(ctx, http.MethodGet, url, nil, &op)
+		if err != nil {
 			return err
+		}
+		if code == http.StatusNotFound {
+			return fmt.Errorf("gcp global operation %q not found in project %s", opName, c.Project)
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
@@ -853,7 +980,14 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
 // the GCP Compute API (works without SSH keys or Tailscale during first boot).
 func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, error) {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, c.Zone, name)
+	zone, found, err := c.resolveInstanceZone(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("GCP instance %q not found in project %q", name, c.Project)
+	}
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, zone, name)
 	var resp struct {
 		Contents string `json:"contents"`
 	}
@@ -862,7 +996,7 @@ func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, 
 		return "", err
 	}
 	if code == http.StatusNotFound {
-		return "", fmt.Errorf("GCP instance %q not found in zone %s", name, c.Zone)
+		return "", fmt.Errorf("GCP instance %q not found in zone %s", name, zone)
 	}
 	return resp.Contents, nil
 }
