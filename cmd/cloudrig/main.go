@@ -180,20 +180,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, startedVM bool, stopFn func(context.Context) error) int {
-	return runOpenSession(ctx, out, openSessionOptions{
-		VMLabel:    vmLabel,
-		FallbackIP: fallbackIP,
-		StartedVM:  startedVM,
-		AutoStop:   env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
-		BootCfg:    defaultBootWaitConfig(env),
-		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
-			return launchMoonlightForEnv(launchCtx, env, target, waitForExit)
-		},
-		StopVM: stopFn,
-	})
-}
-
 type targetFlags struct {
 	Name       string
 	Zone       string
@@ -677,7 +663,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, targetName); err != nil {
 				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
-					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultDetachedStopTimeout,
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultStopTimeout,
 						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
 						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) })
 					return 130
@@ -704,7 +690,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		if err != nil {
 			if ctx.Err() != nil {
 				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
-					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultDetachedStopTimeout,
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultStopTimeout,
 						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
 						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) },
 					)
@@ -715,7 +701,14 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, func(stopCtx context.Context) error {
+			refreshIP := func(rctx context.Context) (string, error) {
+				refreshed, err := c.GetStatus(rctx, targetName)
+				if err != nil {
+					return "", err
+				}
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -1097,7 +1090,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			if err != nil {
 				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
-					_ = stopVMDetached(ctx, out, vmLabel, defaultDetachedStopTimeout,
+					_ = stopVMDetached(ctx, out, vmLabel, defaultStopTimeout,
 						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
 						stopAWS)
 					return 130
@@ -1132,7 +1125,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		if err != nil {
 			if ctx.Err() != nil {
 				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
-					_ = stopVMDetached(ctx, out, vmLabel, defaultDetachedStopTimeout,
+					_ = stopVMDetached(ctx, out, vmLabel, defaultStopTimeout,
 						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
 						stopAWS,
 					)
@@ -1143,7 +1136,22 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, stopAWS)
+			refreshIP := func(rctx context.Context) (string, error) {
+				var (
+					refreshed *aws.InstanceStatus
+					err       error
+				)
+				if flags.InstanceID != "" {
+					refreshed, err = aws.GetStatusByID(rctx, region, flags.InstanceID)
+				} else {
+					refreshed, err = aws.GetStatus(rctx, env)
+				}
+				if err != nil {
+					return "", err
+				}
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":
