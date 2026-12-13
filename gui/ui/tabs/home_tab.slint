@@ -152,48 +152,60 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // Primary Action Bar
-        HorizontalLayout {
+        // Hero Action Bar (two rows to prevent horizontal overflow at 920px)
+        VerticalLayout {
             spacing: Theme.space-sm;
-            alignment: start;
 
-            ActionButton {
-                text: "Start & Play";
-                variant: "success";
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.start-and-play(); }
+            // Row 1: Primary launch & lifecycle controls
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                ActionButton {
+                    text: "Start & Play";
+                    variant: "success";
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.start-and-play(); }
+                }
+                ActionButton {
+                    text: "Stop VM";
+                    variant: "secondary";
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
+                    clicked => { AppLogic.stop-box(); }
+                }
+                ActionButton {
+                    text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
+                    variant: "secondary";
+                    enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
+                    clicked => { AppLogic.create-box(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ActionButton {
+                    text: "Refresh";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
             }
-            ActionButton {
-                text: "Stop VM";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
-                clicked => { AppLogic.stop-box(); }
-            }
-            ActionButton {
-                text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
-                clicked => { AppLogic.create-box(); }
-            }
-            if AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
-                text: "Save Custom Image";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.bake-gcp-image(); }
-            }
-            ActionButton {
-                text: "Delete VM";
-                variant: "danger";
-                enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
-                clicked => { AppState.confirm-destroy-open = true; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ActionButton {
-                text: "Refresh";
-                variant: "secondary";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.sync-cloud(); }
+
+            // Row 2: Secondary management actions
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                if AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
+                    text: "Save Custom Image";
+                    variant: "secondary";
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.bake-gcp-image(); }
+                }
+                ActionButton {
+                    text: "Delete VM";
+                    variant: "danger";
+                    enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
+                    clicked => { AppState.confirm-destroy-open = true; }
+                }
             }
         }
     }

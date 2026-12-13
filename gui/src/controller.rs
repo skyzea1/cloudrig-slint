@@ -60,6 +60,7 @@ pub struct AppController {
     toast_expires_at: Option<Instant>,
     recent_log_dedup: HashMap<String, Instant>,
     logs: Vec<String>,
+    cleared_logs_backup: Vec<String>,
 
     tx: Sender<BackendEvent>,
     rx: Receiver<BackendEvent>,
@@ -105,6 +106,7 @@ impl AppController {
             toast_expires_at: None,
             recent_log_dedup: HashMap::new(),
             logs: Vec::new(),
+            cleared_logs_backup: Vec::new(),
             tx,
             rx,
         }
@@ -145,6 +147,7 @@ impl AppController {
             );
 
             ctrl.sync_region_model(ui);
+            ctrl.sync_disk_type_options(ui);
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
@@ -185,6 +188,7 @@ impl AppController {
                     c.currency = Currency::from_index(idx);
                     ui.global::<AppState>().set_currency_index(idx);
                     c.push_ui_log(&ui, "ui", format!("Switched display currency to {}", if idx == 1 { "USD ($)" } else { "MYR (RM)" }));
+                    c.sync_disk_type_options(&ui);
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
@@ -1026,6 +1030,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_log_line(move |line| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_log_line(&ui, line.as_str());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_download_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().download_logs(&ui);
@@ -1039,11 +1053,45 @@ impl AppController {
             logic.on_clear_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    c.logs.clear();
+                    if c.logs.is_empty() {
+                        return;
+                    }
+                    c.cleared_logs_backup = std::mem::take(&mut c.logs);
                     c.sync_log_models(&ui);
                     let state = ui.global::<AppState>();
+                    state.set_confirm_clear_logs(false);
+                    state.set_can_undo_clear_logs(true);
                     state.set_banner_ok(true);
-                    state.set_banner_text("Logs cleared.".into());
+                    state.set_banner_text("Logs cleared. Click Undo Clear to restore.".into());
+                    c.show_toast(&ui, true, "Logs cleared. Use Undo Clear to restore.");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_undo_clear_logs(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    if c.cleared_logs_backup.is_empty() {
+                        ui.global::<AppState>().set_can_undo_clear_logs(false);
+                        return;
+                    }
+                    let mut restored = std::mem::take(&mut c.cleared_logs_backup);
+                    restored.append(&mut c.logs);
+                    if restored.len() > MAX_LOG_LINES {
+                        let excess = restored.len() - MAX_LOG_LINES;
+                        restored.drain(0..excess);
+                    }
+                    c.logs = restored;
+                    c.sync_log_models(&ui);
+                    let state = ui.global::<AppState>();
+                    state.set_confirm_clear_logs(false);
+                    state.set_can_undo_clear_logs(false);
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Restored cleared logs.".into());
+                    c.show_toast(&ui, true, "Restored cleared logs.");
                 }
             });
         }
@@ -1179,6 +1227,7 @@ impl AppController {
                     }
                     self.gcp_disc = Some(disc);
                     self.sync_region_model(ui);
+                    self.sync_disk_type_options(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
@@ -1206,6 +1255,7 @@ impl AppController {
                     }
                     self.aws_disc = Some(disc);
                     self.sync_region_model(ui);
+                    self.sync_disk_type_options(ui);
                     self.sync_gpu_presets(ui);
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
@@ -1235,6 +1285,7 @@ impl AppController {
                     self.checking_spend = false;
                     ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
+                    self.sync_disk_type_options(ui);
                     self.sync_aws_spend(ui);
                 }
                 BackendEvent::UpdateChecked(info) => {
@@ -2156,10 +2207,19 @@ impl AppController {
     }
 
     fn format_money(&self, usd: f64) -> String {
-        match self.currency {
-            Currency::Myr => format!("RM {:.2}", usd * self.fx_rate()),
-            Currency::Usd => format!("${:.2}", usd),
-        }
+        format_money_value(self.currency, self.fx_rate(), usd)
+    }
+
+    fn format_total_money(&self, usd: f64) -> String {
+        format_total_money_value(self.currency, self.fx_rate(), usd, None)
+    }
+
+    fn format_total_with_myr(&self, usd: f64, myr_override: Option<f64>) -> String {
+        format_total_money_value(self.currency, self.fx_rate(), usd, myr_override)
+    }
+
+    fn format_gb_rate(&self, usd_per_gb: f64) -> String {
+        format_gb_rate_value(self.currency, self.fx_rate(), usd_per_gb)
     }
 
     fn format_rate(&self, usd_per_hr: f64) -> String {
@@ -2170,6 +2230,21 @@ impl AppController {
             Currency::Myr => format!("RM {:.2}/hr", usd_per_hr * self.fx_rate()),
             Currency::Usd => format!("${:.3}/hr", usd_per_hr),
         }
+    }
+
+    fn sync_disk_type_options(&self, ui: &AppWindow) {
+        let fx = self.fx_rate();
+        let gcp_opts: Vec<SharedString> = gcp_disk_type_options_for(self.currency, fx)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let aws_opts: Vec<SharedString> = aws_disk_type_options_for(self.currency, fx)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let state = ui.global::<AppState>();
+        state.set_gcp_disk_type_options(ModelRc::new(VecModel::from(gcp_opts)));
+        state.set_aws_disk_type_options(ModelRc::new(VecModel::from(aws_opts)));
     }
 
     fn vm_is_missing(&self) -> bool {
@@ -3118,7 +3193,13 @@ impl AppController {
         state.set_monthly_compute_sub(format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into());
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
         state.set_monthly_disk_sub(
-            format!("{:.0} GB {} (${:.2}/GB)", total_disk_gb, disk_type_lbl, disk_rate_usd).into(),
+            format!(
+                "{:.0} GB {} · {}",
+                total_disk_gb,
+                disk_type_lbl,
+                self.format_gb_rate(disk_rate_usd)
+            )
+            .into(),
         );
         state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
         state.set_monthly_egress_free(monthly_egress_usd < 0.01);
@@ -3131,19 +3212,30 @@ impl AppController {
             )
             .into(),
         );
-        state.set_monthly_total_text(
-            format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
-        );
-        state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
+        state.set_monthly_total_text(self.format_total_money(total_usd).into());
+        let fx_sub = match self.currency {
+            Currency::Myr => format!("FX: 1 USD = RM {:.2}", fx),
+            Currency::Usd => "Display currency: USD".to_string(),
+        };
+        state.set_fx_rate_sub(fx_sub.into());
         let tip = match self.provider {
             Provider::Gcp => {
                 if state.get_gcp_network_tier_index() == 1 {
-                    "GCP Premium Network Tier has no free egress allowance (~$0.12/GB). Switch to Standard Tier in Machine Wizard for 200 GiB/month free egress."
+                    format!(
+                        "GCP Premium Network Tier has no free egress allowance (~{}). Switch to Standard Tier in Machine Wizard for 200 GiB/month free egress.",
+                        self.format_gb_rate(0.12)
+                    )
                 } else {
-                    "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier."
+                    format!(
+                        "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~{}). Lower Moonlight bitrate in Config to stay inside the free tier.",
+                        self.format_gb_rate(0.085)
+                    )
                 }
             }
-            Provider::Aws => "AWS charges ~$0.09/GB internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
+            Provider::Aws => format!(
+                "AWS charges ~{} internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
+                self.format_gb_rate(0.09)
+            ),
         };
         state.set_egress_tip(tip.into());
 
@@ -3176,9 +3268,7 @@ impl AppController {
                 format!("{} ({pricing_tag})", self.format_rate(hourly_usd)).into(),
             );
             state.set_selected_vm_usage_note(usage_note.into());
-            state.set_selected_vm_monthly_text(
-                format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
-            );
+            state.set_selected_vm_monthly_text(self.format_total_money(total_usd).into());
         } else {
             state.set_selected_vm_name(SharedString::default());
             state.set_selected_vm_summary(SharedString::default());
@@ -3236,11 +3326,8 @@ impl AppController {
         };
         state.set_has_aws_spend(true);
         state.set_aws_spend_available(rep.available);
-        let total = if rep.total_myr > 0.0 && self.currency == Currency::Myr {
-            format!("RM {:.2} (${:.2})", rep.total_myr, rep.total_usd)
-        } else {
-            format!("{} (${:.2})", self.format_money(rep.total_usd), rep.total_usd)
-        };
+        let myr_override = (rep.total_myr > 0.0).then_some(rep.total_myr);
+        let total = self.format_total_with_myr(rep.total_usd, myr_override);
         state.set_aws_spend_total(total.into());
         state.set_aws_spend_period(format!("{} -> {}", rep.period_start, rep.period_end).into());
         state.set_aws_spend_note(rep.note.clone().into());
@@ -3482,6 +3569,26 @@ impl AppController {
         out
     }
 
+    fn copy_log_line(&mut self, ui: &AppWindow, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        let clean = Self::ascii_safe(line);
+        let state = ui.global::<AppState>();
+        match backend::copy_text_to_clipboard(&clean) {
+            Ok(()) => {
+                state.set_banner_ok(true);
+                state.set_banner_text("Copied log entry to clipboard.".into());
+                self.show_toast(ui, true, "Copied log entry to clipboard.");
+            }
+            Err(err) => {
+                state.set_banner_ok(false);
+                state.set_banner_text(format!("Failed to copy log entry: {err}").into());
+                self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
     fn copy_logs(&mut self, ui: &AppWindow) {
         if self.logs.is_empty() {
             return;
@@ -3626,5 +3733,346 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+fn format_money_value(currency: Currency, fx: f64, usd: f64) -> String {
+    match currency {
+        Currency::Myr => format!("RM {:.2}", usd * fx),
+        Currency::Usd => format!("${:.2}", usd),
+    }
+}
+
+fn format_total_money_value(
+    currency: Currency,
+    fx: f64,
+    usd: f64,
+    myr_override: Option<f64>,
+) -> String {
+    match currency {
+        Currency::Myr => {
+            let myr = myr_override.filter(|&v| v > 0.0).unwrap_or(usd * fx);
+            format!("RM {:.2} (${:.2})", myr, usd)
+        }
+        Currency::Usd => format!("${:.2}", usd),
+    }
+}
+
+fn format_gb_rate_value(currency: Currency, fx: f64, usd_per_gb: f64) -> String {
+    match currency {
+        Currency::Myr => format!("RM {:.2}/GB", usd_per_gb * fx),
+        Currency::Usd => {
+            if (usd_per_gb * 100.0).fract().abs() > 1e-6 {
+                format!("${:.3}/GB", usd_per_gb)
+            } else {
+                format!("${:.2}/GB", usd_per_gb)
+            }
+        }
+    }
+}
+
+fn gcp_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
+    vec![
+        format!(
+            "Balanced Persistent Disk (pd-balanced · {})",
+            format_gb_rate_value(currency, fx, 0.10)
+        ),
+        format!(
+            "SSD Persistent Disk (pd-ssd · {})",
+            format_gb_rate_value(currency, fx, 0.17)
+        ),
+        format!(
+            "Standard Persistent Disk (pd-standard · {})",
+            format_gb_rate_value(currency, fx, 0.04)
+        ),
+    ]
+}
+
+fn aws_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
+    vec![
+        format!(
+            "General Purpose SSD (gp3 · {})",
+            format_gb_rate_value(currency, fx, 0.08)
+        ),
+        format!(
+            "General Purpose SSD (gp2 · {})",
+            format_gb_rate_value(currency, fx, 0.10)
+        ),
+        format!(
+            "Provisioned IOPS SSD (io2 · {})",
+            format_gb_rate_value(currency, fx, 0.125)
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_money_formats_rm_and_usd_without_duplication() {
+        assert_eq!(
+            format_total_money_value(Currency::Myr, 4.45, 22.92, None),
+            "RM 101.99 ($22.92)"
+        );
+        assert_eq!(
+            format_total_money_value(Currency::Usd, 4.45, 22.92, None),
+            "$22.92"
+        );
+        // AWS spend with backend MYR override
+        assert_eq!(
+            format_total_money_value(Currency::Myr, 4.45, 12.34, Some(55.00)),
+            "RM 55.00 ($12.34)"
+        );
+        assert_eq!(
+            format_total_money_value(Currency::Usd, 4.45, 12.34, Some(55.00)),
+            "$12.34"
+        );
+    }
+
+    #[test]
+    fn gb_rate_formats_rm_and_usd_including_three_decimal_io2() {
+        assert_eq!(format_gb_rate_value(Currency::Usd, 4.45, 0.10), "$0.10/GB");
+        assert_eq!(format_gb_rate_value(Currency::Usd, 4.45, 0.125), "$0.125/GB");
+        assert_eq!(format_gb_rate_value(Currency::Myr, 4.45, 0.10), "RM 0.45/GB");
+        assert_eq!(format_gb_rate_value(Currency::Myr, 4.45, 0.125), "RM 0.56/GB");
+    }
+
+    #[test]
+    fn disk_type_options_update_with_currency_and_strip_rm_in_usd() {
+        let gcp_usd = gcp_disk_type_options_for(Currency::Usd, 4.45);
+        assert_eq!(gcp_usd.len(), 3);
+        assert!(gcp_usd[0].contains("$0.10/GB"));
+        assert!(gcp_usd.iter().all(|s| !s.contains("RM ")));
+
+        let aws_usd = aws_disk_type_options_for(Currency::Usd, 4.45);
+        assert_eq!(aws_usd.len(), 3);
+        assert!(aws_usd[2].contains("$0.125/GB"));
+        assert!(aws_usd.iter().all(|s| !s.contains("RM ")));
+
+        let gcp_myr = gcp_disk_type_options_for(Currency::Myr, 4.45);
+        assert!(gcp_myr.iter().all(|s| s.contains("RM ")));
+    }
+
+    #[test]
+    fn ui_currency_logs_and_modal_keyboard_flow() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
+        use slint::{Model, PhysicalSize, Rgb8Pixel};
+        use std::rc::Rc;
+
+        struct TestPlatform {
+            window: Rc<MinimalSoftwareWindow>,
+        }
+
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.window.clone())
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.set_size(PhysicalSize::new(920, 620));
+        let _ = slint::platform::set_platform(Box::new(TestPlatform {
+            window: window.clone(),
+        }));
+
+        let dump = std::env::var("CLOUDRIG_DUMP_SCREENSHOTS").is_ok();
+        let render_frame = |win: &Rc<MinimalSoftwareWindow>, name: &str| {
+            slint::platform::update_timers_and_animations();
+            let mut buf = vec![Rgb8Pixel::new(0, 0, 0); 920 * 620];
+            win.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, 920);
+            });
+            // Force a full render into buf even if already clean
+            if dump {
+                win.request_redraw();
+                win.draw_if_needed(|renderer| {
+                    renderer.render(&mut buf, 920);
+                });
+                let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+                std::fs::write(format!("/tmp/{name}.rgb"), &bytes).unwrap();
+            }
+        };
+
+        let ui = AppWindow::new().expect("create AppWindow");
+        let ctrl = AppController::init_and_bind(&ui);
+        let state = ui.global::<AppState>();
+        let logic = ui.global::<AppLogic>();
+
+        // Populate realistic cloud state for visual and functional verification
+        {
+            let mut c = ctrl.borrow_mut();
+            c.backend_ok = true;
+            state.set_backend_ok(true);
+            c.status = BoxStatus {
+                exists: true,
+                state: "RUNNING".into(),
+                zone: "asia-southeast1-a".into(),
+                machine_type: "n1-standard-4".into(),
+                external_ip: "34.87.12.45".into(),
+                tailscale_ip: "100.92.14.8".into(),
+                est_hourly_usd: 0.161,
+                ..Default::default()
+            };
+            c.aws_spend = Some(AwsSpendReport {
+                available: true,
+                total_usd: 12.34,
+                total_myr: 54.91,
+                fx_rate: 4.45,
+                period_start: "2026-12-01".into(),
+                period_end: "2026-12-12".into(),
+                note: String::new(),
+                console_url: "https://console.aws.amazon.com/billing".into(),
+            });
+            c.sync_hero_metrics(&ui);
+            c.sync_cost_estimator(&ui);
+            c.sync_aws_spend(&ui);
+            for i in 1..=20 {
+                let tag = match i % 4 {
+                    0 => "[ERROR]",
+                    1 => "[OK]",
+                    2 => "[WARN]",
+                    _ => "[UI]",
+                };
+                c.push_log(
+                    &ui,
+                    format!("[18:52:{i:02}] {tag} Sample diagnostic log line #{i} for verifying single ScrollView and per-line copy."),
+                );
+            }
+        }
+
+        // Populate sample GPU catalog rows
+        state.set_gpu_presets(ModelRc::new(VecModel::from(vec![
+            GpuPresetRow {
+                machine_type: "n1-standard-4".into(),
+                gpu_type: "nvidia-tesla-t4".into(),
+                gpu_label: "NVIDIA T4 · 4 vCPU · 15 GB RAM".into(),
+                spot_price: "$0.161/hr".into(),
+                ondemand_price: "$0.540/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: true,
+            },
+            GpuPresetRow {
+                machine_type: "g2-standard-4".into(),
+                gpu_type: "nvidia-l4".into(),
+                gpu_label: "NVIDIA L4 · 4 vCPU · 16 GB RAM".into(),
+                spot_price: "$0.342/hr".into(),
+                ondemand_price: "$0.848/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: false,
+            },
+            GpuPresetRow {
+                machine_type: "a2-highgpu-1g".into(),
+                gpu_type: "nvidia-tesla-a100".into(),
+                gpu_label: "NVIDIA A100 40GB · 12 vCPU · 85 GB RAM".into(),
+                spot_price: "$1.102/hr".into(),
+                ondemand_price: "$3.673/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: false,
+            },
+        ])));
+
+        // 1. Verify HomeTab at 920x620
+        state.set_active_tab(0);
+        render_frame(&window, "cloudrig_home_920x620");
+
+        // 2. Switch to USD and verify zero RM prefixes and zero duplicate AWS USD strings
+        logic.invoke_select_currency(1);
+        assert_eq!(state.get_currency_index(), 1);
+        assert!(!state.get_monthly_total_text().contains("RM "));
+        assert!(!state.get_monthly_disk_sub().contains("RM "));
+        assert!(state.get_monthly_disk_sub().contains("$0.10/GB"));
+        assert!(!state.get_fx_rate_sub().contains("RM "));
+        assert_eq!(state.get_aws_spend_total().as_str(), "$12.34");
+        let gcp_opts = state.get_gcp_disk_type_options();
+        assert_eq!(gcp_opts.row_count(), 3);
+        for i in 0..gcp_opts.row_count() {
+            let opt = gcp_opts.row_data(i).unwrap();
+            assert!(!opt.contains("RM "), "unexpected RM in GCP disk option: {opt}");
+            assert!(opt.contains('$'), "expected $ in GCP disk option: {opt}");
+        }
+        let aws_opts = state.get_aws_disk_type_options();
+        assert_eq!(aws_opts.row_count(), 3);
+        assert!(aws_opts.row_data(2).unwrap().contains("$0.125/GB"));
+
+        // Re-populate sample GPU presets in USD for MachineTab screenshot
+        state.set_gpu_presets(ModelRc::new(VecModel::from(vec![
+            GpuPresetRow {
+                machine_type: "n1-standard-4".into(),
+                gpu_type: "nvidia-tesla-t4".into(),
+                gpu_label: "NVIDIA T4 · 4 vCPU · 15 GB RAM".into(),
+                spot_price: "$0.161/hr".into(),
+                ondemand_price: "$0.540/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: true,
+            },
+            GpuPresetRow {
+                machine_type: "g2-standard-4".into(),
+                gpu_type: "nvidia-l4".into(),
+                gpu_label: "NVIDIA L4 · 4 vCPU · 16 GB RAM".into(),
+                spot_price: "$0.342/hr".into(),
+                ondemand_price: "$0.848/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: false,
+            },
+            GpuPresetRow {
+                machine_type: "a2-highgpu-1g".into(),
+                gpu_type: "nvidia-tesla-a100".into(),
+                gpu_label: "NVIDIA A100 40GB · 12 vCPU · 85 GB RAM".into(),
+                spot_price: "$1.102/hr".into(),
+                ondemand_price: "$3.673/hr".into(),
+                source_label: "LIVE".into(),
+                live_price: true,
+                selected: false,
+            },
+        ])));
+
+        // Render MachineTab Step 3 (Region & GPU) in USD mode at 920x620
+        state.set_active_tab(1);
+        state.set_machine_wizard_step(2);
+        // Move keyboard focus via Tab to verify focus ring rendering
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Tab.into(),
+        });
+        render_frame(&window, "cloudrig_machine_usd_920x620");
+
+        // Render MachineTab Step 1 (OS & Storage) in USD mode at 920x620
+        state.set_machine_wizard_step(0);
+        render_frame(&window, "cloudrig_machine_os_usd_920x620");
+
+        // 3. Verify LogsTab clear confirmation & undo restore
+        state.set_active_tab(5);
+        let before_count = state.get_log_total_count();
+        assert!(before_count >= 20);
+        state.set_confirm_clear_logs(true);
+        render_frame(&window, "cloudrig_logs_920x620");
+
+        logic.invoke_clear_logs();
+        assert_eq!(state.get_log_total_count(), 0);
+        assert!(state.get_can_undo_clear_logs());
+        assert!(!state.get_confirm_clear_logs());
+
+        logic.invoke_undo_clear_logs();
+        assert_eq!(state.get_log_total_count(), before_count);
+        assert!(!state.get_can_undo_clear_logs());
+
+        // 4. Verify Confirm Delete Cloud VM modal focus & Escape close
+        state.set_active_tab(0);
+        state.set_confirm_destroy_open(true);
+        render_frame(&window, "cloudrig_delete_modal_920x620");
+
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        assert!(
+            !state.get_confirm_destroy_open(),
+            "Pressing Escape must close Confirm Delete Cloud VM modal"
+        );
     }
 }

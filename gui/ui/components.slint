@@ -55,7 +55,18 @@ export component ActionButton inherits Rectangle {
     in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
@@ -87,14 +98,28 @@ export component ActionButton inherits Rectangle {
         : ta.pressed ? root.base-bg.darker(0.15)
         : ta.has-hover ? root.hover-bg
         : root.base-bg;
-    border-color: !root.enabled ? Theme.border-subtle : root.border-col;
-    border-width: root.variant == "ghost" ? 0px : 1px;
+    border-color: (fs.has-focus && root.enabled)
+        ? (root.variant == "primary" ? #E0F2FE : Theme.accent-sky)
+        : (!root.enabled ? Theme.border-subtle : root.border-col);
+    border-width: (fs.has-focus && root.enabled) ? 2px : (root.variant == "ghost" ? 0px : 1px);
     height: root.compact ? 32px : 36px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.48;
 
     animate background { duration: 150ms; easing: ease-out; }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
 
     ta := TouchArea {
         enabled: root.enabled;
@@ -123,19 +148,46 @@ export component ActionButton inherits Rectangle {
 export component SegmentedOption inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     height: 30px;
     vertical-stretch: 0;
     background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
-    border-color: root.active ? Theme.accent-sky : transparent;
-    border-width: 1px;
+    border-color: (fs.has-focus && root.enabled) ? Theme.accent-sky : (root.active ? Theme.accent-sky : transparent);
+    border-width: (fs.has-focus && root.enabled) ? 2px : 1px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.48;
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 
@@ -160,17 +212,45 @@ export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
     in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+    forward-focus: fs;
+
+    accessible-role: tab;
+    accessible-label: root.badge != "" ? "\{root.label} (\{root.badge})" : root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     height: 38px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
     background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    border-color: (fs.has-focus && root.enabled) ? Theme.accent-sky : transparent;
+    border-width: (fs.has-focus && root.enabled) ? 2px : 0px;
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 
