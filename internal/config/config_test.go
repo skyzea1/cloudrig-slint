@@ -188,6 +188,19 @@ func TestValidateCronAndTimezone(t *testing.T) {
 	}
 }
 
+func TestIsSecretKey(t *testing.T) {
+	for _, k := range []string{"WIN_PASSWORD", "GITHUB_TOKEN", "TAILSCALE_AUTH_KEY", "SUNSHINE_PASS", "github_token", " sunshine_pass "} {
+		if !IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = true", k)
+		}
+	}
+	for _, k := range []string{"GCP_PROJECT", "SUNSHINE_USER", "TAILSCALE_HOSTNAME", "UNKNOWN_KEY", ""} {
+		if IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = false", k)
+		}
+	}
+}
+
 func TestValidateIdentifiersHostnamesAndControlChars(t *testing.T) {
 	validCases := [][2]string{
 		{"AWS_REGION", "ap-southeast-1"},
