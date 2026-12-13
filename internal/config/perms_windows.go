@@ -17,12 +17,12 @@ const (
 )
 
 var (
-	advapi32                                 = syscall.NewLazyDLL("advapi32.dll")
-	kernel32                                 = syscall.NewLazyDLL("kernel32.dll")
-	procConvertStringSDToSDW                 = advapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
-	procGetSecurityDescriptorDacl            = advapi32.NewProc("GetSecurityDescriptorDacl")
-	procSetNamedSecurityInfoW                = advapi32.NewProc("SetNamedSecurityInfoW")
-	procLocalFree                            = kernel32.NewProc("LocalFree")
+	advapi32                      = syscall.NewLazyDLL("advapi32.dll")
+	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
+	procConvertStringSDToSDW      = advapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	procGetSecurityDescriptorDacl = advapi32.NewProc("GetSecurityDescriptorDacl")
+	procSetNamedSecurityInfoW     = advapi32.NewProc("SetNamedSecurityInfoW")
+	procLocalFree                 = kernel32.NewProc("LocalFree")
 )
 
 func restrictTempFile(f *os.File) error {
