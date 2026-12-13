@@ -28,7 +28,7 @@ static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
 fn hidden_command(program: &Path) -> Command {
-    #[allow(unused_mut)]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -995,7 +995,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         match run_json_cmd(&["bootstrap-log", "--json"]) {
             Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
