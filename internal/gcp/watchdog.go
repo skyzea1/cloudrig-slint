@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -40,13 +41,12 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 	timeZone = cmp.Or(strings.TrimSpace(timeZone), "UTC")
 	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "regions", region, "resourcePolicies", policyName)
+	if err != nil {
+		return "", err
+	}
 	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)
 
-	getURL := withQueryParams(
-		fmt.Sprintf("%s/%s", c.apiBaseURL(), policyRef),
-		fieldsNameOnly,
-		"",
-	)
 	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, nil)
 	if err != nil {
 		return "", err
@@ -65,7 +65,10 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 			"timeZone": timeZone,
 		},
 	}
-	createURL := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies", c.apiBaseURL(), c.Project, region)
+	createURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
+	if err != nil {
+		return "", err
+	}
 	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, nil); err != nil {
 		return "", err
 	}
@@ -77,8 +80,11 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName string) error {
 	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
-	url := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies/%s", c.apiBaseURL(), c.Project, region, policyName)
-	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, nil)
+	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
+	if err != nil {
+		return err
+	}
+	code, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -91,11 +97,10 @@ func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName strin
 // ListResourcePolicies lists GCP Instance Schedule policies in the client's region.
 func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, error) {
 	region := c.EffectiveRegion()
-	url := withQueryParams(
-		fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies", c.apiBaseURL(), c.Project, region),
-		fieldsResourcePoliciesList,
-		"",
-	)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsResourcePoliciesList}}, "projects", c.Project, "regions", region, "resourcePolicies")
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Items []struct {
 			Name                   string `json:"name"`
@@ -107,7 +112,7 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 			} `json:"instanceSchedulePolicy"`
 		} `json:"items"`
 	}
-	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &resp); err != nil {
 		return nil, err
 	}
 	out := make([]ScheduleInfo, 0, len(resp.Items))
@@ -136,13 +141,12 @@ func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cron
 	if err != nil || policyRef == "" {
 		return err
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/addResourcePolicies", c.apiBaseURL(), c.Project, c.Zone, instanceName)
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "addResourcePolicies")
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"resourcePolicies": []string{policyRef},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, payload, c.waitOp)
 }

@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -103,5 +105,116 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	}
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
+	}
+}
+
+func TestValidateGCPIdentifiers(t *testing.T) {
+	// Acceptance criteria check
+	if msg := Validate("GCP_INSTANCE_NAME", "../../zones/us-central1-a/instances/target-vm"); msg == "" {
+		t.Fatalf("expected traversal in GCP_INSTANCE_NAME to be rejected")
+	}
+
+	keys := []string{"GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME"}
+	badVals := []string{
+		"../../zones/us-central1-a/instances/target-vm",
+		"foo/bar",
+		`foo\bar`,
+		"a..b",
+		"foo?bar=1",
+		"foo#frag",
+	}
+	for _, k := range keys {
+		for _, v := range badVals {
+			if msg := Validate(k, v); msg == "" {
+				t.Errorf("Validate(%q, %q) = empty, want validation error", k, v)
+			}
+		}
+		// Empty values allowed
+		if msg := Validate(k, ""); msg != "" {
+			t.Errorf("Validate(%q, \"\") = %q, want empty", k, msg)
+		}
+	}
+
+	// Valid values including "any" for GCP_ZONE and legacy domain project ID
+	validCases := [][2]string{
+		{"GCP_PROJECT", "demo-proj"},
+		{"GCP_PROJECT", "example.com:demo-proj"},
+		{"GCP_REGION", "us-central1"},
+		{"GCP_ZONE", "us-central1-a"},
+		{"GCP_ZONE", "any"},
+		{"GCP_ZONE", "Any"},
+		{"GCP_INSTANCE_NAME", "cloudrig-box"},
+	}
+	for _, kv := range validCases {
+		if msg := Validate(kv[0], kv[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", kv[0], kv[1], msg)
+		}
+	}
+}
+
+func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file mode check is not applicable on Windows")
+	}
+
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+
+	// Pre-create a loose 0644 .env file to ensure Save tightens it to 0600.
+	if err := os.WriteFile(envPath, []byte("SUNSHINE_PASS=old\n"), 0o644); err != nil {
+		t.Fatalf("seed loose .env: %v", err)
+	}
+	if err := os.Chmod(envPath, 0o644); err != nil {
+		t.Fatalf("chmod loose .env: %v", err)
+	}
+
+	// Pre-create a predictable .env.tmp symlink pointing to a decoy file.
+	decoyPath := filepath.Join(dir, "decoy.txt")
+	if err := os.WriteFile(decoyPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	tmpLink := envPath + ".tmp"
+	if err := os.Symlink(decoyPath, tmpLink); err != nil {
+		t.Fatalf("create symlink %s: %v", tmpLink, err)
+	}
+
+	env := Load(envPath)
+	if err := env.Set("SUNSHINE_PASS", "MARKER_SECRET"); err != nil {
+		t.Fatalf("env.Set failed: %v", err)
+	}
+
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected .env mode 0600, got %04o", perm)
+	}
+
+	decoyData, err := os.ReadFile(decoyPath)
+	if err != nil {
+		t.Fatalf("read decoy: %v", err)
+	}
+	if string(decoyData) != "untouched" {
+		t.Fatalf("expected decoy file untouched, got %q", string(decoyData))
+	}
+
+	// Verify restrictFilePath tightens a loose file (direct-write fallback path).
+	loosePath := filepath.Join(dir, "fallback.env")
+	if err := os.WriteFile(loosePath, []byte("SECRET=1\n"), 0o644); err != nil {
+		t.Fatalf("write fallback.env: %v", err)
+	}
+	if err := os.Chmod(loosePath, 0o644); err != nil {
+		t.Fatalf("chmod fallback.env: %v", err)
+	}
+	if err := restrictFilePath(loosePath); err != nil {
+		t.Fatalf("restrictFilePath failed: %v", err)
+	}
+	fbInfo, err := os.Stat(loosePath)
+	if err != nil {
+		t.Fatalf("stat fallback.env: %v", err)
+	}
+	if perm := fbInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
 	}
 }

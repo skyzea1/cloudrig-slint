@@ -12,20 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
-
-func newTestClient(srv *httptest.Server, zone, region string) *Client {
-	c := &Client{
-		Project: "demo-proj",
-		Zone:    zone,
-		Region:  region,
-		HTTP:    srv.Client(),
-		baseURL: srv.URL,
-	}
-	c.setToken("test-token", time.Now().Add(time.Hour))
-	return c
-}
 
 func TestWithQueryParams(t *testing.T) {
 	got := withQueryParams("https://compute.googleapis.com/compute/v1/projects/p/zones/z/instances/vm/serialPort?port=1", fieldsSerialPortOutput, "")
@@ -70,7 +57,7 @@ func TestDoJSONStreamingAndStatusHandling(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	var out struct {
@@ -118,7 +105,7 @@ func TestTestConnectionProjections(t *testing.T) {
 	ctx := context.Background()
 
 	// Zone mode
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	if err := c.TestConnection(ctx); err != nil {
 		t.Fatalf("zone TestConnection: %v", err)
 	}
@@ -127,7 +114,7 @@ func TestTestConnectionProjections(t *testing.T) {
 	}
 
 	// Region mode
-	c = newTestClient(srv, "", "us-central1")
+	c = newTestServerClient(srv, "", "us-central1")
 	if err := c.TestConnection(ctx); err != nil {
 		t.Fatalf("region TestConnection: %v", err)
 	}
@@ -136,7 +123,7 @@ func TestTestConnectionProjections(t *testing.T) {
 	}
 
 	// Fallback zone list mode
-	c = newTestClient(srv, "", "")
+	c = newTestServerClient(srv, "", "")
 	if err := c.TestConnection(ctx); err != nil {
 		t.Fatalf("fallback TestConnection: %v", err)
 	}
@@ -146,7 +133,7 @@ func TestTestConnectionProjections(t *testing.T) {
 
 	// 404 mode
 	statusCode = http.StatusNotFound
-	c = newTestClient(srv, "us-central1-a", "us-central1")
+	c = newTestServerClient(srv, "us-central1-a", "us-central1")
 	if err := c.TestConnection(ctx); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected 404 error, got %v", err)
 	}
@@ -175,7 +162,7 @@ func TestGetStatusProjectionAnd404(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	st, err := c.GetStatus(ctx, "rig-1")
@@ -216,7 +203,7 @@ func TestWaitOpAndWaitGlobalOpProjections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	if err := c.waitOp(ctx, "op-1"); err != nil {
@@ -248,7 +235,7 @@ func TestGetSerialPortOutputProjection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	out, err := c.GetSerialPortOutput(ctx, "rig-1")
@@ -299,7 +286,7 @@ func TestResolveZoneForMachineDirectLookup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "", "us-central1")
+	c := newTestServerClient(srv, "", "us-central1")
 	z, err := c.ResolveZoneForMachine(context.Background(), "g2-standard-4", "nvidia-l4")
 	if err != nil {
 		t.Fatalf("ResolveZoneForMachine: %v", err)
@@ -417,7 +404,7 @@ func TestDiscoverEndpointsProjectionsAndPagination(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	zones := c.listZones(ctx)
@@ -463,10 +450,10 @@ func TestDiscoverEndpointsProjectionsAndPagination(t *testing.T) {
 
 func TestDiskAndSnapshotProjections(t *testing.T) {
 	var (
-		diskGetFields  string
-		snapFields     string
-		snapFilter     string
-		resizedCalled  bool
+		diskGetFields string
+		snapFields    string
+		snapFilter    string
+		resizedCalled bool
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -503,7 +490,7 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced")
@@ -544,7 +531,7 @@ func TestCheckGPUQuotasProjections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	rep, err := c.CheckGPUQuotas(context.Background())
 	if err != nil {
 		t.Fatalf("CheckGPUQuotas: %v", err)
@@ -592,7 +579,7 @@ func TestWatchdogProjections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	ref, err := c.EnsureDailyStopSchedule(ctx, "rig-existing", "0 4 * * *", "UTC")
@@ -615,12 +602,12 @@ func TestWatchdogProjections(t *testing.T) {
 // GET endpoints omits its explicit fields query parameter.
 func TestRegressionRequiredFieldsProjections(t *testing.T) {
 	expectedByPath := map[string]string{
-		"/projects/demo-proj/zones/us-central1-a/instances/rig-1":       fieldsInstanceStatus,
-		"/projects/demo-proj/aggregated/instances":                      fieldsAggregatedInstances,
-		"/projects/demo-proj/aggregated/disks":                          fieldsAggregatedDisks,
-		"/projects/demo-proj":                                           fieldsQuotas,
-		"/projects/demo-proj/regions/us-central1":                       fieldsQuotas,
-		"/projects/demo-proj/zones/us-central1-a/machineTypes":          fieldsMachineTypesList,
+		"/projects/demo-proj/zones/us-central1-a/instances/rig-1": fieldsInstanceStatus,
+		"/projects/demo-proj/aggregated/instances":                fieldsAggregatedInstances,
+		"/projects/demo-proj/aggregated/disks":                    fieldsAggregatedDisks,
+		"/projects/demo-proj":                                     fieldsQuotas,
+		"/projects/demo-proj/regions/us-central1":                 fieldsQuotas,
+		"/projects/demo-proj/zones/us-central1-a/machineTypes":    fieldsMachineTypesList,
 	}
 	seen := make(map[string]bool)
 
@@ -639,7 +626,7 @@ func TestRegressionRequiredFieldsProjections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestClient(srv, "us-central1-a", "us-central1")
+	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
 	if _, err := c.GetStatus(ctx, "rig-1"); err != nil {

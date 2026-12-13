@@ -1,6 +1,6 @@
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
+    GcpDiscovery, LatencyReport, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,6 +19,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
 fn hidden_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -758,7 +759,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         match run_json_cmd(&["bootstrap-log", "--json"]) {
             Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
@@ -773,6 +774,42 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
             },
             Err(err) => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
+            }
+        }
+    });
+}
+
+pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Measuring TCP latency across {} regions...",
+            provider.short_label()
+        )));
+
+        let mut owned_args: Vec<String> = vec![
+            "latency".to_string(),
+            "--provider".to_string(),
+            provider.as_str().to_string(),
+            "--json".to_string(),
+        ];
+        if !regions.is_empty() {
+            owned_args.push("--regions".to_string());
+            owned_args.push(regions.join(","));
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+
+        match run_json_cmd(&arg_refs) {
+            Ok(raw) => match serde_json::from_str::<LatencyReport>(&raw) {
+                Ok(rep) => {
+                    let _ = tx.send(BackendEvent::LatencyLoaded(rep));
+                }
+                Err(e) => {
+                    let msg = format!("Could not parse latency JSON: {e}");
+                    let _ = tx.send(BackendEvent::LatencyError(msg));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&err)));
             }
         }
     });
