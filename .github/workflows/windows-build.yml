@@ -8,6 +8,13 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.ref) || 'windows-release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     name: Verify Go & Rust
@@ -18,11 +25,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: "go.mod"
+          check-latest: true
 
       - name: Vet & test Go backend
         shell: pwsh
@@ -48,27 +58,30 @@ jobs:
           cargo test
 
   build-windows:
-    name: Build & Publish Windows Release
+    name: Build Windows Release Artifacts
     needs: [verify]
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
 
       - name: Compute next semantic version
         id: ver
         shell: pwsh
         run: |
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tag = "${{ github.ref_name }}"
+          if ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $tag = $env:GITHUB_REF_NAME
           } else {
-            git fetch --tags --force
             $latest = git tag -l "v*.*.*" --sort=-v:refname | Select-Object -First 1
             if (-not $latest) {
               $tag = "v0.5.0"
@@ -88,20 +101,35 @@ jobs:
               $tag = "v$major.$minor.$patch"
             }
           }
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid semantic version tag: '$tag'. Expected format vMAJOR.MINOR.PATCH (e.g. v1.2.3)."
+          }
+          if (-not ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/"))) {
+            $existingTag = (git tag -l $tag | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to check existing git tags for $tag."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($existingTag)) {
+              throw "Tag $tag already exists in repository history. Aborting release to avoid overwriting existing assets."
+            }
+          }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building CloudRig Slint version: $tag"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: "go.mod"
+          check-latest: true
 
       - name: Build Go backend (cloudrig.exe)
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
-          go build -ldflags="-s -w -X main.version=${{ steps.ver.outputs.tag }}" -o dist/cloudrig.exe ./cmd/cloudrig
+          go build -ldflags="-s -w -X main.version=$env:RELEASE_TAG" -o dist/cloudrig.exe ./cmd/cloudrig
           Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 
       - name: Set up Rust
@@ -123,19 +151,23 @@ jobs:
 
       - name: Package versioned release assets
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           Copy-Item .env.example dist/.env.example -Force
           Copy-Item README* dist/ -Force
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist/cloudrig-slint-gui.exe "release/cloudrig-slint-gui-$tag.exe" -Force
           Copy-Item dist/cloudrig.exe "release/cloudrig-slint-cli-$tag.exe" -Force
-          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip" -Force
+          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           $verNum = $tag.TrimStart("v")
 
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
@@ -181,9 +213,11 @@ jobs:
 
       - name: Generate Release Summary
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $repo = "${{ github.repository }}"
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
           $prev = git tag -l "v*.*.*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
           $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
@@ -236,16 +270,44 @@ jobs:
           $lines -join "`n" | Set-Content -Path release_notes.txt -Encoding utf8
           Get-Content release_notes.txt
 
-      - name: Publish versioned GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload release handoff artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: CloudRig Slint ${{ steps.ver.outputs.tag }}
-          prerelease: false
-          make_latest: true
-          body_path: release_notes.txt
-          files: |
+          name: release-assets-${{ steps.ver.outputs.tag }}
+          path: |
             release/cloudrig-setup-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
+            release_notes.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release handoff artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-${{ needs.build-windows.outputs.tag }}
+
+      - name: Publish versioned GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-windows.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: CloudRig Slint ${{ needs.build-windows.outputs.tag }}
+          prerelease: false
+          make_latest: true
+          body_path: release_notes.txt
+          files: |
+            release/cloudrig-setup-${{ needs.build-windows.outputs.tag }}.exe
+            release/cloudrig-slint-gui-${{ needs.build-windows.outputs.tag }}.exe
+            release/cloudrig-slint-cli-${{ needs.build-windows.outputs.tag }}.exe
+            release/cloudrig-slint-x64-${{ needs.build-windows.outputs.tag }}.zip
