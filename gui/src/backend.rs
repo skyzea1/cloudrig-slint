@@ -1011,7 +1011,7 @@ fn run_action_with_command_and_cancel(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_action_with_command(
     tx: Sender<BackendEvent>,
     cmd: Command,
