@@ -15,8 +15,10 @@ func TestFetchBootstrapLogRedactsSecrets(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
+	argsFile := filepath.Join(tmpDir, "ssh-args.txt")
 	sshStub := filepath.Join(tmpDir, "ssh")
 	stubScript := `#!/usr/bin/env bash
+printf '%s\n' "$*" > ` + argsFile + `
 cat << 'EOF'
 __READY__
 [cloudrig] Starting bootstrap...
@@ -40,6 +42,13 @@ EOF
 	}
 	if !bs.Ready {
 		t.Fatalf("expected bs.Ready=true")
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured ssh args: %v", err)
+	}
+	if strings.Contains(string(rawArgs), "sudo") {
+		t.Fatalf("FetchBootstrapLog must not require sudo, got ssh args: %s", string(rawArgs))
 	}
 
 	joined := strings.Join(bs.Lines, "\n")

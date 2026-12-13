@@ -9,7 +9,11 @@ set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
 (umask 077 && touch "$LOG")
-chmod 600 "$LOG"
+if getent group gamer >/dev/null 2>&1; then
+  chown root:gamer "$LOG" && chmod 0640 "$LOG"
+else
+  chmod 0600 "$LOG"
+fi
 exec > >(tee -a "$LOG") 2>&1
 
 echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"
@@ -51,6 +55,7 @@ if ! id -u gamer >/dev/null 2>&1; then
   useradd -m -s /bin/bash -G sudo,video,audio,render,input gamer
   echo "gamer ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/gamer
 fi
+chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
 # 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
