@@ -293,10 +293,20 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; edited => { AppState.gcp-dirty = true; } }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; edited => { AppState.gcp-dirty = true; } }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-games-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
@@ -313,7 +323,12 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; edited => { AppState.aws-dirty = true; } }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
         }
 
         // Wizard Step Footer
