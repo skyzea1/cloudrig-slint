@@ -67,10 +67,14 @@ fn validate_cron_field(field: &str, min_val: i32, max_val: i32) -> Option<String
                 return Some("invalid range".to_string());
             }
             let (Ok(lo), Ok(hi)) = (lo_str.parse::<i32>(), hi_str.parse::<i32>()) else {
-                return Some(format!("range bounds must be integers ({min_val}-{max_val})"));
+                return Some(format!(
+                    "range bounds must be integers ({min_val}-{max_val})"
+                ));
             };
             if lo < min_val || hi > max_val || lo > hi {
-                return Some(format!("range must be within {min_val}-{max_val} with start <= end"));
+                return Some(format!(
+                    "range must be within {min_val}-{max_val} with start <= end"
+                ));
             }
             continue;
         }
@@ -94,7 +98,9 @@ pub fn validate_timezone(tz: &str) -> Option<String> {
     if IANA_TIMEZONES.binary_search(&trimmed).is_ok() {
         None
     } else {
-        Some(format!("Unknown IANA timezone '{trimmed}' (e.g. UTC, Asia/Kuala_Lumpur)"))
+        Some(format!(
+            "Unknown IANA timezone '{trimmed}' (e.g. UTC, Asia/Kuala_Lumpur)"
+        ))
     }
 }
 
@@ -616,25 +622,63 @@ mod tests {
 
     #[test]
     fn test_cron_validation() {
-        for valid in ["0 4 * * *", "30 23 * * 0-5", "*/15 2-4 1,15 * *", "0 0 * * 7"] {
-            assert!(validate_cron(valid, false).is_none(), "expected valid GCP cron: {valid}");
-            assert!(validate_cron(valid, true).is_none(), "expected valid AWS cron: {valid}");
+        for valid in [
+            "0 4 * * *",
+            "30 23 * * 0-5",
+            "*/15 2-4 1,15 * *",
+            "0 0 * * 7",
+        ] {
+            assert!(
+                validate_cron(valid, false).is_none(),
+                "expected valid GCP cron: {valid}"
+            );
+            assert!(
+                validate_cron(valid, true).is_none(),
+                "expected valid AWS cron: {valid}"
+            );
         }
         assert!(validate_cron("0 4 15 * 1", false).is_none());
         assert!(validate_cron("0 4 15 * 1", true).is_some());
 
-        for invalid in ["", "0 4 * *", "0 4 * * * *", "60 4 * * *", "0 24 * * *", "0 4 0 * *", "0 4 * 13 *", "0 4 * * 8", "*/0 4 * * *", "0 10-5 * * *", "@daily"] {
-            assert!(validate_cron(invalid, false).is_some(), "expected invalid cron: {invalid}");
+        for invalid in [
+            "",
+            "0 4 * *",
+            "0 4 * * * *",
+            "60 4 * * *",
+            "0 24 * * *",
+            "0 4 0 * *",
+            "0 4 * 13 *",
+            "0 4 * * 8",
+            "*/0 4 * * *",
+            "0 10-5 * * *",
+            "@daily",
+        ] {
+            assert!(
+                validate_cron(invalid, false).is_some(),
+                "expected invalid cron: {invalid}"
+            );
         }
     }
 
     #[test]
     fn test_timezone_validation() {
-        for valid in ["UTC", "Asia/Kuala_Lumpur", "America/New_York", "Europe/London", "Etc/UTC"] {
-            assert!(validate_timezone(valid).is_none(), "expected valid tz: {valid}");
+        for valid in [
+            "UTC",
+            "Asia/Kuala_Lumpur",
+            "America/New_York",
+            "Europe/London",
+            "Etc/UTC",
+        ] {
+            assert!(
+                validate_timezone(valid).is_none(),
+                "expected valid tz: {valid}"
+            );
         }
         for invalid in ["", "Local", "local", "Mars/Olympus_Mons", "GMT+8"] {
-            assert!(validate_timezone(invalid).is_some(), "expected invalid tz: {invalid}");
+            assert!(
+                validate_timezone(invalid).is_some(),
+                "expected invalid tz: {invalid}"
+            );
         }
     }
 }

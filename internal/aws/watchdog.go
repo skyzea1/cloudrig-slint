@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	schedulerRoleName   = "CloudRigEventBridgeStopRole"
-	schedulerTargetARN  = "arn:aws:scheduler:::aws-sdk:ec2:stopInstances"
-	managedByTagValue   = "cloudrig-slint"
+	schedulerRoleName  = "CloudRigEventBridgeStopRole"
+	schedulerTargetARN = "arn:aws:scheduler:::aws-sdk:ec2:stopInstances"
+	managedByTagValue  = "cloudrig-slint"
 )
 
 var schedulerRetryDelay = 2 * time.Second
