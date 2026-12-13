@@ -184,6 +184,50 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 }
 
+func TestValidateGCPIdentifiers(t *testing.T) {
+	// Acceptance criteria check
+	if msg := Validate("GCP_INSTANCE_NAME", "../../zones/us-central1-a/instances/target-vm"); msg == "" {
+		t.Fatalf("expected traversal in GCP_INSTANCE_NAME to be rejected")
+	}
+
+	keys := []string{"GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME"}
+	badVals := []string{
+		"../../zones/us-central1-a/instances/target-vm",
+		"foo/bar",
+		`foo\bar`,
+		"a..b",
+		"foo?bar=1",
+		"foo#frag",
+	}
+	for _, k := range keys {
+		for _, v := range badVals {
+			if msg := Validate(k, v); msg == "" {
+				t.Errorf("Validate(%q, %q) = empty, want validation error", k, v)
+			}
+		}
+		// Empty values allowed
+		if msg := Validate(k, ""); msg != "" {
+			t.Errorf("Validate(%q, \"\") = %q, want empty", k, msg)
+		}
+	}
+
+	// Valid values including "any" for GCP_ZONE and legacy domain project ID
+	validCases := [][2]string{
+		{"GCP_PROJECT", "demo-proj"},
+		{"GCP_PROJECT", "example.com:demo-proj"},
+		{"GCP_REGION", "us-central1"},
+		{"GCP_ZONE", "us-central1-a"},
+		{"GCP_ZONE", "any"},
+		{"GCP_ZONE", "Any"},
+		{"GCP_INSTANCE_NAME", "cloudrig-box"},
+	}
+	for _, kv := range validCases {
+		if msg := Validate(kv[0], kv[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", kv[0], kv[1], msg)
+		}
+	}
+}
+
 func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file mode check is not applicable on Windows")

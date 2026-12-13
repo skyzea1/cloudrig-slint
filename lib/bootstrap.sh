@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# CloudRig Ubuntu LTS GPU VM Bootstrap Script
-# Installs full NVIDIA desktop/graphics drivers (Vulkan + OpenGL + NVENC),
-# disables NVIDIA DRM KMS for reliable headless X11 capture, configures a
-# high-ceiling virtual DFP-0 framebuffer with dynamic per-session CVT/xrandr
-# switching via Sunshine global_prep_cmd, configures LightDM autologin + PulseAudio,
-# installs Tailscale + Sunshine (packet_size=1024 for Tailscale 1280 MTU) + Steam,
-# mounts persistent games disk, and installs a 3-signal idle + max-session watchdog.
+# CloudRig Ubuntu LTS GPU VM Bootstrap Script (NVIDIA + X11/DFP-0 + Sunshine + Tailscale + Steam + Watchdog)
 set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
@@ -20,33 +14,18 @@ MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
 SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
 SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
 
-# Sanitize boot-time fallback resolution and FPS (strict integer bounds)
-RAW_GAME_RES="${CLOUDRIG_GAME_RES:-1920x1080}"
-if [[ "$RAW_GAME_RES" =~ ^([1-9][0-9]{2,3})[xX]([1-9][0-9]{2,3})$ ]]; then
-  FALLBACK_W="${BASH_REMATCH[1]}"
-  FALLBACK_H="${BASH_REMATCH[2]}"
-  if (( FALLBACK_W < 640 || FALLBACK_W > 7680 || FALLBACK_H < 480 || FALLBACK_H > 4320 )); then
-    FALLBACK_W=1920
-    FALLBACK_H=1080
-  fi
-else
-  FALLBACK_W=1920
-  FALLBACK_H=1080
+FALLBACK_W=1920 FALLBACK_H=1080 FALLBACK_FPS=60
+if [[ "${CLOUDRIG_GAME_RES:-}" =~ ^([1-9][0-9]{2,3})[xX]([1-9][0-9]{2,3})$ ]] && (( BASH_REMATCH[1] >= 640 && BASH_REMATCH[1] <= 7680 && BASH_REMATCH[2] >= 480 && BASH_REMATCH[2] <= 4320 )); then
+  FALLBACK_W="${BASH_REMATCH[1]}" FALLBACK_H="${BASH_REMATCH[2]}"
 fi
 FALLBACK_RES="${FALLBACK_W}x${FALLBACK_H}"
-
-RAW_GAME_FPS="${CLOUDRIG_GAME_FPS:-60}"
-if [[ "$RAW_GAME_FPS" =~ ^[1-9][0-9]*$ ]] && (( RAW_GAME_FPS >= 24 && RAW_GAME_FPS <= 240 )); then
-  FALLBACK_FPS="$RAW_GAME_FPS"
-else
-  FALLBACK_FPS=60
+if [[ "${CLOUDRIG_GAME_FPS:-}" =~ ^[1-9][0-9]*$ ]] && (( CLOUDRIG_GAME_FPS >= 24 && CLOUDRIG_GAME_FPS <= 240 )); then
+  FALLBACK_FPS="$CLOUDRIG_GAME_FPS"
 fi
-
-# High-ceiling Virtual framebuffer covering 16:9, 16:10, 4K, and 21:9 ultrawide
 VIRTUAL_W=5120
 VIRTUAL_H=2160
-if (( FALLBACK_W > VIRTUAL_W )); then VIRTUAL_W="$FALLBACK_W"; fi
-if (( FALLBACK_H > VIRTUAL_H )); then VIRTUAL_H="$FALLBACK_H"; fi
+(( FALLBACK_W > VIRTUAL_W )) && VIRTUAL_W="$FALLBACK_W"
+(( FALLBACK_H > VIRTUAL_H )) && VIRTUAL_H="$FALLBACK_H"
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -131,14 +110,9 @@ KMS_EOF
     XORG_BUS="PCI:$((16#$BUS_HEX)):$((16#$DEV_HEX)):$FUNC_DEC"
   fi
 
-  # Configure virtual DFP-0 with a high-ceiling Virtual framebuffer and wide
-  # refresh range (30-240 Hz) so Sunshine can dynamically switch modes via
-  # cvt + xrandr per client session while preserving a safe fallback mode.
-  if [ "$FALLBACK_RES" = "1920x1080" ]; then
-    XORG_MODES='"1920x1080"'
-  else
-    XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
-  fi
+  # Virtual DFP-0 with high-ceiling framebuffer and 30-240 Hz range for cvt+xrandr switching
+  XORG_MODES='"1920x1080"'
+  [ "$FALLBACK_RES" != "1920x1080" ] && XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
   mkdir -p /etc/X11
   cat << XORG_EOF > /etc/X11/xorg.conf
 Section "ServerLayout"
@@ -206,8 +180,6 @@ if ! command -v sunshine >/dev/null 2>&1; then
 fi
 
 if command -v sunshine >/dev/null 2>&1; then
-  # Persist fallback display settings and install Sunshine global_prep_cmd hook
-  # for dynamic per-session CVT/xrandr mode switching on DFP-0.
   cat << DISPCONF_EOF > /etc/cloudrig-display.conf
 FALLBACK_WIDTH=${FALLBACK_W}
 FALLBACK_HEIGHT=${FALLBACK_H}
@@ -217,141 +189,41 @@ DISPCONF_EOF
 
   cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
 #!/usr/bin/env bash
-# CloudRig dynamic per-session display switcher for Sunshine global_prep_cmd.
-# Reads SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT, and SUNSHINE_CLIENT_FPS,
-# creates a CVT modeline via cvt + xrandr, and switches DFP-0 on stream start
-# while restoring the configured fallback mode on stream end or error.
 set -u
-
-export DISPLAY="${DISPLAY:-:0}"
-export XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
-
-if [[ -r /etc/cloudrig-display.conf ]]; then
-  # shellcheck disable=SC1091
-  . /etc/cloudrig-display.conf
-fi
-
-FALLBACK_WIDTH="${FALLBACK_WIDTH:-1920}"
-FALLBACK_HEIGHT="${FALLBACK_HEIGHT:-1080}"
-FALLBACK_FPS="${FALLBACK_FPS:-60}"
-DISPLAY_OUTPUT="${DISPLAY_OUTPUT:-DFP-0}"
-
-log_msg() {
-  local level="$1"
-  shift
-  local msg="[cloudrig-display] [$level] $*"
-  echo "$msg" >&2
-  logger -t cloudrig-display "$msg" 2>/dev/null || true
+export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
+[[ -r /etc/cloudrig-display.conf ]] && . /etc/cloudrig-display.conf
+FW="${FALLBACK_WIDTH:-1920}" FH="${FALLBACK_HEIGHT:-1080}" FF="${FALLBACK_FPS:-60}" OUT="${DISPLAY_OUTPUT:-DFP-0}"
+log(){ echo "[cloudrig-display] [$1] ${*:2}" >&2; logger -t cloudrig-display "[cloudrig-display] [$1] ${*:2}" 2>/dev/null || true; }
+get_out(){ xrandr --query 2>/dev/null | grep -q "^${OUT} connected" && { echo "$OUT"; return; }; local f; f=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}'); echo "${f:-$OUT}"; }
+chk(){ local r="${1%%.*}"; [[ "$r" =~ ^[1-9][0-9]*$ ]] && (( r >= $2 && r <= $3 )) && echo "$r"; }
+apply(){
+  local w h f o ml tm m
+  o=$(get_out)
+  w=$(chk "$1" 640 7680) || { log WARN "Invalid width: ${1:-}"; return 1; }
+  h=$(chk "$2" 480 4320) || { log WARN "Invalid height: ${2:-}"; return 1; }
+  f=$(chk "$3" 24 240) || { log WARN "Invalid FPS: ${3:-}"; return 1; }
+  ml=$(cvt "$w" "$h" "$f" 2>/dev/null | sed -n 's/^[[:space:]]*Modeline[[:space:]]\+//p' | head -n1)
+  [[ -z "$ml" ]] && { log WARN "cvt failed for ${w}x${h}@${f}"; return 1; }
+  read -r _ tm <<< "$ml"
+  [[ -z "$tm" || ! "$tm" =~ ^[0-9.[:space:]+a-zA-Z-]+$ ]] && { log WARN "Bad cvt timings"; return 1; }
+  m="cloudrig_${w}x${h}_${f}"
+  xrandr --newmode "$m" $tm 2>/dev/null || true
+  xrandr --addmode "$o" "$m" 2>/dev/null || true
+  xrandr --output "$o" --mode "$m" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  xrandr --output "$o" --mode "${w}x${h}" --rate "$f" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  log WARN "xrandr rejected ${w}x${h}@${f}Hz on $o"; return 1
 }
-
-resolve_output() {
-  local out="$DISPLAY_OUTPUT"
-  if xrandr --query 2>/dev/null | grep -q "^${out} connected"; then
-    echo "$out"
-    return 0
-  fi
-  local first
-  first=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')
-  echo "${first:-$out}"
-}
-
-sanitize_int_range() {
-  local raw="$1" min="$2" max="$3"
-  raw="${raw%%.*}"
-  if [[ "$raw" =~ ^[1-9][0-9]*$ ]] && (( raw >= min && raw <= max )); then
-    echo "$raw"
-    return 0
-  fi
-  return 1
-}
-
-apply_mode() {
-  local w="$1" h="$2" fps="$3"
-  local output
-  output=$(resolve_output)
-
-  if ! w=$(sanitize_int_range "$w" 640 7680); then
-    log_msg WARN "Invalid width requested: ${1:-empty}"
-    return 1
-  fi
-  if ! h=$(sanitize_int_range "$h" 480 4320); then
-    log_msg WARN "Invalid height requested: ${2:-empty}"
-    return 1
-  fi
-  if ! fps=$(sanitize_int_range "$fps" 24 240); then
-    log_msg WARN "Invalid FPS requested: ${3:-empty}"
-    return 1
-  fi
-
-  local modeline timings mode_name
-  modeline=$(cvt "$w" "$h" "$fps" 2>/dev/null | sed -n 's/^[[:space:]]*Modeline[[:space:]]\+//p' | head -n1)
-  if [[ -z "$modeline" ]]; then
-    log_msg WARN "cvt failed to generate modeline for ${w}x${h}@${fps}"
-    return 1
-  fi
-
-  # Strip the quoted modeline name from cvt output and keep strictly safe timing tokens.
-  read -r _ timings <<< "$modeline"
-  if [[ -z "$timings" || ! "$timings" =~ ^[0-9.[:space:]+a-zA-Z-]+$ ]]; then
-    log_msg WARN "Unexpected cvt timing tokens for ${w}x${h}@${fps}"
-    return 1
-  fi
-
-  mode_name="cloudrig_${w}x${h}_${fps}"
-  # shellcheck disable=SC2086
-  xrandr --newmode "$mode_name" $timings 2>/dev/null || true
-  xrandr --addmode "$output" "$mode_name" 2>/dev/null || true
-
-  if xrandr --output "$output" --mode "$mode_name" 2>/dev/null; then
-    log_msg INFO "Switched ${output} to ${w}x${h}@${fps}Hz (${mode_name})"
-    return 0
-  fi
-  if xrandr --output "$output" --mode "${w}x${h}" --rate "$fps" 2>/dev/null; then
-    log_msg INFO "Switched ${output} to existing mode ${w}x${h}@${fps}Hz"
-    return 0
-  fi
-
-  log_msg WARN "xrandr rejected mode ${w}x${h}@${fps}Hz on ${output}"
-  return 1
-}
-
-restore_fallback() {
-  if apply_mode "$FALLBACK_WIDTH" "$FALLBACK_HEIGHT" "$FALLBACK_FPS"; then
-    return 0
-  fi
-  local output
-  output=$(resolve_output)
-  xrandr --output "$output" --mode "1920x1080" 2>/dev/null || true
-  log_msg WARN "Restored last-resort 1920x1080 mode on ${output}"
-  return 0
-}
-
-action="${1:-start}"
-case "$action" in
-  start)
-    req_w="${SUNSHINE_CLIENT_WIDTH:-}"
-    req_h="${SUNSHINE_CLIENT_HEIGHT:-}"
-    req_fps="${SUNSHINE_CLIENT_FPS:-$FALLBACK_FPS}"
-    if ! apply_mode "$req_w" "$req_h" "$req_fps"; then
-      log_msg WARN "Falling back to ${FALLBACK_WIDTH}x${FALLBACK_HEIGHT}@${FALLBACK_FPS}Hz so Sunshine continues streaming"
-      restore_fallback
-    fi
-    exit 0
-    ;;
-  stop)
-    restore_fallback
-    exit 0
-    ;;
-  *)
-    log_msg WARN "Unknown action: ${action}"
-    exit 0
-    ;;
+fallback(){ apply "$FW" "$FH" "$FF" && return 0; local o; o=$(get_out); xrandr --output "$o" --mode 1920x1080 2>/dev/null || true; log WARN "Restored 1920x1080 on $o"; }
+case "${1:-start}" in
+  start) apply "${SUNSHINE_CLIENT_WIDTH:-}" "${SUNSHINE_CLIENT_HEIGHT:-}" "${SUNSHINE_CLIENT_FPS:-$FF}" || fallback ;;
+  stop) fallback ;;
+  *) log WARN "Unknown action: ${1:-}" ;;
 esac
+exit 0
 DISPSWITCH_EOF
   chmod +x /usr/local/bin/cloudrig-display-switch.sh
 
-  # Tune Sunshine for Tailscale's 1280-byte MTU (packet_size=1024 prevents UDP fragmentation stutter)
-  # and register global_prep_cmd for dynamic per-session display switching.
+  # Tune Sunshine for Tailscale MTU + dynamic display switching
   mkdir -p /home/gamer/.config/sunshine
   cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
 capture = x11
