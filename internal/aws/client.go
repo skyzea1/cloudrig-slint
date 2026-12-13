@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 var (
@@ -188,18 +188,7 @@ func consumeTerminatedVolumes(region, name string) []string {
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
 // Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
 func FindAWSCLI() string {
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return "aws"
+	return toolpath.Command("aws")
 }
 
 const maxUserDataBytes = 16384

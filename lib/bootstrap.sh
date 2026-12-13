@@ -3,8 +3,12 @@
 set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
-touch "$LOG"
-chmod 0640 "$LOG"
+(umask 077 && touch "$LOG")
+if getent group gamer >/dev/null 2>&1; then
+  chown root:gamer "$LOG" && chmod 0640 "$LOG"
+else
+  chmod 0600 "$LOG"
+fi
 exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
@@ -102,8 +106,7 @@ if ! id -u gamer >/dev/null 2>&1; then
   useradd -m -s /bin/bash -G video,audio,render,input gamer
 fi
 # Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
-chown root:gamer "$LOG"
-chmod 0640 "$LOG"
+chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
 # 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
