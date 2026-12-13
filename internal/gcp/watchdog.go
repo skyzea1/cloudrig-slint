@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -64,7 +65,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 		return "", fmt.Errorf("GCP region is required to ensure daily stop schedule")
 	}
 	policyName := SchedulePolicyName(instanceName)
-	getURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsResourcePolicy}}, "projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return "", err
 	}
@@ -158,7 +159,7 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 	if region == "" {
 		return nil, fmt.Errorf("GCP region is required to list resource policies")
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsResourcePoliciesList}}, "projects", c.Project, "regions", region, "resourcePolicies")
 	if err != nil {
 		return nil, err
 	}

@@ -156,6 +156,10 @@ func computeURLWithBase(baseURL string, query url.Values, segments ...string) (s
 				}
 			case "operations":
 				expectKind = "operation"
+			case "machineTypes":
+				if prevLiteral != "aggregated" {
+					expectKind = "machine type"
+				}
 			}
 			prevLiteral = seg
 		}
