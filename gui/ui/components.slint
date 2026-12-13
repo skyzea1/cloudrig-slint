@@ -156,7 +156,7 @@ export component ActionButton inherits Rectangle {
     property <color> hover-bg:
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
-        : root.variant == "danger" ? #4D1B22
+        : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
 
