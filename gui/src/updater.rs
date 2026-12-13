@@ -1502,7 +1502,7 @@ mod tests {
     fn invalid_asset_api_urls_are_rejected() {
         let invalid = [
             "",
-            "http://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/123456789",
+            "http://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/12345",
             "https://evil.example.com/repos/skyzea1/cloudrig-slint/releases/assets/12345",
             "https://api.github.com/repos/other/repo/releases/assets/12345",
             "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/",
@@ -1749,6 +1749,7 @@ mod tests {
 
         let _ = fs::remove_file(&bin_path);
     }
+
     #[test]
     fn format_curl_auth_config_escapes_and_sanitizes() {
         assert_eq!(format_curl_auth_config("   \r\n "), None);
