@@ -339,6 +339,9 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
 	}
+	for i, line := range chosen {
+		chosen[i] = stream.RedactSecrets(line)
+	}
 	return ready, chosen
 }
 

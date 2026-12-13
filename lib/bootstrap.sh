@@ -8,6 +8,8 @@
 set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
+(umask 077 && touch "$LOG")
+chmod 600 "$LOG"
 exec > >(tee -a "$LOG") 2>&1
 
 echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"

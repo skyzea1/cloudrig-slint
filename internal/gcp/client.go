@@ -429,7 +429,8 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
-	b.WriteString("set -euxo pipefail\n")
+	b.WriteString("set -euo pipefail\n")
+	b.WriteString("umask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
@@ -561,7 +562,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
+		b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	}
 
 	b.WriteString("# 8. Install Sunshine game streaming server\n")
@@ -575,7 +578,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("}\n")
 	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
+	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
+	b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	b.WriteString("}\n")
 	b.WriteString("Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 
