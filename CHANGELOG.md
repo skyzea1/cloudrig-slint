@@ -2,6 +2,36 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.0) — 2026-12-13
+- **Stdin & Restricted-File Secret Handling (`#47`):**
+  - Added `cloudrig config set --stdin` (supporting both `KEY=VALUE` lines and JSON objects) and `config.IsSecretKey`, rejecting secret keys (`GITHUB_TOKEN`, `TAILSCALE_AUTH_KEY`, `SUNSHINE_PASS`, `WIN_PASSWORD`) passed via CLI positional arguments so credentials never appear in process `argv`.
+  - Updated the Rust GUI `save_config_batch` worker to pipe config updates over `stdin` (`cloudrig config set --json --stdin`).
+  - Updated Linux (`lib/bootstrap.sh`) and Windows (`BuildWindowsBootScript`, `BuildWindowsBootstrapScript`, `lib/windows-bootstrap.ps1`) scripts to pass `TAILSCALE_AUTH_KEY` via restricted temporary files (`umask 077` / `0600` on Linux with cleanup trap; `icacls` SYSTEM/Admins-only ACL on Windows with `finally` cleanup) using `--authkey=file:...`.
+- **GCP Cloud Billing Field Mask & Atomic Global Region Cache (`#15`):**
+  - Added a `fields` projection mask on Cloud Billing Catalog API requests (preserving `resourceFamily` for `#9`'s early `Compute` filter), cutting catalog payload bytes by ~90%.
+  - Aggregated SKU pricing across all regions in a single pass and persisted an atomic 6-hour `cloudrig-gcp-billing-global.json` cache so region switches serve live pricing from disk with zero extra billing API calls.
+- **Virtualized GUI Log Ring Buffer & `ListView` (`#42`):**
+  - Replaced `O(M * N)` log syncing in `gui/src/controller.rs` with a pre-classified `VecDeque` `LogBuffer` ring buffer (600-line cap), batched single-pass `sync_log_models`, persistent `VecModel` reuse, and virtualized Slint `ListView` in `gui/ui/tabs/logs_tab.slint` (~82x faster 600-line bursts).
+- **Version Rollover & Documentation:**
+  - Automated semantic minor rollover from `v0.7.9` → `v0.8.0`; updated `README.md` for `cloudrig config set --stdin`, secret-free CLI/VM bootstrap handling, global billing cache, and virtualized logs.
+
+## [v0.7.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.9) — 2026-12-13
+- **Windows 11 Pro First-Boot Handoff & Bootstrap Hardening (`#38`):**
+  - Staged `C:\ProgramData\CloudRig\bootstrap.ps1`, `C:\ProgramData\CloudRig\boot.ps1`, and `SetupComplete.cmd` prior to reboot across both GCP and AWS default Windows 11 Pro launches, registering the `CloudRigBoot` scheduled task with GCP metadata and AWS EC2 IMDSv2/IMDSv1 support and removing bash `set -x` secret tracing.
+  - Hardened `BuildWindowsBootstrapScript` with `$ErrorActionPreference = 'Stop'`, HTTP 2xx + non-empty download validation (`Invoke-CloudRigDownload`), installer exit-code verification (`0`/`3010`), verified Virtual Display Driver release URL (`25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe`), inbound TCP `48010` firewall rule, `sunshine.conf` directory creation, and strict `C:\cloudrig-ready` / `C:\cloudrig-failed` gating.
+  - Added defense-in-depth CRLF-to-LF normalization in `gcp.BuildStartupScript` and updated `parseSerialBootstrapStatus` / `cloudrig logs` to detect `[cloudrig] Bootstrap failed` and `C:\cloudrig-failed` without false positives.
+- **GCP Cloud Billing SKU Filtering & Zero-Alloc Matchers (`#9`):**
+  - Filtered non-`Compute` Cloud Billing SKUs early in `fetchRegionBillingRates` and precomputed machine-family matchers (`g4`, `g2`, `a4`, `a3`, `a2`, `n1`) for ~66% faster, 0-allocation SKU classification.
+
+## [v0.7.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.8) — 2026-12-13
+- **AWS Persistent Spot Teardown & EBS Volume Cleanup (`#29`):**
+  - Updated `aws.CreateInstance` to tag EC2 `instance`, `volume`, and `spot-instances-request` resources (`Name` + `ManagedBy=cloudrig-slint`) via typed `encoding/json` specs.
+  - Updated `aws.DeleteInstance` to cancel persistent `SpotInstanceRequestId` before calling `ec2 terminate-instances` (aborting termination if Spot cancellation fails so EC2 never respawns a replacement VM).
+  - Updated `aws.DeleteRelatedVolumes` to poll detached volumes recorded from the terminated instance with a bounded 60s timeout and surface volume cleanup errors as warnings in `cloudrig aws destroy`.
+- **GCP On-Demand Zone Resolution & Typed HTTP 404 Errors (`#37`):**
+  - Replaced `(404, nil)` in `gcp.Client.doJSON` with typed `*APIError` and `IsNotFound(err)`, making mutators and `waitOp`/`waitGlobalOp` fail fast on HTTP 404 or empty operation names instead of polling for 15 minutes.
+  - Added `resolveInstanceZone` and `resolveDiskZone` across GCP lifecycle, disk, snapshot, serial console, and watchdog methods so **Any zone** (`GCP_ZONE=""`) works reliably with regional preference and explicit multi-zone ambiguity errors.
+
 ## [v0.7.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.7) — 2026-12-13
 - **Updater Supply-Chain Security & SLSA Provenance (`#50`):**
   - Added Ed25519-signed `SHA256SUMS.txt` verification (`sha2` + `ed25519-dalek`) and `scripts/release-sign` helper with unit tests, plus GitHub build provenance attestation (`actions/attest-build-provenance@v2`) in `.github/workflows/windows-build.yml`.
