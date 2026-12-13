@@ -24,6 +24,83 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAction {
+    args: Vec<String>,
+    label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSection {
+    Gcp,
+    Aws,
+    Windows,
+    Own,
+    Streaming,
+    Safety,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DirtySections {
+    gcp: bool,
+    aws: bool,
+    windows: bool,
+    own: bool,
+    streaming: bool,
+    safety: bool,
+}
+
+impl DirtySections {
+    fn from_state(state: &AppState<'_>) -> Self {
+        Self {
+            gcp: state.get_gcp_dirty(),
+            aws: state.get_aws_dirty(),
+            windows: state.get_windows_dirty(),
+            own: state.get_own_dirty(),
+            streaming: state.get_streaming_dirty(),
+            safety: state.get_safety_dirty(),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.gcp || self.aws || self.windows || self.own || self.streaming || self.safety
+    }
+
+    fn is_dirty(self, section: ConfigSection) -> bool {
+        match section {
+            ConfigSection::Gcp => self.gcp,
+            ConfigSection::Aws => self.aws,
+            ConfigSection::Windows => self.windows,
+            ConfigSection::Own => self.own,
+            ConfigSection::Streaming => self.streaming,
+            ConfigSection::Safety => self.safety,
+        }
+    }
+
+    fn dirty_labels(self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.gcp {
+            labels.push("GCP");
+        }
+        if self.aws {
+            labels.push("AWS");
+        }
+        if self.windows {
+            labels.push("Windows");
+        }
+        if self.own {
+            labels.push("Own PC");
+        }
+        if self.streaming {
+            labels.push("Streaming");
+        }
+        if self.safety {
+            labels.push("Safety");
+        }
+        labels
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StoredLog {
     text: SharedString,
@@ -96,7 +173,12 @@ impl LogBuffer {
         self.append_at(line, Instant::now(), AppController::utc_hms)
     }
 
-    fn append_at(&mut self, line: String, now: Instant, utc_hms: impl FnOnce() -> String) -> bool {
+    fn append_at(
+        &mut self,
+        line: String,
+        now: Instant,
+        utc_hms: impl FnOnce() -> String,
+    ) -> bool {
         let (has_ts, body) = parse_log_line(&line);
         if body.is_empty() {
             return false;
@@ -195,12 +277,14 @@ pub struct AppController {
     currency: Currency,
     backend_ok: bool,
     busy: bool,
+    pending_action: Option<PendingAction>,
     updating: bool,
     testing_latency: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
     selected_gpu_count: f64,
+    aws_selected_gpu_count: f64,
     gpu_count_options: Vec<String>,
     gpu_type_options: Vec<String>,
     selected_vm_name: Option<String>,
@@ -245,12 +329,14 @@ impl AppController {
             currency: Currency::Myr,
             backend_ok,
             busy: false,
+            pending_action: None,
             updating: false,
             testing_latency: false,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
             selected_gpu_count: 1.0,
+            aws_selected_gpu_count: 1.0,
             gpu_count_options: Vec::new(),
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
@@ -347,8 +433,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_select_provider(move |idx| {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut()
-                        .select_provider(&ui, Provider::from_index(idx));
+                    ctrl.borrow_mut().select_provider(&ui, Provider::from_index(idx));
                 }
             });
         }
@@ -361,14 +446,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.currency = Currency::from_index(idx);
                     ui.global::<AppState>().set_currency_index(idx);
-                    c.push_ui_log(
-                        &ui,
-                        "ui",
-                        format!(
-                            "Switched display currency to {}",
-                            if idx == 1 { "USD ($)" } else { "MYR (RM)" }
-                        ),
-                    );
+                    c.push_ui_log(&ui, "ui", format!("Switched display currency to {}", if idx == 1 { "USD ($)" } else { "MYR (RM)" }));
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
@@ -434,8 +512,7 @@ impl AppController {
             let weak = ui.as_weak();
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppState>()
-                        .set_error_hint(SharedString::default());
+                    ui.global::<AppState>().set_error_hint(SharedString::default());
                 }
             });
         }
@@ -519,12 +596,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let args = match c.provider {
                         Provider::Gcp => {
-                            let mut a = vec![
-                                "gcp".into(),
-                                "stop".into(),
-                                "--name".into(),
-                                name.to_string(),
-                            ];
+                            let mut a = vec!["gcp".into(), "stop".into(), "--name".into(), name.to_string()];
                             if !location.is_empty() {
                                 a.push("--zone".into());
                                 a.push(location.to_string());
@@ -552,11 +624,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let name_str = name.to_string();
-                    c.selected_vm_name = if name_str.is_empty() {
-                        None
-                    } else {
-                        Some(name_str)
-                    };
+                    c.selected_vm_name = if name_str.is_empty() { None } else { Some(name_str) };
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_cost_estimator(&ui);
                 }
@@ -568,11 +636,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_play_own_pc(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["own".into(), "open".into()],
-                        "Play Own PC",
-                    );
+                    ctrl.borrow_mut()
+                        .start_action(&ui, vec!["own".into(), "open".into()], "Play Own PC");
                 }
             });
         }
@@ -680,11 +745,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.gpu_filter_index = idx;
                     ui.global::<AppState>().set_gpu_filter_index(idx);
-                    let lbl = match idx {
-                        1 => "NVIDIA",
-                        2 => "Google / Other",
-                        _ => "All",
-                    };
+                    let lbl = match idx { 1 => "NVIDIA", 2 => "Google / Other", _ => "All" };
                     c.push_ui_log(&ui, "ui", format!("GPU vendor filter set to {lbl}"));
                     c.sync_gpu_presets(&ui);
                 }
@@ -699,11 +760,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.selected_gpu_type_index = idx;
                     ui.global::<AppState>().set_selected_gpu_type_index(idx);
-                    let fam = c
-                        .gpu_type_options
-                        .get(idx as usize)
-                        .cloned()
-                        .unwrap_or_else(|| "All GPUs".into());
+                    let fam = c.gpu_type_options.get(idx as usize).cloned().unwrap_or_else(|| "All GPUs".into());
                     c.push_ui_log(&ui, "ui", format!("GPU type filter set to {fam}"));
                     c.sync_gpu_presets(&ui);
                     c.sync_hero_metrics(&ui);
@@ -748,13 +805,7 @@ impl AppController {
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
                     c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
                     c.sync_vm_specs(&ui);
-                    c.save_entries(
-                        &ui,
-                        "machine",
-                        "VM OS Mode",
-                        vec![("VM_OS_MODE".into(), val.into())],
-                        false,
-                    );
+                    c.save_entries(&ui, "machine", "VM OS Mode", vec![("VM_OS_MODE".into(), val.into())], false);
                 }
             });
         }
@@ -775,13 +826,7 @@ impl AppController {
                     c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(
-                        &ui,
-                        "machine",
-                        "Disk Type",
-                        vec![(key.into(), val.into())],
-                        false,
-                    );
+                    c.save_entries(&ui, "machine", "Disk Type", vec![(key.into(), val.into())], false);
                 }
             });
         }
@@ -796,24 +841,11 @@ impl AppController {
                     let val = settings::bool_to_env(enabled);
                     c.config.insert(key.into(), val.into());
                     ui.global::<AppState>().set_use_spot(enabled);
-                    c.push_ui_log(
-                        &ui,
-                        "ui",
-                        format!(
-                            "Provisioning model set to {}",
-                            if enabled { "Spot" } else { "On-Demand" }
-                        ),
-                    );
+                    c.push_ui_log(&ui, "ui", format!("Provisioning model set to {}", if enabled { "Spot" } else { "On-Demand" }));
                     c.sync_hero_metrics(&ui);
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(
-                        &ui,
-                        "machine",
-                        "Provisioning Mode",
-                        vec![(key.into(), val.into())],
-                        false,
-                    );
+                    c.save_entries(&ui, "machine", "Provisioning Mode", vec![(key.into(), val.into())], false);
                 }
             });
         }
@@ -898,13 +930,7 @@ impl AppController {
                     let val = if enabled { "1" } else { "0" };
                     c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
                     ui.global::<AppState>().set_auto_stop_on_exit(enabled);
-                    c.save_entries(
-                        &ui,
-                        "safety",
-                        "Auto-Stop setting",
-                        vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())],
-                        false,
-                    );
+                    c.save_entries(&ui, "safety", "Auto-Stop setting", vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())], false);
                 }
             });
         }
@@ -1097,18 +1123,12 @@ impl AppController {
                             false,
                         );
                     } else if let Err(err) = updater::save_github_token(&token) {
-                        c.push_log(
-                            &ui,
-                            format!("[WARN] Could not save GitHub token to .env: {err}"),
-                        );
+                        c.push_log(&ui, format!("[WARN] Could not save GitHub token to .env: {err}"));
                     }
                     state.set_update_status_level("info".into());
-                    state.set_update_status_text(
-                        "Verifying GitHub token & checking releases...".into(),
-                    );
+                    state.set_update_status_text("Verifying GitHub token & checking releases...".into());
                     state.set_banner_ok(true);
-                    state
-                        .set_banner_text("Verifying GitHub token & checking for updates...".into());
+                    state.set_banner_text("Verifying GitHub token & checking for updates...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
                 }
             });
@@ -1177,10 +1197,18 @@ impl AppController {
                         state.set_game_res(val.into());
                         c.config.insert("GAME_RES".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
+                        c.sync_vm_specs(&ui);
+                        c.save_entries(
+                            &ui,
+                            "streaming",
+                            "Stream Resolution",
+                            vec![("GAME_RES".into(), val.into())],
+                            false,
+                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
+                        c.sync_vm_specs(&ui);
                     }
-                    c.sync_vm_specs(&ui);
                 }
             });
         }
@@ -1197,10 +1225,18 @@ impl AppController {
                         state.set_game_fps(val.into());
                         c.config.insert("GAME_FPS".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
+                        c.sync_vm_specs(&ui);
+                        c.save_entries(
+                            &ui,
+                            "streaming",
+                            "Stream Frame Rate",
+                            vec![("GAME_FPS".into(), val.into())],
+                            false,
+                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
+                        c.sync_vm_specs(&ui);
                     }
-                    c.sync_vm_specs(&ui);
                 }
             });
         }
@@ -1218,24 +1254,23 @@ impl AppController {
                         c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
-                        c.push_ui_log(
+                        c.push_ui_log(&ui, "ui", format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"));
+                        c.sync_vm_specs(&ui);
+                        c.sync_cost_estimator(&ui);
+                        c.save_entries(
                             &ui,
-                            "ui",
-                            format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"),
+                            "streaming",
+                            "Stream Bitrate",
+                            vec![("GAME_BITRATE_KBPS".into(), val.into())],
+                            false,
                         );
                     } else {
-                        let kbps: f64 = state
-                            .get_game_bitrate_kbps()
-                            .trim()
-                            .parse()
-                            .unwrap_or(20000.0);
-                        state.set_game_bitrate_mbps_label(
-                            format!("{:.1} Mbps", kbps / 1000.0).into(),
-                        );
+                        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
+                        state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
                         c.push_ui_log(&ui, "ui", "Bitrate set to Custom");
+                        c.sync_vm_specs(&ui);
+                        c.sync_cost_estimator(&ui);
                     }
-                    c.sync_vm_specs(&ui);
-                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -1260,8 +1295,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.log_newest_first = !c.log_newest_first;
-                    ui.global::<AppState>()
-                        .set_log_newest_first(c.log_newest_first);
+                    ui.global::<AppState>().set_log_newest_first(c.log_newest_first);
                     c.sync_log_models(&ui);
                 }
             });
@@ -1313,13 +1347,16 @@ impl AppController {
                 }
                 BackendEvent::ConfigLoaded(map) => {
                     let key_count = map.len();
-                    self.config = map;
-                    self.selected_gpu_count = Self::parse_gpu_count(
-                        self.config
-                            .get("GCP_GPU_COUNT")
-                            .map(|s| s.as_str())
-                            .unwrap_or("1"),
-                    );
+                    let dirty = DirtySections::from_state(&ui.global::<AppState>());
+                    Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                    if !dirty.gcp {
+                        self.selected_gpu_count = Self::parse_gpu_count(
+                            self.config
+                                .get("GCP_GPU_COUNT")
+                                .map(|s| s.as_str())
+                                .unwrap_or("1"),
+                        );
+                    }
                     self.push_config_to_ui(ui);
                     self.update_setup_incomplete(ui);
                     self.sync_region_model(ui);
@@ -1327,11 +1364,18 @@ impl AppController {
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
+                    let skipped = dirty.dirty_labels();
+                    if !skipped.is_empty() {
+                        logs_dirty |= self.append_ui_log(
+                            "ui",
+                            format!(
+                                "Preserved unsaved edits in dirty section(s) during config reload: {}.",
+                                skipped.join(", ")
+                            ),
+                        );
+                    }
                     let env_path = self.env_path.clone();
-                    logs_dirty |= self.append_ui_log(
-                        "ui",
-                        format!("Configuration loaded ({key_count} keys from {env_path})."),
-                    );
+                    logs_dirty |= self.append_ui_log("ui", format!("Configuration loaded ({key_count} keys from {env_path})."));
                 }
                 BackendEvent::SettingsSaved {
                     section,
@@ -1365,12 +1409,25 @@ impl AppController {
                         }
                         state.set_last_saved_section(section.into());
                     }
-                    self.show_toast(ui, ok, message);
+                    self.show_toast(ui, ok, message.clone());
                     logs_dirty |= self.append_log(format!(
                         "{} [CONFIG] {detail}",
                         if ok { "[OK]" } else { "[ERROR]" }
                     ));
-                    if ok && refresh_cloud {
+                    if let Some(pending) = self.pending_action.take() {
+                        if ok {
+                            self.start_action(ui, pending.args, &pending.label);
+                        } else {
+                            let err_msg = format!(
+                                "Aborted {} because saving settings failed: {message}",
+                                pending.label
+                            );
+                            state.set_banner_ok(false);
+                            state.set_banner_text(err_msg.clone().into());
+                            self.show_toast(ui, false, err_msg.clone());
+                            logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
+                        }
+                    } else if ok && refresh_cloud {
                         self.refresh_all(ui);
                     }
                 }
@@ -1415,14 +1472,11 @@ impl AppController {
                     let status_msg = if self.bootstrap.ready {
                         "VM bootstrap complete — ready for Start & Play!".to_string()
                     } else {
-                        format!(
-                            "VM bootstrap still running — loaded {count} recent console line(s)."
-                        )
+                        format!("VM bootstrap still running — loaded {count} recent console line(s).")
                     };
                     state.set_banner_ok(true);
                     state.set_banner_text(status_msg.clone().into());
-                    logs_dirty |= self
-                        .append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                    logs_dirty |= self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
                 }
                 BackendEvent::BootstrapError(err) => {
                     let state = ui.global::<AppState>();
@@ -1539,8 +1593,10 @@ impl AppController {
                     };
                     state.set_banner_ok(reachable_count > 0);
                     state.set_banner_text(msg.clone().into());
-                    logs_dirty |=
-                        self.append_ui_log(if reachable_count > 0 { "ok" } else { "warn" }, msg);
+                    logs_dirty |= self.append_ui_log(
+                        if reachable_count > 0 { "ok" } else { "warn" },
+                        msg,
+                    );
                 }
                 BackendEvent::LatencyError(err) => {
                     self.testing_latency = false;
@@ -1595,8 +1651,10 @@ impl AppController {
                     }
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
-                    logs_dirty |= self
-                        .append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
+                    logs_dirty |= self.append_log(format!(
+                        "{} {message}",
+                        if ok { "[OK]" } else { "[ERROR]" }
+                    ));
                     if ok {
                         if let Some(exe) = restart_exe {
                             let exe_path = std::path::PathBuf::from(&exe);
@@ -1656,8 +1714,10 @@ impl AppController {
                     if was_dep_install {
                         self.show_toast(ui, ok, message.clone());
                     }
-                    logs_dirty |= self
-                        .append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
+                    logs_dirty |= self.append_log(format!(
+                        "{} {message}",
+                        if ok { "[OK]" } else { "[ERROR]" }
+                    ));
                     backend::fetch_status(self.tx.clone(), self.provider);
                     backend::fetch_deps(self.tx.clone());
                     if ok && message.contains("Custom") {
@@ -1690,14 +1750,7 @@ impl AppController {
         }
         self.provider = provider;
         self.selected_vm_name = None;
-        self.push_ui_log(
-            ui,
-            "ui",
-            format!(
-                "Switched active cloud provider to {}",
-                provider.short_label()
-            ),
-        );
+        self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
         self.running_since = None;
         self.running_started_unix = None;
@@ -1725,19 +1778,13 @@ impl AppController {
         self.push_ui_log(
             ui,
             "ui",
-            format!(
-                "Syncing {} cloud status, resources & live pricing...",
-                self.provider.short_label()
-            ),
+            format!("Syncing {} cloud status, resources & live pricing...", self.provider.short_label()),
         );
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text(
-            format!(
-                "Syncing {} cloud status & live Spot pricing...",
-                self.provider.short_label()
-            )
-            .into(),
+            format!("Syncing {} cloud status & live Spot pricing...", self.provider.short_label())
+                .into(),
         );
         backend::fetch_status(self.tx.clone(), self.provider);
         match self.provider {
@@ -1751,16 +1798,80 @@ impl AppController {
         }
     }
 
+    fn config_key_section(key: &str) -> Option<ConfigSection> {
+        match key {
+            "GCP_CREDENTIALS_FILE"
+            | "GCP_PROJECT"
+            | "GCP_INSTANCE_NAME"
+            | "GCP_NETWORK_TIER"
+            | "GCP_CUSTOM_IMAGE"
+            | "GCP_VWS_GPU"
+            | "GCP_GPU_COUNT"
+            | "GCP_DISK_GB"
+            | "GCP_GAMES_DISK_GB"
+            | "GCP_DISK_TYPE"
+            | "GCP_SPOT" => Some(ConfigSection::Gcp),
+            "AWS_INSTANCE_NAME"
+            | "AWS_CUSTOM_AMI"
+            | "AWS_DISK_GB"
+            | "AWS_DISK_TYPE"
+            | "AWS_SPOT" => Some(ConfigSection::Aws),
+            "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
+            "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
+            "TAILSCALE_AUTH_KEY"
+            | "TAILSCALE_HOSTNAME"
+            | "GAME_RES"
+            | "GAME_FPS"
+            | "GAME_BITRATE_KBPS"
+            | "GAME_DISPLAY_MODE"
+            | "GAME_VIDEO_CODEC"
+            | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
+            "GAME_AUTO_STOP_ON_EXIT"
+            | "GAME_IDLE_MIN"
+            | "GAME_MAX_SESSION_HOURS"
+            | "GCP_DAILY_STOP_CRON"
+            | "GCP_TIMEZONE" => Some(ConfigSection::Safety),
+            _ => None,
+        }
+    }
+
+    fn merge_config_respecting_dirty(
+        current: &mut BTreeMap<String, String>,
+        incoming: BTreeMap<String, String>,
+        dirty: DirtySections,
+    ) {
+        current.retain(|k, _| {
+            Self::config_key_section(k).is_some_and(|sec| dirty.is_dirty(sec))
+        });
+        for (k, v) in incoming {
+            if !Self::config_key_section(&k).is_some_and(|sec| dirty.is_dirty(sec)) {
+                current.insert(k, v);
+            }
+        }
+    }
+
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.busy {
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        if DirtySections::from_state(&ui.global::<AppState>()).any() {
+            self.pending_action = Some(PendingAction {
+                args,
+                label: label.to_string(),
+            });
+            self.push_ui_log(
+                ui,
+                "ui",
+                format!("Saving unsaved settings before running {label}..."),
+            );
+            self.save_all_settings_with_refresh(ui, false);
+            if !self.busy {
+                self.pending_action = None;
+            }
             return;
         }
         self.busy = true;
-        self.push_ui_log(
-            ui,
-            "ui",
-            format!("Action started: {label} (cloudrig {})", args.join(" ")),
-        );
+        self.push_ui_log(ui, "ui", format!("Action started: {label} (cloudrig {})", args.join(" ")));
         let state = ui.global::<AppState>();
         state.set_busy(true);
         state.set_banner_ok(true);
@@ -1791,8 +1902,7 @@ impl AppController {
                 info.latest_version.clone(),
                 info.asset_size,
             )
-        })
-        else {
+        }) else {
             return;
         };
         if asset_url.is_empty() {
@@ -2016,23 +2126,42 @@ impl AppController {
             return;
         }
         counts.sort_by(|a, b| a.total_cmp(b));
-        if !counts
-            .iter()
-            .any(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
-        {
-            let snapped = counts
-                .iter()
-                .copied()
-                .rfind(|&c| c <= self.selected_gpu_count + 0.001)
-                .unwrap_or(counts[0]);
-            self.selected_gpu_count = snapped;
-            self.config
-                .insert("GCP_GPU_COUNT".into(), Self::format_gpu_count(snapped));
-        }
+        let active_count = match self.provider {
+            Provider::Gcp => {
+                if !counts
+                    .iter()
+                    .any(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
+                {
+                    let snapped = counts
+                        .iter()
+                        .copied()
+                        .rfind(|&c| c <= self.selected_gpu_count + 0.001)
+                        .unwrap_or(counts[0]);
+                    self.selected_gpu_count = snapped;
+                    self.config
+                        .insert("GCP_GPU_COUNT".into(), Self::format_gpu_count(snapped));
+                }
+                self.selected_gpu_count
+            }
+            Provider::Aws => {
+                if !counts
+                    .iter()
+                    .any(|&c| Self::gpu_count_eq(c, self.aws_selected_gpu_count))
+                {
+                    let snapped = counts
+                        .iter()
+                        .copied()
+                        .rfind(|&c| c <= self.aws_selected_gpu_count + 0.001)
+                        .unwrap_or(counts[0]);
+                    self.aws_selected_gpu_count = snapped;
+                }
+                self.aws_selected_gpu_count
+            }
+        };
         let opts: Vec<String> = counts.iter().map(|&c| Self::format_gpu_count(c)).collect();
         let next_idx = counts
             .iter()
-            .position(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
+            .position(|&c| Self::gpu_count_eq(c, active_count))
             .unwrap_or(0) as i32;
         self.gpu_count_options = opts.clone();
         let labels: Vec<SharedString> = opts.into_iter().map(SharedString::from).collect();
@@ -2048,22 +2177,33 @@ impl AppController {
             .unwrap_or_else(|| "1".into());
         let parsed = Self::parse_gpu_count(&code);
         let formatted = Self::format_gpu_count(parsed);
-        self.selected_gpu_count = parsed;
         ui.global::<AppState>().set_selected_gpu_count_index(idx);
-        self.config
-            .insert("GCP_GPU_COUNT".into(), formatted.clone());
-        self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
-        self.sync_gpu_presets(ui);
-        self.sync_hero_metrics(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "machine",
-            "GPU Count",
-            vec![("GCP_GPU_COUNT".into(), formatted)],
-            false,
-        );
+        match self.provider {
+            Provider::Gcp => {
+                self.selected_gpu_count = parsed;
+                self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+                self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+                self.save_entries(
+                    ui,
+                    "machine",
+                    "GPU Count",
+                    vec![("GCP_GPU_COUNT".into(), formatted)],
+                    false,
+                );
+            }
+            Provider::Aws => {
+                self.aws_selected_gpu_count = parsed;
+                self.push_ui_log(ui, "ui", format!("AWS GPU count filter changed to {formatted}"));
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+            }
+        }
     }
 
     fn select_region(&mut self, ui: &AppWindow, idx: i32) {
@@ -2076,11 +2216,7 @@ impl AppController {
                 // Default zone to "Any" (empty GCP_ZONE) so all zones in the region are discovered.
                 self.config.insert("GCP_REGION".into(), code.clone());
                 self.config.insert("GCP_ZONE".into(), String::new());
-                self.push_ui_log(
-                    ui,
-                    "ui",
-                    format!("GCP Region changed to {code} (Zone: Any)"),
-                );
+                self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (Zone: Any)"));
                 self.sync_zone_dropdown(ui, &code, "");
                 self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
@@ -2101,13 +2237,7 @@ impl AppController {
                 ui.global::<AppState>().set_selected_region_index(idx);
                 self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
-                self.save_entries(
-                    ui,
-                    "machine",
-                    "AWS Region",
-                    vec![("AWS_REGION".into(), code)],
-                    true,
-                );
+                self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], true);
             }
         }
     }
@@ -2126,24 +2256,14 @@ impl AppController {
             self.region_codes
                 .get(r_idx as usize)
                 .cloned()
-                .or_else(|| {
-                    self.config
-                        .get("GCP_REGION")
-                        .cloned()
-                        .filter(|s| !s.is_empty())
-                })
+                .or_else(|| self.config.get("GCP_REGION").cloned().filter(|s| !s.is_empty()))
                 .unwrap_or_default()
         };
         if !active_region.is_empty() {
-            self.config
-                .insert("GCP_REGION".into(), active_region.clone());
+            self.config.insert("GCP_REGION".into(), active_region.clone());
         }
         self.config.insert("GCP_ZONE".into(), code.clone());
-        let label = if code.is_empty() {
-            "Any"
-        } else {
-            code.as_str()
-        };
+        let label = if code.is_empty() { "Any" } else { code.as_str() };
         self.push_ui_log(ui, "ui", format!("GCP Zone changed to {label}"));
         ui.global::<AppState>().set_selected_zone_index(idx);
         self.sync_hero_metrics(ui);
@@ -2170,8 +2290,7 @@ impl AppController {
                 {
                     let formatted = Self::format_gpu_count(fixed_count);
                     self.selected_gpu_count = fixed_count;
-                    self.config
-                        .insert("GCP_GPU_COUNT".into(), formatted.clone());
+                    self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
                     entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
                 entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
@@ -2238,6 +2357,9 @@ impl AppController {
             network_tier_index: state.get_gcp_network_tier_index(),
             custom_image: state.get_gcp_custom_image().to_string(),
             vws_gpu: state.get_gcp_vws_gpu(),
+            disk_gb: state.get_gcp_disk_gb().to_string(),
+            games_disk_gb: state.get_gcp_games_disk_gb().to_string(),
+            disk_type_index: state.get_gcp_disk_type_index(),
         }
     }
 
@@ -2245,6 +2367,8 @@ impl AppController {
         settings::AwsSettings {
             instance_name: state.get_aws_instance_name().to_string(),
             custom_ami: state.get_aws_windows_ami().to_string(),
+            disk_gb: state.get_aws_disk_gb().to_string(),
+            disk_type_index: state.get_aws_disk_type_index(),
         }
     }
 
@@ -2292,13 +2416,7 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "gcp",
-            "GCP settings",
-            entries,
-            self.provider == Provider::Gcp,
-        );
+        self.save_entries(ui, "gcp", "GCP settings", entries, self.provider == Provider::Gcp);
     }
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
@@ -2306,19 +2424,13 @@ impl AppController {
         let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
-        self.save_entries(
-            ui,
-            "aws",
-            "AWS settings",
-            entries,
-            self.provider == Provider::Aws,
-        );
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
     }
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
+        let entries = settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
@@ -2326,16 +2438,14 @@ impl AppController {
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
+        let entries = settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
+        let entries = settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
@@ -2353,18 +2463,17 @@ impl AppController {
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
+        self.save_all_settings_with_refresh(ui, true);
+    }
+
+    fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
         let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
             provider: self.provider,
             gcp: Self::gcp_settings_from_state(&state),
             gcp_gpu_count: Self::format_gpu_count(self.selected_gpu_count),
-            gcp_disk_gb: state.get_gcp_disk_gb().to_string(),
-            gcp_games_disk_gb: state.get_gcp_games_disk_gb().to_string(),
-            gcp_disk_type_index: state.get_gcp_disk_type_index(),
             aws: Self::aws_settings_from_state(&state),
-            aws_disk_gb: state.get_aws_disk_gb().to_string(),
-            aws_disk_type_index: state.get_aws_disk_type_index(),
             use_spot: state.get_use_spot(),
             vm_os_mode_index: state.get_vm_os_mode_index(),
             windows: Self::windows_settings_from_state(&state),
@@ -2379,11 +2488,12 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "all", "All settings", entries, true);
+        self.save_entries(ui, "all", "All settings", entries, refresh_cloud);
     }
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let dirty = DirtySections::from_state(&state);
         let get = |k: &str, default: &str| -> String {
             self.config
                 .get(k)
@@ -2392,83 +2502,105 @@ impl AppController {
                 .unwrap_or_else(|| default.to_string())
         };
 
-        state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
-        state.set_gcp_project(get("GCP_PROJECT", "").into());
-        state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
-        state.set_gcp_network_tier_index(settings::gcp_network_tier_from_env(&get(
-            "GCP_NETWORK_TIER",
-            "STANDARD",
-        )));
-        state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
-        state.set_gcp_vws_gpu(matches!(
-            get("GCP_VWS_GPU", "0").as_str(),
-            "1" | "true" | "TRUE" | "yes"
-        ));
-        let gpu_cnt = Self::parse_gpu_count(&get("GCP_GPU_COUNT", "1"));
-        let cnt_idx = self
-            .gpu_count_options
-            .iter()
-            .position(|o| Self::gpu_count_eq(Self::parse_gpu_count(o), gpu_cnt))
-            .unwrap_or(0) as i32;
-        state.set_selected_gpu_count_index(cnt_idx);
-        state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
-        state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
-        state.set_gcp_disk_type_index(settings::gcp_disk_type_from_env(&get(
-            "GCP_DISK_TYPE",
-            "pd-balanced",
-        )));
+        if !dirty.gcp {
+            state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
+            state.set_gcp_project(get("GCP_PROJECT", "").into());
+            state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
+            state.set_gcp_network_tier_index(settings::gcp_network_tier_from_env(&get(
+                "GCP_NETWORK_TIER",
+                "STANDARD",
+            )));
+            state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
+            state.set_gcp_vws_gpu(matches!(
+                get("GCP_VWS_GPU", "0").as_str(),
+                "1" | "true" | "TRUE" | "yes"
+            ));
+            if self.provider == Provider::Gcp {
+                let gpu_cnt = Self::parse_gpu_count(&get("GCP_GPU_COUNT", "1"));
+                let cnt_idx = self
+                    .gpu_count_options
+                    .iter()
+                    .position(|o| Self::gpu_count_eq(Self::parse_gpu_count(o), gpu_cnt))
+                    .unwrap_or(0) as i32;
+                state.set_selected_gpu_count_index(cnt_idx);
+            }
+            state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
+            state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
+            state.set_gcp_disk_type_index(settings::gcp_disk_type_from_env(&get(
+                "GCP_DISK_TYPE",
+                "pd-balanced",
+            )));
+        }
 
-        state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
-        state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
-        state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
-        state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
-            "AWS_DISK_TYPE",
-            "gp3",
-        )));
-        state.set_use_spot(self.is_spot_enabled());
+        if !dirty.aws {
+            state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
+            state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
+            state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+            state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
+                "AWS_DISK_TYPE",
+                "gp3",
+            )));
+        }
 
-        state.set_vm_os_mode_index(settings::vm_os_mode_from_env(&get("VM_OS_MODE", "linux")));
-        state.set_win_dd_image_url(get("WIN_DD_IMAGE_URL", "").into());
-        state.set_win_password(get("WIN_PASSWORD", "").into());
+        let active_provider_dirty = match self.provider {
+            Provider::Gcp => dirty.gcp,
+            Provider::Aws => dirty.aws,
+        };
+        if !active_provider_dirty {
+            state.set_use_spot(self.is_spot_enabled());
+        }
 
-        state.set_own_host(get("OWN_HOST", "").into());
-        state.set_own_mac(get("OWN_MAC", "").into());
+        if !dirty.windows {
+            state.set_vm_os_mode_index(settings::vm_os_mode_from_env(&get("VM_OS_MODE", "linux")));
+            state.set_win_dd_image_url(get("WIN_DD_IMAGE_URL", "").into());
+            state.set_win_password(get("WIN_PASSWORD", "").into());
+        }
 
-        state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
-        state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
-        let res_val = get("GAME_RES", "1920x1080");
-        state.set_game_res(res_val.clone().into());
-        state.set_game_res_index(Self::res_index_from_value(&res_val));
-        let fps_val = get("GAME_FPS", "60");
-        state.set_game_fps(fps_val.clone().into());
-        state.set_game_fps_index(Self::fps_index_from_value(&fps_val));
-        let br_val = get("GAME_BITRATE_KBPS", "20000");
-        state.set_game_bitrate_kbps(br_val.clone().into());
-        state.set_game_bitrate_index(Self::bitrate_index_from_value(&br_val));
-        let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
-        state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
+        if !dirty.own {
+            state.set_own_host(get("OWN_HOST", "").into());
+            state.set_own_mac(get("OWN_MAC", "").into());
+        }
 
-        state.set_display_mode_index(settings::game_display_mode_from_env(&get(
-            "GAME_DISPLAY_MODE",
-            "fullscreen",
-        )));
-        state.set_video_codec_index(settings::game_video_codec_from_env(&get(
-            "GAME_VIDEO_CODEC",
-            "auto",
-        )));
-        state.set_game_perf_overlay(matches!(
-            get("GAME_PERF_OVERLAY", "0").as_str(),
-            "1" | "true" | "TRUE" | "yes"
-        ));
+        if !dirty.streaming {
+            state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
+            state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
+            let res_val = get("GAME_RES", "1920x1080");
+            state.set_game_res(res_val.clone().into());
+            state.set_game_res_index(Self::res_index_from_value(&res_val));
+            let fps_val = get("GAME_FPS", "60");
+            state.set_game_fps(fps_val.clone().into());
+            state.set_game_fps_index(Self::fps_index_from_value(&fps_val));
+            let br_val = get("GAME_BITRATE_KBPS", "20000");
+            state.set_game_bitrate_kbps(br_val.clone().into());
+            state.set_game_bitrate_index(Self::bitrate_index_from_value(&br_val));
+            let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
+            state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
 
-        state.set_auto_stop_on_exit(!matches!(
-            get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
-            "0" | "false" | "FALSE" | "no"
-        ));
-        state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
-        state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
-        state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
-        state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            state.set_display_mode_index(settings::game_display_mode_from_env(&get(
+                "GAME_DISPLAY_MODE",
+                "fullscreen",
+            )));
+            state.set_video_codec_index(settings::game_video_codec_from_env(&get(
+                "GAME_VIDEO_CODEC",
+                "auto",
+            )));
+            state.set_game_perf_overlay(matches!(
+                get("GAME_PERF_OVERLAY", "0").as_str(),
+                "1" | "true" | "TRUE" | "yes"
+            ));
+        }
+
+        if !dirty.safety {
+            state.set_auto_stop_on_exit(!matches!(
+                get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
+                "0" | "false" | "FALSE" | "no"
+            ));
+            state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
+            state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
+            state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+        }
+
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -2513,11 +2645,7 @@ impl AppController {
 
     fn vm_is_missing(&self) -> bool {
         let s = self.status.state.to_ascii_uppercase();
-        !self.status.exists
-            || s.is_empty()
-            || s == "NOT_FOUND"
-            || s == "NOT_CREATED"
-            || s == "UNKNOWN"
+        !self.status.exists || s.is_empty() || s == "NOT_FOUND" || s == "NOT_CREATED" || s == "UNKNOWN"
     }
 
     fn is_spot_enabled(&self) -> bool {
@@ -2572,13 +2700,8 @@ impl AppController {
                         .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
                         .or_else(|| d.presets.iter().find(|p| p.machine_type == mt))
                 }) {
-                    let (spot_usd, ondemand_usd) =
-                        self.attachable_preset_prices(p, self.selected_gpu_count);
-                    if spot {
-                        spot_usd
-                    } else {
-                        ondemand_usd
-                    }
+                    let (spot_usd, ondemand_usd) = self.attachable_preset_prices(p, self.selected_gpu_count);
+                    if spot { spot_usd } else { ondemand_usd }
                 } else {
                     0.0
                 }
@@ -2619,7 +2742,11 @@ impl AppController {
                 if !self.status.zone.is_empty() {
                     gcp_zone_label(&self.status.zone)
                 } else {
-                    let cfg_zone = self.config.get("GCP_ZONE").map(|s| s.trim()).unwrap_or("");
+                    let cfg_zone = self
+                        .config
+                        .get("GCP_ZONE")
+                        .map(|s| s.trim())
+                        .unwrap_or("");
                     if !cfg_zone.is_empty() && !cfg_zone.eq_ignore_ascii_case("any") {
                         gcp_zone_label(cfg_zone)
                     } else {
@@ -2686,8 +2813,7 @@ impl AppController {
                 .unwrap_or(start_unix);
             Some(now_unix.saturating_sub(start_unix).max(0) as u64)
         } else {
-            self.running_since
-                .map(|started| started.elapsed().as_secs())
+            self.running_since.map(|started| started.elapsed().as_secs())
         };
 
         if let Some(secs) = elapsed_secs {
@@ -2734,15 +2860,14 @@ impl AppController {
             codes.push(z);
         }
 
-        let selected_idx =
-            if current_zone.trim().is_empty() || current_zone.eq_ignore_ascii_case("any") {
-                0
-            } else {
-                codes
-                    .iter()
-                    .position(|z| !z.is_empty() && z == current_zone)
-                    .unwrap_or(0) as i32
-            };
+        let selected_idx = if current_zone.trim().is_empty() || current_zone.eq_ignore_ascii_case("any") {
+            0
+        } else {
+            codes
+                .iter()
+                .position(|z| !z.is_empty() && z == current_zone)
+                .unwrap_or(0) as i32
+        };
         self.zone_codes = codes;
         let state = ui.global::<AppState>();
         state.set_zone_options(ModelRc::new(VecModel::from(labels)));
@@ -2837,10 +2962,7 @@ impl AppController {
         let can_use_fastest = !rep.recommended_region.is_empty()
             && !active_region.is_empty()
             && active_region != rep.recommended_region
-            && self
-                .region_codes
-                .iter()
-                .any(|r| r == &rep.recommended_region);
+            && self.region_codes.iter().any(|r| r == &rep.recommended_region);
         state.set_can_use_fastest_region(can_use_fastest);
     }
 
@@ -2920,7 +3042,10 @@ impl AppController {
                 let selected_region_idx = if regions.is_empty() {
                     -1
                 } else {
-                    regions.iter().position(|r| r == &cur_region).unwrap_or(0) as i32
+                    regions
+                        .iter()
+                        .position(|r| r == &cur_region)
+                        .unwrap_or(0) as i32
                 };
                 let region_labels: Vec<SharedString> = regions
                     .iter()
@@ -2954,7 +3079,11 @@ impl AppController {
                         }
                     }
                 }
-                let current = self.config.get("AWS_REGION").cloned().unwrap_or_default();
+                let current = self
+                    .config
+                    .get("AWS_REGION")
+                    .cloned()
+                    .unwrap_or_default();
                 if !current.is_empty() && !list.iter().any(|c| c == &current) {
                     list.insert(0, current.clone());
                 }
@@ -3048,10 +3177,7 @@ impl AppController {
             return false;
         }
         if self.selected_gpu_type_index > 0 {
-            if let Some(target) = self
-                .gpu_type_options
-                .get(self.selected_gpu_type_index as usize)
-            {
+            if let Some(target) = self.gpu_type_options.get(self.selected_gpu_type_index as usize) {
                 let family = Self::gpu_display_family(gpu_type, gpu_label);
                 if !family.eq_ignore_ascii_case(target) {
                     return false;
@@ -3109,7 +3235,10 @@ impl AppController {
         self.sync_gpu_type_options(ui);
         self.sync_gpu_count_options(ui);
         let mut rows: Vec<GpuPresetRow> = Vec::new();
-        let count = self.selected_gpu_count;
+        let count = match self.provider {
+            Provider::Gcp => self.selected_gpu_count,
+            Provider::Aws => self.aws_selected_gpu_count,
+        };
 
         match self.provider {
             Provider::Gcp => {
@@ -3127,9 +3256,7 @@ impl AppController {
                             if !Self::gpu_count_eq(p.effective_gpu_count(), count) {
                                 continue;
                             }
-                        } else if count < 0.999
-                            || count > p.effective_max_gpu_count() as f64 + 0.001
-                        {
+                        } else if count < 0.999 || count > p.effective_max_gpu_count() as f64 + 0.001 {
                             continue;
                         }
                         let (spot_usd, ondemand_usd) = if p.effective_built_in() {
@@ -3230,11 +3357,7 @@ impl AppController {
             "Linux (Ubuntu 22.04 + NVIDIA + Steam)".to_string()
         };
 
-        let prov_mode = if self.is_spot_enabled() {
-            "Spot"
-        } else {
-            "On-Demand"
-        };
+        let prov_mode = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
         let machine_text = match self.provider {
             Provider::Gcp => {
                 let mt = self
@@ -3259,13 +3382,7 @@ impl AppController {
                     let cnt = disc_preset
                         .filter(|p| p.effective_built_in())
                         .map(|p| p.effective_gpu_count())
-                        .unwrap_or_else(|| {
-                            if self.selected_gpu_count > 0.0 {
-                                self.selected_gpu_count
-                            } else {
-                                1.0
-                            }
-                        });
+                        .unwrap_or_else(|| if self.selected_gpu_count > 0.0 { self.selected_gpu_count } else { 1.0 });
                     if gpu.is_empty() {
                         format!("{mt} ({prov_mode})")
                     } else if Self::gpu_count_eq(cnt, 1.0) {
@@ -3305,19 +3422,11 @@ impl AppController {
         };
 
         let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
-        let kbps: f64 = state
-            .get_game_bitrate_kbps()
-            .trim()
-            .parse()
-            .unwrap_or(20000.0);
+        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
         state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
         let stream_text = format!(
             "{} · {} @ {} FPS · {:.1} Mbps ({:.0} kbps)",
-            if self.provider == Provider::Gcp {
-                tier
-            } else {
-                "EC2"
-            },
+            if self.provider == Provider::Gcp { tier } else { "EC2" },
             state.get_game_res(),
             state.get_game_fps(),
             kbps / 1000.0,
@@ -3348,8 +3457,9 @@ impl AppController {
                 .cloned()
                 .unwrap_or_else(|| "g4dn.xlarge".into()),
         };
-        let mut est_options: Vec<SharedString> =
-            vec![format!("Configured VM ({configured_shape})").into()];
+        let mut est_options: Vec<SharedString> = vec![
+            format!("Configured VM ({configured_shape})").into(),
+        ];
 
         // Collect discovered VMs for the active provider
         let discovered_names: Vec<String> = match self.provider {
@@ -3395,21 +3505,15 @@ impl AppController {
                         } else {
                             v.machine_type.clone()
                         };
-                        let hr_usd =
-                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
+                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
                         let rate_lbl = format!(
                             "{} {}",
                             self.format_rate(hr_usd),
                             if v.spot { "Spot" } else { "On-Demand" }
                         );
                         est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
+                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
+                                .into(),
                         );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
@@ -3424,11 +3528,7 @@ impl AppController {
                         });
                     }
                     for d in &disc.disks {
-                        let status_lbl = if d.in_use {
-                            "Attached"
-                        } else {
-                            "Unattached (Billed)"
-                        };
+                        let status_lbl = if d.in_use { "Attached" } else { "Unattached (Billed)" };
                         res_rows.push(ResourceRow {
                             kind: "Disk".into(),
                             name: d.name.clone().into(),
@@ -3459,8 +3559,7 @@ impl AppController {
                         res_rows.push(ResourceRow {
                             kind: "Schedule".into(),
                             name: sc.name.clone().into(),
-                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone)
-                                .into(),
+                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone).into(),
                             status: "Armed".into(),
                             warn: false,
                         });
@@ -3489,13 +3588,8 @@ impl AppController {
                             if v.spot { "Spot" } else { "On-Demand" }
                         );
                         est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
+                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
+                                .into(),
                         );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
@@ -3544,19 +3638,18 @@ impl AppController {
         let monthly_hours = (self.hours_per_week as f64) * 4.33;
 
         // Check if a specific VM from the Multi-VM tracker is selected
-        let selected_vm =
-            self.selected_vm_name
-                .as_deref()
-                .and_then(|sel_name| match self.provider {
-                    Provider::Gcp => self
-                        .gcp_disc
-                        .as_ref()
-                        .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
-                    Provider::Aws => self
-                        .aws_disc
-                        .as_ref()
-                        .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
-                });
+        let selected_vm = self.selected_vm_name.as_deref().and_then(|sel_name| {
+            match self.provider {
+                Provider::Gcp => self
+                    .gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+                Provider::Aws => self
+                    .aws_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+            }
+        });
 
         let (hourly_usd, pricing_tag) = if let Some(vm) = selected_vm {
             let rate = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
@@ -3564,11 +3657,7 @@ impl AppController {
             (rate, tag)
         } else {
             let rate = self.current_spot_usd_per_hr();
-            let tag = if self.is_spot_enabled() {
-                "Spot"
-            } else {
-                "On-Demand"
-            };
+            let tag = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
             (rate, tag)
         };
 
@@ -3577,11 +3666,7 @@ impl AppController {
         let total_disk_gb: f64 = match self.provider {
             Provider::Gcp => {
                 let os_gb: f64 = state.get_gcp_disk_gb().trim().parse().unwrap_or(60.0);
-                let games_gb: f64 = state
-                    .get_gcp_games_disk_gb()
-                    .trim()
-                    .parse()
-                    .unwrap_or(100.0);
+                let games_gb: f64 = state.get_gcp_games_disk_gb().trim().parse().unwrap_or(100.0);
                 os_gb + games_gb
             }
             Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
@@ -3612,16 +3697,10 @@ impl AppController {
 
         state.set_monthly_hours_label(format!("({:.0} hrs/month)", monthly_hours).into());
         state.set_monthly_compute_text(self.format_money(monthly_compute_usd).into());
-        state.set_monthly_compute_sub(
-            format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into(),
-        );
+        state.set_monthly_compute_sub(format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into());
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
         state.set_monthly_disk_sub(
-            format!(
-                "{:.0} GB {} (${:.2}/GB)",
-                total_disk_gb, disk_type_lbl, disk_rate_usd
-            )
-            .into(),
+            format!("{:.0} GB {} (${:.2}/GB)", total_disk_gb, disk_type_lbl, disk_rate_usd).into(),
         );
         state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
         state.set_monthly_egress_free(monthly_egress_usd < 0.01);
@@ -3634,8 +3713,9 @@ impl AppController {
             )
             .into(),
         );
-        state
-            .set_monthly_total_text(format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into());
+        state.set_monthly_total_text(
+            format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
+        );
         state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
         let tip = match self.provider {
             Provider::Gcp => {
@@ -3668,16 +3748,11 @@ impl AppController {
             let usage_note = if running {
                 format!("RUNNING ({} live)", self.format_rate(hourly_usd))
             } else {
-                format!(
-                    "{} (Disk only: {}/mo)",
-                    vm.status.to_ascii_uppercase(),
-                    self.format_money(monthly_disk_usd)
-                )
+                format!("{} (Disk only: {}/mo)", vm.status.to_ascii_uppercase(), self.format_money(monthly_disk_usd))
             };
             state.set_selected_vm_name(vm.name.clone().into());
             state.set_selected_vm_summary(
-                format!("{shape} · {loc} · {pricing_tag} · {total_disk_gb:.0} GB {disk_type_lbl}")
-                    .into(),
+                format!("{shape} · {loc} · {pricing_tag} · {total_disk_gb:.0} GB {disk_type_lbl}").into(),
             );
             state.set_selected_vm_hourly_text(
                 format!("{} ({pricing_tag})", self.format_rate(hourly_usd)).into(),
@@ -3746,11 +3821,7 @@ impl AppController {
         let total = if rep.total_myr > 0.0 && self.currency == Currency::Myr {
             format!("RM {:.2} (${:.2})", rep.total_myr, rep.total_usd)
         } else {
-            format!(
-                "{} (${:.2})",
-                self.format_money(rep.total_usd),
-                rep.total_usd
-            )
+            format!("{} (${:.2})", self.format_money(rep.total_usd), rep.total_usd)
         };
         state.set_aws_spend_total(total.into());
         state.set_aws_spend_period(format!("{} -> {}", rep.period_start, rep.period_end).into());
@@ -3901,10 +3972,7 @@ impl AppController {
             (m, "ok", true)
         } else {
             (
-                format!(
-                    "Connected to GitHub — up to date ({}).",
-                    info.latest_version
-                ),
+                format!("Connected to GitHub — up to date ({}).", info.latest_version),
                 "ok",
                 true,
             )
@@ -3984,32 +4052,14 @@ impl AppController {
         out.push_str("=== CloudRig Diagnostics Log ===\n");
         out.push_str(&format!("App Version : {}\n", APP_VERSION));
         out.push_str(&format!("Config File : {}\n", self.env_path));
-        out.push_str(&format!(
-            "Backend Bin : {}\n",
-            backend::find_backend().display()
-        ));
+        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
         out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
         out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!(
-            "Location    : {}\n",
-            Self::ascii_safe(&state.get_vm_location())
-        ));
-        out.push_str(&format!(
-            "Machine     : {}\n",
-            Self::ascii_safe(&state.get_spec_machine_text())
-        ));
-        out.push_str(&format!(
-            "OS Mode     : {}\n",
-            Self::ascii_safe(&state.get_spec_os_text())
-        ));
-        out.push_str(&format!(
-            "Storage     : {}\n",
-            Self::ascii_safe(&state.get_spec_storage_text())
-        ));
-        out.push_str(&format!(
-            "Streaming   : {}\n",
-            Self::ascii_safe(&state.get_spec_stream_text())
-        ));
+        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
+        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
+        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
+        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
+        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
         out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
         out.push_str("================================\n\n");
         for line in self.logs.iter_texts() {
@@ -4029,11 +4079,7 @@ impl AppController {
             Ok(()) => {
                 state.set_banner_ok(true);
                 state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                self.push_ui_log(
-                    ui,
-                    "ok",
-                    format!("Copied {} log lines to clipboard.", self.logs.len()),
-                );
+                self.push_ui_log(ui, "ok", format!("Copied {} log lines to clipboard.", self.logs.len()));
             }
             Err(err) => {
                 state.set_banner_ok(false);
@@ -4047,7 +4093,10 @@ impl AppController {
         if self.logs.is_empty() {
             return;
         }
-        let default_name = format!("cloudrig-logs-{}.txt", Self::utc_hms().replace(':', ""));
+        let default_name = format!(
+            "cloudrig-logs-{}.txt",
+            Self::utc_hms().replace(':', "")
+        );
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Log / Text File", &["txt", "log"])
             .set_file_name(&default_name)
@@ -4062,11 +4111,7 @@ impl AppController {
                 let p_str = path.display().to_string();
                 state.set_banner_ok(true);
                 state.set_banner_text(format!("Saved diagnostic logs to {p_str}").into());
-                self.push_ui_log(
-                    ui,
-                    "ok",
-                    format!("Exported {} log lines to {p_str}", self.logs.len()),
-                );
+                self.push_ui_log(ui, "ok", format!("Exported {} log lines to {p_str}", self.logs.len()));
             }
             Err(err) => {
                 state.set_banner_ok(false);
@@ -4255,7 +4300,11 @@ pub(crate) fn estimate_vm_hourly_usd(
         Provider::Aws => {
             if let Some(disc) = aws_disc {
                 if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
-                    return if spot { p.est_spot_usd_per_hour } else { 0.0 };
+                    return if spot {
+                        p.est_spot_usd_per_hour
+                    } else {
+                        0.0
+                    };
                 }
             }
             0.0
@@ -4267,10 +4316,61 @@ pub(crate) fn estimate_vm_hourly_usd(
 mod tests {
     use super::*;
     use crate::state::{AwsPreset, GcpPreset};
+    use slint::platform::software_renderer::MinimalSoftwareWindow;
+    use slint::platform::{Platform, WindowAdapter};
     use slint::Model;
     use std::fs;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestPlatform;
+
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(
+                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+            ))
+        }
+    }
+
+    type TestJob = Box<dyn FnOnce() + Send + 'static>;
+
+    fn run_on_slint_thread<F>(f: F)
+    where
+        F: FnOnce(AppWindow) + Send + 'static,
+    {
+        static WORKER: OnceLock<mpsc::Sender<TestJob>> = OnceLock::new();
+        let tx = WORKER.get_or_init(|| {
+            let (job_tx, job_rx) = mpsc::channel::<TestJob>();
+            std::thread::spawn(move || {
+                let _ = slint::platform::set_platform(Box::new(TestPlatform));
+                while let Ok(job) = job_rx.recv() {
+                    job();
+                }
+            });
+            job_tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Box::new(move || {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let ui = AppWindow::new().expect("create headless AppWindow");
+                f(ui);
+            }));
+            let _ = done_tx.send(res);
+        }))
+        .expect("send job to Slint test thread");
+        if let Err(payload) = done_rx.recv().expect("receive Slint test result") {
+            resume_unwind(payload);
+        }
+    }
+
+    fn new_test_controller() -> AppController {
+        let mut ctrl = AppController::new();
+        ctrl.backend_ok = true;
+        ctrl
+    }
 
     fn fixed_ts() -> String {
         "12:00:00".to_string()
@@ -4836,5 +4936,342 @@ mod tests {
                 .abs()
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn config_loaded_preserves_dirty_sections_and_refreshes_clean_sections() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Pre-populate dirty GCP and Streaming edits
+            ctrl.config.insert("GCP_DISK_GB".into(), "120".into());
+            ctrl.config.insert("GCP_GPU_COUNT".into(), "2".into());
+            ctrl.selected_gpu_count = 2.0;
+            ctrl.config.insert("GAME_RES".into(), "2560x1440".into());
+            state.set_gcp_disk_gb("120".into());
+            state.set_game_res("2560x1440".into());
+            state.set_gcp_dirty(true);
+            state.set_streaming_dirty(true);
+
+            // Clean sections
+            state.set_aws_dirty(false);
+            state.set_safety_dirty(false);
+            state.set_aws_disk_gb("80".into());
+            state.set_game_idle_min("15".into());
+
+            // Simulate background ConfigLoaded with different values everywhere
+            let mut incoming = BTreeMap::new();
+            incoming.insert("GCP_DISK_GB".into(), "60".into());
+            incoming.insert("GCP_GPU_COUNT".into(), "1".into());
+            incoming.insert("GAME_RES".into(), "1280x720".into());
+            incoming.insert("AWS_DISK_GB".into(), "200".into());
+            incoming.insert("GAME_IDLE_MIN".into(), "30".into());
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = rx;
+            tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+            ctrl.poll_events(&ui);
+
+            // Dirty sections preserved in both UI and self.config
+            assert_eq!(state.get_gcp_disk_gb().as_str(), "120");
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
+                Some("2")
+            );
+            assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+            assert_eq!(state.get_game_res().as_str(), "2560x1440");
+            assert_eq!(
+                ctrl.config.get("GAME_RES").map(String::as_str),
+                Some("2560x1440")
+            );
+
+            // Clean sections refreshed
+            assert_eq!(state.get_aws_disk_gb().as_str(), "200");
+            assert_eq!(
+                ctrl.config.get("AWS_DISK_GB").map(String::as_str),
+                Some("200")
+            );
+            assert_eq!(state.get_game_idle_min().as_str(), "30");
+            assert_eq!(
+                ctrl.config.get("GAME_IDLE_MIN").map(String::as_str),
+                Some("30")
+            );
+
+            // Notice logged in UI logs
+            assert!(
+                ctrl.logs.iter_texts().any(|l| {
+                    l.contains("Preserved unsaved edits")
+                        && l.contains("GCP")
+                        && l.contains("Streaming")
+                }),
+                "expected dirty-section preservation notice in logs: {:?}",
+                ctrl.logs.iter_texts().collect::<Vec<_>>()
+            );
+        });
+    }
+
+    #[test]
+    fn aws_discovery_and_gpu_count_selection_do_not_mutate_gcp_gpu_count() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+
+            ctrl.selected_gpu_count = 2.0;
+            ctrl.config.insert("GCP_GPU_COUNT".into(), "2".into());
+
+            // Switch to AWS and receive AWS discovery with 1-GPU and 4-GPU presets
+            ctrl.provider = Provider::Aws;
+            let disc = AwsDiscovery {
+                presets: vec![
+                    AwsPreset {
+                        machine_type: "g5.xlarge".into(),
+                        gpu_label: "NVIDIA A10G".into(),
+                        gpu_count: 1,
+                        est_spot_usd_per_hour: 0.4,
+                        live_price: true,
+                    },
+                    AwsPreset {
+                        machine_type: "g5.12xlarge".into(),
+                        gpu_label: "NVIDIA A10G".into(),
+                        gpu_count: 4,
+                        est_spot_usd_per_hour: 1.6,
+                        live_price: true,
+                    },
+                ],
+                ..Default::default()
+            };
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = rx;
+            tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+            assert_eq!(
+                ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
+                Some("2")
+            );
+            assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 1.0));
+
+            // Select 4 GPUs on AWS: must only update AWS display state, not GCP_GPU_COUNT
+            ctrl.select_gpu_count(&ui, 1);
+            assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 4.0));
+            assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+            assert_eq!(
+                ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
+                Some("2")
+            );
+            assert!(
+                !ctrl.busy,
+                "AWS GPU count filter should not invoke save_entries"
+            );
+
+            // Saving all settings while on AWS must not overwrite GCP_GPU_COUNT with AWS count
+            ctrl.save_all_settings_with_refresh(&ui, false);
+            assert_eq!(
+                ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
+                Some("2")
+            );
+        });
+    }
+
+    #[test]
+    fn provider_saves_include_disk_keys() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_gcp_disk_gb("90".into());
+            state.set_gcp_games_disk_gb("250".into());
+            state.set_gcp_disk_type_index(1); // pd-ssd
+            ctrl.save_gcp_settings(&ui);
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("90")
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_GAMES_DISK_GB").map(String::as_str),
+                Some("250")
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_TYPE").map(String::as_str),
+                Some("pd-ssd")
+            );
+
+            ctrl.busy = false;
+            state.set_aws_disk_gb("150".into());
+            state.set_aws_disk_type_index(2); // io2
+            ctrl.save_aws_settings(&ui);
+            assert_eq!(
+                ctrl.config.get("AWS_DISK_GB").map(String::as_str),
+                Some("150")
+            );
+            assert_eq!(
+                ctrl.config.get("AWS_DISK_TYPE").map(String::as_str),
+                Some("io2")
+            );
+        });
+    }
+
+    #[test]
+    fn start_action_queues_save_then_launches_and_prevents_double_execution() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_gcp_disk_gb("120".into());
+            state.set_gcp_dirty(true);
+
+            // Detach backend channel before triggering so we drive SettingsSaved deterministically
+            let (tx, rx) = mpsc::channel();
+            ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
+            ctrl.rx = rx;
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "create".into()],
+                    label: "Create Box".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
+
+            // Second action while busy/pending must be rejected
+            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop Box");
+            assert_eq!(
+                ctrl.pending_action.as_ref().map(|p| p.label.as_str()),
+                Some("Create Box")
+            );
+
+            // Deliver SettingsSaved ok=true -> clears dirty flags and starts queued Create Box
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_gcp_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(state.get_banner_text().as_str(), "Running Create Box...");
+        });
+    }
+
+    #[test]
+    fn start_action_aborts_pending_action_when_save_fails() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_windows_dirty(true);
+            let (tx, rx) = mpsc::channel();
+            ctrl.start_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
+            ctrl.rx = rx;
+
+            assert!(ctrl.pending_action.is_some());
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: false,
+                message: "permission denied".into(),
+                detail: "write failed".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(!state.get_busy());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Aborted Start & Play"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(
+                state.get_windows_dirty(),
+                "dirty flag remains true after failed save"
+            );
+        });
+    }
+
+    #[test]
+    fn streaming_presets_save_non_custom_and_keep_custom_dirty() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Selecting a non-Custom preset persists via save_entries
+            state.set_streaming_dirty(true);
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_select_game_res(2); // 2560x1440
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.rx = rx;
+                assert_eq!(
+                    c.config.get("GAME_RES").map(String::as_str),
+                    Some("2560x1440")
+                );
+                assert!(c.busy, "preset selection must trigger save_entries");
+            }
+
+            // SettingsSaved for section "streaming" clears streaming-dirty
+            tx.send(BackendEvent::SettingsSaved {
+                section: "streaming".into(),
+                ok: true,
+                message: "Stream Resolution saved to .env".into(),
+                detail: "GAME_RES=2560x1440".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert!(!state.get_streaming_dirty());
+            assert!(!ctrl_rc.borrow().busy);
+
+            // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
+            state.set_streaming_dirty(true);
+            logic.invoke_select_game_res(6); // Custom
+            assert!(state.get_streaming_dirty());
+            assert!(!ctrl_rc.borrow().busy);
+
+            // Bitrate preset also triggers save_entries
+            state.set_streaming_dirty(true);
+            logic.invoke_select_game_bitrate(4); // 30000
+            assert_eq!(
+                ctrl_rc
+                    .borrow()
+                    .config
+                    .get("GAME_BITRATE_KBPS")
+                    .map(String::as_str),
+                Some("30000")
+            );
+            assert!(ctrl_rc.borrow().busy);
+
+            // FPS preset also triggers save_entries
+            ctrl_rc.borrow_mut().busy = false;
+            state.set_streaming_dirty(true);
+            logic.invoke_select_game_fps(3); // 120
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
+                Some("120")
+            );
+            assert!(ctrl_rc.borrow().busy);
+        });
     }
 }
