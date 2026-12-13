@@ -370,13 +370,16 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	useSpot := env.Get("AWS_SPOT") != "0"
 	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
 	if diskType == "" {

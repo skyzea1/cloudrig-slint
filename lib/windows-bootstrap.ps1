@@ -9,12 +9,15 @@ param(
     [string]$TailscaleAuthKey = "",
     [string]$TailscaleHostname = "cloudrig-box",
     [string]$SunshineUser = "cloudrig",
-    [string]$SunshinePass = "cloudrig-pass",
+    [string]$SunshinePass = "",
     [int]$IdleMin = 15,
     [int]$MaxSessionHours = 6
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($SunshinePass)) {
+    throw "SunshinePass is required. Pass -SunshinePass '<strong-password>'."
+}
 Write-Host "=== CloudRig Windows Cloud Gaming Image Setup ===" -ForegroundColor Cyan
 
 # 1. Install Tailscale
@@ -47,10 +50,10 @@ if (Test-Path "C:\Program Files\Sunshine\sunshine.exe") {
     Start-Service -Name "SunshineService" -ErrorAction SilentlyContinue
 }
 
-# 3. Allow Sunshine ports through Windows Firewall (for Tailscale private interface)
+# 3. Allow Sunshine ports through Windows Firewall (scoped to Tailscale CGNAT IPv4/IPv6 + RFC 1918 private LAN)
 Write-Host "`n[3/5] Configuring Windows Firewall for Sunshine/Moonlight..." -ForegroundColor Yellow
-New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
-New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10,fd7a:115c:a1e0::/48,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10,fd7a:115c:a1e0::/48,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 
 # 4. Install 3-signal Layer 2 idle & max-session watchdog Scheduled Task
 Write-Host "`n[4/5] Installing CloudRig 3-Signal Idle & Session Watchdog..." -ForegroundColor Yellow

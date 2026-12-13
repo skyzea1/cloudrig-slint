@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	maxGCPResponseBytes = 8 << 20 // 8 MiB
-	defaultOpTimeout    = 15 * time.Minute
-	managedByLabelValue = "cloudrig-slint"
+	maxGCPResponseBytes    = 8 << 20 // 8 MiB
+	defaultOpTimeout       = 15 * time.Minute
+	managedByLabelValue    = "cloudrig-slint"
+	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 )
 
 var computeBaseURL = "https://compute.googleapis.com/compute/v1"
@@ -582,6 +583,9 @@ func normalizeRFC3339(raw string) string {
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
 func BuildStartupScript(env *config.Env) (string, error) {
+	if err := env.EnsureProvisioningCredentials(false); err != nil {
+		return "", err
+	}
 	raw, err := cloudrig.Files.ReadFile("lib/bootstrap.sh")
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
@@ -625,6 +629,20 @@ func shellSingleQuote(s string) string {
 		return r
 	}, s)
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func resolveNonDefaultPassword(env *config.Env, key string, needWin bool) string {
+	if env != nil {
+		_ = env.EnsureProvisioningCredentials(needWin)
+		p := strings.TrimSpace(env.Get(key))
+		if p != "" && !config.IsLegacyDefaultPassword(p) {
+			return p
+		}
+	}
+	if gen, err := config.GeneratePassword(24); err == nil {
+		return gen
+	}
+	return ""
 }
 
 // BuildWindowsBootTaskScript returns the C:\ProgramData\CloudRig\boot.ps1 script
@@ -715,11 +733,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	ddURL := strings.TrimSpace(env.Get("WIN_DD_IMAGE_URL"))
 	isoURL := strings.TrimSpace(env.Get("WIN_ISO_URL"))
-	winPass := cmp.Or(
-		strings.TrimSpace(env.Get("WIN_PASSWORD")),
-		strings.TrimSpace(env.Get("SUNSHINE_PASS")),
-		"CloudRig2026!",
-	)
+	winPass := resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -751,13 +765,12 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
 		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
-		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping --no-lockout-threshold\n",
+		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping\n",
 			shellSingleQuote(ddURL),
 			shellSingleQuote(winPass),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
-		// Note: --no-lockout-threshold is DD-only in bin456789/reinstall and must NOT be passed to windows mode.
 		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
 		args := []string{
 			"windows",
@@ -1076,7 +1089,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
 	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+	sunPass := escapePowerShellSingleQuoted(resolveNonDefaultPassword(env, "SUNSHINE_PASS", false))
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
@@ -1147,16 +1160,16 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  powercfg /change standby-timeout-ac 0 2>$null\n")
 	b.WriteString("  powercfg /h off 2>$null\n")
 
-	b.WriteString("  # 2. Open Windows Firewall for Sunshine/Moonlight & RDP\n")
+	b.WriteString("  # 2. Open Windows Firewall for Sunshine/Moonlight & RDP (scoped to Tailscale CGNAT IPv4/IPv6)\n")
 	b.WriteString("  $script:CurrentStep = 'firewall'\n")
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -Action Allow | Out-Null\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort '47998-48010' -Action Allow | Out-Null\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig Sunshine UDP' -Direction Inbound -Protocol UDP -LocalPort '47998-48010' -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
-	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig RDP' -ErrorAction SilentlyContinue)) {\n")
-	b.WriteString("    New-NetFirewallRule -DisplayName 'CloudRig RDP' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow | Out-Null\n")
+	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -ErrorAction SilentlyContinue)) {\n")
+	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
 
 	b.WriteString("  # 3. Install NVIDIA GPU / GRID Driver for Windows 11 if missing\n")
@@ -1230,7 +1243,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  $sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
 	b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
@@ -1320,6 +1333,10 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	name := env.Get("GCP_INSTANCE_NAME")
 	if err := validateGCPName("instance", name); err != nil {
 		return err
@@ -1339,7 +1356,6 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	diskType := env.Get("GCP_DISK_TYPE")
 	netTier := env.Get("GCP_NETWORK_TIER")
 	useSpot := env.Get("GCP_SPOT") != "0"
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
