@@ -25,10 +25,11 @@ func GamesDiskName(instanceName string) string {
 }
 
 type gceDiskResp struct {
-	Name   string `json:"name"`
-	SizeGb string `json:"sizeGb"`
-	Status string `json:"status"`
-	Type   string `json:"type"`
+	Name   string   `json:"name"`
+	SizeGb string   `json:"sizeGb"`
+	Status string   `json:"status"`
+	Type   string   `json:"type"`
+	Users  []string `json:"users"`
 }
 
 // EnsureGamesDisk creates the persistent secondary games disk if it does not
