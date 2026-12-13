@@ -372,8 +372,7 @@ jobs:
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
-            release/SHA256SUMS.txt
-            release/SHA256SUMS.txt.sig
+            release/SHA256SUMS.txt*
             release_notes.txt
           retention-days: 1
           if-no-files-found: error
@@ -406,5 +405,4 @@ jobs:
             release/cloudrig-slint-gui-${{ needs.build-windows.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ needs.build-windows.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ needs.build-windows.outputs.tag }}.zip
-            release/SHA256SUMS.txt
-            release/SHA256SUMS.txt.sig
+            release/SHA256SUMS.txt*
