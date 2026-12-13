@@ -22,11 +22,89 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAction {
+    args: Vec<String>,
+    label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSection {
+    Gcp,
+    Aws,
+    Windows,
+    Own,
+    Streaming,
+    Safety,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DirtySections {
+    gcp: bool,
+    aws: bool,
+    windows: bool,
+    own: bool,
+    streaming: bool,
+    safety: bool,
+}
+
+impl DirtySections {
+    fn from_state(state: &AppState<'_>) -> Self {
+        Self {
+            gcp: state.get_gcp_dirty(),
+            aws: state.get_aws_dirty(),
+            windows: state.get_windows_dirty(),
+            own: state.get_own_dirty(),
+            streaming: state.get_streaming_dirty(),
+            safety: state.get_safety_dirty(),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.gcp || self.aws || self.windows || self.own || self.streaming || self.safety
+    }
+
+    fn is_dirty(self, section: ConfigSection) -> bool {
+        match section {
+            ConfigSection::Gcp => self.gcp,
+            ConfigSection::Aws => self.aws,
+            ConfigSection::Windows => self.windows,
+            ConfigSection::Own => self.own,
+            ConfigSection::Streaming => self.streaming,
+            ConfigSection::Safety => self.safety,
+        }
+    }
+
+    fn dirty_labels(self) -> Vec<&'static str> {
+        let mut labels = Vec::new();
+        if self.gcp {
+            labels.push("GCP");
+        }
+        if self.aws {
+            labels.push("AWS");
+        }
+        if self.windows {
+            labels.push("Windows");
+        }
+        if self.own {
+            labels.push("Own PC");
+        }
+        if self.streaming {
+            labels.push("Streaming");
+        }
+        if self.safety {
+            labels.push("Safety");
+        }
+        labels
+    }
+}
+
 pub struct AppController {
     provider: Provider,
     currency: Currency,
     backend_ok: bool,
     busy: bool,
+    pending_action: Option<PendingAction>,
     updating: bool,
     checking_quota: bool,
     checking_spend: bool,
@@ -34,6 +112,7 @@ pub struct AppController {
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
     selected_gpu_count: f64,
+    aws_selected_gpu_count: f64,
     gpu_count_options: Vec<String>,
     gpu_type_options: Vec<String>,
     selected_vm_name: Option<String>,
@@ -74,6 +153,7 @@ impl AppController {
             currency: Currency::Myr,
             backend_ok,
             busy: false,
+            pending_action: None,
             updating: false,
             checking_quota: false,
             checking_spend: false,
@@ -81,6 +161,7 @@ impl AppController {
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
             selected_gpu_count: 1.0,
+            aws_selected_gpu_count: 1.0,
             gpu_count_options: Vec::new(),
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
@@ -934,10 +1015,18 @@ impl AppController {
                         state.set_game_res(val.into());
                         c.config.insert("GAME_RES".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
+                        c.sync_vm_specs(&ui);
+                        c.save_entries(
+                            &ui,
+                            "streaming",
+                            "Stream Resolution",
+                            vec![("GAME_RES".into(), val.into())],
+                            false,
+                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
+                        c.sync_vm_specs(&ui);
                     }
-                    c.sync_vm_specs(&ui);
                 }
             });
         }
@@ -954,10 +1043,18 @@ impl AppController {
                         state.set_game_fps(val.into());
                         c.config.insert("GAME_FPS".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
+                        c.sync_vm_specs(&ui);
+                        c.save_entries(
+                            &ui,
+                            "streaming",
+                            "Stream Frame Rate",
+                            vec![("GAME_FPS".into(), val.into())],
+                            false,
+                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
+                        c.sync_vm_specs(&ui);
                     }
-                    c.sync_vm_specs(&ui);
                 }
             });
         }
@@ -976,13 +1073,22 @@ impl AppController {
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
                         c.push_ui_log(&ui, "ui", format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"));
+                        c.sync_vm_specs(&ui);
+                        c.sync_cost_estimator(&ui);
+                        c.save_entries(
+                            &ui,
+                            "streaming",
+                            "Stream Bitrate",
+                            vec![("GAME_BITRATE_KBPS".into(), val.into())],
+                            false,
+                        );
                     } else {
                         let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
                         state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
                         c.push_ui_log(&ui, "ui", "Bitrate set to Custom");
+                        c.sync_vm_specs(&ui);
+                        c.sync_cost_estimator(&ui);
                     }
-                    c.sync_vm_specs(&ui);
-                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -1058,8 +1164,16 @@ impl AppController {
                 }
                 BackendEvent::ConfigLoaded(map) => {
                     let key_count = map.len();
-                    self.config = map;
-                    self.selected_gpu_count = Self::parse_gpu_count(self.config.get("GCP_GPU_COUNT").map(|s| s.as_str()).unwrap_or("1"));
+                    let dirty = DirtySections::from_state(&ui.global::<AppState>());
+                    Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                    if !dirty.gcp {
+                        self.selected_gpu_count = Self::parse_gpu_count(
+                            self.config
+                                .get("GCP_GPU_COUNT")
+                                .map(|s| s.as_str())
+                                .unwrap_or("1"),
+                        );
+                    }
                     self.push_config_to_ui(ui);
                     self.update_setup_incomplete(ui);
                     self.sync_region_model(ui);
@@ -1067,6 +1181,17 @@ impl AppController {
                     self.sync_hero_metrics(ui);
                     self.sync_vm_specs(ui);
                     self.sync_cost_estimator(ui);
+                    let skipped = dirty.dirty_labels();
+                    if !skipped.is_empty() {
+                        self.push_ui_log(
+                            ui,
+                            "ui",
+                            format!(
+                                "Preserved unsaved edits in dirty section(s) during config reload: {}.",
+                                skipped.join(", ")
+                            ),
+                        );
+                    }
                     let env_path = self.env_path.clone();
                     self.push_ui_log(ui, "ui", format!("Configuration loaded ({key_count} keys from {env_path})."));
                 }
@@ -1102,7 +1227,7 @@ impl AppController {
                         }
                         state.set_last_saved_section(section.into());
                     }
-                    self.show_toast(ui, ok, message);
+                    self.show_toast(ui, ok, message.clone());
                     self.push_log(
                         ui,
                         format!(
@@ -1110,7 +1235,20 @@ impl AppController {
                             if ok { "[OK]" } else { "[ERROR]" }
                         ),
                     );
-                    if ok && refresh_cloud {
+                    if let Some(pending) = self.pending_action.take() {
+                        if ok {
+                            self.start_action(ui, pending.args, &pending.label);
+                        } else {
+                            let err_msg = format!(
+                                "Aborted {} because saving settings failed: {message}",
+                                pending.label
+                            );
+                            state.set_banner_ok(false);
+                            state.set_banner_text(err_msg.clone().into());
+                            self.show_toast(ui, false, err_msg.clone());
+                            self.push_log(ui, format!("[ERROR] [CONFIG] {err_msg}"));
+                        }
+                    } else if ok && refresh_cloud {
                         self.refresh_all(ui);
                     }
                 }
@@ -1409,8 +1547,76 @@ impl AppController {
         }
     }
 
+    fn config_key_section(key: &str) -> Option<ConfigSection> {
+        match key {
+            "GCP_CREDENTIALS_FILE"
+            | "GCP_PROJECT"
+            | "GCP_INSTANCE_NAME"
+            | "GCP_NETWORK_TIER"
+            | "GCP_CUSTOM_IMAGE"
+            | "GCP_VWS_GPU"
+            | "GCP_GPU_COUNT"
+            | "GCP_DISK_GB"
+            | "GCP_GAMES_DISK_GB"
+            | "GCP_DISK_TYPE"
+            | "GCP_SPOT" => Some(ConfigSection::Gcp),
+            "AWS_INSTANCE_NAME"
+            | "AWS_CUSTOM_AMI"
+            | "AWS_DISK_GB"
+            | "AWS_DISK_TYPE"
+            | "AWS_SPOT" => Some(ConfigSection::Aws),
+            "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
+            "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
+            "TAILSCALE_AUTH_KEY"
+            | "TAILSCALE_HOSTNAME"
+            | "GAME_RES"
+            | "GAME_FPS"
+            | "GAME_BITRATE_KBPS"
+            | "GAME_DISPLAY_MODE"
+            | "GAME_VIDEO_CODEC"
+            | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
+            "GAME_AUTO_STOP_ON_EXIT"
+            | "GAME_IDLE_MIN"
+            | "GAME_MAX_SESSION_HOURS"
+            | "GCP_DAILY_STOP_CRON"
+            | "GCP_TIMEZONE" => Some(ConfigSection::Safety),
+            _ => None,
+        }
+    }
+
+    fn merge_config_respecting_dirty(
+        current: &mut BTreeMap<String, String>,
+        incoming: BTreeMap<String, String>,
+        dirty: DirtySections,
+    ) {
+        current.retain(|k, _| {
+            Self::config_key_section(k).map_or(false, |sec| dirty.is_dirty(sec))
+        });
+        for (k, v) in incoming {
+            if !Self::config_key_section(&k).map_or(false, |sec| dirty.is_dirty(sec)) {
+                current.insert(k, v);
+            }
+        }
+    }
+
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.busy {
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        if DirtySections::from_state(&ui.global::<AppState>()).any() {
+            self.pending_action = Some(PendingAction {
+                args,
+                label: label.to_string(),
+            });
+            self.push_ui_log(
+                ui,
+                "ui",
+                format!("Saving unsaved settings before running {label}..."),
+            );
+            self.save_all_settings_with_refresh(ui, false);
+            if !self.busy {
+                self.pending_action = None;
+            }
             return;
         }
         self.busy = true;
@@ -1646,21 +1852,44 @@ impl AppController {
             return;
         }
         counts.sort_by(|a, b| a.total_cmp(b));
-        if !counts.iter().any(|&c| Self::gpu_count_eq(c, self.selected_gpu_count)) {
-            let snapped = counts
-                .iter()
-                .copied()
-                .filter(|&c| c <= self.selected_gpu_count + 0.001)
-                .last()
-                .unwrap_or(counts[0]);
-            self.selected_gpu_count = snapped;
-            self.config
-                .insert("GCP_GPU_COUNT".into(), Self::format_gpu_count(snapped));
-        }
+        let active_count = match self.provider {
+            Provider::Gcp => {
+                if !counts
+                    .iter()
+                    .any(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
+                {
+                    let snapped = counts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c <= self.selected_gpu_count + 0.001)
+                        .last()
+                        .unwrap_or(counts[0]);
+                    self.selected_gpu_count = snapped;
+                    self.config
+                        .insert("GCP_GPU_COUNT".into(), Self::format_gpu_count(snapped));
+                }
+                self.selected_gpu_count
+            }
+            Provider::Aws => {
+                if !counts
+                    .iter()
+                    .any(|&c| Self::gpu_count_eq(c, self.aws_selected_gpu_count))
+                {
+                    let snapped = counts
+                        .iter()
+                        .copied()
+                        .filter(|&c| c <= self.aws_selected_gpu_count + 0.001)
+                        .last()
+                        .unwrap_or(counts[0]);
+                    self.aws_selected_gpu_count = snapped;
+                }
+                self.aws_selected_gpu_count
+            }
+        };
         let opts: Vec<String> = counts.iter().map(|&c| Self::format_gpu_count(c)).collect();
         let next_idx = counts
             .iter()
-            .position(|&c| Self::gpu_count_eq(c, self.selected_gpu_count))
+            .position(|&c| Self::gpu_count_eq(c, active_count))
             .unwrap_or(0) as i32;
         self.gpu_count_options = opts.clone();
         let labels: Vec<SharedString> = opts.into_iter().map(SharedString::from).collect();
@@ -1676,15 +1905,33 @@ impl AppController {
             .unwrap_or_else(|| "1".into());
         let parsed = Self::parse_gpu_count(&code);
         let formatted = Self::format_gpu_count(parsed);
-        self.selected_gpu_count = parsed;
         ui.global::<AppState>().set_selected_gpu_count_index(idx);
-        self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
-        self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
-        self.sync_gpu_presets(ui);
-        self.sync_hero_metrics(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(ui, "machine", "GPU Count", vec![("GCP_GPU_COUNT".into(), formatted)], false);
+        match self.provider {
+            Provider::Gcp => {
+                self.selected_gpu_count = parsed;
+                self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+                self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+                self.save_entries(
+                    ui,
+                    "machine",
+                    "GPU Count",
+                    vec![("GCP_GPU_COUNT".into(), formatted)],
+                    false,
+                );
+            }
+            Provider::Aws => {
+                self.aws_selected_gpu_count = parsed;
+                self.push_ui_log(ui, "ui", format!("AWS GPU count filter changed to {formatted}"));
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+            }
+        }
     }
 
     fn select_region(&mut self, ui: &AppWindow, idx: i32) {
@@ -1829,6 +2076,11 @@ impl AppController {
         } else {
             "STANDARD"
         };
+        let gcp_disk_type = match state.get_gcp_disk_type_index() {
+            1 => "pd-ssd",
+            2 => "pd-standard",
+            _ => "pd-balanced",
+        };
         let entries: Vec<(String, String)> = vec![
             ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
             ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
@@ -1836,6 +2088,9 @@ impl AppController {
             ("GCP_NETWORK_TIER".into(), net_tier.into()),
             ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
+            ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
+            ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
+            ("GCP_DISK_TYPE".into(), gcp_disk_type.into()),
         ];
         for (k, v) in &entries {
             self.config.insert(k.clone(), v.clone());
@@ -1848,14 +2103,22 @@ impl AppController {
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let aws_disk_type = match state.get_aws_disk_type_index() {
+            1 => "gp2",
+            2 => "io2",
+            _ => "gp3",
+        };
         let entries: Vec<(String, String)> = vec![
             ("AWS_INSTANCE_NAME".into(), state.get_aws_instance_name().trim().into()),
             ("AWS_CUSTOM_AMI".into(), state.get_aws_windows_ami().trim().into()),
+            ("AWS_DISK_GB".into(), state.get_aws_disk_gb().trim().into()),
+            ("AWS_DISK_TYPE".into(), aws_disk_type.into()),
         ];
         for (k, v) in &entries {
             self.config.insert(k.clone(), v.clone());
         }
         self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
         self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
     }
 
@@ -1933,6 +2196,10 @@ impl AppController {
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
+        self.save_all_settings_with_refresh(ui, true);
+    }
+
+    fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
         let state = ui.global::<AppState>();
         let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
             "windows"
@@ -1956,14 +2223,13 @@ impl AppController {
             _ => "auto",
         };
 
-        let entries: Vec<(String, String)> = vec![
+        let mut entries: Vec<(String, String)> = vec![
             ("GCP_CREDENTIALS_FILE".into(), state.get_gcp_credentials_file().trim().into()),
             ("GCP_PROJECT".into(), state.get_gcp_project().trim().into()),
             ("GCP_INSTANCE_NAME".into(), state.get_gcp_instance_name().trim().into()),
             ("GCP_NETWORK_TIER".into(), net_tier.into()),
             ("GCP_CUSTOM_IMAGE".into(), state.get_gcp_custom_image().trim().into()),
             ("GCP_VWS_GPU".into(), if state.get_gcp_vws_gpu() { "1" } else { "0" }.into()),
-            ("GCP_GPU_COUNT".into(), Self::format_gpu_count(self.selected_gpu_count)),
             ("GCP_DISK_GB".into(), state.get_gcp_disk_gb().trim().into()),
             ("GCP_GAMES_DISK_GB".into(), state.get_gcp_games_disk_gb().trim().into()),
             (
@@ -2015,6 +2281,12 @@ impl AppController {
             ("GCP_TIMEZONE".into(), state.get_gcp_timezone().trim().into()),
             ("GITHUB_TOKEN".into(), updater::sanitize_token(&state.get_github_token())),
         ];
+        if self.provider == Provider::Gcp {
+            entries.push((
+                "GCP_GPU_COUNT".into(),
+                Self::format_gpu_count(self.selected_gpu_count),
+            ));
+        }
 
         for (k, v) in &entries {
             self.config.insert(k.clone(), v.clone());
@@ -2024,11 +2296,12 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "all", "All settings", entries, true);
+        self.save_entries(ui, "all", "All settings", entries, refresh_cloud);
     }
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let dirty = DirtySections::from_state(&state);
         let get = |k: &str, default: &str| -> String {
             self.config
                 .get(k)
@@ -2037,99 +2310,121 @@ impl AppController {
                 .unwrap_or_else(|| default.to_string())
         };
 
-        state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
-        state.set_gcp_project(get("GCP_PROJECT", "").into());
-        state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
-        state.set_gcp_network_tier_index(
-            if get("GCP_NETWORK_TIER", "STANDARD").eq_ignore_ascii_case("PREMIUM") {
-                1
-            } else {
-                0
-            },
-        );
-        state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
-        state.set_gcp_vws_gpu(matches!(
-            get("GCP_VWS_GPU", "0").as_str(),
-            "1" | "true" | "TRUE" | "yes"
-        ));
-        let gpu_cnt = Self::parse_gpu_count(&get("GCP_GPU_COUNT", "1"));
-        let cnt_idx = self
-            .gpu_count_options
-            .iter()
-            .position(|o| Self::gpu_count_eq(Self::parse_gpu_count(o), gpu_cnt))
-            .unwrap_or(0) as i32;
-        state.set_selected_gpu_count_index(cnt_idx);
-        state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
-        state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
-        state.set_gcp_disk_type_index(match get("GCP_DISK_TYPE", "pd-balanced").to_ascii_lowercase().as_str() {
-            "pd-ssd" => 1,
-            "pd-standard" => 2,
-            _ => 0,
-        });
+        if !dirty.gcp {
+            state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
+            state.set_gcp_project(get("GCP_PROJECT", "").into());
+            state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
+            state.set_gcp_network_tier_index(
+                if get("GCP_NETWORK_TIER", "STANDARD").eq_ignore_ascii_case("PREMIUM") {
+                    1
+                } else {
+                    0
+                },
+            );
+            state.set_gcp_custom_image(get("GCP_CUSTOM_IMAGE", "").into());
+            state.set_gcp_vws_gpu(matches!(
+                get("GCP_VWS_GPU", "0").as_str(),
+                "1" | "true" | "TRUE" | "yes"
+            ));
+            if self.provider == Provider::Gcp {
+                let gpu_cnt = Self::parse_gpu_count(&get("GCP_GPU_COUNT", "1"));
+                let cnt_idx = self
+                    .gpu_count_options
+                    .iter()
+                    .position(|o| Self::gpu_count_eq(Self::parse_gpu_count(o), gpu_cnt))
+                    .unwrap_or(0) as i32;
+                state.set_selected_gpu_count_index(cnt_idx);
+            }
+            state.set_gcp_disk_gb(get("GCP_DISK_GB", "60").into());
+            state.set_gcp_games_disk_gb(get("GCP_GAMES_DISK_GB", "100").into());
+            state.set_gcp_disk_type_index(match get("GCP_DISK_TYPE", "pd-balanced").to_ascii_lowercase().as_str() {
+                "pd-ssd" => 1,
+                "pd-standard" => 2,
+                _ => 0,
+            });
+        }
 
-        state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
-        state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
-        state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
-        state.set_aws_disk_type_index(match get("AWS_DISK_TYPE", "gp3").to_ascii_lowercase().as_str() {
-            "gp2" => 1,
-            "io2" => 2,
-            _ => 0,
-        });
-        state.set_use_spot(self.is_spot_enabled());
+        if !dirty.aws {
+            state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
+            state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
+            state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+            state.set_aws_disk_type_index(match get("AWS_DISK_TYPE", "gp3").to_ascii_lowercase().as_str() {
+                "gp2" => 1,
+                "io2" => 2,
+                _ => 0,
+            });
+        }
 
-        state.set_vm_os_mode_index(
-            if get("VM_OS_MODE", "linux").eq_ignore_ascii_case("windows") {
-                1
-            } else {
-                0
-            },
-        );
-        state.set_win_dd_image_url(get("WIN_DD_IMAGE_URL", "").into());
-        state.set_win_password(get("WIN_PASSWORD", "").into());
+        let active_provider_dirty = match self.provider {
+            Provider::Gcp => dirty.gcp,
+            Provider::Aws => dirty.aws,
+        };
+        if !active_provider_dirty {
+            state.set_use_spot(self.is_spot_enabled());
+        }
 
-        state.set_own_host(get("OWN_HOST", "").into());
-        state.set_own_mac(get("OWN_MAC", "").into());
+        if !dirty.windows {
+            state.set_vm_os_mode_index(
+                if get("VM_OS_MODE", "linux").eq_ignore_ascii_case("windows") {
+                    1
+                } else {
+                    0
+                },
+            );
+            state.set_win_dd_image_url(get("WIN_DD_IMAGE_URL", "").into());
+            state.set_win_password(get("WIN_PASSWORD", "").into());
+        }
 
-        state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
-        state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
-        let res_val = get("GAME_RES", "1920x1080");
-        state.set_game_res(res_val.clone().into());
-        state.set_game_res_index(Self::res_index_from_value(&res_val));
-        let fps_val = get("GAME_FPS", "60");
-        state.set_game_fps(fps_val.clone().into());
-        state.set_game_fps_index(Self::fps_index_from_value(&fps_val));
-        let br_val = get("GAME_BITRATE_KBPS", "20000");
-        state.set_game_bitrate_kbps(br_val.clone().into());
-        state.set_game_bitrate_index(Self::bitrate_index_from_value(&br_val));
-        let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
-        state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
+        if !dirty.own {
+            state.set_own_host(get("OWN_HOST", "").into());
+            state.set_own_mac(get("OWN_MAC", "").into());
+        }
 
-        let dm = get("GAME_DISPLAY_MODE", "fullscreen").to_ascii_lowercase();
-        state.set_display_mode_index(match dm.as_str() {
-            "borderless" => 1,
-            "windowed" => 2,
-            _ => 0,
-        });
-        let codec = get("GAME_VIDEO_CODEC", "auto").to_ascii_uppercase();
-        state.set_video_codec_index(match codec.as_str() {
-            "H.264" | "H264" => 1,
-            "HEVC" | "H.265" | "H265" => 2,
-            "AV1" => 3,
-            _ => 0,
-        });
-        state.set_game_perf_overlay(matches!(
-            get("GAME_PERF_OVERLAY", "0").as_str(),
-            "1" | "true" | "TRUE" | "yes"
-        ));
+        if !dirty.streaming {
+            state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
+            state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
+            let res_val = get("GAME_RES", "1920x1080");
+            state.set_game_res(res_val.clone().into());
+            state.set_game_res_index(Self::res_index_from_value(&res_val));
+            let fps_val = get("GAME_FPS", "60");
+            state.set_game_fps(fps_val.clone().into());
+            state.set_game_fps_index(Self::fps_index_from_value(&fps_val));
+            let br_val = get("GAME_BITRATE_KBPS", "20000");
+            state.set_game_bitrate_kbps(br_val.clone().into());
+            state.set_game_bitrate_index(Self::bitrate_index_from_value(&br_val));
+            let br_mbps: f64 = br_val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
+            state.set_game_bitrate_mbps_label(format!("{br_mbps:.1} Mbps").into());
 
-        state.set_auto_stop_on_exit(!matches!(
-            get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
-            "0" | "false" | "FALSE" | "no"
-        ));
-        state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
-        state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
-        state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
-        state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            let dm = get("GAME_DISPLAY_MODE", "fullscreen").to_ascii_lowercase();
+            state.set_display_mode_index(match dm.as_str() {
+                "borderless" => 1,
+                "windowed" => 2,
+                _ => 0,
+            });
+            let codec = get("GAME_VIDEO_CODEC", "auto").to_ascii_uppercase();
+            state.set_video_codec_index(match codec.as_str() {
+                "H.264" | "H264" => 1,
+                "HEVC" | "H.265" | "H265" => 2,
+                "AV1" => 3,
+                _ => 0,
+            });
+            state.set_game_perf_overlay(matches!(
+                get("GAME_PERF_OVERLAY", "0").as_str(),
+                "1" | "true" | "TRUE" | "yes"
+            ));
+        }
+
+        if !dirty.safety {
+            state.set_auto_stop_on_exit(!matches!(
+                get("GAME_AUTO_STOP_ON_EXIT", "1").as_str(),
+                "0" | "false" | "FALSE" | "no"
+            ));
+            state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
+            state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
+            state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+        }
+
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -2652,7 +2947,10 @@ impl AppController {
         self.sync_gpu_type_options(ui);
         self.sync_gpu_count_options(ui);
         let mut rows: Vec<GpuPresetRow> = Vec::new();
-        let count = self.selected_gpu_count;
+        let count = match self.provider {
+            Provider::Gcp => self.selected_gpu_count,
+            Provider::Aws => self.aws_selected_gpu_count,
+        };
 
         match self.provider {
             Provider::Gcp => {
@@ -3628,3 +3926,338 @@ impl AppController {
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AwsPreset;
+    use slint::platform::software_renderer::MinimalSoftwareWindow;
+    use slint::platform::{Platform, WindowAdapter};
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::OnceLock;
+
+    struct TestPlatform;
+
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(
+                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+            ))
+        }
+    }
+
+    type TestJob = Box<dyn FnOnce() + Send + 'static>;
+
+    fn run_on_slint_thread<F>(f: F)
+    where
+        F: FnOnce(AppWindow) + Send + 'static,
+    {
+        static WORKER: OnceLock<mpsc::Sender<TestJob>> = OnceLock::new();
+        let tx = WORKER.get_or_init(|| {
+            let (job_tx, job_rx) = mpsc::channel::<TestJob>();
+            std::thread::spawn(move || {
+                let _ = slint::platform::set_platform(Box::new(TestPlatform));
+                while let Ok(job) = job_rx.recv() {
+                    job();
+                }
+            });
+            job_tx
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        tx.send(Box::new(move || {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                let ui = AppWindow::new().expect("create headless AppWindow");
+                f(ui);
+            }));
+            let _ = done_tx.send(res);
+        }))
+        .expect("send job to Slint test thread");
+        if let Err(payload) = done_rx.recv().expect("receive Slint test result") {
+            resume_unwind(payload);
+        }
+    }
+
+    fn new_test_controller() -> AppController {
+        let mut ctrl = AppController::new();
+        ctrl.backend_ok = true;
+        ctrl
+    }
+
+    #[test]
+    fn config_loaded_preserves_dirty_sections_and_refreshes_clean_sections() {
+        run_on_slint_thread(|ui| {
+        let mut ctrl = new_test_controller();
+        let state = ui.global::<AppState>();
+
+        // Pre-populate dirty GCP and Streaming edits
+        ctrl.config.insert("GCP_DISK_GB".into(), "120".into());
+        ctrl.config.insert("GCP_GPU_COUNT".into(), "2".into());
+        ctrl.selected_gpu_count = 2.0;
+        ctrl.config.insert("GAME_RES".into(), "2560x1440".into());
+        state.set_gcp_disk_gb("120".into());
+        state.set_game_res("2560x1440".into());
+        state.set_gcp_dirty(true);
+        state.set_streaming_dirty(true);
+
+        // Clean sections
+        state.set_aws_dirty(false);
+        state.set_safety_dirty(false);
+        state.set_aws_disk_gb("80".into());
+        state.set_game_idle_min("15".into());
+
+        // Simulate background ConfigLoaded with different values everywhere
+        let mut incoming = BTreeMap::new();
+        incoming.insert("GCP_DISK_GB".into(), "60".into());
+        incoming.insert("GCP_GPU_COUNT".into(), "1".into());
+        incoming.insert("GAME_RES".into(), "1280x720".into());
+        incoming.insert("AWS_DISK_GB".into(), "200".into());
+        incoming.insert("GAME_IDLE_MIN".into(), "30".into());
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.rx = rx;
+        tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+        ctrl.poll_events(&ui);
+
+        // Dirty sections preserved in both UI and self.config
+        assert_eq!(state.get_gcp_disk_gb().as_str(), "120");
+        assert_eq!(ctrl.config.get("GCP_DISK_GB").map(String::as_str), Some("120"));
+        assert_eq!(ctrl.config.get("GCP_GPU_COUNT").map(String::as_str), Some("2"));
+        assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+        assert_eq!(state.get_game_res().as_str(), "2560x1440");
+        assert_eq!(ctrl.config.get("GAME_RES").map(String::as_str), Some("2560x1440"));
+
+        // Clean sections refreshed
+        assert_eq!(state.get_aws_disk_gb().as_str(), "200");
+        assert_eq!(ctrl.config.get("AWS_DISK_GB").map(String::as_str), Some("200"));
+        assert_eq!(state.get_game_idle_min().as_str(), "30");
+        assert_eq!(ctrl.config.get("GAME_IDLE_MIN").map(String::as_str), Some("30"));
+
+        // Notice logged in UI logs
+        assert!(
+            ctrl.logs
+                .iter()
+                .any(|l| l.contains("Preserved unsaved edits") && l.contains("GCP") && l.contains("Streaming")),
+            "expected dirty-section preservation notice in logs: {:?}",
+            ctrl.logs
+        );
+        });
+    }
+
+    #[test]
+    fn aws_discovery_and_gpu_count_selection_do_not_mutate_gcp_gpu_count() {
+        run_on_slint_thread(|ui| {
+        let mut ctrl = new_test_controller();
+
+        ctrl.selected_gpu_count = 2.0;
+        ctrl.config.insert("GCP_GPU_COUNT".into(), "2".into());
+
+        // Switch to AWS and receive AWS discovery with 1-GPU and 4-GPU presets
+        ctrl.provider = Provider::Aws;
+        let disc = AwsDiscovery {
+            presets: vec![
+                AwsPreset {
+                    machine_type: "g5.xlarge".into(),
+                    gpu_label: "NVIDIA A10G".into(),
+                    gpu_count: 1,
+                    est_spot_usd_per_hour: 0.4,
+                    live_price: true,
+                },
+                AwsPreset {
+                    machine_type: "g5.12xlarge".into(),
+                    gpu_label: "NVIDIA A10G".into(),
+                    gpu_count: 4,
+                    est_spot_usd_per_hour: 1.6,
+                    live_price: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (tx, rx) = mpsc::channel();
+        ctrl.rx = rx;
+        tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
+        ctrl.poll_events(&ui);
+
+        assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+        assert_eq!(ctrl.config.get("GCP_GPU_COUNT").map(String::as_str), Some("2"));
+        assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 1.0));
+
+        // Select 4 GPUs on AWS: must only update AWS display state, not GCP_GPU_COUNT
+        ctrl.select_gpu_count(&ui, 1);
+        assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 4.0));
+        assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
+        assert_eq!(ctrl.config.get("GCP_GPU_COUNT").map(String::as_str), Some("2"));
+        assert!(!ctrl.busy, "AWS GPU count filter should not invoke save_entries");
+
+        // Saving all settings while on AWS must not overwrite GCP_GPU_COUNT with AWS count
+        ctrl.save_all_settings_with_refresh(&ui, false);
+        assert_eq!(ctrl.config.get("GCP_GPU_COUNT").map(String::as_str), Some("2"));
+        });
+    }
+
+    #[test]
+    fn provider_saves_include_disk_keys() {
+        run_on_slint_thread(|ui| {
+        let mut ctrl = new_test_controller();
+        let state = ui.global::<AppState>();
+
+        state.set_gcp_disk_gb("90".into());
+        state.set_gcp_games_disk_gb("250".into());
+        state.set_gcp_disk_type_index(1); // pd-ssd
+        ctrl.save_gcp_settings(&ui);
+        assert_eq!(ctrl.config.get("GCP_DISK_GB").map(String::as_str), Some("90"));
+        assert_eq!(ctrl.config.get("GCP_GAMES_DISK_GB").map(String::as_str), Some("250"));
+        assert_eq!(ctrl.config.get("GCP_DISK_TYPE").map(String::as_str), Some("pd-ssd"));
+
+        ctrl.busy = false;
+        state.set_aws_disk_gb("150".into());
+        state.set_aws_disk_type_index(2); // io2
+        ctrl.save_aws_settings(&ui);
+        assert_eq!(ctrl.config.get("AWS_DISK_GB").map(String::as_str), Some("150"));
+        assert_eq!(ctrl.config.get("AWS_DISK_TYPE").map(String::as_str), Some("io2"));
+        });
+    }
+
+    #[test]
+    fn start_action_queues_save_then_launches_and_prevents_double_execution() {
+        run_on_slint_thread(|ui| {
+        let mut ctrl = new_test_controller();
+        let state = ui.global::<AppState>();
+
+        state.set_gcp_disk_gb("120".into());
+        state.set_gcp_dirty(true);
+
+        // Detach backend channel before triggering so we drive SettingsSaved deterministically
+        let (tx, rx) = mpsc::channel();
+        ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
+        ctrl.rx = rx;
+
+        assert!(ctrl.busy);
+        assert_eq!(
+            ctrl.pending_action,
+            Some(PendingAction {
+                args: vec!["gcp".into(), "create".into()],
+                label: "Create Box".into(),
+            })
+        );
+        assert_eq!(ctrl.config.get("GCP_DISK_GB").map(String::as_str), Some("120"));
+
+        // Second action while busy/pending must be rejected
+        ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop Box");
+        assert_eq!(
+            ctrl.pending_action.as_ref().map(|p| p.label.as_str()),
+            Some("Create Box")
+        );
+
+        // Deliver SettingsSaved ok=true -> clears dirty flags and starts queued Create Box
+        tx.send(BackendEvent::SettingsSaved {
+            section: "all".into(),
+            ok: true,
+            message: "All settings saved to .env".into(),
+            detail: "Saved".into(),
+            refresh_cloud: false,
+        })
+        .unwrap();
+        ctrl.poll_events(&ui);
+
+        assert!(ctrl.pending_action.is_none());
+        assert!(!state.get_gcp_dirty());
+        assert!(ctrl.busy);
+        assert_eq!(state.get_banner_text().as_str(), "Running Create Box...");
+        });
+    }
+
+    #[test]
+    fn start_action_aborts_pending_action_when_save_fails() {
+        run_on_slint_thread(|ui| {
+        let mut ctrl = new_test_controller();
+        let state = ui.global::<AppState>();
+
+        state.set_windows_dirty(true);
+        let (tx, rx) = mpsc::channel();
+        ctrl.start_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
+        ctrl.rx = rx;
+
+        assert!(ctrl.pending_action.is_some());
+
+        tx.send(BackendEvent::SettingsSaved {
+            section: "all".into(),
+            ok: false,
+            message: "permission denied".into(),
+            detail: "write failed".into(),
+            refresh_cloud: false,
+        })
+        .unwrap();
+        ctrl.poll_events(&ui);
+
+        assert!(ctrl.pending_action.is_none());
+        assert!(!ctrl.busy);
+        assert!(!state.get_busy());
+        assert!(!state.get_banner_ok());
+        assert!(state.get_banner_text().as_str().contains("Aborted Start & Play"));
+        assert!(state.get_toast_visible());
+        assert!(!state.get_toast_ok());
+        assert!(state.get_windows_dirty(), "dirty flag remains true after failed save");
+        });
+    }
+
+    #[test]
+    fn streaming_presets_save_non_custom_and_keep_custom_dirty() {
+        run_on_slint_thread(|ui| {
+        let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+        AppController::bind_callbacks(&ui, &ctrl_rc);
+        let state = ui.global::<AppState>();
+        let logic = ui.global::<AppLogic>();
+
+        // Selecting a non-Custom preset persists via save_entries
+        state.set_streaming_dirty(true);
+        let (tx, rx) = mpsc::channel();
+        logic.invoke_select_game_res(2); // 2560x1440
+        {
+            let mut c = ctrl_rc.borrow_mut();
+            c.rx = rx;
+            assert_eq!(c.config.get("GAME_RES").map(String::as_str), Some("2560x1440"));
+            assert!(c.busy, "preset selection must trigger save_entries");
+        }
+
+        // SettingsSaved for section "streaming" clears streaming-dirty
+        tx.send(BackendEvent::SettingsSaved {
+            section: "streaming".into(),
+            ok: true,
+            message: "Stream Resolution saved to .env".into(),
+            detail: "GAME_RES=2560x1440".into(),
+            refresh_cloud: false,
+        })
+        .unwrap();
+        ctrl_rc.borrow_mut().poll_events(&ui);
+        assert!(!state.get_streaming_dirty());
+        assert!(!ctrl_rc.borrow().busy);
+
+        // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
+        state.set_streaming_dirty(true);
+        logic.invoke_select_game_res(6); // Custom
+        assert!(state.get_streaming_dirty());
+        assert!(!ctrl_rc.borrow().busy);
+
+        // Bitrate preset also triggers save_entries
+        state.set_streaming_dirty(true);
+        logic.invoke_select_game_bitrate(4); // 30000
+        assert_eq!(
+            ctrl_rc.borrow().config.get("GAME_BITRATE_KBPS").map(String::as_str),
+            Some("30000")
+        );
+        assert!(ctrl_rc.borrow().busy);
+
+        // FPS preset also triggers save_entries
+        ctrl_rc.borrow_mut().busy = false;
+        state.set_streaming_dirty(true);
+        logic.invoke_select_game_fps(3); // 120
+        assert_eq!(
+            ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
+            Some("120")
+        );
+        assert!(ctrl_rc.borrow().busy);
+        });
+    }
+}
+
