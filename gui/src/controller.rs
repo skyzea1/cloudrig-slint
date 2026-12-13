@@ -13,16 +13,94 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+
+thread_local! {
+    static ACTIVE_CONTROLLER: RefCell<Option<RcWeak<RefCell<AppController>>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct CoalescingEventQueue<T> {
+    queue: Mutex<VecDeque<T>>,
+    wakeup_scheduled: AtomicBool,
+}
+
+impl<T> CoalescingEventQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            wakeup_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Pushes an event into the shared queue and returns `true` only when the
+    /// wakeup flag transitions from `false` to `true`, coalescing burst events
+    /// into a single UI-thread wakeup.
+    pub(crate) fn push(&self, event: T) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(event);
+        !self.wakeup_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Resets the wakeup flag if scheduling a UI-thread wakeup failed.
+    pub(crate) fn reset_wakeup(&self) {
+        let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.wakeup_scheduled.store(false, Ordering::Release);
+    }
+
+    /// Drains all queued events until empty, clearing the wakeup flag under
+    /// the queue lock so concurrent pushes cannot lose a wakeup.
+    pub(crate) fn drain(&self, mut handle: impl FnMut(T)) {
+        loop {
+            let batch = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    self.wakeup_scheduled.store(false, Ordering::Release);
+                    break;
+                }
+                std::mem::take(&mut *q)
+            };
+            for ev in batch {
+                handle(ev);
+            }
+        }
+    }
+}
+
+fn spawn_event_relay<T, F>(
+    rx: Receiver<T>,
+    event_queue: Arc<CoalescingEventQueue<T>>,
+    mut wake_ui: F,
+) -> thread::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: FnMut() -> bool + Send + 'static,
+{
+    thread::Builder::new()
+        .name("backend-event-relay".into())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if event_queue.push(ev) && !wake_ui() {
+                    event_queue.reset_wakeup();
+                }
+            }
+        })
+        .expect("failed to spawn backend-event-relay thread")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAction {
@@ -308,16 +386,20 @@ pub struct AppController {
     hours_per_week: f32,
     running_since: Option<Instant>,
     running_started_unix: Option<i64>,
+    last_rendered_session_sec: Option<u64>,
+    session_timer: Timer,
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
-    toast_expires_at: Option<Instant>,
+    toast_timer: Timer,
     logs: LogBuffer,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
 
+    self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
-    rx: Receiver<BackendEvent>,
+    rx: Option<Receiver<BackendEvent>>,
+    event_queue: Arc<CoalescingEventQueue<BackendEvent>>,
 }
 
 impl AppController {
@@ -358,20 +440,29 @@ impl AppController {
             hours_per_week: 10.0,
             running_since: None,
             running_started_unix: None,
+            last_rendered_session_sec: None,
+            session_timer: Timer::default(),
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
-            toast_expires_at: None,
+            toast_timer: Timer::default(),
             logs: LogBuffer::new(MAX_LOG_LINES),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
+            self_weak: None,
             tx,
-            rx,
+            rx: Some(rx),
+            event_queue: Arc::new(CoalescingEventQueue::new()),
         }
     }
 
     pub fn init_and_bind(ui: &AppWindow) -> Rc<RefCell<Self>> {
         let controller = Rc::new(RefCell::new(Self::new()));
+        let ctrl_weak = Rc::downgrade(&controller);
+        controller.borrow_mut().self_weak = Some(ctrl_weak.clone());
+        ACTIVE_CONTROLLER.with(|slot| {
+            *slot.borrow_mut() = Some(ctrl_weak);
+        });
 
         {
             let mut ctrl = controller.borrow_mut();
@@ -422,6 +513,28 @@ impl AppController {
         }
 
         Self::bind_callbacks(ui, &controller);
+
+        let (rx, event_queue) = {
+            let mut ctrl = controller.borrow_mut();
+            (ctrl.rx.take(), Arc::clone(&ctrl.event_queue))
+        };
+        if let Some(rx) = rx {
+            let ui_weak = ui.as_weak();
+            let _ = spawn_event_relay(rx, event_queue, move || {
+                let ui_weak = ui_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(window) = ui_weak.upgrade() {
+                        let ctrl = ACTIVE_CONTROLLER
+                            .with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+                        if let Some(ctrl_rc) = ctrl {
+                            ctrl_rc.borrow_mut().poll_events(&window);
+                        }
+                    }
+                })
+                .is_ok()
+            });
+        }
+
         controller
     }
 
@@ -522,7 +635,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_toast(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().toast_expires_at = None;
+                    ctrl.borrow_mut().toast_timer.stop();
                     ui.global::<AppState>().set_toast_visible(false);
                 }
             });
@@ -1338,9 +1451,24 @@ impl AppController {
     }
 
     pub fn poll_events(&mut self, ui: &AppWindow) {
+        if let Some(rx) = &self.rx {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = self.event_queue.push(ev);
+            }
+        }
+        let queue = Arc::clone(&self.event_queue);
         let mut logs_dirty = false;
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
+        queue.drain(|ev| {
+            logs_dirty |= self.handle_backend_event(ui, ev);
+        });
+        if logs_dirty {
+            self.sync_log_models(ui);
+        }
+    }
+
+    fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
+        let mut logs_dirty = false;
+        match ev {
                 BackendEvent::ConfigPathLoaded(path) => {
                     self.env_path = path.clone();
                     ui.global::<AppState>().set_env_path(path.into());
@@ -1434,17 +1562,18 @@ impl AppController {
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                     if is_running {
-                        if let Some(unix_ts) = parse_rfc3339_to_unix_secs(&st.last_start_time) {
-                            self.running_started_unix = Some(unix_ts);
-                        } else {
-                            self.running_started_unix = None;
+                        let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
+                        if self.running_started_unix != parsed_unix {
+                            self.running_started_unix = parsed_unix;
+                            self.last_rendered_session_sec = None;
                         }
                         if self.running_since.is_none() {
                             self.running_since = Some(Instant::now());
+                            self.last_rendered_session_sec = None;
                         }
+                        self.start_session_timer(ui);
                     } else {
-                        self.running_started_unix = None;
-                        self.running_since = None;
+                        self.stop_session_timer();
                     }
                     self.status = st;
                     self.sync_hero_metrics(ui);
@@ -1724,24 +1853,34 @@ impl AppController {
                         backend::fetch_config(self.tx.clone());
                     }
                 }
-            }
         }
-        if logs_dirty {
-            self.sync_log_models(ui);
-        }
+        logs_dirty
+    }
 
-        // Auto-dismiss save/feedback toast after timeout
-        if let Some(exp) = self.toast_expires_at {
-            if Instant::now() >= exp {
-                self.toast_expires_at = None;
-                ui.global::<AppState>().set_toast_visible(false);
-            }
+    fn start_session_timer(&mut self, ui: &AppWindow) {
+        if self.session_timer.running() {
+            return;
         }
+        let ui_weak = ui.as_weak();
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        self.session_timer.start(
+            TimerMode::Repeated,
+            SESSION_TIMER_INTERVAL,
+            move || {
+                if let (Some(window), Some(ctrl_rc)) = (ui_weak.upgrade(), ctrl_weak.upgrade()) {
+                    ctrl_rc.borrow_mut().sync_session_timer(&window, false);
+                }
+            },
+        );
+    }
 
-        // Live 1-second session timer refresh while VM is running
-        if self.running_started_unix.is_some() || self.running_since.is_some() {
-            self.sync_session_timer(ui);
-        }
+    fn stop_session_timer(&mut self) {
+        self.running_since = None;
+        self.running_started_unix = None;
+        self.last_rendered_session_sec = None;
+        self.session_timer.stop();
     }
 
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
@@ -1752,8 +1891,7 @@ impl AppController {
         self.selected_vm_name = None;
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
-        self.running_since = None;
-        self.running_started_unix = None;
+        self.stop_session_timer();
         self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
@@ -2315,7 +2453,13 @@ impl AppController {
         state.set_toast_ok(ok);
         state.set_toast_text(message.into().into());
         state.set_toast_visible(true);
-        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(4));
+        let ui_weak = ui.as_weak();
+        self.toast_timer
+            .start(TimerMode::SingleShot, TOAST_DURATION, move || {
+                if let Some(window) = ui_weak.upgrade() {
+                    window.global::<AppState>().set_toast_visible(false);
+                }
+            });
     }
 
     fn save_entries(
@@ -2720,7 +2864,7 @@ impl AppController {
         }
     }
 
-    fn sync_hero_metrics(&self, ui: &AppWindow) {
+    fn sync_hero_metrics(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let raw_state = if self.status.state.is_empty() {
             if state.get_setup_incomplete() {
@@ -2801,31 +2945,49 @@ impl AppController {
         state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
-        self.sync_session_timer(ui);
+        self.sync_session_timer(ui, true);
     }
 
-    fn sync_session_timer(&self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
+    fn format_session_timer_text_at(
+        &mut self,
+        now: Instant,
+        now_unix: Option<i64>,
+        force: bool,
+    ) -> Option<String> {
         let elapsed_secs = if let Some(start_unix) = self.running_started_unix {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(start_unix);
-            Some(now_unix.saturating_sub(start_unix).max(0) as u64)
+            let current_unix = now_unix.unwrap_or(start_unix);
+            Some(current_unix.saturating_sub(start_unix).max(0) as u64)
         } else {
-            self.running_since.map(|started| started.elapsed().as_secs())
+            self.running_since
+                .map(|started| now.saturating_duration_since(started).as_secs())
         };
 
         if let Some(secs) = elapsed_secs {
+            if !force && self.last_rendered_session_sec == Some(secs) {
+                return None;
+            }
+            self.last_rendered_session_sec = Some(secs);
             let hrs = secs / 3600;
             let mins = (secs % 3600) / 60;
             let rem = secs % 60;
             let usd = (secs as f64 / 3600.0) * self.current_spot_usd_per_hr();
-            state.set_vm_session_timer(
-                format!("{hrs:02}:{mins:02}:{rem:02} ({})", self.format_money(usd)).into(),
-            );
+            Some(format!(
+                "{hrs:02}:{mins:02}:{rem:02} ({})",
+                self.format_money(usd)
+            ))
         } else {
-            state.set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+            self.last_rendered_session_sec = None;
+            Some(format!("Idle ({})", self.format_money(0.0)))
+        }
+    }
+
+    fn sync_session_timer(&mut self, ui: &AppWindow, force: bool) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64);
+        if let Some(text) = self.format_session_timer_text_at(Instant::now(), now_unix, force) {
+            ui.global::<AppState>().set_vm_session_timer(text.into());
         }
     }
 
@@ -4543,6 +4705,7 @@ mod tests {
     use std::fs;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5259,6 +5422,263 @@ mod tests {
     }
 
     #[test]
+    fn session_timer_deduplicates_within_same_second_and_updates_on_next_second() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 1.0;
+
+        let first = ctrl.format_session_timer_text_at(t0, None, false);
+        assert_eq!(first.as_deref(), Some("00:00:00 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(0));
+
+        // Repeated ticks within the same second are skipped.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(100), None, false),
+            None
+        );
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(999), None, false),
+            None
+        );
+
+        // Next elapsed second triggers exactly one render.
+        let second = ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), None, false);
+        assert_eq!(second.as_deref(), Some("00:00:01 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(1));
+
+        // Subsequent tick in second 1 is skipped again.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(1500), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn session_timer_deduplicates_with_running_started_unix_and_clears_on_stop() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        let start_unix = 1_700_000_000i64;
+        ctrl.running_started_unix = Some(start_unix);
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Usd;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.40;
+
+        // 1 hour after start_unix renders restored elapsed time & cost.
+        let one_hr = start_unix + 3600;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr), false)
+                .as_deref(),
+            Some("01:00:00 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3600));
+
+        // Same Unix second is deduplicated even if Instant advances.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(400), Some(one_hr), false),
+            None
+        );
+
+        // Next Unix second triggers one render.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), Some(one_hr + 1), false)
+                .as_deref(),
+            Some("01:00:01 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3601));
+
+        // Stopping clears running_started_unix, running_since, and last_rendered_session_sec.
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr + 2), true)
+                .as_deref(),
+            Some("Idle ($0.00)")
+        );
+    }
+
+    #[test]
+    fn session_timer_force_refresh_repaints_on_currency_and_pricing_changes() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Myr;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 3.6;
+
+        let t_one_hr = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr, None, false)
+                .as_deref(),
+            Some("01:00:00 (RM 16.02)")
+        );
+
+        // Unforced tick in the same second is deduplicated.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, false),
+            None
+        );
+
+        // Currency toggle forces immediate repaint in the same second.
+        ctrl.currency = Currency::Usd;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, true)
+                .as_deref(),
+            Some("01:00:00 ($3.60)")
+        );
+
+        // Pricing update forces immediate repaint in the same second.
+        ctrl.status.est_hourly_usd = 7.2;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(400), None, true)
+                .as_deref(),
+            Some("01:00:00 ($7.20)")
+        );
+    }
+
+    #[test]
+    fn session_timer_clears_state_when_stopped() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        assert!(ctrl
+            .format_session_timer_text_at(t0 + Duration::from_secs(5), None, false)
+            .is_some());
+        assert_eq!(ctrl.last_rendered_session_sec, Some(5));
+
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(5), None, true)
+                .as_deref(),
+            Some("Idle (RM 0.00)")
+        );
+    }
+
+    #[test]
+    fn coalescing_queue_coalesces_bursts_and_rearms_after_drain() {
+        let queue = CoalescingEventQueue::new();
+        let mut wakeups = 0usize;
+        for i in 0..50usize {
+            if queue.push(i) {
+                wakeups += 1;
+            }
+        }
+        assert_eq!(wakeups, 1, "burst of 50 events should schedule 1 wakeup");
+
+        let mut drained = Vec::new();
+        queue.drain(|ev| drained.push(ev));
+        assert_eq!(drained, (0..50).collect::<Vec<_>>());
+
+        // Pushing after drain must re-arm the wakeup flag.
+        assert!(queue.push(99));
+        let mut drained2 = Vec::new();
+        queue.drain(|ev| drained2.push(ev));
+        assert_eq!(drained2, vec![99]);
+    }
+
+    #[test]
+    fn coalescing_relay_drains_concurrent_bursts_without_lost_events_or_wakeups() {
+        let (tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wakeup_count = Arc::new(AtomicUsize::new(0));
+
+        let relay_handle = {
+            let wake_count = Arc::clone(&wakeup_count);
+            spawn_event_relay(rx, Arc::clone(&queue), move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+                wake_tx.send(()).is_ok()
+            })
+        };
+
+        let threads = 4usize;
+        let per_thread = 500usize;
+        let total = threads * per_thread;
+
+        let mut producers = Vec::new();
+        for t in 0..threads {
+            let tx_clone = tx.clone();
+            producers.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    tx_clone.send(t * per_thread + i).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+
+        // Simulate the UI thread waking only when signalled by the relay.
+        let mut received = Vec::with_capacity(total);
+        while received.len() < total {
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for UI wakeup — possible lost wakeup");
+            queue.drain(|ev| received.push(ev));
+        }
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        // Relay thread must exit cleanly once all senders are dropped.
+        relay_handle.join().unwrap();
+
+        received.sort_unstable();
+        assert_eq!(received.len(), total);
+        assert_eq!(received, (0..total).collect::<Vec<_>>());
+        assert!(
+            wakeup_count.load(Ordering::Relaxed) <= total,
+            "wakeups should never exceed event count"
+        );
+    }
+
+    #[test]
+    fn measure_idle_and_running_wakeup_rates() {
+        // Idle state: no active timers, relay blocked on rx.recv() -> 0 wakeups/sec.
+        let (_tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let idle_wakeups = Arc::new(AtomicUsize::new(0));
+        let idle_wakeups_ref = Arc::clone(&idle_wakeups);
+        let relay = spawn_event_relay(rx, Arc::clone(&queue), move || {
+            idle_wakeups_ref.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            idle_wakeups.load(Ordering::Relaxed),
+            0,
+            "idle UI should receive 0 wakeups/sec (down from 10/sec with 100ms polling)"
+        );
+        drop(_tx);
+        relay.join().unwrap();
+
+        // Running state: 100ms ticks (10 Hz) vs 1 Hz second-guarded renders over 3 simulated seconds.
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.5;
+        let mut renders_at_10hz_calls = 0usize;
+        for step in 0..30u64 {
+            if ctrl
+                .format_session_timer_text_at(t0 + Duration::from_millis(step * 100), None, false)
+                .is_some()
+            {
+                renders_at_10hz_calls += 1;
+            }
+        }
+        assert_eq!(
+            renders_at_10hz_calls, 3,
+            "3 seconds should render at most 3 times (1/sec), not 30 times (10/sec)"
+        );
+    }
+
+    #[test]
     fn config_loaded_preserves_dirty_sections_and_refreshes_clean_sections() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -5289,7 +5709,7 @@ mod tests {
             incoming.insert("GAME_IDLE_MIN".into(), "30".into());
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5366,7 +5786,7 @@ mod tests {
             };
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5449,7 +5869,7 @@ mod tests {
             // Detach backend channel before triggering so we drive SettingsSaved deterministically
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.busy);
             assert_eq!(
@@ -5498,7 +5918,7 @@ mod tests {
             state.set_windows_dirty(true);
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.pending_action.is_some());
 
@@ -5543,7 +5963,7 @@ mod tests {
             logic.invoke_select_game_res(2); // 2560x1440
             {
                 let mut c = ctrl_rc.borrow_mut();
-                c.rx = rx;
+                c.rx = Some(rx);
                 assert_eq!(
                     c.config.get("GAME_RES").map(String::as_str),
                     Some("2560x1440")

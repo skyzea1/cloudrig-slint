@@ -14,9 +14,7 @@ pub const APP_VERSION: &str = match option_env!("CLOUDRIG_VERSION") {
     None => concat!("v", env!("CARGO_PKG_VERSION")),
 };
 
-use slint::{ComponentHandle, Timer, TimerMode};
-use std::rc::Rc;
-use std::time::Duration;
+use slint::ComponentHandle;
 
 fn main() -> Result<(), slint::PlatformError> {
     updater::cleanup_old_binary();
@@ -29,21 +27,7 @@ fn main() -> Result<(), slint::PlatformError> {
         64,
     );
     ui.set_window_icon(slint::Image::from_rgba8(icon_buf));
-    let controller = controller::AppController::init_and_bind(&ui);
-
-    // Poll backend channel and update live 1s session timer on the UI thread
-    let poll_timer = Timer::default();
-    let ui_weak = ui.as_weak();
-    let ctrl_ref = Rc::clone(&controller);
-    poll_timer.start(
-        TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            if let Some(window) = ui_weak.upgrade() {
-                ctrl_ref.borrow_mut().poll_events(&window);
-            }
-        },
-    );
+    let _controller = controller::AppController::init_and_bind(&ui);
 
     ui.run()
 }
