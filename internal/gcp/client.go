@@ -444,7 +444,8 @@ export CLOUDRIG_GAME_FPS=%q
 		fallbackRes,
 		strconv.Itoa(fallbackFPS),
 	)
-	return header + "\n" + string(raw), nil
+	body := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	return header + "\n" + body, nil
 }
 
 func escapePowerShellSingleQuoted(s string) string {

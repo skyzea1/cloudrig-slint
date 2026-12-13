@@ -145,6 +145,13 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(script, "\r") {
+		t.Errorf("BuildStartupScript must emit Unix LF line endings without CR bytes")
+	}
+	if len(script) > 16384 {
+		t.Errorf("BuildStartupScript produced %d bytes, exceeding EC2 16384-byte user-data limit", len(script))
+	}
+
 	// Verify command injection payloads in GAME_RES / GAME_FPS are sanitized.
 	evilEnv := &config.Env{
 		Values: map[string]string{
