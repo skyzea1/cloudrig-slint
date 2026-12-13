@@ -3,6 +3,8 @@ package gcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,31 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func newTestClient(fn roundTripFunc) *Client {
+	c := &Client{
+		Project: "test-project",
+		Zone:    "us-central1-a",
+		Region:  "us-central1",
+		HTTP:    &http.Client{Transport: fn},
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+	return c
+}
 
 func TestBuildWindowsBootScriptEscaping(t *testing.T) {
 	env := &config.Env{
@@ -230,3 +257,206 @@ func TestCreateInstanceSurfacesScheduleError(t *testing.T) {
 	}
 }
 
+func TestPollOpImmediateDone(t *testing.T) {
+	calls := 0
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-1"
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Method != http.MethodGet {
+			t.Fatalf("expected GET, got %s", req.Method)
+		}
+		if req.URL.String() != wantURL {
+			t.Fatalf("unexpected URL: got %q, want %q", req.URL.String(), wantURL)
+		}
+		return jsonResponse(http.StatusOK, `{"name":"op-1","status":"DONE"}`), nil
+	})
+
+	if err := c.pollOp(context.Background(), wantURL, "op-1", time.Millisecond, "gcp operation"); err != nil {
+		t.Fatalf("pollOp returned unexpected error: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 poll call, got %d", calls)
+	}
+}
+
+func TestPollOpMultiPollCompletion(t *testing.T) {
+	statuses := []string{"PENDING", "RUNNING", "DONE"}
+	calls := 0
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-multi"
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		idx := calls
+		if idx >= len(statuses) {
+			idx = len(statuses) - 1
+		}
+		calls++
+		return jsonResponse(http.StatusOK, `{"name":"op-multi","status":"`+statuses[idx]+`"}`), nil
+	})
+
+	if err := c.pollOp(context.Background(), opURL, "op-multi", time.Millisecond, "gcp operation"); err != nil {
+		t.Fatalf("pollOp returned unexpected error: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 poll calls, got %d", calls)
+	}
+}
+
+func TestPollOpHTTPErrorPropagation(t *testing.T) {
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-err"
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusInternalServerError, `backend failure`), nil
+	})
+
+	err := c.pollOp(context.Background(), opURL, "op-err", time.Millisecond, "gcp operation")
+	if err == nil {
+		t.Fatalf("expected HTTP error, got nil")
+	}
+	if !strings.Contains(err.Error(), "failed (500)") || !strings.Contains(err.Error(), "backend failure") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestPollOpContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	calls := 0
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-cancel"
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return jsonResponse(http.StatusOK, `{"name":"op-cancel","status":"RUNNING"}`), nil
+	})
+
+	err := c.pollOp(ctx, opURL, "op-cancel", time.Millisecond, "gcp operation")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestWaitOpSuccessAndErrorPrefix(t *testing.T) {
+	const opName = "op-zonal-123"
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/" + opName
+
+	t.Run("success", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.String() != wantURL {
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE"}`), nil
+		})
+		if err := c.waitOp(context.Background(), opName); err != nil {
+			t.Fatalf("waitOp returned unexpected error: %v", err)
+		}
+	})
+
+	t.Run("operation error prefix", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE","error":{"errors":[{"code":"QUOTA_EXCEEDED","message":"not enough GPUs"}]}}`), nil
+		})
+		err := c.waitOp(context.Background(), opName)
+		const wantErr = "gcp operation op-zonal-123 failed (QUOTA_EXCEEDED): not enough GPUs"
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("waitOp error = %v, want %q", err, wantErr)
+		}
+	})
+}
+
+func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
+	const opName = "op-global-456"
+	wantURL := computeBaseURL + "/projects/test-project/global/operations/" + opName
+
+	t.Run("success", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.String() != wantURL {
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE"}`), nil
+		})
+		if err := c.waitGlobalOp(context.Background(), opName); err != nil {
+			t.Fatalf("waitGlobalOp returned unexpected error: %v", err)
+		}
+	})
+
+	t.Run("operation error prefix", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE","error":{"errors":[{"code":"INVALID_IMAGE","message":"disk busy"}]}}`), nil
+		})
+		err := c.waitGlobalOp(context.Background(), opName)
+		const wantErr = "gcp global operation op-global-456 failed (INVALID_IMAGE): disk busy"
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("waitGlobalOp error = %v, want %q", err, wantErr)
+		}
+	})
+}
+
+func TestPostAndWait(t *testing.T) {
+	targetURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/instances/vm-1/start"
+
+	t.Run("posts payload and waits on operation name", func(t *testing.T) {
+		var gotBody map[string]string
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodPost {
+				t.Fatalf("expected POST, got %s", req.Method)
+			}
+			if req.URL.String() != targetURL {
+				t.Fatalf("unexpected URL: got %q, want %q", req.URL.String(), targetURL)
+			}
+			if err := json.NewDecoder(req.Body).Decode(&gotBody); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-post-789","status":"PENDING"}`), nil
+		})
+
+		var waitedOp string
+		err := c.postAndWait(context.Background(), targetURL, map[string]string{"k": "v"}, func(ctx context.Context, opName string) error {
+			waitedOp = opName
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("postAndWait returned unexpected error: %v", err)
+		}
+		if gotBody["k"] != "v" {
+			t.Fatalf("unexpected payload sent: %+v", gotBody)
+		}
+		if waitedOp != "op-post-789" {
+			t.Fatalf("wait callback received %q, want %q", waitedOp, "op-post-789")
+		}
+	})
+
+	t.Run("propagates POST HTTP error without waiting", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusBadRequest, `bad request`), nil
+		})
+
+		waitCalled := false
+		err := c.postAndWait(context.Background(), targetURL, nil, func(ctx context.Context, opName string) error {
+			waitCalled = true
+			return nil
+		})
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if waitCalled {
+			t.Fatalf("wait callback should not be called on POST error")
+		}
+		if !strings.Contains(err.Error(), "failed (400)") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("propagates wait error", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"name":"op-wait-err","status":"PENDING"}`), nil
+		})
+
+		wantErr := errors.New("poll failed")
+		err := c.postAndWait(context.Background(), targetURL, nil, func(ctx context.Context, opName string) error {
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("postAndWait error = %v, want %v", err, wantErr)
+		}
+	})
+}

@@ -431,10 +431,6 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 	return out
 }
 
-func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
-	return c.listMachineTypesInZone(ctx, c.Zone)
-}
-
 func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []machineInfo {
 	if zone == "" {
 		return nil
