@@ -1005,7 +1005,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         match run_json_cmd(&["bootstrap-log", "--json"]) {
             Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
@@ -1233,8 +1233,11 @@ mod tests {
   "warnings": ["GCP_PROJECT is not set"]
 }"#;
         let rep: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
-        assert_eq!(rep.provider, "gcp");
         assert!(!rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas?project=demo-project"
+        );
         assert_eq!(rep.quotas.len(), 1);
         assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
         assert_eq!(rep.warnings, vec!["GCP_PROJECT is not set"]);
