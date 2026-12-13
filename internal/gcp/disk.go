@@ -44,7 +44,7 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 
 func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, bool, error) {
 	diskName := GamesDiskName(instanceName)
-	getURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return "", false, err
 	}
@@ -100,7 +100,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	if !found {
 		return fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
 	}
-	getURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,10 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 // ListSnapshots returns all CloudRig-managed disk snapshots in the project.
 func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 	reqURL, err := c.computeURLWithQuery(
-		url.Values{"filter": {"labels.managed-by=" + managedByLabelValue}},
+		url.Values{
+			"fields": {fieldsSnapshotsList},
+			"filter": {"labels.managed-by=" + managedByLabelValue},
+		},
 		"projects", c.Project, "global", "snapshots",
 	)
 	if err != nil {

@@ -162,6 +162,7 @@ func ValidateVolumeID(volID string) error {
 	}
 	return nil
 }
+
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
 	Provider              string   `json:"provider"`

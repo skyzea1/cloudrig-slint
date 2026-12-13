@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -510,11 +511,20 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 		if len(rawQueries) != 2 {
 			t.Fatalf("expected 2 paginated requests, got %d (%v)", len(rawQueries), rawQueries)
 		}
-		if rawQueries[0] != "maxResults=500" {
-			t.Fatalf("unexpected first query: %q", rawQueries[0])
+		wantFirst := url.Values{
+			"fields":     {fieldsAcceleratorTypesList},
+			"maxResults": {"500"},
+		}.Encode()
+		if rawQueries[0] != wantFirst {
+			t.Fatalf("unexpected first query: got %q, want %q", rawQueries[0], wantFirst)
 		}
-		if rawQueries[1] != "maxResults=500&pageToken=tok%2Bwith%2Fchars%3D%3D" {
-			t.Fatalf("expected URL-escaped pageToken, got: %q", rawQueries[1])
+		wantSecond := url.Values{
+			"fields":     {fieldsAcceleratorTypesList},
+			"maxResults": {"500"},
+			"pageToken":  {"tok+with/chars=="},
+		}.Encode()
+		if rawQueries[1] != wantSecond {
+			t.Fatalf("expected URL-escaped pageToken, got %q, want %q", rawQueries[1], wantSecond)
 		}
 		want := map[string]accelInfo{
 			"nvidia-tesla-t4": {Name: "nvidia-tesla-t4", Description: "NVIDIA T4", MaxCards: 4},
@@ -575,7 +585,10 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 		c.BaseURL = "http://127.0.0.1:18080"
 
 		got := c.listMachineTypesInZone(context.Background(), "us-central1-a")
-		const wantURL = "http://127.0.0.1:18080/projects/test-proj/zones/us-central1-a/machineTypes?maxResults=500"
+		wantURL := "http://127.0.0.1:18080/projects/test-proj/zones/us-central1-a/machineTypes?" + url.Values{
+			"fields":     {fieldsMachineTypesList},
+			"maxResults": {"500"},
+		}.Encode()
 		if gotURL != wantURL {
 			t.Fatalf("listMachineTypesInZone URL = %q, want %q", gotURL, wantURL)
 		}

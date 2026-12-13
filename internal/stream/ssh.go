@@ -38,7 +38,7 @@ func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, erro
 	}
 	out, err := runSSHOutput(ctx, host, bootstrapLogRemoteCmd)
 	if err != nil {
-		return nil, fmt.Errorf("ssh to gamer@%s failed (VM may still be booting): %s: %w", host, strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("ssh to gamer@%s failed (VM may still be booting): %s: %w", host, RedactSecrets(strings.TrimSpace(string(out))), err)
 	}
 	rawLines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
 	ready := false
@@ -52,7 +52,7 @@ func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, erro
 		if trimmed == "__INSTALLING__" {
 			continue
 		}
-		lines = append(lines, l)
+		lines = append(lines, RedactSecrets(l))
 	}
 	return &BootstrapStatus{Host: host, Ready: ready, Lines: lines}, nil
 }
