@@ -26,6 +26,12 @@ import (
 const (
 	maxDiscoveryResponseBytes = 32 << 20 // 32 MiB (Cloud Billing SKU catalog page)
 	billingCacheTTL           = 6 * time.Hour
+	billingCatalogFields      = "nextPageToken,skus(description,serviceRegions,category(resourceFamily,resourceGroup,usageType),pricingInfo(pricingExpression(tieredRates(unitPrice(units,nanos)))))"
+)
+
+var (
+	billingCatalogBaseURL = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
+	billingCacheDir       = ""
 )
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
@@ -417,6 +423,151 @@ func listZonalPages[T any](ctx context.Context, c *Client, zone, resource string
 	return items
 }
 
+func escapeFilterValue(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	return v
+}
+
+func (c *Client) getAcceleratorTypeInZone(ctx context.Context, zone, gpuType string) (accelInfo, bool) {
+	z := strings.TrimSpace(zone)
+	gpu := strings.ToLower(strings.TrimSpace(gpuType))
+	if z == "" || gpu == "" {
+		return accelInfo{}, false
+	}
+	endpoint, err := c.computeURL("projects", c.Project, "zones", z, "acceleratorTypes", gpu)
+	if err != nil {
+		return accelInfo{}, false
+	}
+	var resp struct {
+		Name                    string `json:"name"`
+		Description             string `json:"description"`
+		MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+	}
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp)
+	if err != nil || code == http.StatusNotFound {
+		return accelInfo{}, false
+	}
+	name := strings.ToLower(strings.TrimSpace(resp.Name))
+	if name == "" {
+		name = gpu
+	}
+	return accelInfo{
+		Name:        name,
+		Description: resp.Description,
+		MaxCards:    resp.MaximumCardsPerInstance,
+	}, true
+}
+
+func (c *Client) listZonesWithMachineType(ctx context.Context, machineType string) map[string]bool {
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	if mtLower == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(mtLower))
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		q := url.Values{}
+		q.Set("filter", filter)
+		q.Set("returnPartialSuccess", "true")
+		q.Set("maxResults", "500")
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "machineTypes")
+		if err != nil {
+			break
+		}
+		var resp struct {
+			Items map[string]struct {
+				MachineTypes []struct {
+					Name string `json:"name"`
+				} `json:"machineTypes"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			break
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.MachineTypes {
+				if strings.EqualFold(strings.TrimSpace(it.Name), mtLower) {
+					out[zone] = true
+					break
+				}
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return out
+}
+
+func (c *Client) listZonesWithAcceleratorType(ctx context.Context, gpuType string) map[string]accelInfo {
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	if gpuLower == "" {
+		return nil
+	}
+	out := make(map[string]accelInfo)
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(gpuLower))
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		q := url.Values{}
+		q.Set("filter", filter)
+		q.Set("returnPartialSuccess", "true")
+		q.Set("maxResults", "500")
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "acceleratorTypes")
+		if err != nil {
+			break
+		}
+		var resp struct {
+			Items map[string]struct {
+				AcceleratorTypes []struct {
+					Name                    string `json:"name"`
+					Description             string `json:"description"`
+					MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+				} `json:"acceleratorTypes"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			break
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.AcceleratorTypes {
+				name := strings.ToLower(strings.TrimSpace(it.Name))
+				if name == "" || strings.HasSuffix(name, "-vws") || name != gpuLower {
+					continue
+				}
+				out[zone] = accelInfo{
+					Name:        name,
+					Description: it.Description,
+					MaxCards:    it.MaximumCardsPerInstance,
+				}
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return out
+}
+
 func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
 	return c.listAcceleratorTypesInZone(ctx, c.Zone)
 }
@@ -450,25 +601,26 @@ func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []mach
 	return listZonalPages[machineInfo](ctx, c, zone, "machineTypes")
 }
 
-type billingCacheEntry struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Region    string             `json:"region"`
-	Spot      map[string]float64 `json:"spot"`
-	OnDemand  map[string]float64 `json:"ondemand"`
+type regionBillingRates struct {
+	Spot     map[string]float64 `json:"spot"`
+	OnDemand map[string]float64 `json:"ondemand"`
 }
 
-func billingCachePath(region string) string {
-	safe := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			return r
-		}
-		return '_'
-	}, strings.ToLower(strings.TrimSpace(region)))
-	return filepath.Join(os.TempDir(), fmt.Sprintf("cloudrig-gcp-billing-%s.json", safe))
+type billingCacheEntry struct {
+	UpdatedAt time.Time                     `json:"updated_at"`
+	Regions   map[string]regionBillingRates `json:"regions"`
+}
+
+func billingCachePath() string {
+	dir := billingCacheDir
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "cloudrig-gcp-billing-global.json")
 }
 
 func loadBillingCache(region string) (map[string]float64, map[string]float64, bool) {
-	raw, err := os.ReadFile(billingCachePath(region))
+	raw, err := os.ReadFile(billingCachePath())
 	if err != nil {
 		return nil, nil, false
 	}
@@ -476,25 +628,69 @@ func loadBillingCache(region string) (map[string]float64, map[string]float64, bo
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return nil, nil, false
 	}
-	if entry.Region != region || time.Since(entry.UpdatedAt) > billingCacheTTL || len(entry.Spot) == 0 {
+	if entry.UpdatedAt.IsZero() || time.Since(entry.UpdatedAt) > billingCacheTTL || len(entry.Regions) == 0 {
 		return nil, nil, false
 	}
-	return entry.Spot, entry.OnDemand, true
+	spot, ondemand := extractRegionRates(entry.Regions, region)
+	return spot, ondemand, true
 }
 
-func saveBillingCache(region string, spot, ondemand map[string]float64) {
-	if len(spot) == 0 && len(ondemand) == 0 {
+func saveBillingCache(regions map[string]regionBillingRates) {
+	if len(regions) == 0 {
 		return
 	}
 	entry := billingCacheEntry{
 		UpdatedAt: time.Now().UTC(),
-		Region:    region,
-		Spot:      spot,
-		OnDemand:  ondemand,
+		Regions:   regions,
 	}
-	if b, err := json.Marshal(entry); err == nil {
-		_ = os.WriteFile(billingCachePath(region), b, 0o600)
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
 	}
+	cachePath := billingCachePath()
+	tmp, err := os.CreateTemp(filepath.Dir(cachePath), "cloudrig-gcp-billing-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func hasRegionRates(allRegions map[string]regionBillingRates, region string) bool {
+	rr, ok := allRegions[region]
+	return ok && (len(rr.Spot) > 0 || len(rr.OnDemand) > 0)
+}
+
+func extractRegionRates(allRegions map[string]regionBillingRates, region string) (map[string]float64, map[string]float64) {
+	rr, ok := allRegions[region]
+	if !ok {
+		return map[string]float64{}, map[string]float64{}
+	}
+	spot := rr.Spot
+	if spot == nil {
+		spot = map[string]float64{}
+	}
+	ondemand := rr.OnDemand
+	if ondemand == nil {
+		ondemand = map[string]float64{}
+	}
+	return spot, ondemand
 }
 
 // fetchRegionBillingRates queries Google Cloud Billing Catalog API (paginated + locally cached)
@@ -507,18 +703,19 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 	bctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
-	spot := map[string]float64{}
-	ondemand := map[string]float64{}
+	allRegions := map[string]regionBillingRates{}
 	pageToken := ""
 	completed := false
+	encodedFields := url.QueryEscape(billingCatalogFields)
 
 	for page := 0; page < 25; page++ {
-		endpoint := "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus?currencyCode=USD&pageSize=5000"
+		endpoint := billingCatalogBaseURL + "?currencyCode=USD&pageSize=5000&fields=" + encodedFields
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
 		req, err := http.NewRequestWithContext(bctx, http.MethodGet, endpoint, nil)
 		if err != nil {
+			spot, ondemand := extractRegionRates(allRegions, region)
 			return spot, ondemand, err
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -527,7 +724,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		}
 		resp, err := hc.Do(req)
 		if err != nil {
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			return nil, nil, fmt.Errorf("billing catalog request failed: %w", err)
@@ -535,7 +732,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		if resp.StatusCode != http.StatusOK {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			if resp.StatusCode == http.StatusForbidden {
@@ -581,7 +778,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoveryResponseBytes)).Decode(&body)
 		resp.Body.Close()
 		if decErr != nil {
-			if len(spot) > 0 || len(ondemand) > 0 {
+			if hasRegionRates(allRegions, region) {
 				break
 			}
 			return nil, nil, fmt.Errorf("decode billing catalog: %w", decErr)
@@ -596,7 +793,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 			if s.Category.ResourceFamily != "" && !strings.EqualFold(s.Category.ResourceFamily, "Compute") {
 				continue
 			}
-			if !slices.Contains(s.ServiceRegions, region) || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
+			if len(s.ServiceRegions) == 0 || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 				continue
 			}
 			// Pick the first non-zero tiered rate (some SKUs have a 0-price free tier first)
@@ -626,13 +823,28 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 				continue
 			}
 
-			target := spot
-			if isOnDemand {
-				target = ondemand
+			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
+			if key == "" {
+				continue
 			}
 
-			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
-			if key != "" {
+			for _, reg := range s.ServiceRegions {
+				reg = strings.TrimSpace(reg)
+				if reg == "" {
+					continue
+				}
+				rr, ok := allRegions[reg]
+				if !ok {
+					rr = regionBillingRates{
+						Spot:     map[string]float64{},
+						OnDemand: map[string]float64{},
+					}
+					allRegions[reg] = rr
+				}
+				target := rr.Spot
+				if isOnDemand {
+					target = rr.OnDemand
+				}
 				// Keep the first / lowest valid standard rate if multiple match
 				if prev, exists := target[key]; !exists || price < prev {
 					target[key] = price
@@ -647,9 +859,10 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 		pageToken = body.NextPageToken
 	}
 
-	if completed && (len(spot) > 0 || len(ondemand) > 0) {
-		saveBillingCache(region, spot, ondemand)
+	if completed && len(allRegions) > 0 {
+		saveBillingCache(allRegions)
 	}
+	spot, ondemand := extractRegionRates(allRegions, region)
 	return spot, ondemand, nil
 }
 
@@ -731,6 +944,151 @@ func formatAccelName(gpu string, accels map[string]accelInfo) string {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// inferBuiltInGPUType maps a built-in GPU machine type to its implicit accelerator SKU key
+// when GCE omits guestAccelerators (e.g. fractional G4 vGPU shapes or pre-populated names).
+func inferBuiltInGPUType(machineType string) string {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	switch {
+	case strings.HasPrefix(mt, "g2-"):
+		return "nvidia-l4"
+	case strings.HasPrefix(mt, "g4-"):
+		return "nvidia-rtx-pro-6000"
+	case strings.HasPrefix(mt, "a2-ultragpu-"):
+		return "nvidia-a100-80gb"
+	case strings.HasPrefix(mt, "a2-"):
+		return "nvidia-tesla-a100"
+	case strings.HasPrefix(mt, "a3-megagpu-"):
+		return "nvidia-h100-mega-80gb"
+	case strings.HasPrefix(mt, "a3-ultragpu-"):
+		return "nvidia-h200-141gb"
+	case strings.HasPrefix(mt, "a3-"):
+		return "nvidia-h100-80gb"
+	case strings.HasPrefix(mt, "a4-"):
+		return "nvidia-b200"
+	default:
+		return ""
+	}
+}
+
+// parseStandardMachineSpec derives (vCPUs, RAM GB) for common GCP GPU machine shapes
+// without an extra API round-trip, falling back to 0, 0 for unrecognized custom names.
+func parseStandardMachineSpec(machineType string) (int, int) {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	parts := strings.Split(mt, "-")
+	if len(parts) < 3 {
+		return 0, 0
+	}
+	vcpus, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || vcpus <= 0 {
+		return 0, 0
+	}
+	fam := parts[0]
+	series := parts[1]
+	switch fam {
+	case "n1":
+		switch series {
+		case "standard":
+			return vcpus, int(math.Round(float64(vcpus) * 3.75))
+		case "highmem":
+			return vcpus, int(math.Round(float64(vcpus) * 6.5))
+		case "highcpu":
+			return vcpus, int(math.Round(float64(vcpus) * 0.9))
+		}
+	case "g2":
+		return vcpus, vcpus * 4
+	case "g4":
+		return vcpus, vcpus * 4
+	case "a2":
+		if series == "ultragpu" {
+			return vcpus, int(math.Round(float64(vcpus) * 14.1667))
+		}
+		return vcpus, int(math.Round(float64(vcpus) * 7.0833))
+	case "a3":
+		return vcpus, vcpus * 9
+	}
+	return vcpus, vcpus * 4
+}
+
+// estimateInstanceHourlyUSD computes the live or cached hourly USD estimate for an existing
+// GCP instance using cached Cloud Billing SKU data first and degrading gracefully to 0
+// within a bounded timeout if pricing APIs are unreachable.
+func (c *Client) estimateInstanceHourlyUSD(ctx context.Context, zone, machineType, gpuType string, gpuCount int, spot bool) float64 {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	if mt == "" {
+		return 0
+	}
+	region := RegionFromZone(zone)
+	if region == "" {
+		region = c.EffectiveRegion()
+	}
+	if region == "" {
+		return 0
+	}
+
+	spotSkus, odSkus, ok := loadBillingCache(region)
+	if !ok {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if tok, err := c.getToken(pctx); err == nil {
+			hc := c.HTTP
+			if hc == nil {
+				hc = &http.Client{Timeout: 2 * time.Second}
+			}
+			s, od, err := fetchRegionBillingRates(pctx, hc, tok, c.Project, region)
+			if err == nil {
+				spotSkus, odSkus = s, od
+			}
+		}
+	}
+
+	skus := odSkus
+	if spot {
+		skus = spotSkus
+	}
+	if len(skus) == 0 {
+		return 0
+	}
+
+	gpu := strings.ToLower(strings.TrimSpace(gpuType))
+	if gpu == "" && BuiltInGPUMachine(mt) {
+		gpu = inferBuiltInGPUType(mt)
+	}
+
+	var effGPUCount float64
+	if BuiltInGPUMachine(mt) {
+		effGPUCount = InferBuiltInGPUCount(mt, gpuCount)
+		if effGPUCount <= 0 && gpu != "" {
+			effGPUCount = 1
+		}
+	} else if gpu != "" {
+		if gpuCount > 0 {
+			effGPUCount = float64(gpuCount)
+		} else {
+			effGPUCount = 1
+		}
+	}
+
+	vcpus, ramGB := parseStandardMachineSpec(mt)
+	fam := MachineFamily(mt)
+
+	total := 0.0
+	if gpu != "" && effGPUCount > 0 {
+		if gpuRate, ok := skus[gpu]; ok && gpuRate > 0 {
+			total += effGPUCount * gpuRate
+		}
+	}
+	if vcpus > 0 {
+		total += float64(vcpus) * skus[fam+"_cpu"]
+	}
+	if ramGB > 0 {
+		total += float64(ramGB) * skus[fam+"_ram"]
+	}
+	if total <= 0 {
+		return 0
+	}
+	return round2(total)
 }
 
 type presetPricing struct {
