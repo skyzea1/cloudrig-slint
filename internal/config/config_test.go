@@ -105,3 +105,83 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
 	}
 }
+
+func TestValidateCronAndTimezone(t *testing.T) {
+	validCrons := []string{
+		"0 4 * * *",
+		"30 23 * * 0-5",
+		"*/15 2-4 1,15 * 7",
+		"0 0 1 1 *",
+		"5/10 12 * 1-12/2 1,3,5",
+	}
+	for _, c := range validCrons {
+		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg != "" {
+			t.Errorf("expected GCP_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+		if msg := Validate("AWS_DAILY_STOP_CRON", c); msg != "" {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+	}
+
+	invalidCrons := []string{
+		"",
+		"   ",
+		"0 4 * *",
+		"0 4 * * * *",
+		"60 4 * * *",
+		"0 24 * * *",
+		"0 4 0 * *",
+		"0 4 32 * *",
+		"0 4 * 0 *",
+		"0 4 * 13 *",
+		"0 4 * * 8",
+		"*/0 4 * * *",
+		"0 10-5 * * *",
+		"0 4, * * *",
+		"0 4 * * MON",
+		"@daily",
+	}
+	for _, c := range invalidCrons {
+		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg == "" {
+			t.Errorf("expected GCP_DAILY_STOP_CRON=%q rejected", c)
+		}
+		if msg := Validate("AWS_DAILY_STOP_CRON", c); msg == "" {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q rejected", c)
+		}
+	}
+
+	validTZs := []string{
+		"UTC",
+		"Asia/Kuala_Lumpur",
+		"America/New_York",
+		"Europe/London",
+		"Etc/UTC",
+	}
+	for _, tz := range validTZs {
+		if msg := Validate("GCP_TIMEZONE", tz); msg != "" {
+			t.Errorf("expected GCP_TIMEZONE=%q valid, got %q", tz, msg)
+		}
+		if msg := Validate("AWS_TIMEZONE", tz); msg != "" {
+			t.Errorf("expected AWS_TIMEZONE=%q valid, got %q", tz, msg)
+		}
+	}
+
+	invalidTZs := []string{
+		"",
+		"   ",
+		"Local",
+		"local",
+		"Mars/Olympus_Mons",
+		"Not/A_Zone",
+		"GMT+8",
+	}
+	for _, tz := range invalidTZs {
+		if msg := Validate("GCP_TIMEZONE", tz); msg == "" {
+			t.Errorf("expected GCP_TIMEZONE=%q rejected", tz)
+		}
+		if msg := Validate("AWS_TIMEZONE", tz); msg == "" {
+			t.Errorf("expected AWS_TIMEZONE=%q rejected", tz)
+		}
+	}
+}
+

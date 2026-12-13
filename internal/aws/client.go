@@ -48,6 +48,8 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+var runAWSFunc = runAWS
+
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
@@ -62,7 +64,7 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
-	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instances",
 		"--filters",
 		"Name=tag:Name,Values="+name,
 		"Name=instance-state-name,Values=pending,running,stopping,stopped",
@@ -117,6 +119,24 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if msg := config.Validate(key, env.Get(key)); msg != "" {
+			return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+		}
+	}
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		if _, err := ToAWSSchedulerCron(cron); err != nil {
+			return fmt.Errorf("invalid AWS_DAILY_STOP_CRON: %w", err)
+		}
+		tz := strings.TrimSpace(env.Get("AWS_TIMEZONE"))
+		if tz == "" {
+			tz = "UTC"
+		}
+		if msg := config.ValidateTimezone(tz); msg != "" {
+			return fmt.Errorf("invalid AWS_TIMEZONE: %s", msg)
+		}
+	}
+
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := env.Get("AWS_INSTANCE_TYPE")
@@ -132,7 +152,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
-			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 				"--query", "Parameter.Value", "--output", "text")
 			if err != nil {
@@ -146,7 +166,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
 	} else {
-		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+		amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 			"--query", "Parameter.Value", "--output", "text")
 		if err != nil {
@@ -183,8 +203,25 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err := runAWS(ctx, region, args...)
-	return err
+	raw, err := runAWSFunc(ctx, region, args...)
+	if err != nil {
+		return err
+	}
+
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		var runResp struct {
+			Instances []struct {
+				InstanceId string `json:"InstanceId"`
+			} `json:"Instances"`
+		}
+		if err := json.Unmarshal(raw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
+		}
+		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
+			return fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", runResp.Instances[0].InstanceId, err)
+		}
+	}
+	return nil
 }
 
 func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
@@ -223,14 +260,16 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance terminates the EC2 instance.
+// DeleteInstance terminates the EC2 instance and removes its EventBridge daily stop schedule.
 func DeleteInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
-	return err
+	if _, err := runAWSFunc(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	return DeleteDailyStopSchedule(ctx, env)
 }
 
 // DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes in the region.
