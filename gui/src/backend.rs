@@ -645,23 +645,32 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
-    thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
+fn status_event_from_result(
+    provider: Provider,
+    generation: u64,
+    res: Result<String, String>,
+) -> BackendEvent {
+    match res {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
-            Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse status JSON: {e}"
-                )));
-            }
+            Ok(status) => BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                status,
+            },
+            Err(e) => BackendEvent::LogLine(format!("[WARN] Could not parse status JSON: {e}")),
         },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
+        Err(e) => BackendEvent::LogLine(format!("[WARN] [BACKEND] {e}")),
+    }
+}
+
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+    thread::spawn(move || {
+        let ev = status_event_from_result(
+            provider,
+            generation,
+            run_json_cmd(&[provider.as_str(), "status", "--json"]),
+        );
+        let _ = tx.send(ev);
     });
 }
 
@@ -705,31 +714,56 @@ pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
+fn quota_event_from_result(
+    provider: Provider,
+    generation: u64,
+    res: Result<String, String>,
+) -> BackendEvent {
+    match res {
+        Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
+            Ok(report) => BackendEvent::QuotaLoaded {
+                provider,
+                generation,
+                report,
+            },
+            Err(e) => BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: format!("Could not parse quota JSON: {e}"),
+            },
+        },
+        Err(e) => BackendEvent::QuotaError {
+            provider,
+            generation,
+            error: clean_log_message(&e),
+        },
+    }
+}
+
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Checking live {} GPU quotas...",
             provider.short_label()
         )));
 
-        match run_json_cmd(&[provider.as_str(), "quota", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::QuotaLoaded(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse quota JSON: {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] Quota check: {e}"
-                )));
-            }
-        }
+        let ev = quota_event_from_result(
+            provider,
+            generation,
+            run_json_cmd(&[provider.as_str(), "quota", "--json"]),
+        );
+        let _ = tx.send(ev);
     });
+}
+
+fn aws_spend_event_from_result(res: Result<String, String>) -> BackendEvent {
+    match res {
+        Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
+            Ok(rep) => BackendEvent::AwsSpendLoaded(rep),
+            Err(e) => BackendEvent::AwsSpendError(format!("Could not parse AWS spend JSON: {e}")),
+        },
+        Err(e) => BackendEvent::AwsSpendError(clean_log_message(&e)),
+    }
 }
 
 pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
@@ -738,23 +772,8 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
             "[INFO] Fetching live AWS month-to-date spend...".to_string(),
         ));
 
-        match run_json_cmd(&["aws", "spend", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::AwsSpendLoaded(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] AWS spend check: {e}"
-                )));
-            }
-        }
+        let ev = aws_spend_event_from_result(run_json_cmd(&["aws", "spend", "--json"]));
+        let _ = tx.send(ev);
     });
 }
 
@@ -907,3 +926,104 @@ pub fn save_config_batch(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_event_emits_error_on_cli_failure_and_invalid_json() {
+        let cli_err = quota_event_from_result(
+            Provider::Gcp,
+            7,
+            Err("gcloud exited with status 1".to_string()),
+        );
+        match cli_err {
+            BackendEvent::QuotaError {
+                provider,
+                generation,
+                error,
+            } => {
+                assert_eq!(provider, Provider::Gcp);
+                assert_eq!(generation, 7);
+                assert!(error.contains("gcloud exited with status 1"));
+            }
+            other => panic!("expected QuotaError, got {other:?}"),
+        }
+
+        let parse_err = quota_event_from_result(
+            Provider::Aws,
+            3,
+            Ok("{not valid json".to_string()),
+        );
+        match parse_err {
+            BackendEvent::QuotaError {
+                provider,
+                generation,
+                error,
+            } => {
+                assert_eq!(provider, Provider::Aws);
+                assert_eq!(generation, 3);
+                assert!(error.contains("Could not parse quota JSON"));
+            }
+            other => panic!("expected QuotaError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quota_and_status_events_preserve_provider_and_generation() {
+        let quota_ok = quota_event_from_result(
+            Provider::Aws,
+            4,
+            Ok(r#"{"provider":"aws","all_ok":true,"quotas":[],"warnings":[]}"#.to_string()),
+        );
+        match quota_ok {
+            BackendEvent::QuotaLoaded {
+                provider,
+                generation,
+                report,
+            } => {
+                assert_eq!(provider, Provider::Aws);
+                assert_eq!(generation, 4);
+                assert!(report.all_ok);
+            }
+            other => panic!("expected QuotaLoaded, got {other:?}"),
+        }
+
+        let status_ok = status_event_from_result(
+            Provider::Gcp,
+            9,
+            Ok(r#"{"state":"RUNNING","ip":"1.2.3.4"}"#.to_string()),
+        );
+        match status_ok {
+            BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                status,
+            } => {
+                assert_eq!(provider, Provider::Gcp);
+                assert_eq!(generation, 9);
+                assert_eq!(status.state, "RUNNING");
+            }
+            other => panic!("expected StatusLoaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aws_spend_event_emits_error_on_cli_failure_and_invalid_json() {
+        let cli_err = aws_spend_event_from_result(Err("aws ce failed".to_string()));
+        match cli_err {
+            BackendEvent::AwsSpendError(err) => assert!(err.contains("aws ce failed")),
+            other => panic!("expected AwsSpendError, got {other:?}"),
+        }
+
+        let parse_err = aws_spend_event_from_result(Ok("bad json".to_string()));
+        match parse_err {
+            BackendEvent::AwsSpendError(err) => {
+                assert!(err.contains("Could not parse AWS spend JSON"))
+            }
+            other => panic!("expected AwsSpendError, got {other:?}"),
+        }
+    }
+}
+
