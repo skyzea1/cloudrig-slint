@@ -146,12 +146,35 @@ func printJSONOrFail(out *output.Out, v any) int {
 	return 0
 }
 
+func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bool)) (res string, fps int) {
+	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
+	fps = config.SanitizeFPS(env.Get("GAME_FPS"), 60)
+	if strings.EqualFold(rawRes, "auto") {
+		if detect != nil {
+			if mode, ok := detect(); ok {
+				if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
+					res = fmt.Sprintf("%dx%d", w, h)
+				}
+				if mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
+					fps = mode.RefreshHz
+				}
+			}
+		}
+		if res == "" {
+			res = "1920x1080"
+		}
+		return res, fps
+	}
+	return config.SanitizeResolution(rawRes, "1920x1080"), fps
+}
+
 func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
 	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
+	res, fps := resolveLaunchDisplay(env, stream.DetectPrimaryDisplay)
 	return stream.LaunchMoonlightWithContext(ctx, stream.LaunchOptions{
 		Host:        target,
-		Resolution:  env.Get("GAME_RES"),
-		FPS:         env.GetInt("GAME_FPS", 60),
+		Resolution:  res,
+		FPS:         fps,
 		BitrateKbps: env.GetInt("GAME_BITRATE_KBPS", 20000),
 		DisplayMode: env.Get("GAME_DISPLAY_MODE"),
 		VideoCodec:  env.Get("GAME_VIDEO_CODEC"),

@@ -371,6 +371,8 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
+	fallbackRes := config.SanitizeResolution(env.Get("GAME_RES"), "1920x1080")
+	fallbackFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 60)
 	header := fmt.Sprintf(`#!/usr/bin/env bash
 export CLOUDRIG_TS_AUTH_KEY=%q
 export CLOUDRIG_TS_HOSTNAME=%q
@@ -379,6 +381,7 @@ export CLOUDRIG_MAX_SESSION_HOURS=%q
 export CLOUDRIG_SUNSHINE_USER=%q
 export CLOUDRIG_SUNSHINE_PASS=%q
 export CLOUDRIG_GAME_RES=%q
+export CLOUDRIG_GAME_FPS=%q
 `,
 		env.Get("TAILSCALE_AUTH_KEY"),
 		env.Get("TAILSCALE_HOSTNAME"),
@@ -386,7 +389,8 @@ export CLOUDRIG_GAME_RES=%q
 		env.Get("GAME_MAX_SESSION_HOURS"),
 		env.Get("SUNSHINE_USER"),
 		env.Get("SUNSHINE_PASS"),
-		env.Get("GAME_RES"),
+		fallbackRes,
+		strconv.Itoa(fallbackFPS),
 	)
 	return header + "\n" + string(raw), nil
 }
@@ -486,6 +490,97 @@ func BuildWindowsBootScript(env *config.Env) string {
 	return b.String()
 }
 
+type vddResolution struct {
+	Width  int
+	Height int
+}
+
+// buildVDDSettingsPayload returns sanitized vdd_settings.xml and legacy option.txt
+// contents seeded with standard 16:9, 16:10, and 21:9 resolutions up to 240 Hz
+// plus any validated custom GAME_RES / GAME_FPS configured by the user.
+func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
+	resolutions := []vddResolution{
+		// 16:9
+		{1280, 720},
+		{1920, 1080},
+		{2560, 1440},
+		{3840, 2160},
+		// 16:10
+		{1280, 800},
+		{1440, 900},
+		{1680, 1050},
+		{1920, 1200},
+		{2560, 1600},
+		// 21:9 ultrawide
+		{2560, 1080},
+		{3440, 1440},
+		{3840, 1600},
+		{5120, 2160},
+	}
+	if w, h, ok := config.ParseResolution(strings.TrimSpace(env.Get("GAME_RES"))); ok {
+		exists := false
+		for _, r := range resolutions {
+			if r.Width == w && r.Height == h {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			resolutions = append(resolutions, vddResolution{w, h})
+		}
+	}
+
+	rates := []int{60, 90, 120, 144, 165, 240}
+	if customFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 0); customFPS > 0 {
+		exists := false
+		for _, r := range rates {
+			if r == customFPS {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			rates = append(rates, customFPS)
+		}
+	}
+
+	var xb strings.Builder
+	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+	xb.WriteString("<vdd_settings>\n")
+	xb.WriteString("  <monitors><count>1</count></monitors>\n")
+	xb.WriteString("  <gpu><friendlyname>default</friendlyname></gpu>\n")
+	xb.WriteString("  <global>\n")
+	for _, hz := range rates {
+		fmt.Fprintf(&xb, "    <g_refresh_rate>%d</g_refresh_rate>\n", hz)
+	}
+	xb.WriteString("  </global>\n")
+	xb.WriteString("  <resolutions>\n")
+	for _, r := range resolutions {
+		fmt.Fprintf(&xb, "    <resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>\n", r.Width, r.Height)
+	}
+	xb.WriteString("  </resolutions>\n")
+	xb.WriteString("  <options>\n")
+	xb.WriteString("    <CustomEdid>false</CustomEdid>\n")
+	xb.WriteString("    <PreventSpoof>false</PreventSpoof>\n")
+	xb.WriteString("    <EdidCeaOverride>false</EdidCeaOverride>\n")
+	xb.WriteString("    <HardwareCursor>true</HardwareCursor>\n")
+	xb.WriteString("    <SDR10bit>false</SDR10bit>\n")
+	xb.WriteString("    <HDRPlus>false</HDRPlus>\n")
+	xb.WriteString("    <logging>false</logging>\n")
+	xb.WriteString("    <debuglogging>false</debuglogging>\n")
+	xb.WriteString("  </options>\n")
+	xb.WriteString("</vdd_settings>\n")
+
+	var ob strings.Builder
+	ob.WriteString("1\n")
+	for _, r := range resolutions {
+		for _, hz := range rates {
+			fmt.Fprintf(&ob, "%d, %d, %d\n", r.Width, r.Height, hz)
+		}
+	}
+	return xb.String(), ob.String()
+}
+
 // BuildWindowsBootstrapScript returns a complete automated PowerShell gaming
 // bootstrap script for Windows 11 Pro cloud VMs:
 //   - High Performance power plan (disables sleep/monitor timeout/hibernation)
@@ -528,11 +623,24 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Process $nvExe -Wait -ArgumentList '-s -noreboot'\n")
 	b.WriteString("}\n")
 
-	b.WriteString("# 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine)\n")
-	b.WriteString("if (-not (Test-Path 'C:\\IddSampleDriver')) {\n")
+	vddXML, vddOptionTxt := buildVDDSettingsPayload(env)
+
+	b.WriteString("# 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine) & seed resolutions\n")
+	b.WriteString("if (-not (Test-Path 'C:\\VirtualDisplayDriver') -and -not (Test-Path 'C:\\IddSampleDriver')) {\n")
 	b.WriteString("  $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
-	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/Virtual.Display.Driver-v24.12.24-setup-x64.exe' -OutFile $vddExe -UseBasicParsing\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe' -OutFile $vddExe -UseBasicParsing\n")
 	b.WriteString("  Start-Process $vddExe -Wait -ArgumentList '/VERYSILENT /NORESTART'\n")
+	b.WriteString("}\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver' | Out-Null\n")
+	b.WriteString("$vddXml = @'\n")
+	b.WriteString(vddXML)
+	b.WriteString("'@\n")
+	b.WriteString("Set-Content -Path 'C:\\VirtualDisplayDriver\\vdd_settings.xml' -Value $vddXml -Encoding UTF8\n")
+	b.WriteString("if (Test-Path 'C:\\IddSampleDriver') {\n")
+	b.WriteString("  $vddOpt = @'\n")
+	b.WriteString(vddOptionTxt)
+	b.WriteString("'@\n")
+	b.WriteString("  Set-Content -Path 'C:\\IddSampleDriver\\option.txt' -Value $vddOpt -Encoding Ascii\n")
 	b.WriteString("}\n")
 
 	b.WriteString("# 5. Install Gaming Runtimes (Visual C++ 2015-2022 x64 & DirectX)\n")
@@ -572,7 +680,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 	b.WriteString("$sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("if (Test-Path $sunConfDir) {\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
 	b.WriteString("}\n")
 	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
