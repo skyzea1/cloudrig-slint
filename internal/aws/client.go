@@ -148,14 +148,10 @@ type InstanceStatus struct {
 	LastStartTime         string   `json:"last_start_time,omitempty"`
 }
 
-const (
-	defaultStartWaitTimeout = 180 * time.Second
-	defaultStartPollDelay   = 3 * time.Second
-)
-
 var (
 	runAWSFunc               = runAWSExec
-	startPollDelay           = defaultStartPollDelay
+	startWaitInterval        = 3 * time.Second
+	startWaitTimeout         = 5 * time.Minute
 	volumeDetachTimeout      = 60 * time.Second
 	volumeDetachPollInterval = 2 * time.Second
 
@@ -564,20 +560,27 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 // WaitUntilRunningByID polls EC2 until the specified instance reaches the
 // RUNNING state or the context deadline/cancellation triggers.
 func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	waitCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultStartWaitTimeout)
+		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
 		defer cancel()
 	}
 
-	pollDelay := startPollDelay
+	pollDelay := startWaitInterval
 	if pollDelay <= 0 {
-		pollDelay = defaultStartPollDelay
+		pollDelay = 3 * time.Second
 	}
 
 	for {
-		st, err := GetStatusByID(ctx, region, instanceID)
+		st, err := GetStatusByID(waitCtx, region, instanceID)
 		if err != nil {
+			if waitCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING: %w", instanceID, waitCtx.Err())
+			}
 			return nil, fmt.Errorf("wait for AWS instance %s running: %w", instanceID, err)
 		}
 		if !st.Exists {
@@ -592,15 +595,18 @@ func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*Inst
 
 		timer := time.NewTimer(pollDelay)
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			timer.Stop()
-			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, ctx.Err())
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, waitCtx.Err())
 		case <-timer.C:
 		}
 	}
 }
 
-// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {

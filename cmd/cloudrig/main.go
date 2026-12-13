@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -182,18 +181,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func probeTCP(host, port string, timeout time.Duration) bool {
-	if host == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 type vmStatusSnapshot struct {
 	Exists     bool
 	Status     string
@@ -256,59 +243,6 @@ func refreshPostStartIP(
 		}
 	}
 }
-
-func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-
-	target := stream.ResolveTailscaleIP(ctx, tsHost)
-	viaTailscale := target != ""
-	if !viaTailscale {
-		target = fallbackIP
-	}
-
-	// Verify Sunshine (TCP 47989) is actually reachable before launching Moonlight.
-	// If first-boot bootstrap is still running, do NOT launch Moonlight or trigger Auto-Stop!
-	if !probeTCP(target, "47989", 3*time.Second) {
-		if !viaTailscale {
-			if tsKey == "" {
-				out.Die(fmt.Sprintf("Cannot reach Sunshine on %s:47989 and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config (or wait for first-boot setup) — %s was left running.", target, vmLabel))
-			} else {
-				out.Die(fmt.Sprintf("VM is running (%s), but Tailscale peer %q is not online yet. First-boot NVIDIA + Tailscale + Sunshine setup takes ~4-6 min (includes 1 reboot). Click 'Check Bootstrap' to monitor progress — %s was left running.", fallbackIP, tsHost, vmLabel))
-			}
-			return 1
-		}
-		out.Die(fmt.Sprintf("Tailscale connected (%s), but Sunshine is not listening on port 47989 yet. Wait 1-2 min for first-boot setup to finish and click 'Check Bootstrap' — %s was left running.", target, vmLabel))
-		return 1
-	}
-
-	autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
-	if autoStop {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
-	} else {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
-	}
-	startedAt := time.Now()
-	if err := launchMoonlightForEnv(ctx, env, target, autoStop); err != nil {
-		out.Fail(err)
-		return 1
-	}
-	out.OK("moonlight", "Moonlight session ended")
-	if autoStop {
-		if time.Since(startedAt) < 5*time.Second {
-			out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", vmLabel))
-			return 0
-		}
-		out.Step("auto-stop", fmt.Sprintf("Moonlight closed — auto-stopping %s to halt GPU billing...", vmLabel))
-		if err := stopFn(ctx); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		out.OK("auto-stop", fmt.Sprintf("%s stopped (GPU billing halted)", vmLabel))
-	}
-	return 0
-}
-
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
@@ -827,38 +761,34 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", targetName))
 			return 1
 		}
+		startedVM := false
 		if st.Status != "RUNNING" {
 			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, targetName); err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
+						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) })
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}
+			startedVM = true
 			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
-		}
-		freshIP := st.ExternalIP
-		if st.Status != "RUNNING" || strings.TrimSpace(freshIP) == "" {
-			var refreshErr error
-			freshIP, refreshErr = refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
-				cur, err := c.GetStatus(fetchCtx, targetName)
-				if err != nil {
-					return vmStatusSnapshot{}, err
-				}
-				return vmStatusSnapshot{
-					Exists:     cur.Exists,
-					Status:     cur.Status,
-					ExternalIP: cur.ExternalIP,
-				}, nil
-			}, defaultIPRefreshPollInterval, defaultIPRefreshTimeout)
-			if refreshErr != nil {
-				if ctx.Err() != nil {
-					return 130
-				}
-				out.Fail(refreshErr)
-				return 1
+			if refreshed, err := c.GetStatus(ctx, targetName); err == nil && refreshed != nil {
+				st = refreshed
 			}
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, func(stopCtx context.Context) error {
+			refreshIP := func(rctx context.Context) (string, error) {
+				refreshed, err := c.GetStatus(rctx, targetName)
+				if err != nil {
+					return "", err
+				}
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, st.ExternalIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -1213,6 +1143,19 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		} else if flags.InstanceID != "" {
 			vmLabel = "AWS EC2 VM " + flags.InstanceID
 		}
+		stopAWS := func(stopCtx context.Context) error {
+			if flags.InstanceID != "" {
+				return aws.StopInstanceByID(stopCtx, env.Get("AWS_REGION"), flags.InstanceID)
+			}
+			return aws.StopInstance(stopCtx, env)
+		}
+		getAWSStatus := func(sctx context.Context) (*aws.InstanceStatus, error) {
+			if flags.InstanceID != "" {
+				return aws.GetStatusByID(sctx, env.Get("AWS_REGION"), flags.InstanceID)
+			}
+			return aws.GetStatus(sctx, env)
+		}
+		startedVM := false
 		if st.Status != "RUNNING" {
 			out.Step("aws-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
 			if flags.InstanceID != "" {
@@ -1221,48 +1164,30 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				err = aws.StartInstance(ctx, env)
 			}
 			if err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, vmLabel, defaultStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+						stopAWS)
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}
+			startedVM = true
 			out.OK("aws-start", fmt.Sprintf("%s is running", vmLabel))
-		}
-		freshIP := st.ExternalIP
-		if st.Status != "RUNNING" || strings.TrimSpace(freshIP) == "" {
-			var refreshErr error
-			freshIP, refreshErr = refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
-				var (
-					cur *aws.InstanceStatus
-					err error
-				)
-				if flags.InstanceID != "" {
-					cur, err = aws.GetStatusByID(fetchCtx, env.Get("AWS_REGION"), flags.InstanceID)
-				} else {
-					cur, err = aws.GetStatus(fetchCtx, env)
-				}
-				if err != nil {
-					return vmStatusSnapshot{}, err
-				}
-				return vmStatusSnapshot{
-					Exists:     cur.Exists,
-					Status:     cur.Status,
-					ExternalIP: cur.ExternalIP,
-				}, nil
-			}, defaultIPRefreshPollInterval, defaultIPRefreshTimeout)
-			if refreshErr != nil {
-				if ctx.Err() != nil {
-					return 130
-				}
-				out.Fail(refreshErr)
-				return 1
+			if refreshed, err := getAWSStatus(ctx); err == nil && refreshed != nil {
+				st = refreshed
 			}
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, func(stopCtx context.Context) error {
-				if flags.InstanceID != "" {
-					return aws.StopInstanceByID(stopCtx, env.Get("AWS_REGION"), flags.InstanceID)
+			refreshIP := func(rctx context.Context) (string, error) {
+				refreshed, err := getAWSStatus(rctx)
+				if err != nil {
+					return "", err
 				}
-				return aws.StopInstance(stopCtx, env)
-			})
+				return refreshed.ExternalIP, nil
+			}
+			return openWithMoonlight(ctx, env, out, vmLabel, st.ExternalIP, startedVM, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":
