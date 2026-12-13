@@ -22,9 +22,12 @@ jobs:
       - name: Compute next semantic version
         id: ver
         shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tag = "${{ github.ref_name }}"
+          if ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $tag = $env:GITHUB_REF_NAME
           } else {
             git fetch --tags --force
             $latest = git tag -l "v*.*.*" --sort=-v:refname | Select-Object -First 1
@@ -46,6 +49,9 @@ jobs:
               $tag = "v$major.$minor.$patch"
             }
           }
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid semantic version tag: '$tag'. Expected format vX.Y.Z."
+          }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building CloudRig Slint version: $tag"
 
@@ -56,12 +62,14 @@ jobs:
 
       - name: Test & build Go backend (cloudrig.exe)
         shell: pwsh
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
           go vet ./...
           go test ./...
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
-          go build -ldflags="-s -w -X main.version=${{ steps.ver.outputs.tag }}" -o dist/cloudrig.exe ./cmd/cloudrig
+          go build -ldflags="-s -w -X main.version=$env:TAG" -o dist/cloudrig.exe ./cmd/cloudrig
           Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 
       - name: Set up Rust
@@ -83,19 +91,23 @@ jobs:
 
       - name: Package versioned release assets
         shell: pwsh
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = $env:TAG
           Copy-Item .env.example dist/.env.example -Force
           Copy-Item README* dist/ -Force
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist/cloudrig-slint-gui.exe "release/cloudrig-slint-gui-$tag.exe" -Force
           Copy-Item dist/cloudrig.exe "release/cloudrig-slint-cli-$tag.exe" -Force
-          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip" -Force
+          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = $env:TAG
           $verNum = $tag.TrimStart("v")
 
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
@@ -141,9 +153,12 @@ jobs:
 
       - name: Generate Release Summary
         shell: pwsh
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $repo = "${{ github.repository }}"
+          $tag = $env:TAG
+          $repo = $env:REPO
           $prev = git tag -l "v*.*.*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
           $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
