@@ -325,7 +325,10 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 			strings.Contains(low, "tailscale") ||
 			strings.Contains(low, "sunshine") ||
 			strings.Contains(low, "nvidia") ||
-			strings.Contains(low, "gcemetadatascripts") {
+			strings.Contains(low, "gcemetadatascripts") ||
+			strings.Contains(low, "cloud-init") ||
+			strings.Contains(low, "setupcomplete") ||
+			strings.Contains(low, "ec2launch") {
 			relevant = append(relevant, t)
 		}
 	}
@@ -337,15 +340,16 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 		chosen = chosen[len(chosen)-40:]
 	}
 	if len(chosen) == 0 {
-		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+		chosen = []string{"VM is booting — waiting for first-boot startup script console output..."}
 	}
 	return ready, chosen
 }
 
 func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
+	osMode := env.Get("VM_OS_MODE")
 	tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
 	if tsIP != "" {
-		if bs, err := stream.FetchBootstrapLog(ctx, tsIP); err == nil {
+		if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
 			if out.JSON {
 				return printJSONOrFail(out, bs)
 			}
@@ -403,8 +407,43 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 		return 0
 	}
 
+	// Fallback to AWS EC2 console output when SSH is unavailable.
+	st, err := aws.GetStatus(ctx, env)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if !st.Exists {
+		out.Die(fmt.Sprintf("AWS VM %q does not exist yet — create a VM first", env.Get("AWS_INSTANCE_NAME")))
+		return 1
+	}
+	if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+		ready, lines := extractSerialBootstrapLines(consoleRaw)
+		host := st.ExternalIP
+		if host == "" {
+			host = st.InstanceID
+		}
+		bs := &stream.BootstrapStatus{
+			Host:  host,
+			Ready: ready,
+			Lines: lines,
+		}
+		if out.JSON {
+			return printJSONOrFail(out, bs)
+		}
+		state := "INSTALLING (AWS EC2 Console)"
+		if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+		return 0
+	}
+
 	host := resolveActiveHost(ctx, env)
-	bs, err := stream.FetchBootstrapLog(ctx, host)
+	bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -903,13 +942,22 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				includeResources = true
 			}
 		}
-		out.Step("aws-destroy", "Terminating AWS EC2 VM...")
-		if err := aws.DeleteInstance(ctx, env); err != nil {
+		if includeResources {
+			out.Step("aws-destroy", "Terminating AWS EC2 VM and waiting for volumes to detach...")
+		} else {
+			out.Step("aws-destroy", "Terminating AWS EC2 VM...")
+		}
+		if err := aws.DeleteInstance(ctx, env, includeResources); err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if includeResources {
-			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
+			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
 			}
 		}

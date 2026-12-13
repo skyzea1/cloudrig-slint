@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -466,6 +467,40 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 		fmt.Fprintf(&b, "bash /root/reinstall.sh %s\n", strings.Join(args, " "))
 	}
 
+	if !isGCP {
+		// On AWS EC2 there is no separate windows-startup-script-ps1 metadata agent,
+		// so stage BuildWindowsBootstrapScript into the Windows first-boot path
+		// (SetupComplete.cmd + cloudrig-bootstrap.ps1) before rebooting into Windows 11 Pro.
+		bootstrapB64 := base64.StdEncoding.EncodeToString([]byte(BuildWindowsBootstrapScript(env)))
+		b.WriteString("echo '[cloudrig] Staging Windows gaming bootstrap script for first boot...'\n")
+		b.WriteString("cat <<'CLOUDRIG_WIN_BOOTSTRAP_EOF' | base64 -d > /root/cloudrig-bootstrap.ps1\n")
+		b.WriteString(bootstrapB64)
+		b.WriteString("\nCLOUDRIG_WIN_BOOTSTRAP_EOF\n")
+		b.WriteString("cat <<'CLOUDRIG_SETUP_COMPLETE_EOF' > /root/SetupComplete.cmd\n")
+		b.WriteString("@echo off\r\n")
+		b.WriteString("if exist C:\\cloudrig-ready (\r\n")
+		b.WriteString("  if exist C:\\ProgramData\\CloudRig\\boot.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1\r\n")
+		b.WriteString("  exit /b 0\r\n")
+		b.WriteString(")\r\n")
+		b.WriteString("echo [cloudrig] Running Windows first-boot gaming bootstrap...\r\n")
+		b.WriteString("powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0cloudrig-bootstrap.ps1\"\r\n")
+		b.WriteString("CLOUDRIG_SETUP_COMPLETE_EOF\n")
+		b.WriteString("for _dir in /os/sources /os /reinstall; do\n")
+		b.WriteString("  if [ -d \"$_dir\" ]; then\n")
+		b.WriteString("    mkdir -p \"$_dir/\\$OEM\\$/\\$\\$/Setup/Scripts\" || true\n")
+		b.WriteString("    cp -f /root/cloudrig-bootstrap.ps1 \"$_dir/\\$OEM\\$/\\$\\$/Setup/Scripts/cloudrig-bootstrap.ps1\" || true\n")
+		b.WriteString("    cp -f /root/SetupComplete.cmd \"$_dir/\\$OEM\\$/\\$\\$/Setup/Scripts/SetupComplete.cmd\" || true\n")
+		b.WriteString("  fi\n")
+		b.WriteString("done\n")
+		b.WriteString("for _sc in $(find /os /reinstall -maxdepth 5 -iname 'SetupComplete.cmd' 2>/dev/null || true); do\n")
+		b.WriteString("  _scdir=$(dirname \"$_sc\")\n")
+		b.WriteString("  cp -f /root/cloudrig-bootstrap.ps1 \"$_scdir/cloudrig-bootstrap.ps1\" || true\n")
+		b.WriteString("  if ! grep -qi 'cloudrig-bootstrap.ps1' \"$_sc\"; then\n")
+		b.WriteString("    printf '\\r\\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%%~dp0cloudrig-bootstrap.ps1\"\\r\\n' >> \"$_sc\" || true\n")
+		b.WriteString("  fi\n")
+		b.WriteString("done\n")
+	}
+
 	b.WriteString("echo '[cloudrig] reinstall.sh staged successfully — rebooting into Windows 11 Pro installer...'\n")
 	b.WriteString("sync\n")
 	b.WriteString("reboot\n")
@@ -536,12 +571,18 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 
 	b.WriteString("# 5. Install Gaming Runtimes (Visual C++ 2015-2022 x64 & DirectX)\n")
-	b.WriteString("$vcExe = Join-Path $tmpDir 'vc_redist.x64.exe'\n")
-	b.WriteString("Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcExe -UseBasicParsing\n")
-	b.WriteString("Start-Process $vcExe -Wait -ArgumentList '/install /quiet /norestart'\n")
-	b.WriteString("$dxExe = Join-Path $tmpDir 'dxwebsetup.exe'\n")
-	b.WriteString("Invoke-WebRequest -Uri 'https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe' -OutFile $dxExe -UseBasicParsing\n")
-	b.WriteString("Start-Process $dxExe -Wait -ArgumentList '/Q'\n")
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	b.WriteString("$rtMarker = Join-Path $crDir 'runtimes.done'\n")
+	b.WriteString("if (-not (Test-Path $rtMarker)) {\n")
+	b.WriteString("  $vcExe = Join-Path $tmpDir 'vc_redist.x64.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $vcExe -Wait -ArgumentList '/install /quiet /norestart'\n")
+	b.WriteString("  $dxExe = Join-Path $tmpDir 'dxwebsetup.exe'\n")
+	b.WriteString("  Invoke-WebRequest -Uri 'https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe' -OutFile $dxExe -UseBasicParsing\n")
+	b.WriteString("  Start-Process $dxExe -Wait -ArgumentList '/Q'\n")
+	b.WriteString("  Set-Content -Path $rtMarker -Value (Get-Date -Format o)\n")
+	b.WriteString("}\n")
 
 	b.WriteString("# 6. Install VB-Audio Virtual Cable (headless game audio)\n")
 	b.WriteString("$vbZip = Join-Path $tmpDir 'vbcable.zip'\n")
@@ -587,7 +628,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 
 	b.WriteString("# 10. Initialize or extend persistent secondary Games disk (if attached)\n")
-	b.WriteString("Get-Disk | Where-Object { $_.Number -gt 0 -and $_.OperationalStatus -eq 'Online' } | ForEach-Object {\n")
+	b.WriteString("Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {\n")
+	b.WriteString("  if ($_.OperationalStatus -eq 'Offline') { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue }\n")
+	b.WriteString("  if ($_.IsReadOnly) { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue }\n")
 	b.WriteString("  if ($_.PartitionStyle -eq 'RAW') {\n")
 	b.WriteString("    Initialize-Disk -Number $_.Number -PartitionStyle GPT -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false | Out-Null\n")
 	b.WriteString("  } else {\n")
@@ -600,13 +643,25 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 
 	b.WriteString("# 11. Register native Windows startup task so baked Custom Images auto-join Tailscale & start Sunshine on every boot\n")
-	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
-	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
 	b.WriteString("$bootScript = @'\n")
+	b.WriteString("$ran = $false\n")
 	b.WriteString("try {\n")
 	b.WriteString("  $meta = Invoke-RestMethod -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/windows-startup-script-ps1' -TimeoutSec 5 -ErrorAction Stop\n")
-	b.WriteString("  if ($meta) { Invoke-Expression $meta }\n")
+	b.WriteString("  if ($meta) { Invoke-Expression $meta; $ran = $true }\n")
 	b.WriteString("} catch {\n")
+	b.WriteString("  try {\n")
+	b.WriteString("    $imdsToken = Invoke-RestMethod -Method Put -Uri 'http://169.254.169.254/latest/api/token' -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='21600'} -TimeoutSec 3 -ErrorAction Stop\n")
+	b.WriteString("    $ud = Invoke-RestMethod -Headers @{'X-aws-ec2-metadata-token'=$imdsToken} -Uri 'http://169.254.169.254/latest/user-data' -TimeoutSec 5 -ErrorAction Stop\n")
+	b.WriteString("    if ($ud -is [string] -and $ud.Trim()) {\n")
+	b.WriteString("      if ($ud -match '(?s)<powershell>(.*?)</powershell>') {\n")
+	b.WriteString("        Invoke-Expression $Matches[1]; $ran = $true\n")
+	b.WriteString("      } elseif (-not $ud.TrimStart().StartsWith('#!/')) {\n")
+	b.WriteString("        Invoke-Expression $ud; $ran = $true\n")
+	b.WriteString("      }\n")
+	b.WriteString("    }\n")
+	b.WriteString("  } catch {}\n")
+	b.WriteString("}\n")
+	b.WriteString("if (-not $ran) {\n")
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	b.WriteString("}\n")
@@ -615,6 +670,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
 
 	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
+	b.WriteString("Write-Output '[cloudrig] Bootstrap complete'\n")
 	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")
 	return b.String()
 }

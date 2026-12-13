@@ -15,25 +15,19 @@ type BootstrapStatus struct {
 	Lines []string `json:"lines"`
 }
 
-// FetchBootstrapLog queries the cloud VM over Tailscale SSH for
-// /var/run/cloudrig-ready and the last 40 lines of /var/log/cloudrig-bootstrap.log.
-func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, error) {
-	if host == "" {
-		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
+// buildBootstrapLogSSHSpec returns the SSH target user and remote command for
+// inspecting bootstrap readiness and recent log lines on Linux or Windows VMs.
+func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
+	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
+		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
+		return "Administrator@" + host, remoteCmd
 	}
-	remoteCmd := "if [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
-	cmd := exec.CommandContext(ctx, "ssh",
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "ConnectTimeout=6",
-		"-o", "BatchMode=yes",
-		"gamer@"+host,
-		remoteCmd,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("ssh to gamer@%s failed (VM may still be booting): %s: %w", host, strings.TrimSpace(string(out)), err)
-	}
-	rawLines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	remoteCmd = "if [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
+	return "gamer@" + host, remoteCmd
+}
+
+func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
+	rawLines := strings.Split(strings.TrimRight(raw, "\r\n"), "\n")
 	ready := false
 	lines := make([]string, 0, len(rawLines))
 	for _, l := range rawLines {
@@ -45,9 +39,32 @@ func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, erro
 		if trimmed == "__INSTALLING__" {
 			continue
 		}
-		lines = append(lines, l)
+		lines = append(lines, strings.TrimRight(l, "\r"))
 	}
-	return &BootstrapStatus{Host: host, Ready: ready, Lines: lines}, nil
+	return &BootstrapStatus{Host: host, Ready: ready, Lines: lines}
+}
+
+// FetchBootstrapLog queries the cloud VM over Tailscale SSH for bootstrap
+// readiness and recent log lines. When osMode is "windows", it inspects
+// C:\cloudrig-ready and C:\cloudrig-bootstrap.log; otherwise it inspects
+// /var/run/cloudrig-ready and /var/log/cloudrig-bootstrap.log.
+func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStatus, error) {
+	if host == "" {
+		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
+	}
+	target, remoteCmd := buildBootstrapLogSSHSpec(host, osMode)
+	cmd := exec.CommandContext(ctx, "ssh",
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "ConnectTimeout=6",
+		"-o", "BatchMode=yes",
+		target,
+		remoteCmd,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("ssh to %s failed (VM may still be booting): %s: %w", target, strings.TrimSpace(string(out)), err)
+	}
+	return parseBootstrapLogOutput(host, string(out)), nil
 }
 
 // OpenSSH launches an interactive SSH session to the cloud VM.

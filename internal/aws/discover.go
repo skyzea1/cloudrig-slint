@@ -15,16 +15,17 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
-// MachineOption describes an AWS GPU instance type discovered live with Spot pricing.
+// MachineOption describes an AWS GPU instance type discovered live with Spot and On-Demand pricing.
 type MachineOption struct {
-	MachineType string  `json:"machine_type"`
-	GPULabel    string  `json:"gpu_label"`
-	GPUCount    int     `json:"gpu_count,omitempty"`
-	VCPU        int     `json:"vcpu,omitempty"`
-	RAMGB       int     `json:"ram_gb,omitempty"`
-	EstSpotHour float64 `json:"est_spot_usd_per_hour"`
-	LivePrice   bool    `json:"live_price"`
-	InRegion    bool    `json:"in_region,omitempty"`
+	MachineType     string  `json:"machine_type"`
+	GPULabel        string  `json:"gpu_label"`
+	GPUCount        int     `json:"gpu_count,omitempty"`
+	VCPU            int     `json:"vcpu,omitempty"`
+	RAMGB           int     `json:"ram_gb,omitempty"`
+	EstSpotHour     float64 `json:"est_spot_usd_per_hour"`
+	EstOnDemandHour float64 `json:"est_ondemand_usd_per_hour,omitempty"`
+	LivePrice       bool    `json:"live_price"`
+	InRegion        bool    `json:"in_region,omitempty"`
 }
 
 // VMInfo summarizes an existing EC2 instance in the selected region.
@@ -105,6 +106,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	// 2-4. Run GPU preset discovery, instance listing, and volume listing concurrently.
 	var (
 		livePresets []MachineOption
+		gpuWarnings []string
 		instances   []VMInfo
 		disks       []DiskInfo
 		wg          sync.WaitGroup
@@ -112,7 +114,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		livePresets = discoverLiveRegionGPUs(ctx, region)
+		livePresets, gpuWarnings = discoverLiveRegionGPUs(ctx, region)
 	}()
 	go func() {
 		defer wg.Done()
@@ -124,6 +126,9 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	wg.Wait()
 
+	if len(gpuWarnings) > 0 {
+		res.Warnings = append(res.Warnings, gpuWarnings...)
+	}
 	if len(livePresets) > 0 {
 		res.Presets = livePresets
 	} else {
@@ -210,13 +215,13 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	return out
 }
 
-func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption {
+func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption, []string) {
 	// 2a. Query offered GPU instance types in this region
 	rawOff, err := runAWS(ctx, region, "ec2", "describe-instance-type-offerings",
 		"--location-type", "region",
 		"--filters", "Name=instance-type,Values=g4dn.*,g5.*,g6.*,g6e.*")
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var offResp struct {
 		InstanceTypeOfferings []struct {
@@ -224,7 +229,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		} `json:"InstanceTypeOfferings"`
 	}
 	if json.Unmarshal(rawOff, &offResp) != nil || len(offResp.InstanceTypeOfferings) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	offered := make([]string, 0, len(offResp.InstanceTypeOfferings))
@@ -236,7 +241,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		offered = append(offered, o.InstanceType)
 	}
 	if len(offered) == 0 {
-		return nil
+		return nil, nil
 	}
 	slices.Sort(offered)
 	if len(offered) > 25 {
@@ -247,7 +252,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 	args := append([]string{"ec2", "describe-instance-types", "--instance-types"}, offered...)
 	rawTypes, err := runAWS(ctx, region, args...)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var tResp struct {
 		InstanceTypes []struct {
@@ -271,7 +276,7 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		} `json:"InstanceTypes"`
 	}
 	if json.Unmarshal(rawTypes, &tResp) != nil {
-		return nil
+		return nil, nil
 	}
 
 	presets := make([]MachineOption, 0, len(tResp.InstanceTypes))
@@ -298,11 +303,47 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		})
 	}
 	if len(presets) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// 2c. Attach 100% live Spot prices
-	refreshSpotPrices(ctx, region, presets)
+	// 2c. Fetch live Spot and regional On-Demand prices concurrently.
+	instanceTypes := make([]string, len(presets))
+	for i, p := range presets {
+		instanceTypes[i] = p.MachineType
+	}
+	var (
+		spotPrices     map[string]float64
+		onDemandPrices map[string]float64
+		onDemandWarn   string
+		priceWG        sync.WaitGroup
+	)
+	priceWG.Add(2)
+	go func() {
+		defer priceWG.Done()
+		spotPrices = fetchSpotPrices(ctx, region, instanceTypes)
+	}()
+	go func() {
+		defer priceWG.Done()
+		onDemandPrices, onDemandWarn = fetchOnDemandPrices(ctx, region, instanceTypes)
+	}()
+	priceWG.Wait()
+
+	for i := range presets {
+		mt := presets[i].MachineType
+		if p, ok := spotPrices[mt]; ok && p > 0 {
+			presets[i].EstSpotHour = p
+			presets[i].LivePrice = true
+		}
+		if p, ok := onDemandPrices[mt]; ok && p > 0 {
+			presets[i].EstOnDemandHour = p
+			presets[i].LivePrice = true
+		}
+	}
+
+	var warnings []string
+	if onDemandWarn != "" {
+		warnings = append(warnings, onDemandWarn)
+	}
 
 	slices.SortFunc(presets, func(a, b MachineOption) int {
 		if a.LivePrice != b.LivePrice {
@@ -316,21 +357,19 @@ func discoverLiveRegionGPUs(ctx context.Context, region string) []MachineOption 
 		}
 		return cmp.Compare(a.MachineType, b.MachineType)
 	})
-	return presets
+	return presets, warnings
 }
 
-func refreshSpotPrices(ctx context.Context, region string, presets []MachineOption) {
-	if len(presets) == 0 {
-		return
+func fetchSpotPrices(ctx context.Context, region string, instanceTypes []string) map[string]float64 {
+	if len(instanceTypes) == 0 {
+		return nil
 	}
 	args := []string{"ec2", "describe-spot-price-history", "--product-descriptions", "Linux/UNIX", "--instance-types"}
-	for _, p := range presets {
-		args = append(args, p.MachineType)
-	}
+	args = append(args, instanceTypes...)
 	args = append(args, "--max-items", "60")
 	raw, err := runAWS(ctx, region, args...)
 	if err != nil {
-		return
+		return nil
 	}
 	var pResp struct {
 		SpotPriceHistory []struct {
@@ -339,20 +378,128 @@ func refreshSpotPrices(ctx context.Context, region string, presets []MachineOpti
 		} `json:"SpotPriceHistory"`
 	}
 	if json.Unmarshal(raw, &pResp) != nil {
-		return
+		return nil
 	}
 	best := map[string]float64{}
 	for _, h := range pResp.SpotPriceHistory {
 		if p, err := strconv.ParseFloat(h.SpotPrice, 64); err == nil && p > 0 {
-			if cur, ok := best[h.InstanceType]; !ok || p < cur {
-				best[h.InstanceType] = p
+			rounded := math.Round(p*100) / 100
+			if cur, ok := best[h.InstanceType]; !ok || rounded < cur {
+				best[h.InstanceType] = rounded
 			}
 		}
 	}
-	for i := range presets {
-		if p, ok := best[presets[i].MachineType]; ok {
-			presets[i].EstSpotHour = math.Round(p*100) / 100
-			presets[i].LivePrice = true
+	return best
+}
+
+func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []string) (map[string]float64, string) {
+	if len(instanceTypes) == 0 {
+		return nil, ""
+	}
+	const maxWorkers = 6
+	sem := make(chan struct{}, maxWorkers)
+	var (
+		mu       sync.Mutex
+		prices   = make(map[string]float64, len(instanceTypes))
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for _, mt := range instanceTypes {
+		wg.Add(1)
+		go func(instanceType string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			p, err := fetchOnDemandPrice(ctx, region, instanceType)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			if p > 0 {
+				prices[instanceType] = p
+			}
+		}(mt)
+	}
+	wg.Wait()
+
+	if len(prices) == 0 && firstErr != nil {
+		return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %v", firstErr)
+	}
+	return prices, ""
+}
+
+func fetchOnDemandPrice(ctx context.Context, region, instanceType string) (float64, error) {
+	raw, err := runAWS(ctx, "us-east-1", "pricing", "get-products",
+		"--service-code", "AmazonEC2",
+		"--filters",
+		"Type=TERM_MATCH,Field=regionCode,Value="+region,
+		"Type=TERM_MATCH,Field=instanceType,Value="+instanceType,
+		"Type=TERM_MATCH,Field=operatingSystem,Value=Linux",
+		"Type=TERM_MATCH,Field=tenancy,Value=Shared",
+		"Type=TERM_MATCH,Field=preInstalledSw,Value=NA",
+		"Type=TERM_MATCH,Field=capacitystatus,Value=Used",
+		"--max-results", "5",
+	)
+	if err != nil {
+		return 0, err
+	}
+	return parsePricingOnDemandUSD(raw)
+}
+
+func parsePricingOnDemandUSD(raw []byte) (float64, error) {
+	var resp struct {
+		PriceList []json.RawMessage `json:"PriceList"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return 0, err
+	}
+	var best float64
+	for _, entry := range resp.PriceList {
+		docBytes := entry
+		if len(docBytes) > 0 && docBytes[0] == '"' {
+			var s string
+			if err := json.Unmarshal(docBytes, &s); err != nil {
+				continue
+			}
+			docBytes = []byte(s)
+		}
+		var doc struct {
+			Terms struct {
+				OnDemand map[string]struct {
+					PriceDimensions map[string]struct {
+						Unit         string            `json:"unit"`
+						PricePerUnit map[string]string `json:"pricePerUnit"`
+					} `json:"priceDimensions"`
+				} `json:"OnDemand"`
+			} `json:"terms"`
+		}
+		if err := json.Unmarshal(docBytes, &doc); err != nil {
+			continue
+		}
+		for _, offer := range doc.Terms.OnDemand {
+			for _, dim := range offer.PriceDimensions {
+				if dim.Unit != "" && !strings.EqualFold(dim.Unit, "Hrs") {
+					continue
+				}
+				usdStr := strings.TrimSpace(dim.PricePerUnit["USD"])
+				if p, err := strconv.ParseFloat(usdStr, 64); err == nil && p > 0 {
+					if best == 0 || p < best {
+						best = p
+					}
+				}
+			}
 		}
 	}
+	if best == 0 {
+		return 0, nil
+	}
+	return math.Round(best*100) / 100, nil
 }

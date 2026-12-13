@@ -40,3 +40,56 @@ func TestHelpers(t *testing.T) {
 		t.Fatalf("SchedulePolicyName got %q", got)
 	}
 }
+
+func TestBuildWindowsReinstallScriptStagesBootstrapForAWS(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "aws-win-box",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "secret123",
+		},
+	}
+
+	awsScript := BuildWindowsReinstallScript(env, false)
+	if !strings.Contains(awsScript, "SetupComplete.cmd") {
+		t.Fatalf("expected AWS reinstall script to stage SetupComplete.cmd")
+	}
+	if !strings.Contains(awsScript, "cloudrig-bootstrap.ps1") {
+		t.Fatalf("expected AWS reinstall script to stage cloudrig-bootstrap.ps1")
+	}
+	if !strings.Contains(awsScript, "CLOUDRIG_WIN_BOOTSTRAP_EOF") {
+		t.Fatalf("expected AWS reinstall script to embed base64 bootstrap payload")
+	}
+	if len(awsScript) >= 16384 {
+		t.Fatalf("AWS EC2 user-data script too large: %d bytes (limit 16384)", len(awsScript))
+	}
+
+	gcpScript := BuildWindowsReinstallScript(env, true)
+	if strings.Contains(gcpScript, "CLOUDRIG_WIN_BOOTSTRAP_EOF") {
+		t.Fatalf("expected GCP reinstall script to rely on GCE metadata instead of embedding bootstrap payload")
+	}
+}
+
+func TestBuildWindowsBootstrapScriptIncludesAWSIMDSv2AndIdempotency(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "aws-win-box",
+		},
+	}
+	ps := BuildWindowsBootstrapScript(env)
+	for _, want := range []string{
+		"http://169.254.169.254/latest/api/token",
+		"http://169.254.169.254/latest/user-data",
+		"X-aws-ec2-metadata-token",
+		"<powershell>(.*?)</powershell>",
+		"runtimes.done",
+		"C:\\cloudrig-ready",
+		"[cloudrig] Bootstrap complete",
+	} {
+		if !strings.Contains(ps, want) {
+			t.Fatalf("BuildWindowsBootstrapScript missing %q", want)
+		}
+	}
+}

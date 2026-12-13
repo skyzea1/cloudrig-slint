@@ -2232,7 +2232,7 @@ impl AppController {
                         return if spot {
                             p.est_spot_usd_per_hour
                         } else {
-                            0.0
+                            p.est_ondemand_usd_per_hour
                         };
                     }
                 }
@@ -2243,7 +2243,7 @@ impl AppController {
 
     fn current_spot_usd_per_hr(&self) -> f64 {
         let spot = self.is_spot_enabled();
-        if spot && self.status.est_hourly_usd > 0.0 {
+        if self.status.exists && self.status.spot == spot && self.status.est_hourly_usd > 0.0 {
             return self.status.est_hourly_usd;
         }
         match self.provider {
@@ -2726,7 +2726,11 @@ impl AppController {
                             gpu_type: SharedString::default(),
                             gpu_label: label.into(),
                             spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
-                            ondemand_price: "—".into(),
+                            ondemand_price: if p.est_ondemand_usd_per_hour > 0.0 {
+                                self.format_rate(p.est_ondemand_usd_per_hour).into()
+                            } else {
+                                "—".into()
+                            },
                             source_label: if p.live_price { "LIVE" } else { "—" }.into(),
                             live_price: p.live_price,
                             selected: p.machine_type == active_mt,
