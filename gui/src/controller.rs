@@ -1286,8 +1286,22 @@ impl AppController {
                     );
                     if ok {
                         if let Some(exe) = restart_exe {
-                            let _ = std::process::Command::new(exe).spawn();
-                            let _ = ui.hide();
+                            let exe_path = std::path::PathBuf::from(&exe);
+                            match restart_or_rollback(&exe_path, |p| {
+                                std::process::Command::new(p).spawn().map(|_| ())
+                            }) {
+                                Ok(()) => {
+                                    let _ = ui.hide();
+                                }
+                                Err(err_msg) => {
+                                    state.set_update_progress(0.0);
+                                    state.set_update_progress_percent(0);
+                                    state.set_update_progress_text(SharedString::default());
+                                    state.set_banner_ok(false);
+                                    state.set_banner_text(err_msg.clone().into());
+                                    self.push_log(ui, format!("[ERROR] {err_msg}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1427,17 +1441,32 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
-            (
-                info.asset_api_url.clone(),
-                info.release_url.clone(),
-                info.latest_version.clone(),
-                info.asset_size,
-            )
-        }) else {
+        let Some((asset_name, asset_url, checksums_url, release_url, latest_ver, asset_size)) =
+            self.update_info.as_ref().map(|info| {
+                (
+                    info.asset_name.clone(),
+                    info.asset_api_url.clone(),
+                    info.checksums_api_url.clone(),
+                    info.release_url.clone(),
+                    info.latest_version.clone(),
+                    info.asset_size,
+                )
+            })
+        else {
             return;
         };
         if asset_url.is_empty() {
+            backend::open_url(&release_url);
+            return;
+        }
+        if checksums_url.is_empty() || asset_name.is_empty() {
+            let msg = format!(
+                "Release {latest_ver} is missing SHA256SUMS.txt — automatic update refused. Download manually from {release_url}"
+            );
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.clone().into());
+            self.push_ui_log(ui, "error", msg);
             backend::open_url(&release_url);
             return;
         }
@@ -1454,7 +1483,10 @@ impl AppController {
         self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
         updater::apply_update(
             self.tx.clone(),
+            asset_name,
             asset_url,
+            checksums_url,
+            release_url,
             latest_ver,
             asset_size,
             token,
@@ -3479,7 +3511,7 @@ impl AppController {
             out.push_str(&Self::ascii_safe(line));
             out.push('\n');
         }
-        out
+        redact_secrets(&out)
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
@@ -3535,6 +3567,7 @@ impl AppController {
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
+        let line = redact_secrets(&line);
         let has_ts = line.starts_with('[')
             && line.len() >= 10
             && line.as_bytes()[3] == b':'
@@ -3626,5 +3659,240 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+fn restart_or_rollback(
+    exe_path: &std::path::Path,
+    spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match spawn_fn(exe_path) {
+        Ok(()) => Ok(()),
+        Err(spawn_err) => {
+            let old_path = std::path::PathBuf::from(format!("{}.old", exe_path.display()));
+            if old_path.exists() {
+                match updater::replace_file_atomic(&old_path, exe_path) {
+                    Ok(()) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}). Restored previous binary."
+                    )),
+                    Err(rb_err) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}) and failed to restore backup ({rb_err})."
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "Failed to restart updated CloudRig ({spawn_err}); no .old backup found."
+                ))
+            }
+        }
+    }
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b':')
+}
+
+fn is_secret_assignment_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up.contains("PASSWORD")
+        || up.ends_with("_PASS")
+        || up == "PASS"
+        || up.contains("TOKEN")
+        || up.contains("SECRET")
+        || up.contains("AUTH_KEY")
+        || up.contains("API_KEY")
+        || up.contains("PRIVATE_KEY")
+        || up.contains("ACCESS_KEY")
+}
+
+pub(crate) fn redact_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // 1. Known token prefixes: tskey-auth-*, tskey-api-*, tskey-client-*, ghp_*, github_pat_*
+        let rest = &input[i..];
+        let matched_prefix = ["tskey-auth-", "tskey-api-", "tskey-client-", "ghp_", "github_pat_"]
+            .iter()
+            .find(|&&p| rest.starts_with(p));
+        if let Some(&prefix) = matched_prefix {
+            let mut end = i + prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            out.push_str("[REDACTED]");
+            i = end;
+            continue;
+        }
+
+        // 2. Bearer <token> (case-insensitive)
+        if rest.len() >= 7
+            && rest.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+            && (bytes[i + 6] == b' ' || bytes[i + 6] == b'\t')
+        {
+            let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if at_boundary {
+                let mut val_start = i + 6;
+                while val_start < bytes.len() && (bytes[val_start] == b' ' || bytes[val_start] == b'\t')
+                {
+                    val_start += 1;
+                }
+                let mut val_end = val_start;
+                while val_end < bytes.len()
+                    && !bytes[val_end].is_ascii_whitespace()
+                    && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    out.push_str(&input[i..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Secret KEY=VALUE assignments
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if at_boundary {
+                let mut key_end = i;
+                while key_end < bytes.len()
+                    && (bytes[key_end].is_ascii_alphanumeric() || bytes[key_end] == b'_')
+                {
+                    key_end += 1;
+                }
+                if key_end < bytes.len() && bytes[key_end] == b'=' {
+                    let key = &input[i..key_end];
+                    if is_secret_assignment_key(key) {
+                        let val_start = key_end + 1;
+                        if val_start < bytes.len() {
+                            let (val_end, quoted) = if bytes[val_start] == b'"' || bytes[val_start] == b'\''
+                            {
+                                let quote = bytes[val_start];
+                                let mut p = val_start + 1;
+                                while p < bytes.len() && bytes[p] != quote && bytes[p] != b'\n' && bytes[p] != b'\r' {
+                                    p += 1;
+                                }
+                                if p < bytes.len() && bytes[p] == quote {
+                                    (p + 1, true)
+                                } else {
+                                    (p, false)
+                                }
+                            } else {
+                                let mut p = val_start;
+                                while p < bytes.len()
+                                    && !bytes[p].is_ascii_whitespace()
+                                    && !matches!(bytes[p], b',' | b';' | b']' | b'}' | b'"' | b'\'')
+                                {
+                                    p += 1;
+                                }
+                                (p, false)
+                            };
+
+                            let raw_val = &input[val_start..val_end];
+                            if !raw_val.is_empty() && raw_val != "(empty)" && raw_val != "[REDACTED]" {
+                                out.push_str(&input[i..=key_end]);
+                                if quoted {
+                                    let q = bytes[val_start] as char;
+                                    out.push(q);
+                                    out.push_str("[REDACTED]");
+                                    out.push(q);
+                                } else {
+                                    out.push_str("[REDACTED]");
+                                }
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Advance one UTF-8 char
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-controller-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn redact_secrets_masks_tokens_bearer_and_secret_assignments() {
+        let sample = "Auth: Bearer mySecretJwt.12345\n\
+            Tailscale: tskey-auth-k123456CNTRL-abcdef123456\n\
+            GitHub classic: ghp_1234567890abcdefABCDEF\n\
+            GitHub fine-grained: github_pat_11ABCDEF_0123456789xyz\n\
+            Env: WIN_PASSWORD=SuperSecretPass! SUNSHINE_PASS=\"quoted pass\" GITHUB_TOKEN=tok123\n\
+            Non-secret: AWS_KEY_NAME=my-ec2-keypair GAME_FPS=120 WIN_PASSWORD=(empty)";
+
+        let redacted = redact_secrets(sample);
+
+        assert!(!redacted.contains("mySecretJwt.12345"), "bearer leaked: {redacted}");
+        assert!(!redacted.contains("tskey-auth-k123456CNTRL"), "tskey leaked: {redacted}");
+        assert!(!redacted.contains("ghp_1234567890abcdefABCDEF"), "ghp leaked: {redacted}");
+        assert!(!redacted.contains("github_pat_11ABCDEF"), "github_pat leaked: {redacted}");
+        assert!(!redacted.contains("SuperSecretPass!"), "WIN_PASSWORD leaked: {redacted}");
+        assert!(!redacted.contains("quoted pass"), "SUNSHINE_PASS leaked: {redacted}");
+        assert!(!redacted.contains("tok123"), "GITHUB_TOKEN leaked: {redacted}");
+
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("Tailscale: [REDACTED]"));
+        assert!(redacted.contains("GitHub classic: [REDACTED]"));
+        assert!(redacted.contains("GitHub fine-grained: [REDACTED]"));
+        assert!(redacted.contains("WIN_PASSWORD=[REDACTED]"));
+        assert!(redacted.contains("SUNSHINE_PASS=\"[REDACTED]\""));
+        assert!(redacted.contains("GITHUB_TOKEN=[REDACTED]"));
+        assert!(redacted.contains("AWS_KEY_NAME=my-ec2-keypair"));
+        assert!(redacted.contains("GAME_FPS=120"));
+        assert!(redacted.contains("WIN_PASSWORD=(empty)"));
+    }
+
+    #[test]
+    fn restart_or_rollback_restores_old_binary_on_spawn_error() {
+        let dir = unique_temp_dir("rollback");
+        let exe = dir.join("cloudrig-gui.exe");
+        let old = dir.join("cloudrig-gui.exe.old");
+        fs::write(&exe, b"broken-new-binary").unwrap();
+        fs::write(&old, b"working-old-binary").unwrap();
+
+        let err = restart_or_rollback(&exe, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated spawn failure",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("simulated spawn failure"));
+        assert!(err.contains("Restored previous binary"));
+        assert_eq!(fs::read(&exe).unwrap(), b"working-old-binary");
+        assert!(!old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

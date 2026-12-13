@@ -831,6 +831,18 @@ fn is_secret_key(k: &str) -> bool {
     up.contains("KEY") || up.contains("TOKEN") || up.contains("PASS") || up.contains("SECRET")
 }
 
+fn config_set_stdin_args() -> &'static [&'static str] {
+    &["config", "set", "--json", "--stdin-json"]
+}
+
+fn serialize_config_batch_json(entries: &[(String, String)]) -> Result<Vec<u8>, String> {
+    let mut payload: BTreeMap<&str, &str> = BTreeMap::new();
+    for (k, v) in entries {
+        payload.insert(k.as_str(), v.as_str());
+    }
+    serde_json::to_vec(&payload).map_err(|e| format!("serialize config payload: {e}"))
+}
+
 pub fn save_config_batch(
     tx: Sender<BackendEvent>,
     section: String,
@@ -855,15 +867,34 @@ pub fn save_config_batch(
             })
             .collect();
 
-        let mut args: Vec<String> = Vec::with_capacity(entries.len() + 3);
-        args.push("config".into());
-        args.push("set".into());
-        args.push("--json".into());
-        for (k, v) in &entries {
-            args.push(format!("{k}={v}"));
-        }
+        let payload = match serialize_config_batch_json(&entries) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                let _ = tx.send(BackendEvent::SettingsSaved {
+                    section,
+                    ok: false,
+                    message: format!("Failed to save {section_label}: {reason}"),
+                    detail: format!("Save failed ({reason}) for keys: {}", key_summary.join(", ")),
+                    refresh_cloud: false,
+                });
+                return;
+            }
+        };
 
-        match hidden_command(&bin).args(&args).output() {
+        let output_result = hidden_command(&bin)
+            .args(config_set_stdin_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(&payload)?;
+                }
+                child.wait_with_output()
+            });
+
+        match output_result {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let clean = extract_clean_stderr(&stderr);
@@ -906,4 +937,39 @@ pub fn save_config_batch(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_set_stdin_args_contain_no_secrets_and_payload_serializes_as_json() {
+        let entries = vec![
+            ("GITHUB_TOKEN".to_string(), "ghp_topsecret123".to_string()),
+            ("WIN_PASSWORD".to_string(), "p@ssw0rd!".to_string()),
+            ("GAME_FPS".to_string(), "120".to_string()),
+        ];
+
+        let args = config_set_stdin_args();
+        assert_eq!(args, &["config", "set", "--json", "--stdin-json"]);
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("ghp_topsecret123") || a.contains("p@ssw0rd!"))
+        );
+
+        let payload = serialize_config_batch_json(&entries).expect("serialize JSON");
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_slice(&payload).expect("valid JSON object");
+        assert_eq!(
+            parsed.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp_topsecret123")
+        );
+        assert_eq!(
+            parsed.get("WIN_PASSWORD").map(String::as_str),
+            Some("p@ssw0rd!")
+        );
+        assert_eq!(parsed.get("GAME_FPS").map(String::as_str), Some("120"));
+    }
 }

@@ -125,6 +125,32 @@ jobs:
             throw "Expected installer release/cloudrig-setup-$tag.exe was not created."
           }
 
+      - name: Generate SHA256SUMS.txt manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $files = @(
+            "release/cloudrig-setup-$tag.exe",
+            "release/cloudrig-slint-gui-$tag.exe",
+            "release/cloudrig-slint-cli-$tag.exe",
+            "release/cloudrig-slint-x64-$tag.zip"
+          )
+          $lines = foreach ($f in $files) {
+            if (-not (Test-Path $f)) {
+              throw "Expected release artifact $f not found for SHA-256 manifest."
+            }
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = [System.IO.Path]::GetFileName($f)
+            "$hash  $name"
+          }
+          $outPath = Join-Path (Get-Location) "release/SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText(
+            $outPath,
+            ($lines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Get-Content $outPath
+
       - name: Upload Windows portable bundle (Actions artifact)
         uses: actions/upload-artifact@v4
         with:
@@ -188,6 +214,7 @@ jobs:
           $lines += '- **Portable Single-File Slint GUI:** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
           $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
+          $lines += '- **Checksums:** `SHA256SUMS.txt`'
           $lines += ''
           if ($prev) {
             $lines += "**Full Changelog:** https://github.com/$repo/compare/$prev...$tag"
@@ -209,3 +236,4 @@ jobs:
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
+            release/SHA256SUMS.txt

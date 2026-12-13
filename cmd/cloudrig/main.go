@@ -6,11 +6,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -922,6 +925,10 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 }
 
 func handleConfig(env *config.Env, args []string, out *output.Out) int {
+	return handleConfigWithStdin(env, args, os.Stdin, out)
+}
+
+func handleConfigWithStdin(env *config.Env, args []string, stdin io.Reader, out *output.Out) int {
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -955,12 +962,53 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		return 0
 	case "set":
 		if len(args) < 2 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ... or --stdin-json)")
 			return 1
 		}
 		absPath, err := filepath.Abs(env.Path)
 		if err != nil {
 			absPath = env.Path
+		}
+		// Stdin JSON mode: read a JSON object of key-value strings from stdin
+		if args[1] == "--stdin-json" {
+			if len(args) != 2 {
+				out.Die("usage: cloudrig config set --stdin-json")
+				return 1
+			}
+			raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+			if err != nil {
+				out.Fail(fmt.Errorf("read stdin JSON: %w", err))
+				return 1
+			}
+			var payload map[string]string
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				out.Fail(fmt.Errorf("parse stdin JSON object: %w", err))
+				return 1
+			}
+			if payload == nil {
+				out.Fail(fmt.Errorf("stdin JSON payload must be an object"))
+				return 1
+			}
+			keys := make([]string, 0, len(payload))
+			for k := range payload {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			entries := make([][2]string, 0, len(keys))
+			for _, rawKey := range keys {
+				k := strings.ToUpper(strings.TrimSpace(rawKey))
+				if k == "" {
+					out.Fail(fmt.Errorf("empty config key in stdin JSON"))
+					return 1
+				}
+				entries = append(entries, [2]string{k, payload[rawKey]})
+			}
+			if err := env.SetBatch(entries); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("config-set", fmt.Sprintf("Saved %d setting(s) to %s", len(entries), absPath))
+			return 0
 		}
 		// Batch mode: one or more KEY=VALUE arguments
 		allKV := true
