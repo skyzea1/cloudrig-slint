@@ -629,13 +629,25 @@ export CLOUDRIG_GAME_FPS=%s
 }
 
 func escapePowerShellSingleQuoted(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == 0 {
-			return -1
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\r', '\n', 0, '\u0085', '\u2028', '\u2029':
+			continue
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
 		}
-		return r
-	}, s)
-	return strings.ReplaceAll(s, "'", "''")
+	}
+	return b.String()
+}
+
+func powerShellBase64Expr(s string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(s))
+	return fmt.Sprintf("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))", encoded)
 }
 
 func shellSingleQuote(s string) string {
@@ -863,24 +875,28 @@ reboot
 	return b.String()
 }
 
-// writePowerShellTailscaleUp writes PowerShell statements that store the
-// Tailscale auth key in a restricted temporary file under %SystemRoot%\Temp,
-// invoke `tailscale.exe up --authkey=file:<path>`, and delete the file in a
-// finally block so the raw key never appears on the tailscale.exe command line.
+// writePowerShellTailscaleUp writes PowerShell statements that Base64-decode
+// the Tailscale auth key and hostname into PowerShell variables, store the
+// auth key in a restricted temporary file under %SystemRoot%\Temp, invoke
+// `tailscale.exe up "--authkey=file:$tsKeyFile" --hostname=$tsHost`, and
+// delete the file in a finally block so the raw key never appears on the
+// tailscale.exe command line and no raw single-quoted interpolation occurs.
 func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkExit bool) {
+	fmt.Fprintf(b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
+	fmt.Fprintf(b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
 	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
 	b.WriteString("try {\n")
 	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
 	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
-	fmt.Fprintf(b, "  [System.IO.File]::WriteAllText($tsKeyFile, '%s', (New-Object System.Text.UTF8Encoding($false)))\n", tsKey)
+	b.WriteString("  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))\n")
 	if checkExit {
-		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended *>$null\n", tsHost)
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null\n")
 		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
 		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
 		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
 		b.WriteString("  }\n")
 	} else {
-		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended 2>$null\n", tsHost)
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended 2>$null\n")
 	}
 	b.WriteString("} finally {\n")
 	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
@@ -890,8 +906,8 @@ func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkE
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
@@ -1004,10 +1020,10 @@ func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
 //   - Sunshine game streaming server (NVIDIA NVENC configured)
 //   - Steam client
 func BuildWindowsBootstrapScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
-	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(resolveNonDefaultPassword(env, "SUNSHINE_PASS", false))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	sunUser := cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig")
+	sunPass := resolveNonDefaultPassword(env, "SUNSHINE_PASS", false)
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
@@ -1180,7 +1196,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
-	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
+	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))
+	fmt.Fprintf(&b, "  $sunPass = %s\n", powerShellBase64Expr(sunPass))
+	b.WriteString("  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null\n")
 	b.WriteString("  $sunExitCode = $LASTEXITCODE\n")
 	b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	b.WriteString("  if ($sunExitCode -ne 0) {\n")
