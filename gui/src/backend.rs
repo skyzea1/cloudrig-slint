@@ -212,17 +212,79 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '`' | ';')
+    }) {
+        return None;
+    }
+    Some(url)
+}
+
+#[cfg(windows)]
+mod win_shell {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn open_https_url(url: &str) -> bool {
+        let operation = to_wide_null("open");
+        let target = to_wide_null(url);
+        // SAFETY: `operation` and `target` are valid NUL-terminated UTF-16 buffers
+        // that remain alive for the duration of the `ShellExecuteW` call.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
+    }
+}
+
 pub fn open_url(url: &str) {
+    let Some(valid_url) = validate_https_url(url) else {
+        return;
+    };
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
+        let _ = win_shell::open_https_url(valid_url);
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(valid_url).spawn();
     }
 }
 
@@ -1253,5 +1315,57 @@ mod tests {
             other => panic!("expected ActionFinished, got {other:?}"),
         }
     }
-}
 
+    #[test]
+    fn validate_https_url_accepts_legitimate_urls() {
+        for ok in [
+            "https://github.com/skyzea1/cloudrig-slint/releases",
+            "https://console.cloud.google.com/iam-admin/quotas?project=my-proj-123",
+            "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+            "https://console.aws.amazon.com/billing/home#/",
+            "https://login.tailscale.com/admin/settings/keys",
+            "https://example.com:8443/path?a=1#frag",
+        ] {
+            assert_eq!(
+                validate_https_url(ok),
+                Some(ok),
+                "expected valid URL: {ok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_https_url_rejects_schemes_hosts_and_metacharacters() {
+        for bad in [
+            "",
+            "http://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https:///no-host",
+            "https://:443/path",
+            "https://user@example.com/path",
+            "https://example.com/has space",
+            " https://example.com",
+            "https://example.com\t",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+            "https://example.com/a\"b",
+            "https://example.com/a'b",
+            "https://example.com/a&calc",
+            "https://example.com/a|calc",
+            "https://example.com/a^calc",
+            "https://example.com/a%PATH%",
+            "https://example.com/a<b",
+            "https://example.com/a>b",
+            "https://example.com/a`calc`",
+            "https://example.com/a;calc",
+        ] {
+            assert_eq!(
+                validate_https_url(bad),
+                None,
+                "expected invalid URL to be rejected: {bad:?}"
+            );
+        }
+    }
+}
