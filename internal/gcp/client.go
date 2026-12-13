@@ -425,6 +425,7 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
+	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	header := fmt.Sprintf(`#!/usr/bin/env bash
 export CLOUDRIG_TS_AUTH_KEY=%q
 export CLOUDRIG_TS_HOSTNAME=%q

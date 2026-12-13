@@ -809,3 +809,27 @@ func TestPostAndWait(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildStartupScriptNormalizesLF(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"GAME_IDLE_MIN":          "30",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "secret",
+			"GAME_RES":               "1920x1080",
+		},
+	}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+	if !strings.HasPrefix(script, "#!/usr/bin/env bash\n") {
+		t.Fatalf("expected script to start with LF shebang")
+	}
+	if strings.Contains(script, "\r\n") {
+		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
+	}
+}
