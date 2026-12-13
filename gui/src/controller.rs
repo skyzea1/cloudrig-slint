@@ -242,6 +242,7 @@ pub struct AppController {
     zone_codes: Vec<String>,
     hours_per_week: f32,
     running_since: Option<Instant>,
+    running_started_unix: Option<i64>,
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
@@ -291,6 +292,7 @@ impl AppController {
             zone_codes: Vec::new(),
             hours_per_week: 10.0,
             running_since: None,
+            running_started_unix: None,
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
@@ -1413,10 +1415,16 @@ impl AppController {
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                     if is_running {
+                        if let Some(unix_ts) = parse_rfc3339_to_unix_secs(&st.last_start_time) {
+                            self.running_started_unix = Some(unix_ts);
+                        } else {
+                            self.running_started_unix = None;
+                        }
                         if self.running_since.is_none() {
                             self.running_since = Some(Instant::now());
                         }
                     } else {
+                        self.running_started_unix = None;
                         self.running_since = None;
                     }
                     self.status = st;
@@ -1713,7 +1721,7 @@ impl AppController {
         }
 
         // Live 1-second session timer refresh while VM is running
-        if self.running_since.is_some() {
+        if self.running_started_unix.is_some() || self.running_since.is_some() {
             self.sync_session_timer(ui);
         }
     }
@@ -1817,6 +1825,7 @@ impl AppController {
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
         self.running_since = None;
+        self.running_started_unix = None;
         self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
@@ -2627,7 +2636,7 @@ impl AppController {
 
     fn current_spot_usd_per_hr(&self) -> f64 {
         let spot = self.is_spot_enabled();
-        if spot && self.status.est_hourly_usd > 0.0 {
+        if self.status.exists && self.status.est_hourly_usd > 0.0 {
             return self.status.est_hourly_usd;
         }
         match self.provider {
@@ -2759,8 +2768,17 @@ impl AppController {
 
     fn sync_session_timer(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        if let Some(started) = self.running_since {
-            let secs = started.elapsed().as_secs();
+        let elapsed_secs = if let Some(start_unix) = self.running_started_unix {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(start_unix);
+            Some(now_unix.saturating_sub(start_unix).max(0) as u64)
+        } else {
+            self.running_since.map(|started| started.elapsed().as_secs())
+        };
+
+        if let Some(secs) = elapsed_secs {
             let hrs = secs / 3600;
             let mins = (secs % 3600) / 60;
             let rem = secs % 60;
@@ -4245,6 +4263,75 @@ pub(crate) fn has_aws_credentials_in(
     false
 }
 
+/// Parses an RFC 3339 timestamp (e.g. `2026-12-12T18:15:30Z`,
+/// `2026-12-12T10:15:30.123-08:00`) into Unix epoch seconds (UTC).
+pub(crate) fn parse_rfc3339_to_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+    {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let min: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
+
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    // Skip optional fractional seconds (.123456)
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+
+    let utc_secs =
+        days * 86_400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64) - offset_secs;
+    Some(utc_secs)
+}
+
 fn restart_or_rollback(
     exe_path: &std::path::Path,
     spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
@@ -4718,6 +4805,93 @@ mod tests {
             assert!(!state.get_gcp_dirty());
             assert_eq!(state.get_active_tab(), 0);
         });
+    }
+
+    #[test]
+    fn test_parse_rfc3339_to_unix_secs() {
+        assert_eq!(parse_rfc3339_to_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2026-12-12T18:15:30Z"),
+            parse_rfc3339_to_unix_secs("2026-12-12T10:15:30.123-08:00")
+        );
+        assert_eq!(
+            parse_rfc3339_to_unix_secs("2026-12-13T02:15:30+08:00"),
+            parse_rfc3339_to_unix_secs("2026-12-12T18:15:30Z")
+        );
+        assert_eq!(parse_rfc3339_to_unix_secs(""), None);
+        assert_eq!(parse_rfc3339_to_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn test_box_status_deserializes_last_start_time_and_hourly_cost() {
+        let raw = r#"{
+            "exists": true,
+            "status": "RUNNING",
+            "machine_type": "g4dn.xlarge",
+            "region": "ap-southeast-1",
+            "external_ip": "1.2.3.4",
+            "est_hourly_usd": 0.19,
+            "last_start_time": "2026-12-12T18:15:30Z"
+        }"#;
+        let st: BoxStatus = serde_json::from_str(raw).expect("valid BoxStatus JSON");
+        assert!(st.exists);
+        assert_eq!(st.state, "RUNNING");
+        assert_eq!(st.est_hourly_usd, 0.19);
+        assert_eq!(st.last_start_time, "2026-12-12T18:15:30Z");
+        assert!(parse_rfc3339_to_unix_secs(&st.last_start_time).is_some());
+    }
+
+    #[test]
+    fn test_controller_session_timer_restoration() {
+        let ui = AppWindow::new().expect("create AppWindow");
+        let mut ctrl = AppController::new();
+
+        // Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
+        ctrl.currency = Currency::Usd;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let one_hour_ago = now_unix - 3600;
+        let days = one_hour_ago.div_euclid(86_400);
+        let rem = one_hour_ago.rem_euclid(86_400);
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + if m <= 2 { 1 } else { 0 };
+        let h = rem / 3600;
+        let min = (rem % 3600) / 60;
+        let sec = rem % 60;
+        let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
+
+        let _ = ctrl.tx.send(BackendEvent::StatusLoaded(BoxStatus {
+            exists: true,
+            state: "RUNNING".into(),
+            machine_type: "g2-standard-4".into(),
+            zone: "asia-southeast1-b".into(),
+            region: "asia-southeast1".into(),
+            external_ip: "34.1.2.3".into(),
+            tailscale_ip: String::new(),
+            est_hourly_usd: 0.40,
+            last_start_time: ts,
+        }));
+        ctrl.poll_events(&ui);
+
+        let timer_text = ui.global::<AppState>().get_vm_session_timer().to_string();
+        assert!(
+            timer_text.starts_with("01:00:"),
+            "expected restored ~1h session timer, got {timer_text}"
+        );
+        assert!(
+            timer_text.contains("$0.40"),
+            "expected accumulated session cost ~$0.40, got {timer_text}"
+        );
     }
 
     #[test]
