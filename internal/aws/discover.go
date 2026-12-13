@@ -15,6 +15,8 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
+var fetchUSDToMYR = fx.FetchUSDToMYR
+
 // MachineOption describes an AWS GPU instance type discovered live with Spot pricing.
 type MachineOption struct {
 	MachineType string  `json:"machine_type"`
@@ -34,6 +36,7 @@ type VMInfo struct {
 	Status      string `json:"status"`
 	MachineType string `json:"machine_type"`
 	ExternalIP  string `json:"external_ip,omitempty"`
+	Spot        bool   `json:"spot"`
 }
 
 // DiskInfo summarizes an existing EBS volume.
@@ -73,7 +76,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	initWG.Add(2)
 	go func() {
 		defer initWG.Done()
-		fxRate = fx.FetchUSDToMYR(ctx, nil)
+		fxRate = fetchUSDToMYR(ctx, nil)
 	}()
 	go func() {
 		defer initWG.Done()
@@ -144,10 +147,11 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 	var iResp struct {
 		Reservations []struct {
 			Instances []struct {
-				InstanceId      string `json:"InstanceId"`
-				InstanceType    string `json:"InstanceType"`
-				PublicIpAddress string `json:"PublicIpAddress"`
-				State           struct {
+				InstanceId        string `json:"InstanceId"`
+				InstanceType      string `json:"InstanceType"`
+				PublicIpAddress   string `json:"PublicIpAddress"`
+				InstanceLifecycle string `json:"InstanceLifecycle"`
+				State             struct {
 					Name string `json:"Name"`
 				} `json:"State"`
 				Tags []struct {
@@ -176,6 +180,7 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 				Status:      strings.ToUpper(inst.State.Name),
 				MachineType: inst.InstanceType,
 				ExternalIP:  inst.PublicIpAddress,
+				Spot:        inst.InstanceLifecycle == "spot",
 			})
 		}
 	}
