@@ -1,6 +1,6 @@
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport,
+    GcpDiscovery, LatencyReport, NdjsonEvent, Provider, QuotaReport,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -786,6 +786,42 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
             },
             Err(err) => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
+            }
+        }
+    });
+}
+
+pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Measuring TCP latency across {} regions...",
+            provider.short_label()
+        )));
+
+        let mut owned_args: Vec<String> = vec![
+            "latency".to_string(),
+            "--provider".to_string(),
+            provider.as_str().to_string(),
+            "--json".to_string(),
+        ];
+        if !regions.is_empty() {
+            owned_args.push("--regions".to_string());
+            owned_args.push(regions.join(","));
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+
+        match run_json_cmd(&arg_refs) {
+            Ok(raw) => match serde_json::from_str::<LatencyReport>(&raw) {
+                Ok(rep) => {
+                    let _ = tx.send(BackendEvent::LatencyLoaded(rep));
+                }
+                Err(e) => {
+                    let msg = format!("Could not parse latency JSON: {e}");
+                    let _ = tx.send(BackendEvent::LatencyError(msg));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&err)));
             }
         }
     });

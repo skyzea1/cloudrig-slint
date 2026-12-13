@@ -20,6 +20,7 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/contract"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/latency"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -78,11 +79,20 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	env := config.Load("")
 	cmd, rest := args[0], args[1:]
 
+	if cmd != "config" && cmd != "deps" && cmd != "latency" {
+		if err := env.Validate(); err != nil {
+			out.Fail(err)
+			return 1
+		}
+	}
+
 	switch cmd {
 	case "gcp":
 		return gcpHandler(ctx, env, rest, out)
 	case "aws":
 		return awsHandler(ctx, env, rest, out)
+	case "latency":
+		return handleLatency(ctx, env, rest, out)
 	case "own":
 		return handleOwn(ctx, env, rest, out)
 	case "status":
@@ -257,6 +267,10 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	rawHost := strings.TrimSpace(env.Get("OWN_HOST"))
 	if rawHost == "" {
 		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+		return 1
+	}
+	if err := stream.ValidateHost(rawHost); err != nil {
+		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
 		return 1
 	}
 	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
@@ -883,15 +897,30 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	case "stop":
 		instID := ""
+		hasInstIDFlag := false
 		for i := 1; i < len(args); i++ {
-			if args[i] == "--instance-id" && i+1 < len(args) {
+			if args[i] == "--instance-id" {
+				hasInstIDFlag = true
+				if i+1 >= len(args) {
+					out.Die("--instance-id requires a valid EC2 instance ID (e.g. i-0123456789abcdef0)")
+					return 1
+				}
 				instID = args[i+1]
 				i++
+			} else if strings.HasPrefix(args[i], "--instance-id=") {
+				hasInstIDFlag = true
+				instID = strings.TrimPrefix(args[i], "--instance-id=")
+			}
+		}
+		if hasInstIDFlag {
+			if err := aws.ValidateInstanceID(strings.TrimSpace(instID)); err != nil {
+				out.Fail(err)
+				return 1
 			}
 		}
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
 		var stopErr error
-		if instID != "" {
+		if hasInstIDFlag {
 			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), instID)
 		} else {
 			stopErr = aws.StopInstance(ctx, env)
@@ -1015,6 +1044,75 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>]")
 		return 1
 	}
+}
+
+func handleLatency(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	provider := strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
+	if provider != "aws" {
+		provider = "gcp"
+	}
+	var customRegions []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--provider" || arg == "-p":
+			if i+1 >= len(args) {
+				out.Die("usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json]")
+				return 1
+			}
+			i++
+			provider = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--provider="):
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--provider=")))
+		case arg == "--regions":
+			if i+1 >= len(args) {
+				out.Die("usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json]")
+				return 1
+			}
+			i++
+			for _, r := range strings.Split(args[i], ",") {
+				if trimmed := strings.TrimSpace(r); trimmed != "" {
+					customRegions = append(customRegions, trimmed)
+				}
+			}
+		case strings.HasPrefix(arg, "--regions="):
+			raw := strings.TrimPrefix(arg, "--regions=")
+			for _, r := range strings.Split(raw, ",") {
+				if trimmed := strings.TrimSpace(r); trimmed != "" {
+					customRegions = append(customRegions, trimmed)
+				}
+			}
+		case arg == "gcp" || arg == "aws":
+			provider = arg
+		default:
+			out.Die(fmt.Sprintf("unknown latency flag %q (usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json])", arg))
+			return 1
+		}
+	}
+
+	if provider != "gcp" && provider != "aws" {
+		out.Die(fmt.Sprintf("unsupported provider %q (expected gcp or aws)", provider))
+		return 1
+	}
+
+	rep, err := latency.Measure(ctx, latency.Options{
+		Provider:       provider,
+		Regions:        customRegions,
+		Samples:        latency.DefaultSamples,
+		SampleTimeout:  latency.DefaultSampleTimeout,
+		OverallTimeout: latency.DefaultOverallTimeout,
+		MaxConcurrency: latency.DefaultMaxConcurrency,
+	})
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if out.JSON {
+		return printJSONOrFail(out, rep)
+	}
+	fmt.Print(latency.FormatTable(rep))
+	return 0
 }
 
 func printHelp() {
