@@ -2,6 +2,17 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.3) — 2026-12-13
+- **Deterministic Rust Lockfile & `--locked` CI Enforcement (`#11`):**
+  - Committed `gui/Cargo.lock` for the `cloudrig-gui` binary crate (including `sha2` and `ed25519-dalek` from `#50`) for deterministic dependency resolution and stable `Swatinem/rust-cache@v2` cache keys.
+  - Updated `.github/workflows/windows-build.yml` (`verify` and `build-windows`) to enforce `cargo clippy --locked`, `cargo test --locked`, and `cargo build --release --locked`, and documented `--locked` verification and lockfile refresh steps in `AGENTS.md` and `README.md`.
+- **Unified `open` Lifecycle Readiness Polling & Detached Layer 1 Auto-Stop (`#31`):**
+  - Updated `aws.StartInstance` to poll `GetStatus` until EC2 reaches `RUNNING` (matching `gcp.StartInstance`) and refreshed post-start public IP in both `handleGCP` and `handleAWS`.
+  - Split `cmd.Start()` / `cmd.Wait()` in `stream.LaunchMoonlightWithContext` with typed `*stream.MoonlightExitError` (`Err`, `Cancelled`) so pre-launch errors skip auto-stop while post-launch crashes and `SIGINT`/`SIGTERM` cancellations reliably stop the VM.
+  - Added `cmd/cloudrig/open.go` with bounded context-aware readiness polling (re-resolving Tailscale IP and probing TCP `47989` with periodic NDJSON progress events) and detached `context.WithoutCancel` Layer 1 auto-stop (`stopVMDetached`).
+- **GUI JSON Fetch Worker Consolidation (`#48`):**
+  - Consolidated the nine `fetch_*` worker functions in `gui/src/backend.rs` onto shared private `spawn_json_fetch` and `dispatch_json_result` helpers with explicit `JsonFetchErrorPolicy` handling and unit tests.
+
 ## [v0.8.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.2) — 2026-12-13
 - **Generated VM Credentials & Tailscale-Scoped Firewall Rules (`#12`):**
   - Removed hardcoded default passwords (`cloudrig-pass`, `CloudRig2026!`) from `.env.example`, `internal/config/config.go`, `internal/gcp/client.go`, `lib/bootstrap.sh`, and `lib/windows-bootstrap.ps1`.
