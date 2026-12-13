@@ -5,12 +5,17 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +83,13 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 
 	env := config.Load("")
 	cmd, rest := args[0], args[1:]
+
+	if cmd != "config" && cmd != "deps" && cmd != "latency" {
+		if err := env.Validate(); err != nil {
+			out.Fail(err)
+			return 1
+		}
+	}
 
 	switch cmd {
 	case "gcp":
@@ -262,6 +274,10 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
 		return 1
 	}
+	if err := stream.ValidateHost(rawHost); err != nil {
+		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
+		return 1
+	}
 	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
 	target := rawHost
 	via := "direct"
@@ -315,41 +331,134 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func extractSerialBootstrapLines(raw string) (bool, []string) {
-	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
-		strings.Contains(raw, "C:\\cloudrig-ready") ||
-		strings.Contains(raw, "cloudrig-ready")
-	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
-	var relevant []string
-	var nonEmpty []string
-	for _, l := range allLines {
-		t := strings.TrimSpace(l)
-		if t == "" {
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		b := s[i]
+		if b != first && b != firstUpper {
 			continue
 		}
-		nonEmpty = append(nonEmpty, t)
-		low := strings.ToLower(t)
-		if strings.Contains(low, "[cloudrig]") ||
-			strings.Contains(low, "startup-script") ||
-			strings.Contains(low, "reinstall") ||
-			strings.Contains(low, "tailscale") ||
-			strings.Contains(low, "sunshine") ||
-			strings.Contains(low, "nvidia") ||
-			strings.Contains(low, "gcemetadatascripts") {
-			relevant = append(relevant, t)
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 	}
+	return false
+}
+
+func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
+	const maxLines = 40
+	var relevant []string
+	var nonEmpty []string
+	statusKnown := false
+
+	rem := raw
+	for {
+		var line string
+		if idx := strings.LastIndexByte(rem, '\n'); idx >= 0 {
+			line = rem[idx+1:]
+			rem = rem[:idx]
+		} else {
+			line = rem
+			rem = ""
+		}
+
+		t := strings.TrimSpace(line)
+		if t != "" {
+			if strings.IndexByte(t, '\r') >= 0 {
+				t = strings.ReplaceAll(t, "\r", "")
+			}
+
+			if !statusKnown && containsASCIIFold(t, "cloudrig") {
+				isFailureLine := containsASCIIFold(t, "[cloudrig] bootstrap failed") ||
+					containsASCIIFold(t, "cloudrig-failed")
+				isReadyLine := !isFailureLine && (containsASCIIFold(t, "[cloudrig] bootstrap complete") ||
+					(containsASCIIFold(t, "cloudrig-ready") &&
+						!containsASCIIFold(t, "remove-item") &&
+						!containsASCIIFold(t, "if not exist") &&
+						!containsASCIIFold(t, "not created") &&
+						!containsASCIIFold(t, "skipping")))
+				if isFailureLine {
+					failed = true
+					statusKnown = true
+				} else if isReadyLine {
+					ready = true
+					statusKnown = true
+				}
+			}
+
+			if len(relevant) < maxLines {
+				if containsASCIIFold(t, "[cloudrig]") ||
+					containsASCIIFold(t, "cloudrig-failed") ||
+					containsASCIIFold(t, "startup-script") ||
+					containsASCIIFold(t, "reinstall") ||
+					containsASCIIFold(t, "setupcomplete") ||
+					containsASCIIFold(t, "tailscale") ||
+					containsASCIIFold(t, "sunshine") ||
+					containsASCIIFold(t, "nvidia") ||
+					containsASCIIFold(t, "gcemetadatascripts") {
+					if relevant == nil {
+						relevant = make([]string, 0, maxLines)
+					}
+					relevant = append(relevant, t)
+				} else if len(relevant) == 0 && len(nonEmpty) < maxLines {
+					if nonEmpty == nil {
+						nonEmpty = make([]string, 0, maxLines)
+					}
+					nonEmpty = append(nonEmpty, t)
+				}
+			}
+
+			if len(relevant) == maxLines && statusKnown {
+				break
+			}
+		}
+
+		if len(rem) == 0 {
+			break
+		}
+	}
+
 	chosen := relevant
 	if len(chosen) == 0 {
 		chosen = nonEmpty
 	}
-	if len(chosen) > 40 {
-		chosen = chosen[len(chosen)-40:]
-	}
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
+	} else {
+		slices.Reverse(chosen)
 	}
-	return ready, chosen
+	if failed {
+		ready = false
+	}
+	return ready, failed, chosen
+}
+
+func extractSerialBootstrapLines(raw string) (bool, []string) {
+	ready, failed, lines := parseSerialBootstrapStatus(raw)
+	return ready && !failed, lines
 }
 
 func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
@@ -393,17 +502,20 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 			out.Fail(err)
 			return 1
 		}
-		ready, lines := extractSerialBootstrapLines(serialRaw)
+		ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
 		bs := &stream.BootstrapStatus{
-			Host:  st.ExternalIP,
-			Ready: ready,
-			Lines: lines,
+			Host:   st.ExternalIP,
+			Ready:  ready && !failed,
+			Failed: failed,
+			Lines:  lines,
 		}
 		if out.JSON {
 			return printJSONOrFail(out, bs)
 		}
 		state := "INSTALLING (GCP Serial Console)"
-		if bs.Ready {
+		if bs.Failed {
+			state = "FAILED (GCP Serial Console)"
+		} else if bs.Ready {
 			state = "READY"
 		}
 		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -520,12 +632,13 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 
 	switch sub {
 	case "test":
-		out.Step("gcp-test", fmt.Sprintf("Testing GCP auth & zone %s in project %s...", c.Zone, c.Project))
+		loc := cmp.Or(c.Zone, c.Region, "any zone")
+		out.Step("gcp-test", fmt.Sprintf("Testing GCP auth & location %s in project %s...", loc, c.Project))
 		if err := c.TestConnection(ctx); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, zone=%s)", c.Project, c.Zone))
+		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, location=%s)", c.Project, loc))
 		return 0
 	case "status":
 		st, err := c.GetStatus(ctx, name)
@@ -537,15 +650,15 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return printJSONOrFail(out, st)
 		}
 		fmt.Printf("GCP %s (%s): %s | %s (%s) | IP: %s | ~$%.2f/h\n",
-			st.Name, st.Zone, st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
+			st.Name, cmp.Or(st.Zone, c.Region, "any zone"), st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
-		out.Step("gcp-create", fmt.Sprintf("Creating GCP Spot GPU VM %s (%s) in %s...", name, env.Get("GCP_MACHINE_TYPE"), c.Zone))
+		out.Step("gcp-create", fmt.Sprintf("Creating GCP Spot GPU VM %s (%s) in %s...", name, env.Get("GCP_MACHINE_TYPE"), cmp.Or(c.Zone, c.Region, "auto-zone")))
 		if err := c.CreateInstance(ctx, env); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-create", "GCP GPU VM created! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.")
+		out.OK("gcp-create", fmt.Sprintf("GCP GPU VM created in %s! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.", c.Zone))
 		return 0
 	case "start", "open":
 		st, err := c.GetStatus(ctx, name)
@@ -558,12 +671,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Status != "RUNNING" {
-			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s...", name))
+			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s in %s...", name, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, name); err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("gcp-start", "GCP VM is running")
+			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running in %s", name, c.Zone))
 		}
 		if sub == "open" {
 			return openWithMoonlight(ctx, env, out, "GCP VM "+name, st.ExternalIP, func(stopCtx context.Context) error {
@@ -582,17 +695,25 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			case "--zone":
 				if i+1 < len(args) {
-					c.Zone = args[i+1]
+					z := strings.TrimSpace(args[i+1])
+					if strings.EqualFold(z, "any") {
+						z = ""
+					}
+					c.Zone = z
 					i++
 				}
 			}
 		}
-		out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s in %s (halts GPU billing)...", targetName, c.Zone))
+		if c.Zone != "" {
+			out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s in %s (halts GPU billing)...", targetName, c.Zone))
+		} else {
+			out.Step("gcp-stop", fmt.Sprintf("Stopping GCP VM %s (resolving zone; halts GPU billing)...", targetName))
+		}
 		if err := c.StopInstance(ctx, targetName); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped", targetName))
+		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped in %s", targetName, c.Zone))
 		return 0
 	case "destroy", "delete":
 		includeResources := false
@@ -608,7 +729,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			case "--zone":
 				if i+1 < len(args) {
-					c.Zone = args[i+1]
+					z := strings.TrimSpace(args[i+1])
+					if strings.EqualFold(z, "any") {
+						z = ""
+					}
+					c.Zone = z
 					i++
 				}
 			}
@@ -639,9 +764,17 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			if err := c.DeleteDailyStopSchedule(ctx, targetName); err != nil {
 				out.Warn("Could not delete daily stop schedule: " + err.Error())
 			}
-			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted", targetName))
+			if c.Zone != "" {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted (zone %s)", targetName, c.Zone))
+			} else {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted", targetName))
+			}
 		} else {
-			out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
+			if c.Zone != "" {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted in %s", targetName, c.Zone))
+			} else {
+				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s deleted", targetName))
+			}
 		}
 		return 0
 	case "image":
@@ -703,7 +836,11 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					}
 				}
 			}
-			out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
+			if c.Zone != "" {
+				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
+			} else {
+				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s (resolving zone) to %d GB...", diskName, newSize))
+			}
 			if err := c.ResizeDisk(ctx, diskName, newSize); err != nil {
 				out.Fail(err)
 				return 1
@@ -711,7 +848,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			if configKey != "" {
 				_ = env.Set(configKey, strconv.Itoa(newSize))
 			}
-			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, newSize))
+			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s in %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, c.Zone, newSize))
 			return 0
 		case "restore":
 			if len(args) < 3 {
@@ -727,6 +864,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 			diskType := env.Get("GCP_DISK_TYPE")
+			if c.Zone == "" {
+				if _, err := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); err != nil {
+					out.Fail(err)
+					return 1
+				}
+			}
 			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", gcp.GamesDiskName(name), c.Zone, snapName))
 			ref, err := c.RestoreGamesDiskFromSnapshot(ctx, name, snapName, sizeGB, diskType)
 			if err != nil {
@@ -768,7 +911,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				out.Fail(err)
 				return 1
 			}
-			out.OK("gcp-snap", "Created snapshot: "+snapName)
+			out.OK("gcp-snap", fmt.Sprintf("Created snapshot %s (zone %s)", snapName, c.Zone))
 			return 0
 		case "delete":
 			if len(args) < 3 {
@@ -792,7 +935,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed for %s in %s (%s %s)", name, c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
@@ -850,7 +993,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		if out.JSON {
 			return printJSONOrFail(out, st)
 		}
-		fmt.Printf("AWS %s (%s): %s | %s | IP: %s\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP)
+		fmt.Printf("AWS %s (%s): %s | %s | IP: %s | ~$%.2f/h\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
 		out.Step("aws-create", fmt.Sprintf("Launching AWS Spot GPU VM %s (%s) in %s...", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
@@ -886,15 +1029,30 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	case "stop":
 		instID := ""
+		hasInstIDFlag := false
 		for i := 1; i < len(args); i++ {
-			if args[i] == "--instance-id" && i+1 < len(args) {
+			if args[i] == "--instance-id" {
+				hasInstIDFlag = true
+				if i+1 >= len(args) {
+					out.Die("--instance-id requires a valid EC2 instance ID (e.g. i-0123456789abcdef0)")
+					return 1
+				}
 				instID = args[i+1]
 				i++
+			} else if strings.HasPrefix(args[i], "--instance-id=") {
+				hasInstIDFlag = true
+				instID = strings.TrimPrefix(args[i], "--instance-id=")
+			}
+		}
+		if hasInstIDFlag {
+			if err := aws.ValidateInstanceID(strings.TrimSpace(instID)); err != nil {
+				out.Fail(err)
+				return 1
 			}
 		}
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
 		var stopErr error
-		if instID != "" {
+		if hasInstIDFlag {
 			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), instID)
 		} else {
 			stopErr = aws.StopInstance(ctx, env)
@@ -919,8 +1077,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if includeResources {
-			if n, err := aws.DeleteRelatedVolumes(ctx, env); err == nil && n > 0 {
+			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
+			}
+			if err != nil {
+				out.Warn("Could not delete related EBS volumes: " + err.Error())
 			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
@@ -932,6 +1094,68 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 }
 
 func handleConfig(env *config.Env, args []string, out *output.Out) int {
+	return handleConfigWithInput(env, args, os.Stdin, out)
+}
+
+func parseConfigSetStdin(r io.Reader) ([][2]string, error) {
+	const maxStdinBytes = 1 << 20 // 1 MiB
+	raw, err := io.ReadAll(io.LimitReader(r, maxStdinBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read config from stdin: %w", err)
+	}
+	if len(raw) > maxStdinBytes {
+		return nil, fmt.Errorf("config stdin input exceeds %d bytes", maxStdinBytes)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, fmt.Errorf("no config entries provided on stdin")
+	}
+
+	// Support JSON object payload: {"KEY": "VALUE", ...}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return nil, fmt.Errorf("invalid JSON object on stdin: %w", err)
+		}
+		if len(obj) == 0 {
+			return nil, fmt.Errorf("no config entries provided on stdin")
+		}
+		entries := make([][2]string, 0, len(obj))
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			norm := strings.ToUpper(strings.TrimSpace(k))
+			if norm == "" {
+				return nil, fmt.Errorf("invalid stdin JSON: empty config key")
+			}
+			entries = append(entries, [2]string{norm, obj[k]})
+		}
+		return entries, nil
+	}
+
+	// Line-by-line KEY=VALUE payload
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	entries := make([][2]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid stdin line: expected KEY=VALUE")
+		}
+		k = strings.ToUpper(strings.TrimSpace(k))
+		if k == "" {
+			return nil, fmt.Errorf("invalid stdin line: empty config key")
+		}
+		entries = append(entries, [2]string{k, v})
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no config entries provided on stdin")
+	}
+	return entries, nil
+}
+
+func handleConfigWithInput(env *config.Env, args []string, stdin io.Reader, out *output.Out) int {
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -965,12 +1189,29 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		return 0
 	case "set":
 		if len(args) < 2 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
 			return 1
 		}
 		absPath, err := filepath.Abs(env.Path)
 		if err != nil {
 			absPath = env.Path
+		}
+		if args[1] == "--stdin" {
+			if len(args) > 2 {
+				out.Die("usage: cloudrig config set --stdin (pass KEY=VALUE lines or JSON object on stdin without positional arguments)")
+				return 1
+			}
+			entries, err := parseConfigSetStdin(stdin)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if err := env.SetBatch(entries); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("config-set", fmt.Sprintf("Saved %d setting(s) to %s", len(entries), absPath))
+			return 0
 		}
 		// Batch mode: one or more KEY=VALUE arguments
 		allKV := true
@@ -986,7 +1227,11 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 				k, v, _ := strings.Cut(a, "=")
 				k = strings.ToUpper(strings.TrimSpace(k))
 				if k == "" {
-					out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+					out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
+					return 1
+				}
+				if config.IsSecretKey(k) {
+					out.Die(fmt.Sprintf("secret key %s cannot be passed via command-line arguments; pass it via `cloudrig config set --stdin` instead", k))
 					return 1
 				}
 				entries = append(entries, [2]string{k, v})
@@ -999,13 +1244,17 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 			return 0
 		}
 		if len(args) < 3 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
 			return 1
 		}
 		key := strings.ToUpper(strings.TrimSpace(args[1]))
 		val := args[2]
 		if key == "" {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
+			return 1
+		}
+		if config.IsSecretKey(key) {
+			out.Die(fmt.Sprintf("secret key %s cannot be passed via command-line arguments; pass it via `cloudrig config set --stdin` instead", key))
 			return 1
 		}
 		if err := env.Set(key, val); err != nil {
@@ -1015,7 +1264,7 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		out.OK("config-set", fmt.Sprintf("Saved %s to %s", key, absPath))
 		return 0
 	default:
-		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>]")
+		out.Die("usage: cloudrig config [list|path|get <KEY>|set [--stdin|<KEY> <VALUE>]]")
 		return 1
 	}
 }

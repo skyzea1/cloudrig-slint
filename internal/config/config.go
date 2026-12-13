@@ -4,10 +4,14 @@ package config
 
 import (
 	"bufio"
+	"crypto/rand"
 	"fmt"
 	"maps"
+	"math/big"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,7 +35,7 @@ var Registry = []Setting{
 	{Key: "VM_OS_MODE", Kind: "choice", Default: "linux", Rule: "linux,windows", Label: "VM OS Mode", Group: "General", Note: "linux = automated Ubuntu 22.04 gaming VM; windows = Windows 11 Pro via bin456789/reinstall (DD raw image or official ISO from Linux, no Windows Server license fee) + gaming drivers."},
 	{Key: "WIN_DD_IMAGE_URL", Kind: "text", Default: "", Label: "Win 11 DD Image URL", Group: "General", Note: "Optional raw/vhd/gz/xz/zst Windows 11 Pro image URL for bin456789/reinstall Feature 2 (dd). Leave empty to auto-install official Windows 11 Pro ISO."},
 	{Key: "WIN_ISO_URL", Kind: "text", Default: "", Label: "Win 11 ISO URL", Group: "General", Note: "Optional custom Windows 11 Pro ISO URL for bin456789/reinstall. Leave empty to auto-fetch official en-us Windows 11 Pro ISO."},
-	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Defaults to SUNSHINE_PASS if empty."},
+	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Auto-generated on first Windows VM creation if empty."},
 	{Key: "GITHUB_TOKEN", Kind: "secret", Default: "", Label: "GitHub Token (Private Updates)", Group: "General", Note: "Optional read-only GitHub token (Contents: Read) for 1-click in-app updates from a private repo."},
 
 	// GCP settings (referenced from Cloudy Pad)
@@ -71,7 +75,7 @@ var Registry = []Setting{
 	{Key: "TAILSCALE_AUTH_KEY", Kind: "secret", Default: "", Label: "Tailscale Auth Key", Group: "Streaming", Note: "Reusable or ephemeral Tailscale auth key so the cloud VM joins your tailnet automatically."},
 	{Key: "TAILSCALE_HOSTNAME", Kind: "text", Default: "cloudrig-box", Label: "Tailscale Hostname", Group: "Streaming", Note: "Hostname the cloud gaming VM advertises on your tailnet."},
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
-	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "cloudrig-pass", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI."},
+	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (e.g. 1920x1080)."},
 	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate."},
 	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
@@ -85,8 +89,9 @@ var Registry = []Setting{
 
 // Env holds resolved key/value configuration.
 type Env struct {
-	Path   string
-	Values map[string]string
+	Path       string
+	Values     map[string]string
+	LoadErrors map[string]string
 }
 
 // DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
@@ -142,7 +147,37 @@ func Load(path string) *Env {
 			vals[s.Key] = ov
 		}
 	}
-	return &Env{Path: path, Values: vals}
+	loadErrors := make(map[string]string)
+	for _, k := range slices.Sorted(maps.Keys(vals)) {
+		if msg := Validate(k, vals[k]); msg != "" {
+			loadErrors[k] = msg
+		}
+	}
+	return &Env{Path: path, Values: vals, LoadErrors: loadErrors}
+}
+
+// LoadValidated loads configuration and returns an error if any setting is invalid.
+func LoadValidated(path string) (*Env, error) {
+	env := Load(path)
+	if err := env.Validate(); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// Validate checks all settings in Env and returns an actionable error without
+// leaking secret values.
+func (e *Env) Validate() error {
+	var errs []string
+	for _, k := range slices.Sorted(maps.Keys(e.Values)) {
+		if msg := Validate(k, e.Values[k]); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", k, msg))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // Get returns a setting value or its default.
@@ -195,8 +230,8 @@ func (e *Env) Save() error {
 			return fmt.Errorf("invalid config key %q", k)
 		}
 		v := e.Values[k]
-		if strings.ContainsAny(v, "\r\n") {
-			return fmt.Errorf("invalid config value for %s: must not contain newlines", k)
+		if hasControlChar(v) {
+			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
 		fmt.Fprintf(&b, "%s=%s\n", k, v)
 	}
@@ -246,20 +281,58 @@ func (e *Env) Save() error {
 	return nil
 }
 
-// Validate checks a value against Registry rules and rejects newline injection
-// as well as path-traversal/URL-control characters in GCP identifiers.
+// IsSecretKey reports whether key is registered as a secret setting in Registry.
+func IsSecretKey(key string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(key))
+	for _, s := range Registry {
+		if s.Key == norm {
+			return s.Kind == "secret"
+		}
+	}
+	return false
+}
+
+var (
+	reAWSRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	reAWSInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
+	reAWSAMI          = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
+	reHostname        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+)
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidHostOrIP(host string) bool {
+	if host == "" || strings.HasPrefix(host, "-") || hasControlChar(host) {
+		return false
+	}
+	// Support bracketed IPv6 literals such as [::1] or [fd7a:115c:a1e0::1].
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		addr, err := netip.ParseAddr(inner)
+		return err == nil && addr.Is6()
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return len(host) <= 253 && reHostname.MatchString(host)
+}
+
+// Validate checks a value against Registry rules and rejects newline/control-character
+// injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
+// and malformed identifiers/hostnames without echoing secret values.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
 	}
-	switch key {
-	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
-		if value == "" || (key == "GCP_ZONE" && strings.EqualFold(value, "any")) {
-			return ""
-		}
-		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
-			return "must not contain '/', '\\', '..', '?', or '#'"
-		}
+	if hasControlChar(value) {
+		return "must not contain control characters"
 	}
 	for _, s := range Registry {
 		if s.Key != key {
@@ -283,7 +356,170 @@ func Validate(key, value string) string {
 			}
 			return fmt.Sprintf("must be one of: %s", s.Rule)
 		}
-		return ""
+		return validateKeySpecific(key, value)
 	}
 	return ""
+}
+
+func validateKeySpecific(key, value string) string {
+	if value == "" {
+		return ""
+	}
+	switch key {
+	case "AWS_REGION":
+		if strings.HasPrefix(value, "-") || !reAWSRegion.MatchString(value) {
+			return "must be a valid AWS region (e.g. ap-southeast-1)"
+		}
+	case "AWS_INSTANCE_TYPE":
+		if strings.HasPrefix(value, "-") || !reAWSInstanceType.MatchString(value) {
+			return "must be a valid EC2 instance type (e.g. g4dn.xlarge)"
+		}
+	case "AWS_CUSTOM_AMI":
+		if strings.HasPrefix(value, "-") || !reAWSAMI.MatchString(value) {
+			return "must be a valid AWS AMI ID (e.g. ami-0123456789abcdef0)"
+		}
+	case "AWS_KEY_NAME", "AWS_INSTANCE_NAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if len(value) > 255 {
+			return "must be at most 255 characters"
+		}
+	case "OWN_HOST", "TAILSCALE_HOSTNAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if !isValidHostOrIP(value) {
+			return "must be a valid hostname or IP address"
+		}
+	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
+		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
+			return ""
+		}
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
+			return "must not contain '/', '\\', '..', '?', or '#'"
+		}
+	case "GCP_MACHINE_TYPE", "GCP_GPU_TYPE", "GCP_CUSTOM_IMAGE":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+	}
+	return ""
+}
+
+const (
+	defaultGeneratedPasswordLength = 24
+	pwUpper                        = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+	pwLower                        = "abcdefghijkmnopqrstuvwxyz"
+	pwDigits                       = "23456789"
+	pwSymbols                      = "!@#%+=_-"
+	pwAll                          = pwUpper + pwLower + pwDigits + pwSymbols
+)
+
+var legacyDefaultPasswords = []string{
+	"cloudrig-pass",
+	"CloudRig2026!",
+}
+
+// IsLegacyDefaultPassword reports whether pass matches a retired hardcoded default password.
+func IsLegacyDefaultPassword(pass string) bool {
+	trimmed := strings.TrimSpace(pass)
+	for _, legacy := range legacyDefaultPasswords {
+		if strings.EqualFold(trimmed, legacy) {
+			return true
+		}
+	}
+	return false
+}
+
+func randCharFrom(alphabet string) (byte, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+	if err != nil {
+		return 0, fmt.Errorf("generate random password character: %w", err)
+	}
+	return alphabet[n.Int64()], nil
+}
+
+// GeneratePassword returns a cryptographically random password containing
+// uppercase, lowercase, digits, and shell/PowerShell-safe symbols.
+func GeneratePassword(length int) (string, error) {
+	if length < 16 {
+		length = defaultGeneratedPasswordLength
+	}
+	buf := make([]byte, length)
+	required := []string{pwUpper, pwLower, pwDigits, pwSymbols}
+	for i, alphabet := range required {
+		ch, err := randCharFrom(alphabet)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	for i := len(required); i < length; i++ {
+		ch, err := randCharFrom(pwAll)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	// Fisher-Yates shuffle using crypto/rand
+	for i := len(buf) - 1; i > 0; i-- {
+		j, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", fmt.Errorf("shuffle generated password: %w", err)
+		}
+		buf[i], buf[j.Int64()] = buf[j.Int64()], buf[i]
+	}
+	return string(buf), nil
+}
+
+// EnsureProvisioningCredentials validates that SUNSHINE_PASS (and WIN_PASSWORD
+// when needWinPassword is true) are not legacy defaults, auto-generating strong
+// random passwords via crypto/rand and saving them to .env when empty.
+func (e *Env) EnsureProvisioningCredentials(needWinPassword bool) error {
+	if e == nil {
+		return fmt.Errorf("config env is nil")
+	}
+	if e.Values == nil {
+		e.Values = make(map[string]string)
+	}
+
+	sunPass := strings.TrimSpace(e.Values["SUNSHINE_PASS"])
+	if IsLegacyDefaultPassword(sunPass) {
+		return fmt.Errorf("SUNSHINE_PASS uses an insecure legacy default password; set a strong password or clear SUNSHINE_PASS in .env to auto-generate one")
+	}
+
+	winPass := strings.TrimSpace(e.Values["WIN_PASSWORD"])
+	if winPass != "" && IsLegacyDefaultPassword(winPass) {
+		return fmt.Errorf("WIN_PASSWORD uses an insecure legacy default password; set a strong password or clear WIN_PASSWORD in .env to auto-generate one")
+	}
+
+	changed := false
+	if sunPass == "" {
+		gen, err := GeneratePassword(defaultGeneratedPasswordLength)
+		if err != nil {
+			return fmt.Errorf("generate SUNSHINE_PASS: %w", err)
+		}
+		e.Values["SUNSHINE_PASS"] = gen
+		changed = true
+	}
+
+	if needWinPassword && winPass == "" {
+		gen, err := GeneratePassword(defaultGeneratedPasswordLength)
+		if err != nil {
+			return fmt.Errorf("generate WIN_PASSWORD: %w", err)
+		}
+		e.Values["WIN_PASSWORD"] = gen
+		changed = true
+	}
+
+	if changed && strings.TrimSpace(e.Path) != "" {
+		if err := e.Save(); err != nil {
+			return fmt.Errorf("save generated credentials to %s: %w", e.Path, err)
+		}
+	}
+	return nil
 }
