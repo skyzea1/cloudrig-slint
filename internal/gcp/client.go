@@ -30,22 +30,25 @@ const (
 
 	// Explicit Compute Engine partial-response field projections matching the
 	// exact JSON fields decoded by each caller.
-	fieldsNameOnly             = "name"
-	fieldsItemsNameOnly        = "items(name)"
-	fieldsOperation            = "name,status,error(errors(code,message))"
-	fieldsInstanceStatus       = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
-	fieldsSerialPortOutput     = "contents"
-	fieldsAggregatedInstances  = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
-	fieldsZoneInstances        = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
-	fieldsAggregatedDisks      = "items/*/disks(name,sizeGb,type,status,users)"
-	fieldsZoneDisks            = "items(name,sizeGb,type,status,users)"
-	fieldsFirewallsList        = "items(name,network,allowed(IPProtocol,ports))"
-	fieldsAcceleratorTypesList = "items(name,description,maximumCardsPerInstance),nextPageToken"
-	fieldsMachineTypesList     = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
-	fieldsDiskSize             = "sizeGb"
-	fieldsSnapshotsList        = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
-	fieldsQuotas               = "quotas(metric,limit,usage)"
-	fieldsResourcePoliciesList = "items(name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule)))"
+	fieldsNameOnly                   = "name"
+	fieldsItemsNameOnly              = "items(name)"
+	fieldsOperation                  = "name,status,error(errors(code,message))"
+	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsSerialPortOutput           = "contents"
+	fieldsAggregatedInstances        = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsZoneInstances              = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsAggregatedDisks            = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsZoneDisks                  = "items(name,sizeGb,type,status,users)"
+	fieldsFirewallsList              = "items(name,network,allowed(IPProtocol,ports))"
+	fieldsAcceleratorType            = "name,description,maximumCardsPerInstance"
+	fieldsAcceleratorTypesList       = "items(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedAcceleratorTypes = "items/*/acceleratorTypes(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
+	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
+	fieldsDiskSize                   = "sizeGb"
+	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
+	fieldsQuotas                     = "quotas(metric,limit,usage)"
+	fieldsResourcePoliciesList       = "items(name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule)))"
 )
 
 // Client talks directly to Google Compute Engine v1 REST API.
@@ -178,19 +181,20 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
 type InstanceStatus struct {
-	Provider     string  `json:"provider"`
-	Exists       bool    `json:"exists"`
-	Name         string  `json:"name"`
-	Project      string  `json:"project"`
-	Zone         string  `json:"zone"`
-	MachineType  string  `json:"machine_type"`
-	GPUType      string  `json:"gpu_type"`
-	Spot         bool    `json:"spot"`
-	Status       string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP   string  `json:"external_ip,omitempty"`
-	InternalIP   string  `json:"internal_ip,omitempty"`
-	NetworkTier  string  `json:"network_tier,omitempty"`
-	EstHourlyUSD float64 `json:"est_hourly_usd"`
+	Provider      string  `json:"provider"`
+	Exists        bool    `json:"exists"`
+	Name          string  `json:"name"`
+	Project       string  `json:"project"`
+	Zone          string  `json:"zone"`
+	MachineType   string  `json:"machine_type"`
+	GPUType       string  `json:"gpu_type"`
+	Spot          bool    `json:"spot"`
+	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP    string  `json:"external_ip,omitempty"`
+	InternalIP    string  `json:"internal_ip,omitempty"`
+	NetworkTier   string  `json:"network_tier,omitempty"`
+	EstHourlyUSD  float64 `json:"est_hourly_usd"`
+	LastStartTime string  `json:"last_start_time,omitempty"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
@@ -375,10 +379,11 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 }
 
 type gceInstanceResp struct {
-	Name              string `json:"name"`
-	Status            string `json:"status"`
-	MachineType       string `json:"machineType"`
-	NetworkInterfaces []struct {
+	Name               string `json:"name"`
+	Status             string `json:"status"`
+	MachineType        string `json:"machineType"`
+	LastStartTimestamp string `json:"lastStartTimestamp"`
+	NetworkInterfaces  []struct {
 		NetworkIP     string `json:"networkIP"`
 		AccessConfigs []struct {
 			NatIP       string `json:"natIP"`
@@ -386,7 +391,8 @@ type gceInstanceResp struct {
 		} `json:"accessConfigs"`
 	} `json:"networkInterfaces"`
 	GuestAccelerators []struct {
-		AcceleratorType string `json:"acceleratorType"`
+		AcceleratorType  string `json:"acceleratorType"`
+		AcceleratorCount int    `json:"acceleratorCount"`
 	} `json:"guestAccelerators"`
 	Scheduling struct {
 		ProvisioningModel string `json:"provisioningModel"`
@@ -428,22 +434,52 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) hasMachineTypeInZone(ctx context.Context, zone, machineType string) bool {
-	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "zones", zone, "machineTypes", machineType)
-	if err != nil {
-		return false
-	}
-	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil)
-	return err == nil && code == http.StatusOK
-}
-
 // ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
 // picking the first live zone in c.Region that actually supports the requested machine & GPU.
 func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	zone, _, err := c.resolveZoneForMachine(ctx, machineType, gpuType)
+	return zone, err
+}
+
+func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, int, error) {
 	if c.Zone != "" {
-		return c.Zone, nil
+		return c.Zone, 0, nil
 	}
-	zones := c.listZones(ctx)
+	if _, err := c.getToken(ctx); err != nil {
+		return "", 0, err
+	}
+
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
+
+	var (
+		zones      []string
+		mtZones    map[string]bool
+		accelZones map[string]accelInfo
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		zones = c.listZones(ctx)
+	}()
+	if mtLower != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mtZones = c.listZonesWithMachineType(ctx, mtLower)
+		}()
+	}
+	if needAccelCheck {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			accelZones = c.listZonesWithAcceleratorType(ctx, gpuLower)
+		}()
+	}
+	wg.Wait()
+
 	var candidates []string
 	for _, z := range zones {
 		if c.Region == "" || RegionFromZone(z) == c.Region {
@@ -451,26 +487,25 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 		}
 	}
 	if len(candidates) == 0 {
-		return "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
+		return "", 0, fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
 	}
-	mtLower := strings.ToLower(strings.TrimSpace(machineType))
-	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	for _, z := range candidates {
-		if mtLower != "" && !c.hasMachineTypeInZone(ctx, z, mtLower) {
+		if mtLower != "" && !mtZones[z] {
 			continue
 		}
+		maxCards := 0
 		if needAccelCheck {
-			accels := c.listAcceleratorTypesInZone(ctx, z)
-			if _, ok := accels[gpuLower]; !ok {
+			info, ok := accelZones[z]
+			if !ok {
 				continue
 			}
+			maxCards = info.MaxCards
 		}
 		c.Zone = z
-		return z, nil
+		return z, maxCards, nil
 	}
 	c.Zone = candidates[0]
-	return c.Zone, nil
+	return c.Zone, 0, nil
 }
 
 // GetStatus returns the live Compute Engine instance status.
@@ -512,8 +547,10 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""
+	gpuCount := 0
 	if len(inst.GuestAccelerators) > 0 {
 		gpu = shortName(inst.GuestAccelerators[0].AcceleratorType)
+		gpuCount = inst.GuestAccelerators[0].AcceleratorCount
 	}
 	var extIP, intIP, netTier string
 	if len(inst.NetworkInterfaces) > 0 {
@@ -523,21 +560,36 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			netTier = inst.NetworkInterfaces[0].AccessConfigs[0].NetworkTier
 		}
 	}
+	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
+	lastStart := normalizeRFC3339(inst.LastStartTimestamp)
+	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
 	return &InstanceStatus{
-		Provider:     "gcp",
-		Exists:       true,
-		Name:         inst.Name,
-		Project:      c.Project,
-		Zone:         c.Zone,
-		MachineType:  mt,
-		GPUType:      gpu,
-		Spot:         inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible,
-		Status:       inst.Status,
-		ExternalIP:   extIP,
-		InternalIP:   intIP,
-		NetworkTier:  netTier,
-		EstHourlyUSD: 0,
+		Provider:      "gcp",
+		Exists:        true,
+		Name:          inst.Name,
+		Project:       c.Project,
+		Zone:          c.Zone,
+		MachineType:   mt,
+		GPUType:       gpu,
+		Spot:          isSpot,
+		Status:        inst.Status,
+		ExternalIP:    extIP,
+		InternalIP:    intIP,
+		NetworkTier:   netTier,
+		EstHourlyUSD:  estHourly,
+		LastStartTime: lastStart,
 	}, nil
+}
+
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
 }
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
@@ -1069,8 +1121,11 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
+	resolvedMaxCards := 0
 	if c.Zone == "" {
-		if _, err := c.ResolveZoneForMachine(ctx, mt, gpuType); err != nil {
+		var err error
+		_, resolvedMaxCards, err = c.resolveZoneForMachine(ctx, mt, gpuType)
+		if err != nil {
 			return err
 		}
 	}
@@ -1198,10 +1253,14 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if gpuCount < 1 {
 			gpuCount = 1
 		}
-		if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
-			if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
-				gpuCount = info.MaxCards
+		maxCards := resolvedMaxCards
+		if maxCards <= 0 {
+			if info, ok := c.getAcceleratorTypeInZone(ctx, c.Zone, gpuType); ok {
+				maxCards = info.MaxCards
 			}
+		}
+		if maxCards > 0 && gpuCount > maxCards {
+			gpuCount = maxCards
 		}
 		payload["guestAccelerators"] = []map[string]any{
 			{

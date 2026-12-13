@@ -267,28 +267,33 @@ func TestGetSerialPortOutputProjection(t *testing.T) {
 	}
 }
 
-func TestResolveZoneForMachineDirectLookup(t *testing.T) {
+func TestResolveZoneForMachineAggregatedProjections(t *testing.T) {
 	var mu sync.Mutex
-	var requestedPaths []string
 	var zonesFields, zonesFilter string
-	var mtFields string
+	var mtFields, mtFilter string
+	var accelFields, accelFilter string
+	var singleAccelFields string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		requestedPaths = append(requestedPaths, r.URL.Path)
-		mu.Unlock()
+		defer mu.Unlock()
 
 		switch r.URL.Path {
 		case "/projects/demo-proj/zones":
 			zonesFields = r.URL.Query().Get("fields")
 			zonesFilter = r.URL.Query().Get("filter")
 			_, _ = w.Write([]byte(`{"items":[{"name":"us-central1-a"},{"name":"us-central1-b"}]}`))
-		case "/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4":
+		case "/projects/demo-proj/aggregated/machineTypes":
 			mtFields = r.URL.Query().Get("fields")
-			w.WriteHeader(http.StatusNotFound)
-		case "/projects/demo-proj/zones/us-central1-b/machineTypes/g2-standard-4":
-			mtFields = r.URL.Query().Get("fields")
-			_, _ = w.Write([]byte(`{"name":"g2-standard-4"}`))
+			mtFilter = r.URL.Query().Get("filter")
+			_, _ = w.Write([]byte(`{"items":{"zones/us-central1-b":{"machineTypes":[{"name":"n1-standard-4"}]}}}`))
+		case "/projects/demo-proj/aggregated/acceleratorTypes":
+			accelFields = r.URL.Query().Get("fields")
+			accelFilter = r.URL.Query().Get("filter")
+			_, _ = w.Write([]byte(`{"items":{"zones/us-central1-b":{"acceleratorTypes":[{"name":"nvidia-tesla-t4","description":"NVIDIA T4","maximumCardsPerInstance":4}]}}}`))
+		case "/projects/demo-proj/zones/us-central1-b/acceleratorTypes/nvidia-tesla-t4":
+			singleAccelFields = r.URL.Query().Get("fields")
+			_, _ = w.Write([]byte(`{"name":"nvidia-tesla-t4","description":"NVIDIA T4","maximumCardsPerInstance":4}`))
 		case "/projects/demo-proj/zones/us-central1-a/machineTypes",
 			"/projects/demo-proj/zones/us-central1-b/machineTypes":
 			t.Errorf("ResolveZoneForMachine should not list all zone machine types: %s", r.URL.Path)
@@ -300,7 +305,7 @@ func TestResolveZoneForMachineDirectLookup(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestServerClient(srv, "", "us-central1")
-	z, err := c.ResolveZoneForMachine(context.Background(), "g2-standard-4", "nvidia-l4")
+	z, err := c.ResolveZoneForMachine(context.Background(), "n1-standard-4", "nvidia-tesla-t4")
 	if err != nil {
 		t.Fatalf("ResolveZoneForMachine: %v", err)
 	}
@@ -310,8 +315,18 @@ func TestResolveZoneForMachineDirectLookup(t *testing.T) {
 	if zonesFields != fieldsItemsNameOnly || zonesFilter != "status=UP" {
 		t.Fatalf("listZones query: fields=%q filter=%q", zonesFields, zonesFilter)
 	}
-	if mtFields != fieldsNameOnly {
-		t.Fatalf("machineTypes direct lookup fields = %q, want %q", mtFields, fieldsNameOnly)
+	if mtFields != fieldsAggregatedMachineTypes || mtFilter != `name="n1-standard-4"` {
+		t.Fatalf("aggregated machineTypes query: fields=%q filter=%q", mtFields, mtFilter)
+	}
+	if accelFields != fieldsAggregatedAcceleratorTypes || accelFilter != `name="nvidia-tesla-t4"` {
+		t.Fatalf("aggregated acceleratorTypes query: fields=%q filter=%q", accelFields, accelFilter)
+	}
+	info, ok := c.getAcceleratorTypeInZone(context.Background(), "us-central1-b", "nvidia-tesla-t4")
+	if !ok || info.MaxCards != 4 {
+		t.Fatalf("getAcceleratorTypeInZone = (%+v, %v), want ok with MaxCards=4", info, ok)
+	}
+	if singleAccelFields != fieldsAcceleratorType {
+		t.Fatalf("getAcceleratorTypeInZone fields = %q, want %q", singleAccelFields, fieldsAcceleratorType)
 	}
 }
 

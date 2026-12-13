@@ -149,12 +149,12 @@ func computeURLWithBase(baseURL string, query url.Values, segments ...string) (s
 				expectKind = "snapshot"
 			case "resourcePolicies":
 				expectKind = "resource policy"
-			case "operations":
-				expectKind = "operation"
 			case "acceleratorTypes":
 				if prevLiteral != "aggregated" {
 					expectKind = "accelerator type"
 				}
+			case "operations":
+				expectKind = "operation"
 			case "machineTypes":
 				if prevLiteral != "aggregated" {
 					expectKind = "machine type"
