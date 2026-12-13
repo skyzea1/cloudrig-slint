@@ -652,6 +652,7 @@ enum JsonFetchErrorPolicy {
         cmd_prefix: &'static str,
     },
     Bootstrap,
+    Latency,
     Silent,
 }
 
@@ -685,6 +686,11 @@ fn dispatch_json_result<T, F>(
                         "Could not parse bootstrap status: {e}"
                     )));
                 }
+                JsonFetchErrorPolicy::Latency => {
+                    let _ = tx.send(BackendEvent::LatencyError(format!(
+                        "Could not parse latency JSON: {e}"
+                    )));
+                }
                 JsonFetchErrorPolicy::Silent => {}
             },
         },
@@ -703,6 +709,9 @@ fn dispatch_json_result<T, F>(
             }
             JsonFetchErrorPolicy::Bootstrap => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
+            }
+            JsonFetchErrorPolicy::Latency => {
+                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
             }
             JsonFetchErrorPolicy::Silent => {}
         },
@@ -805,6 +814,35 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
         BackendEvent::BootstrapLoaded,
         JsonFetchErrorPolicy::Bootstrap,
     );
+}
+
+pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Measuring TCP latency across {} regions...",
+            provider.short_label()
+        )));
+
+        let mut owned_args: Vec<String> = vec![
+            "latency".to_string(),
+            "--provider".to_string(),
+            provider.as_str().to_string(),
+            "--json".to_string(),
+        ];
+        if !regions.is_empty() {
+            owned_args.push("--regions".to_string());
+            owned_args.push(regions.join(","));
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+
+        let result = run_json_cmd(&arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
+    });
 }
 
 pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
@@ -1114,6 +1152,38 @@ mod tests {
         match rx.try_recv().expect("expected config load error log") {
             BackendEvent::LogLine(line) => {
                 assert_eq!(line, "[ERROR] [BACKEND] Failed to load config: file missing");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_latency_policy_formats_parse_and_cleaned_cmd_errors() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("invalid".to_string()),
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
+        match rx.try_recv().expect("expected LatencyError for parse") {
+            BackendEvent::LatencyError(msg) => {
+                assert!(msg.starts_with("Could not parse latency JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let traceback = "probe failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: timeout\n";
+        dispatch_json_result(
+            &tx,
+            Err(traceback.to_string()),
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
+        match rx.try_recv().expect("expected LatencyError for cmd") {
+            BackendEvent::LatencyError(msg) => {
+                assert_eq!(msg, "probe failed: RuntimeError: timeout");
             }
             other => panic!("unexpected event: {other:?}"),
         }
