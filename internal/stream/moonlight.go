@@ -94,10 +94,32 @@ func LaunchMoonlightWithOptions(opts LaunchOptions) error {
 	return LaunchMoonlightWithContext(context.Background(), opts)
 }
 
+// MoonlightExitError indicates that Moonlight started successfully and later
+// exited abnormally (non-zero exit status or context cancellation).
+type MoonlightExitError struct {
+	Err       error
+	Cancelled bool
+}
+
+func (e *MoonlightExitError) Error() string {
+	if e.Cancelled {
+		return fmt.Sprintf("moonlight cancelled: %v", e.Err)
+	}
+	return fmt.Sprintf("moonlight exited with error: %v", e.Err)
+}
+
+func (e *MoonlightExitError) Unwrap() error {
+	return e.Err
+}
+
+var findMoonlightFunc = FindMoonlight
+
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
-// when opts.WaitForExit is true.
+// when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
+// process start) return a plain error; post-launch abnormal exits return
+// *MoonlightExitError so callers can distinguish them for auto-stop decisions.
 func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
-	bin := FindMoonlight()
+	bin := findMoonlightFunc()
 	if bin == "" {
 		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
 	}
@@ -144,7 +166,16 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	}
 	if opts.WaitForExit {
 		cmd := exec.CommandContext(ctx, bin, args...)
-		return cmd.Run()
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start moonlight: %w", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			return &MoonlightExitError{
+				Err:       err,
+				Cancelled: ctx.Err() != nil,
+			}
+		}
+		return nil
 	}
 	cmd := exec.Command(bin, args...)
 	return cmd.Start()

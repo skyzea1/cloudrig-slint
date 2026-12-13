@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -48,7 +49,13 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+var (
+	runAWS            = execAWS
+	startWaitInterval = 3 * time.Second
+	startWaitTimeout  = 5 * time.Minute
+)
+
+func execAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -198,14 +205,56 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
-	return err
+	if _, err := runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	return waitForInstanceRunning(ctx, env)
+}
+
+func waitForInstanceRunning(ctx context.Context, env *config.Env) error {
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
+		defer cancel()
+	}
+
+	ticker := time.NewTicker(startWaitInterval)
+	defer ticker.Stop()
+
+	for {
+		st, err := GetStatus(waitCtx, env)
+		if err != nil {
+			if waitCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state: %w", env.Get("AWS_INSTANCE_NAME"), waitCtx.Err())
+			}
+			return fmt.Errorf("poll AWS instance status while starting: %w", err)
+		}
+		if !st.Exists {
+			return fmt.Errorf("AWS instance %q disappeared while waiting for RUNNING state", env.Get("AWS_INSTANCE_NAME"))
+		}
+		if st.Status == "RUNNING" {
+			return nil
+		}
+
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state (last status: %s)", env.Get("AWS_INSTANCE_NAME"), st.Status)
+		case <-ticker.C:
+		}
+	}
 }
 
 // StopInstance stops a running EC2 instance.
