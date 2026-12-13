@@ -553,7 +553,6 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return fmt.Errorf("encode EC2 block device mappings: %w", err)
 	}
-
 	commonTags := []ec2Tag{
 		{Key: "Name", Value: name},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
