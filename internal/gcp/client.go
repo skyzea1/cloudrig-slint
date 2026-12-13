@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -392,13 +393,25 @@ export CLOUDRIG_GAME_RES=%q
 }
 
 func escapePowerShellSingleQuoted(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == 0 {
-			return -1
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\r', '\n', 0, '\u0085', '\u2028', '\u2029':
+			continue
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
 		}
-		return r
-	}, s)
-	return strings.ReplaceAll(s, "'", "''")
+	}
+	return b.String()
+}
+
+func powerShellBase64Expr(s string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(s))
+	return fmt.Sprintf("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))", encoded)
 }
 
 func shellSingleQuote(s string) string {
@@ -475,12 +488,14 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		fmt.Fprintf(&b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
+		fmt.Fprintf(&b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
+		b.WriteString("& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey=$tsKey --hostname=$tsHost --unattended 2>$null\n")
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	return b.String()
@@ -498,10 +513,10 @@ func BuildWindowsBootScript(env *config.Env) string {
 //   - Sunshine game streaming server (NVIDIA NVENC configured)
 //   - Steam client
 func BuildWindowsBootstrapScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
-	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass"))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	sunUser := cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig")
+	sunPass := cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_PASS")), "cloudrig-pass")
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Continue'\n")
@@ -561,7 +576,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		fmt.Fprintf(&b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
+		fmt.Fprintf(&b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
+		b.WriteString("& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey=$tsKey --hostname=$tsHost --unattended 2>$null\n")
 	}
 
 	b.WriteString("# 8. Install Sunshine game streaming server\n")
@@ -575,7 +592,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = wan','packet_size = 1024','csrf_allowed_origins = *','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("}\n")
 	b.WriteString("if (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe') {\n")
-	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' 2>$null\n", sunUser, sunPass)
+	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))
+	fmt.Fprintf(&b, "  $sunPass = %s\n", powerShellBase64Expr(sunPass))
+	b.WriteString("  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass 2>$null\n")
 	b.WriteString("}\n")
 	b.WriteString("Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 

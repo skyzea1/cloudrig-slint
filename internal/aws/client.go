@@ -48,7 +48,7 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+var runAWS = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -56,6 +56,16 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func wrapEC2PowerShellUserData(script string) (string, error) {
+	if strings.Contains(strings.ToLower(script), "</powershell>") {
+		return "", fmt.Errorf("windows boot script must not contain closing </powershell> tag")
+	}
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
+	return "<powershell>\n" + script + "</powershell>\n", nil
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
@@ -142,7 +152,10 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			script := gcp.BuildWindowsReinstallScript(env, false)
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 		} else {
-			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+			ps, err := wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
+			if err != nil {
+				return err
+			}
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
 	} else {
