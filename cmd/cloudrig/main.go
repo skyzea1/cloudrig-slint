@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -182,18 +180,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func probeTCP(host, port string, timeout time.Duration) bool {
-	if host == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, startedVM bool, stopFn func(context.Context) error) int {
 	return runOpenSession(ctx, out, openSessionOptions{
 		VMLabel:    vmLabel,
@@ -240,7 +226,6 @@ func parseTargetFlags(args []string) targetFlags {
 	}
 	return f
 }
-
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
@@ -688,6 +673,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		if st.Status != "RUNNING" {
 			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, targetName); err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultDetachedStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
+						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) })
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}
@@ -1102,6 +1093,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				err = aws.StartInstance(ctx, env)
 			}
 			if err != nil {
+				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, vmLabel, defaultDetachedStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+						stopAWS)
+					return 130
+				}
 				out.Fail(err)
 				return 1
 			}

@@ -191,8 +191,10 @@ const (
 )
 
 var (
-	runAWSFunc     = defaultRunAWS
-	startPollDelay = defaultStartPollDelay
+	runAWSFunc        = defaultRunAWS
+	startPollDelay    = defaultStartPollDelay
+	startWaitInterval = defaultStartPollDelay
+	startWaitTimeout  = defaultStartWaitTimeout
 )
 
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
@@ -560,14 +562,20 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 
 func waitUntilRunningWithFetch(ctx context.Context, label string, fetch func(context.Context) (*InstanceStatus, error)) (*InstanceStatus, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitTimeout := startWaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = defaultStartWaitTimeout
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultStartWaitTimeout)
+		ctx, cancel = context.WithTimeout(ctx, waitTimeout)
 		defer cancel()
 	}
 
-	pollDelay := startPollDelay
-	if pollDelay <= 0 {
-		pollDelay = defaultStartPollDelay
+	pollDelay := defaultStartPollDelay
+	if startPollDelay != defaultStartPollDelay && startPollDelay > 0 {
+		pollDelay = startPollDelay
+	} else if startWaitInterval > 0 {
+		pollDelay = startWaitInterval
 	}
 
 	for {

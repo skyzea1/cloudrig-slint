@@ -18,6 +18,8 @@ const (
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(moonlightHelperModeEnv) {
+	case "exit0":
+		os.Exit(0)
 	case "exit1":
 		os.Exit(1)
 	case "sleep":
@@ -45,6 +47,29 @@ func TestLaunchMoonlightPreLaunchFailureNotMoonlightExitError(t *testing.T) {
 	var exitErr *MoonlightExitError
 	if errors.As(err, &exitErr) {
 		t.Fatalf("missing binary should be a pre-launch error, not *MoonlightExitError: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Fatalf("expected 'not found' in error message, got %q", err.Error())
+	}
+}
+
+func TestLaunchMoonlightCleanExit(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+	t.Setenv(moonlightHelperModeEnv, "exit0")
+
+	orig := findMoonlightFunc
+	t.Cleanup(func() { findMoonlightFunc = orig })
+	findMoonlightFunc = func() string { return exe }
+
+	err = LaunchMoonlightWithContext(context.Background(), LaunchOptions{
+		Host:        "100.88.14.9",
+		WaitForExit: true,
+	})
+	if err != nil {
+		t.Fatalf("expected nil on clean exit, got %v", err)
 	}
 }
 
