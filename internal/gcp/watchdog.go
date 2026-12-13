@@ -40,7 +40,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 	timeZone = cmp.Or(strings.TrimSpace(timeZone), "UTC")
 	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
-	getURL, err := computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
+	getURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return "", err
 	}
@@ -64,7 +64,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 			"timeZone": timeZone,
 		},
 	}
-	createURL, err := computeURL("projects", c.Project, "regions", region, "resourcePolicies")
+	createURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
 	if err != nil {
 		return "", err
 	}
@@ -79,7 +79,7 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName string) error {
 	region := c.EffectiveRegion()
 	policyName := SchedulePolicyName(instanceName)
-	reqURL, err := computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
+	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return err
 	}
@@ -96,7 +96,7 @@ func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName strin
 // ListResourcePolicies lists GCP Instance Schedule policies in the client's region.
 func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, error) {
 	region := c.EffectiveRegion()
-	reqURL, err := computeURL("projects", c.Project, "regions", region, "resourcePolicies")
+	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
 	if err != nil {
 		return nil, err
 	}
@@ -140,16 +140,12 @@ func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cron
 	if err != nil || policyRef == "" {
 		return err
 	}
-	reqURL, err := computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "addResourcePolicies")
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "addResourcePolicies")
 	if err != nil {
 		return err
 	}
 	payload := map[string]any{
 		"resourcePolicies": []string{policyRef},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, reqURL, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, payload, c.waitOp)
 }

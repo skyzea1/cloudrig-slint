@@ -401,7 +401,7 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 		if pageToken != "" {
 			q.Set("pageToken", pageToken)
 		}
-		endpoint, err := computeURLWithQuery(q, "projects", c.Project, "zones", zone, "acceleratorTypes")
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "zones", zone, "acceleratorTypes")
 		if err != nil {
 			break
 		}
@@ -435,10 +435,6 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 	return out
 }
 
-func (c *Client) listMachineTypes(ctx context.Context) []machineInfo {
-	return c.listMachineTypesInZone(ctx, c.Zone)
-}
-
 func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []machineInfo {
 	if zone == "" {
 		return nil
@@ -450,7 +446,7 @@ func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []mach
 		if pageToken != "" {
 			q.Set("pageToken", pageToken)
 		}
-		endpoint, err := computeURLWithQuery(q, "projects", c.Project, "zones", zone, "machineTypes")
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "zones", zone, "machineTypes")
 		if err != nil {
 			break
 		}
@@ -972,7 +968,7 @@ func fetchProjectsGcloud(ctx context.Context) []string {
 }
 
 func (c *Client) listZones(ctx context.Context) []string {
-	endpoint, err := computeURL("projects", c.Project, "zones")
+	endpoint, err := c.computeURL("projects", c.Project, "zones")
 	if err != nil {
 		return nil
 	}
@@ -995,7 +991,7 @@ func (c *Client) listZones(ctx context.Context) []string {
 }
 
 func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint, err := computeURL("projects", c.Project, "aggregated", "instances")
+	endpoint, err := c.computeURL("projects", c.Project, "aggregated", "instances")
 	if err != nil {
 		return nil, err
 	}
@@ -1049,7 +1045,7 @@ func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint, err := computeURL("projects", c.Project, "zones", c.Zone, "instances")
+	endpoint, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
 	if err != nil {
 		return nil, err
 	}
@@ -1077,7 +1073,7 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint, err := computeURL("projects", c.Project, "aggregated", "disks")
+	endpoint, err := c.computeURL("projects", c.Project, "aggregated", "disks")
 	if err != nil {
 		return nil, err
 	}
@@ -1119,7 +1115,7 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint, err := computeURL("projects", c.Project, "zones", c.Zone, "disks")
+	endpoint, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
 		return nil, err
 	}
@@ -1150,7 +1146,7 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listFirewalls(ctx context.Context) []FirewallInfo {
-	endpoint, err := computeURL("projects", c.Project, "global", "firewalls")
+	endpoint, err := c.computeURL("projects", c.Project, "global", "firewalls")
 	if err != nil {
 		return nil
 	}

@@ -38,7 +38,7 @@ type gceDiskResp struct {
 // automatically resized upward before being attached.
 func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, error) {
 	diskName := GamesDiskName(instanceName)
-	getURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
+	getURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return "", err
 	}
@@ -69,15 +69,11 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 			"role":       "games-library",
 		},
 	}
-	createURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks")
+	createURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
 		return "", err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -90,7 +86,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	if newSizeGB <= 0 {
 		return fmt.Errorf("new disk size must be positive (got %d GB)", newSizeGB)
 	}
-	getURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
+	getURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return err
 	}
@@ -107,18 +103,14 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 		return fmt.Errorf("disk %q is already %d GB; GCP persistent disks can only be increased in size (requested %d GB)", diskName, curGB, newSizeGB)
 	}
 
-	resizeURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "resize")
+	resizeURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "resize")
 	if err != nil {
 		return err
 	}
 	payload := map[string]any{
 		"sizeGb": strconv.Itoa(newSizeGB),
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, resizeURL, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, resizeURL, payload, c.waitOp)
 }
 
 // RestoreGamesDiskFromSnapshot creates the persistent games disk in the client's
@@ -139,7 +131,7 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 	if strings.TrimSpace(diskType) == "" {
 		diskType = "pd-balanced"
 	}
-	createURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks")
+	createURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
 		return "", err
 	}
@@ -155,11 +147,7 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 	if sizeGB > 0 {
 		payload["sizeGb"] = strconv.Itoa(sizeGB)
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -168,7 +156,7 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 // DeleteDisk permanently removes a persistent disk in the client's zone.
 // Missing disks (404) are treated as already deleted.
 func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
-	reqURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return err
 	}
@@ -188,7 +176,7 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
 	diskName := GamesDiskName(instanceName)
 	snapName := fmt.Sprintf("%s-%s", diskName, time.Now().UTC().Format("20060102-150405"))
-	reqURL, err := computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "createSnapshot")
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "createSnapshot")
 	if err != nil {
 		return "", err
 	}
@@ -199,11 +187,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 			"managed-by": managedByLabelValue,
 		},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, reqURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, reqURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return snapName, nil
@@ -211,7 +195,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 
 // ListSnapshots returns all CloudRig-managed disk snapshots in the project.
 func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
-	reqURL, err := computeURLWithQuery(
+	reqURL, err := c.computeURLWithQuery(
 		url.Values{"filter": {"labels.managed-by=" + managedByLabelValue}},
 		"projects", c.Project, "global", "snapshots",
 	)
@@ -248,7 +232,7 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 
 // DeleteSnapshot deletes a GCP snapshot by name.
 func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
-	reqURL, err := computeURL("projects", c.Project, "global", "snapshots", snapName)
+	reqURL, err := c.computeURL("projects", c.Project, "global", "snapshots", snapName)
 	if err != nil {
 		return err
 	}

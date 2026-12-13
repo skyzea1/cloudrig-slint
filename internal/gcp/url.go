@@ -88,19 +88,25 @@ func validateOperationName(opName string) error {
 }
 
 // computeURL validates dynamic Compute Engine path segments, escapes every
-// segment with url.PathEscape, and joins them onto computeBaseURL.
-func computeURL(segments ...string) (string, error) {
-	return computeURLWithQuery(nil, segments...)
+// segment with url.PathEscape, and joins them onto c.baseURL().
+func (c *Client) computeURL(segments ...string) (string, error) {
+	return computeURLWithBase(c.baseURL(), nil, segments...)
 }
 
 // computeURLWithQuery behaves like computeURL and appends encoded query
 // parameters when query is non-empty.
-func computeURLWithQuery(query url.Values, segments ...string) (string, error) {
+func (c *Client) computeURLWithQuery(query url.Values, segments ...string) (string, error) {
+	return computeURLWithBase(c.baseURL(), query, segments...)
+}
+
+// computeURLWithBase validates dynamic Compute Engine path segments, escapes
+// every segment with url.PathEscape, and joins them onto baseURL.
+func computeURLWithBase(baseURL string, query url.Values, segments ...string) (string, error) {
 	if len(segments) == 0 {
 		return "", fmt.Errorf("compute URL requires at least one path segment")
 	}
 	var b strings.Builder
-	b.WriteString(computeBaseURL)
+	b.WriteString(baseURL)
 
 	expectKind := ""
 	prevLiteral := ""
@@ -161,7 +167,13 @@ func computeURLWithQuery(query url.Values, segments ...string) (string, error) {
 
 // validateComputeRequestURL is a defense-in-depth check executed by Client.doJSON
 // before acquiring credentials or sending any HTTP request.
-func validateComputeRequestURL(rawURL string) error {
+//
+// When baseOverride is empty (normal production use), the URL must use https
+// and target https://compute.googleapis.com/compute/v1/. When baseOverride is
+// explicitly set (e.g. httptest.NewServer in tests), the URL must match the
+// override's scheme, host, and path prefix while still forbidding userinfo,
+// fragments, backslashes, and dot-segment path traversal.
+func validateComputeRequestURL(rawURL, baseOverride string) error {
 	if strings.Contains(rawURL, "\\") {
 		return fmt.Errorf("invalid GCP request URL: contains backslash")
 	}
@@ -169,21 +181,40 @@ func validateComputeRequestURL(rawURL string) error {
 	if err != nil {
 		return fmt.Errorf("invalid GCP request URL: %w", err)
 	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("invalid GCP request URL scheme %q: must be https", u.Scheme)
-	}
 	if u.User != nil {
 		return fmt.Errorf("invalid GCP request URL: userinfo not allowed")
-	}
-	if !strings.EqualFold(u.Host, "compute.googleapis.com") {
-		return fmt.Errorf("invalid GCP request URL host %q: must be compute.googleapis.com", u.Host)
 	}
 	if u.Fragment != "" {
 		return fmt.Errorf("invalid GCP request URL: fragment not allowed")
 	}
-	if !strings.HasPrefix(u.Path, "/compute/v1/") {
-		return fmt.Errorf("invalid GCP request URL path %q", u.Path)
+
+	if base := strings.TrimRight(strings.TrimSpace(baseOverride), "/"); base != "" {
+		bu, err := url.Parse(base)
+		if err != nil || bu.Scheme == "" || bu.Host == "" {
+			return fmt.Errorf("invalid GCP BaseURL override %q", baseOverride)
+		}
+		if u.Scheme != bu.Scheme {
+			return fmt.Errorf("invalid GCP request URL scheme %q: must match BaseURL scheme %q", u.Scheme, bu.Scheme)
+		}
+		if !strings.EqualFold(u.Host, bu.Host) {
+			return fmt.Errorf("invalid GCP request URL host %q: must match BaseURL host %q", u.Host, bu.Host)
+		}
+		wantPrefix := strings.TrimRight(bu.Path, "/") + "/"
+		if !strings.HasPrefix(u.Path, wantPrefix) {
+			return fmt.Errorf("invalid GCP request URL path %q", u.Path)
+		}
+	} else {
+		if u.Scheme != "https" {
+			return fmt.Errorf("invalid GCP request URL scheme %q: must be https", u.Scheme)
+		}
+		if !strings.EqualFold(u.Host, "compute.googleapis.com") {
+			return fmt.Errorf("invalid GCP request URL host %q: must be compute.googleapis.com", u.Host)
+		}
+		if !strings.HasPrefix(u.Path, "/compute/v1/") {
+			return fmt.Errorf("invalid GCP request URL path %q", u.Path)
+		}
 	}
+
 	for _, seg := range strings.Split(u.Path, "/") {
 		if seg == "." || seg == ".." {
 			return fmt.Errorf("invalid GCP request URL: path traversal segment %q", seg)
