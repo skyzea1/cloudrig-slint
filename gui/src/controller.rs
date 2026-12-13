@@ -22,11 +22,24 @@ const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostSaveAction {
+    CreateOrStartBox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostSaveDispatch {
+    None,
+    CreateOrStartBox,
+    RefreshCloud,
+}
+
 pub struct AppController {
     provider: Provider,
     currency: Currency,
     backend_ok: bool,
     busy: bool,
+    pending_post_save_action: Option<PostSaveAction>,
     updating: bool,
     checking_quota: bool,
     checking_spend: bool,
@@ -74,6 +87,7 @@ impl AppController {
             currency: Currency::Myr,
             backend_ok,
             busy: false,
+            pending_post_save_action: None,
             updating: false,
             checking_quota: false,
             checking_spend: false,
@@ -296,13 +310,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    if c.vm_is_missing() {
-                        c.start_action(&ui, vec![p, "create".into()], "Create Box");
-                    } else {
-                        c.start_action(&ui, vec![p, "start".into()], "Start Box");
-                    }
+                    ctrl.borrow_mut().create_or_start_box(&ui);
                 }
             });
         }
@@ -590,7 +598,17 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_all_settings(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_all_settings(&ui);
+                    ctrl.borrow_mut().save_all_settings(&ui, true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_and_create_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_and_create_box(&ui);
                 }
             });
         }
@@ -876,9 +894,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_and_sync_cloud(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.save_all_settings(&ui);
-                    c.refresh_all(&ui);
+                    ctrl.borrow_mut().save_all_settings(&ui, true);
                 }
             });
         }
@@ -1077,7 +1093,7 @@ impl AppController {
                     detail,
                     refresh_cloud,
                 } => {
-                    self.busy = false;
+                    let dispatch = self.resolve_settings_saved(ok, refresh_cloud);
                     let state = ui.global::<AppState>();
                     state.set_busy(false);
                     state.set_banner_ok(ok);
@@ -1110,8 +1126,15 @@ impl AppController {
                             if ok { "[OK]" } else { "[ERROR]" }
                         ),
                     );
-                    if ok && refresh_cloud {
-                        self.refresh_all(ui);
+                    match dispatch {
+                        PostSaveDispatch::CreateOrStartBox => {
+                            ui.global::<AppState>().set_active_tab(0);
+                            self.create_or_start_box(ui);
+                        }
+                        PostSaveDispatch::RefreshCloud => {
+                            self.refresh_all(ui);
+                        }
+                        PostSaveDispatch::None => {}
                     }
                 }
                 BackendEvent::StatusLoaded(st) => {
@@ -1407,6 +1430,20 @@ impl AppController {
                 backend::fetch_aws_discover(self.tx.clone());
             }
         }
+    }
+
+    fn create_or_start_box_command(&self) -> (Vec<String>, &'static str) {
+        let p = self.provider.as_str().to_string();
+        if self.vm_is_missing() {
+            (vec![p, "create".into()], "Create Box")
+        } else {
+            (vec![p, "start".into()], "Start Box")
+        }
+    }
+
+    fn create_or_start_box(&mut self, ui: &AppWindow) {
+        let (args, label) = self.create_or_start_box_command();
+        self.start_action(ui, args, label);
     }
 
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
@@ -1797,6 +1834,38 @@ impl AppController {
         self.toast_expires_at = Some(Instant::now() + Duration::from_secs(4));
     }
 
+    fn can_start_save(&self, entries_empty: bool) -> bool {
+        self.backend_ok && !self.busy && !entries_empty
+    }
+
+    fn queue_post_save_action(&mut self, action: PostSaveAction) -> bool {
+        if !self.backend_ok || self.busy {
+            return false;
+        }
+        self.pending_post_save_action = Some(action);
+        true
+    }
+
+    fn resolve_settings_saved(&mut self, ok: bool, refresh_cloud: bool) -> PostSaveDispatch {
+        self.busy = false;
+        let pending = self.pending_post_save_action.take();
+        if !ok {
+            return PostSaveDispatch::None;
+        }
+        match pending {
+            Some(PostSaveAction::CreateOrStartBox) => PostSaveDispatch::CreateOrStartBox,
+            None if refresh_cloud => PostSaveDispatch::RefreshCloud,
+            None => PostSaveDispatch::None,
+        }
+    }
+
+    fn save_and_create_box(&mut self, ui: &AppWindow) {
+        if !self.queue_post_save_action(PostSaveAction::CreateOrStartBox) {
+            return;
+        }
+        self.save_all_settings(ui, false);
+    }
+
     fn save_entries(
         &mut self,
         ui: &AppWindow,
@@ -1805,7 +1874,7 @@ impl AppController {
         entries: Vec<(String, String)>,
         refresh_cloud: bool,
     ) {
-        if !self.backend_ok || entries.is_empty() {
+        if !self.can_start_save(entries.is_empty()) {
             return;
         }
         self.busy = true;
@@ -1932,7 +2001,7 @@ impl AppController {
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
-    fn save_all_settings(&mut self, ui: &AppWindow) {
+    fn save_all_settings(&mut self, ui: &AppWindow, refresh_cloud: bool) {
         let state = ui.global::<AppState>();
         let vm_os_mode = if state.get_vm_os_mode_index() == 1 {
             "windows"
@@ -2024,7 +2093,7 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "all", "All settings", entries, true);
+        self.save_entries(ui, "all", "All settings", entries, refresh_cloud);
     }
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
@@ -3626,5 +3695,109 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_controller(backend_ok: bool) -> AppController {
+        let mut ctrl = AppController::new();
+        ctrl.backend_ok = backend_ok;
+        ctrl.busy = false;
+        ctrl.pending_post_save_action = None;
+        ctrl
+    }
+
+    #[test]
+    fn post_save_create_dispatches_on_save_success() {
+        let mut ctrl = test_controller(true);
+        assert!(ctrl.queue_post_save_action(PostSaveAction::CreateOrStartBox));
+        assert_eq!(
+            ctrl.pending_post_save_action,
+            Some(PostSaveAction::CreateOrStartBox)
+        );
+
+        // Simulate save_entries marking controller busy while backend persists .env.
+        assert!(ctrl.can_start_save(false));
+        ctrl.busy = true;
+
+        // When SettingsSaved succeeds, busy clears and CreateOrStartBox is dispatched.
+        let dispatch = ctrl.resolve_settings_saved(true, false);
+        assert_eq!(dispatch, PostSaveDispatch::CreateOrStartBox);
+        assert!(!ctrl.busy);
+        assert_eq!(ctrl.pending_post_save_action, None);
+
+        // Verify create vs. start command selection based on VM state.
+        ctrl.status.exists = false;
+        ctrl.status.state = "NOT_FOUND".into();
+        let (args, label) = ctrl.create_or_start_box_command();
+        assert_eq!(args, vec!["gcp".to_string(), "create".to_string()]);
+        assert_eq!(label, "Create Box");
+
+        ctrl.status.exists = true;
+        ctrl.status.state = "TERMINATED".into();
+        let (args, label) = ctrl.create_or_start_box_command();
+        assert_eq!(args, vec!["gcp".to_string(), "start".to_string()]);
+        assert_eq!(label, "Start Box");
+    }
+
+    #[test]
+    fn post_save_create_cancelled_on_save_error() {
+        let mut ctrl = test_controller(true);
+        assert!(ctrl.queue_post_save_action(PostSaveAction::CreateOrStartBox));
+        ctrl.busy = true;
+
+        // Save error drops the queued action and dispatches nothing.
+        let dispatch = ctrl.resolve_settings_saved(false, false);
+        assert_eq!(dispatch, PostSaveDispatch::None);
+        assert!(!ctrl.busy);
+        assert_eq!(ctrl.pending_post_save_action, None);
+
+        // A later successful save must not replay the cancelled action.
+        let next_dispatch = ctrl.resolve_settings_saved(true, false);
+        assert_eq!(next_dispatch, PostSaveDispatch::None);
+    }
+
+    #[test]
+    fn busy_and_unavailable_backend_reject_queue_and_save() {
+        let mut busy_ctrl = test_controller(true);
+        busy_ctrl.busy = true;
+        assert!(!busy_ctrl.queue_post_save_action(PostSaveAction::CreateOrStartBox));
+        assert_eq!(busy_ctrl.pending_post_save_action, None);
+        assert!(!busy_ctrl.can_start_save(false));
+
+        let mut no_backend_ctrl = test_controller(false);
+        assert!(!no_backend_ctrl.queue_post_save_action(PostSaveAction::CreateOrStartBox));
+        assert_eq!(no_backend_ctrl.pending_post_save_action, None);
+        assert!(!no_backend_ctrl.can_start_save(false));
+
+        let ready_ctrl = test_controller(true);
+        assert!(!ready_ctrl.can_start_save(true));
+        assert!(ready_ctrl.can_start_save(false));
+    }
+
+    #[test]
+    fn deferred_cloud_refresh_runs_once_only_on_success() {
+        let mut ctrl = test_controller(true);
+        ctrl.busy = true;
+
+        // Setup Wizard Save & Sync Cloud sets refresh_cloud = true with no pending create action.
+        let dispatch = ctrl.resolve_settings_saved(true, true);
+        assert_eq!(dispatch, PostSaveDispatch::RefreshCloud);
+        assert!(!ctrl.busy);
+
+        // Failed save does not trigger cloud refresh even if refresh_cloud was requested.
+        ctrl.busy = true;
+        let err_dispatch = ctrl.resolve_settings_saved(false, true);
+        assert_eq!(err_dispatch, PostSaveDispatch::None);
+        assert!(!ctrl.busy);
+
+        // Successful save without refresh_cloud triggers no refresh.
+        ctrl.busy = true;
+        let no_refresh_dispatch = ctrl.resolve_settings_saved(true, false);
+        assert_eq!(no_refresh_dispatch, PostSaveDispatch::None);
+        assert!(!ctrl.busy);
     }
 }
