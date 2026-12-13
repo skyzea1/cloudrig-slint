@@ -1,2 +1,9 @@
+# Enforce LF line endings for shell scripts so embedded lib/bootstrap.sh
+# never gains CRLF bytes on Windows runners (keeps EC2 user-data under 16 KB
+# and prevents Bash $'\r' syntax errors on Linux VMs).
+*.sh text eol=lf
+
+# Enforce LF line endings for Go and Rust sources so Windows checkouts
+# (where core.autocrlf=true by default) do not trigger false gofmt/rustfmt failures.
 *.go text eol=lf
 *.rs text eol=lf
