@@ -49,16 +49,34 @@ func FindAWSCLI() string {
 
 const maxUserDataBytes = 16384
 
-var runAWS = runAWSCLI
+var runAWSFunc = defaultRunAWS
 
-func runAWSCLI(ctx context.Context, region string, args ...string) ([]byte, error) {
+func redactAWSArgs(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i := 0; i < len(redacted); i++ {
+		if redacted[i] == "--user-data" && i+1 < len(redacted) {
+			redacted[i+1] = "<redacted>"
+			i++
+		} else if strings.HasPrefix(redacted[i], "--user-data=") {
+			redacted[i] = "--user-data=<redacted>"
+		}
+	}
+	return redacted
+}
+
+func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(redactAWSArgs(args), " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	return runAWSFunc(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
@@ -172,6 +190,14 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
+
+	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod user-data temp file: %w", err)
+		}
+	}
 
 	if _, err := tmpFile.WriteString(userData); err != nil {
 		_ = tmpFile.Close()

@@ -4,12 +4,22 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
+	t.Helper()
+	orig := runAWSFunc
+	runAWSFunc = fn
+	t.Cleanup(func() {
+		runAWSFunc = orig
+	})
+}
 
 func findArgValue(args []string, flag string) (string, bool) {
 	for i := 0; i+1 < len(args); i++ {
@@ -18,15 +28,6 @@ func findArgValue(args []string, flag string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func stubRunAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
-	t.Helper()
-	orig := runAWS
-	runAWS = fn
-	t.Cleanup(func() {
-		runAWS = orig
-	})
 }
 
 func baseAWSEnv(overrides map[string]string) *config.Env {
@@ -45,6 +46,105 @@ func baseAWSEnv(overrides map[string]string) *config.Env {
 		vals[k] = v
 	}
 	return &config.Env{Values: vals}
+}
+
+func TestGetStatusOffline(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-spot",
+		},
+	}
+
+	t.Run("running spot instance", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
+			if region != "ap-southeast-1" {
+				t.Fatalf("unexpected region %q", region)
+			}
+			if len(args) < 2 || args[0] != "ec2" || args[1] != "describe-instances" {
+				t.Fatalf("unexpected args %v", args)
+			}
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0abc1234567890def",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.10",
+						"InstanceLifecycle": "spot",
+						"State": {"Name": "running"}
+					}]
+				}]
+			}`), nil
+		})
+
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" {
+			t.Fatalf("unexpected status: %+v", st)
+		}
+	})
+
+	t.Run("not found when reservations empty", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"Reservations": []}`), nil
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.Exists || st.Status != "NOT_FOUND" {
+			t.Fatalf("expected NOT_FOUND, got %+v", st)
+		}
+	})
+
+	t.Run("propagates CLI error", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, errors.New("credentials expired")
+		})
+		if _, err := GetStatus(context.Background(), env); err == nil {
+			t.Fatalf("expected error from GetStatus")
+		}
+	})
+}
+
+func TestLifecycleHelpersOffline(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-spot",
+		},
+	}
+
+	var calls []string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-123","State":{"Name":"stopped"}}]}]}`), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-volumes" {
+			return []byte(`{"Volumes":[{"VolumeId":"vol-1"},{"VolumeId":"vol-2"}]}`), nil
+		}
+		return []byte(`{}`), nil
+	})
+
+	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-123"); err != nil {
+		t.Fatalf("StopInstanceByID failed: %v", err)
+	}
+	if err := StartInstance(context.Background(), env); err != nil {
+		t.Fatalf("StartInstance failed: %v", err)
+	}
+	if err := DeleteInstance(context.Background(), env); err != nil {
+		t.Fatalf("DeleteInstance failed: %v", err)
+	}
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteRelatedVolumes = (%d, %v), want (2, nil)", n, err)
+	}
+	if len(calls) == 0 {
+		t.Fatalf("expected stubbed AWS calls to be recorded")
+	}
 }
 
 func TestCreateInstanceUserDataTempFile(t *testing.T) {
@@ -114,7 +214,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				gotAMI      string
 			)
 
-			stubRunAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
+			stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
 				if region != "us-east-1" {
 					t.Errorf("region = %q, want us-east-1", region)
 				}
@@ -139,6 +239,15 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					}
 
 					tmpFilePath = strings.TrimPrefix(udArg, "file://")
+					if runtime.GOOS != "windows" {
+						info, err := os.Stat(tmpFilePath)
+						if err != nil {
+							t.Fatalf("stat temp user-data file %q: %v", tmpFilePath, err)
+						}
+						if perm := info.Mode().Perm(); perm != 0o600 {
+							t.Fatalf("temp user-data file perm = %04o, want 0600", perm)
+						}
+					}
 					raw, err := os.ReadFile(tmpFilePath)
 					if err != nil {
 						t.Fatalf("read temp user-data file %q: %v", tmpFilePath, err)
@@ -191,7 +300,7 @@ func TestCreateInstanceRejectsOversizedUserData(t *testing.T) {
 	})
 
 	runCalled := false
-	stubRunAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		runCalled = true
 		return nil, nil
 	})
@@ -215,7 +324,7 @@ func TestCreateInstanceRemovesTempFileOnRunAWSError(t *testing.T) {
 	})
 
 	var tmpFilePath string
-	stubRunAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		udArg, ok := findArgValue(args, "--user-data")
 		if !ok {
 			t.Fatalf("missing --user-data argument")
@@ -233,5 +342,33 @@ func TestCreateInstanceRemovesTempFileOnRunAWSError(t *testing.T) {
 	}
 	if _, err := os.Stat(tmpFilePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected temp file %q to be removed on error, stat err = %v", tmpFilePath, err)
+	}
+}
+
+func TestRedactAWSArgs(t *testing.T) {
+	orig := []string{
+		"ec2", "run-instances",
+		"--image-id", "ami-123",
+		"--user-data", "file:///tmp/secret-userdata",
+		"--tag-specifications", "ResourceType=instance",
+	}
+	got := redactAWSArgs(orig)
+	if got[5] != "<redacted>" {
+		t.Fatalf("expected --user-data value to be redacted, got %q", got[5])
+	}
+	if orig[5] != "file:///tmp/secret-userdata" {
+		t.Fatalf("redactAWSArgs mutated original slice: %v", orig)
+	}
+	if got[3] != "ami-123" || got[7] != "ResourceType=instance" {
+		t.Fatalf("unexpected modification to non-user-data args: %v", got)
+	}
+
+	inline := []string{"ec2", "run-instances", "--user-data=secret-inline-payload"}
+	gotInline := redactAWSArgs(inline)
+	if gotInline[2] != "--user-data=<redacted>" {
+		t.Fatalf("expected inline --user-data= value to be redacted, got %q", gotInline[2])
+	}
+	if inline[2] != "--user-data=secret-inline-payload" {
+		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
 	}
 }
