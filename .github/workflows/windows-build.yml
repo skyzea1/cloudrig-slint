@@ -78,7 +78,7 @@ jobs:
         env:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
         run: |
-          cargo build --release
+          cargo build --release --locked
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets
