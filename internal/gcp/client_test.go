@@ -1736,9 +1736,9 @@ func TestWaitOpAndWaitGlobalOpRejectEmptyNameAndFailFastOn404(t *testing.T) {
 }
 
 func TestMutatorsFailImmediatelyOn404(t *testing.T) {
-	var hits int
+	var hits atomic.Int64
 	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		hits.Add(1)
 		switch r.URL.Path {
 		case "/projects/test-proj/zones/us-central1-a/instances/box":
 			if r.Method == http.MethodGet {
