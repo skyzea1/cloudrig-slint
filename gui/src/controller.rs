@@ -9,6 +9,7 @@ use crate::state::{
     GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
+use crate::validation;
 use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
@@ -1075,6 +1076,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_safety_fields(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_safety_settings(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_safety_settings(&ui);
@@ -1105,13 +1116,9 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_arm_gcp_daily_stop(move || {
+            logic.on_arm_daily_stop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "watchdog".into()],
-                        "Arm GCP Daily Stop",
-                    );
+                    ctrl.borrow_mut().arm_daily_stop(&ui);
                 }
             });
         }
@@ -1971,6 +1978,7 @@ impl AppController {
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
+        self.validate_safety_inputs(ui);
         self.refresh_all(ui);
     }
 
@@ -2030,7 +2038,9 @@ impl AppController {
             | "GAME_IDLE_MIN"
             | "GAME_MAX_SESSION_HOURS"
             | "GCP_DAILY_STOP_CRON"
-            | "GCP_TIMEZONE" => Some(ConfigSection::Safety),
+            | "GCP_TIMEZONE"
+            | "AWS_DAILY_STOP_CRON"
+            | "AWS_TIMEZONE" => Some(ConfigSection::Safety),
             _ => None,
         }
     }
@@ -2641,6 +2651,8 @@ impl AppController {
             max_session_hours: state.get_game_max_session_hours().to_string(),
             gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
             gcp_timezone: state.get_gcp_timezone().to_string(),
+            aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
+            aws_timezone: state.get_aws_timezone().to_string(),
         }
     }
 
@@ -2702,14 +2714,83 @@ impl AppController {
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
-    fn save_safety_settings(&mut self, ui: &AppWindow) {
+    fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
         let state = ui.global::<AppState>();
-        let entries = settings::serialize_safety_settings(
+        let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
+        let max_err = validation::validate_max_session_hours(&state.get_game_max_session_hours());
+        let (cron_val, tz_val, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let cron_err = validation::validate_cron(&cron_val, is_aws);
+        let tz_err = validation::validate_timezone(&tz_val);
+
+        let has_errors =
+            idle_err.is_some() || max_err.is_some() || cron_err.is_some() || tz_err.is_some();
+        state.set_safety_idle_error(idle_err.unwrap_or_default().into());
+        state.set_safety_max_session_error(max_err.unwrap_or_default().into());
+        state.set_safety_cron_error(cron_err.unwrap_or_default().into());
+        state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
+        state.set_safety_has_errors(has_errors);
+        !has_errors
+    }
+
+    fn collect_safety_entries(&self, ui: &AppWindow) -> Vec<(String, String)> {
+        let state = ui.global::<AppState>();
+        settings::serialize_safety_settings(
             &Self::safety_settings_from_state(&state),
             self.provider == Provider::Gcp,
-        );
+            self.provider == Provider::Aws,
+        )
+    }
+
+    fn save_safety_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        let entries = self.collect_safety_entries(ui);
         self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
+    }
+
+    fn arm_daily_stop(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before arming the daily stop schedule.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
+        let label = format!("Arm {} Daily Stop", self.provider.short_label());
+        let entries = self.collect_safety_entries(ui);
+        let state = ui.global::<AppState>();
+        let has_unsaved_diff = state.get_safety_dirty()
+            || entries
+                .iter()
+                .any(|(k, v)| self.config.get(k).map(|s| s.trim()) != Some(v.as_str()));
+
+        if has_unsaved_diff {
+            state.set_safety_dirty(true);
+        }
+        self.start_action(ui, args, &label);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
@@ -2717,6 +2798,14 @@ impl AppController {
     }
 
     fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
         let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
@@ -2849,8 +2938,10 @@ impl AppController {
             state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
             state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            self.validate_safety_inputs(ui);
         }
-
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -6592,6 +6683,62 @@ exit /b 0\r\n",
                 Some("120")
             );
             assert!(ctrl_rc.borrow().busy);
+        });
+    }
+
+    #[test]
+    fn arm_daily_stop_uses_pending_action_pipeline() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Invalid cron must fail validation without queuing pending_action
+            state.set_gcp_daily_stop_cron("bad cron".into());
+            ctrl.arm_daily_stop(&ui);
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(state.get_safety_has_errors());
+
+            // Valid dirty safety settings queue save-then-act via pending_action
+            state.set_gcp_daily_stop_cron("30 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            state.set_safety_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.arm_daily_stop(&ui);
+            ctrl.rx = Some(rx);
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "watchdog".into()],
+                    label: "Arm GCP Daily Stop".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
+
+            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_safety_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Arm GCP Daily Stop..."
+            );
         });
     }
 }
