@@ -1197,7 +1197,7 @@ func TestCreateInstancePreSetZoneUsesTargetedAcceleratorLookup(t *testing.T) {
 	}
 }
 
-func newTestGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
+func newTestWatchdogGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -1219,7 +1219,7 @@ func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
 	opPolls := 0
 	created := false
 
-	c := newTestGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
@@ -1258,7 +1258,7 @@ func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
 
 func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
 	var calls []string
-	c := newTestGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.Method+" "+r.URL.Path)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
@@ -1829,7 +1829,7 @@ func TestPathTraversalRejectedBeforeHTTP(t *testing.T) {
 }
 
 func TestCreateInstanceSurfacesScheduleError(t *testing.T) {
-	c := newTestGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resourcePolicies/"):
 			w.WriteHeader(http.StatusNotFound)
