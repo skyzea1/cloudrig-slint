@@ -25,11 +25,11 @@ func TestLaunchMoonlightWithContextResolutionArgs(t *testing.T) {
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	cases := []struct {
-		name           string
-		res            string
-		fps            int
-		wantResFlag    bool
-		wantResVal     string
+		name        string
+		res         string
+		fps         int
+		wantResFlag bool
+		wantResVal  string
 	}{
 		{name: "16:9 1080p", res: "1920x1080", fps: 60, wantResFlag: true, wantResVal: "1920x1080"},
 		{name: "16:10 WUXGA", res: "1920x1200", fps: 60, wantResFlag: true, wantResVal: "1920x1200"},

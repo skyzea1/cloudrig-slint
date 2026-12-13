@@ -46,8 +46,8 @@ type devModeW struct {
 }
 
 var (
-	user32DLL             = syscall.NewLazyDLL("user32.dll")
-	procEnumDisplaySetW   = user32DLL.NewProc("EnumDisplaySettingsW")
+	user32DLL           = syscall.NewLazyDLL("user32.dll")
+	procEnumDisplaySetW = user32DLL.NewProc("EnumDisplaySettingsW")
 )
 
 func detectPrimaryDisplayOS() (DisplayMode, bool) {

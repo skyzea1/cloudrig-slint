@@ -131,6 +131,7 @@ pub struct GcpPreset {
     pub built_in_gpu: bool,
     #[serde(default)]
     pub gpu_count: f64,
+    #[allow(dead_code)]
     #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
@@ -318,6 +319,7 @@ pub struct QuotaItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuotaReport {
+    #[allow(dead_code)]
     #[serde(default)]
     pub all_ok: bool,
     #[serde(default)]
@@ -418,6 +420,88 @@ pub enum BackendEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deserializes_shared_aws_discovery_fixture() {
+        let raw = include_str!("../../testdata/fixtures/aws_discovery.json");
+        let disc: AwsDiscovery =
+            serde_json::from_str(raw).expect("aws_discovery.json should deserialize");
+
+        assert_eq!(disc.regions, vec!["ap-southeast-1", "us-east-1"]);
+        assert_eq!(disc.presets.len(), 1);
+        assert_eq!(disc.presets[0].machine_type, "g4dn.xlarge");
+        assert!((disc.presets[0].est_spot_usd_per_hour - 0.16).abs() < 1e-9);
+        assert!(disc.presets[0].live_price);
+
+        assert_eq!(disc.instances.len(), 2);
+        assert_eq!(disc.instances[0].name, "cloudrig-spot");
+        assert_eq!(disc.instances[0].instance_id, "i-0abc1234567890def");
+        assert_eq!(disc.instances[0].status, "RUNNING");
+        assert_eq!(disc.instances[0].machine_type, "g4dn.xlarge");
+        assert_eq!(disc.instances[0].external_ip, "198.51.100.10");
+        assert!(disc.instances[0].spot);
+
+        assert_eq!(disc.instances[1].name, "i-0fed0987654321cba");
+        assert_eq!(disc.instances[1].status, "STOPPED");
+        assert!(!disc.instances[1].spot);
+
+        assert_eq!(disc.disks.len(), 1);
+        assert_eq!(disc.disks[0].size_gb, "100");
+        assert!((disc.usd_to_myr - 4.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deserializes_shared_gcp_quota_report_fixture() {
+        let raw = include_str!("../../testdata/fixtures/gcp_quota_report.json");
+        let rep: QuotaReport =
+            serde_json::from_str(raw).expect("gcp_quota_report.json should deserialize");
+
+        assert!(rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj"
+        );
+        assert_eq!(rep.quotas.len(), 2);
+        assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
+        assert_eq!(rep.quotas[0].scope, "global");
+        assert!((rep.quotas[0].limit - 2.0).abs() < 1e-9);
+        assert!((rep.quotas[0].usage - 1.0).abs() < 1e-9);
+        assert!(rep.quotas[0].ok);
+        assert_eq!(rep.quotas[1].metric, "PREEMPTIBLE_NVIDIA_T4_GPUS");
+        assert!(rep.quotas[1].ok);
+    }
+
+    #[test]
+    fn deserializes_shared_ndjson_events_fixture() {
+        let raw = include_str!("../../testdata/fixtures/ndjson_events.jsonl");
+        let events: Vec<NdjsonEvent> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("ndjson event line should deserialize"))
+            .collect();
+
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].t, "step");
+        assert_eq!(events[0].state, "running");
+        assert_eq!(events[0].text, "Starting GCP VM...");
+        assert_eq!(events[1].t, "step");
+        assert_eq!(events[1].state, "ok");
+        assert_eq!(events[2].t, "warn");
+        assert_eq!(events[3].t, "error");
+        assert_eq!(events[4].t, "end");
+    }
+
+    #[test]
+    fn deserializes_null_slices_as_empty_vecs() {
+        let raw = r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
+        let disc: AwsDiscovery =
+            serde_json::from_str(raw).expect("null slices should default to empty vecs");
+        assert!(disc.regions.is_empty());
+        assert!(disc.presets.is_empty());
+        assert!(disc.instances.is_empty());
+        assert!(disc.disks.is_empty());
+        assert!(disc.warnings.is_empty());
+    }
 
     #[test]
     fn gcp_preset_ignores_backend_gpu_count_label_and_zones() {
