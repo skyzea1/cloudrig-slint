@@ -2,6 +2,14 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.7.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.9) — 2026-12-13
+- **Windows 11 Pro First-Boot Handoff & Bootstrap Hardening (`#38`):**
+  - Staged `C:\ProgramData\CloudRig\bootstrap.ps1`, `C:\ProgramData\CloudRig\boot.ps1`, and `SetupComplete.cmd` prior to reboot across both GCP and AWS default Windows 11 Pro launches, registering the `CloudRigBoot` scheduled task with GCP metadata and AWS EC2 IMDSv2/IMDSv1 support and removing bash `set -x` secret tracing.
+  - Hardened `BuildWindowsBootstrapScript` with `$ErrorActionPreference = 'Stop'`, HTTP 2xx + non-empty download validation (`Invoke-CloudRigDownload`), installer exit-code verification (`0`/`3010`), verified Virtual Display Driver release URL (`25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe`), inbound TCP `48010` firewall rule, `sunshine.conf` directory creation, and strict `C:\cloudrig-ready` / `C:\cloudrig-failed` gating.
+  - Added defense-in-depth CRLF-to-LF normalization in `gcp.BuildStartupScript` and updated `parseSerialBootstrapStatus` / `cloudrig logs` to detect `[cloudrig] Bootstrap failed` and `C:\cloudrig-failed` without false positives.
+- **GCP Cloud Billing SKU Filtering & Zero-Alloc Matchers (`#9`):**
+  - Filtered non-`Compute` Cloud Billing SKUs early in `fetchRegionBillingRates` and precomputed machine-family matchers (`g4`, `g2`, `a4`, `a3`, `a2`, `n1`) for ~66% faster, 0-allocation SKU classification.
+
 ## [v0.7.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.8) — 2026-12-13
 - **AWS Persistent Spot Teardown & EBS Volume Cleanup (`#29`):**
   - Updated `aws.CreateInstance` to tag EC2 `instance`, `volume`, and `spot-instances-request` resources (`Name` + `ManagedBy=cloudrig-slint`) via typed `encoding/json` specs.
