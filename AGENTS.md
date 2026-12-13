@@ -4,7 +4,7 @@ This guide defines the canonical local verification commands and guardrails for 
 
 ## Repository Layout
 
-- **Go CLI Backend (Go 1.23+, repository root `go.mod`):** `cmd/cloudrig/`, `internal/`, `lib/`, `embed.go`
+- **Go CLI Backend (Go 1.27+, repository root `go.mod`):** `cmd/cloudrig/`, `internal/`, `lib/`, `embed.go`
 - **Rust + Slint GUI (`gui/Cargo.toml`):** `gui/src/`, `gui/ui/`, `gui/build.rs`
 - **Windows Packaging:** `packaging/cloudrig.iss`
 - **CI Release Workflow:** `.github/workflows/windows-build.yml`
@@ -13,7 +13,7 @@ This guide defines the canonical local verification commands and guardrails for 
 
 Run all commands below from the **repository root** unless noted otherwise. Every check must pass in strict mode with exit code `0`.
 
-### Go Backend (Go 1.23+)
+### Go Backend (Go 1.27+)
 
 - **Check formatting** (must produce empty output; fix with `gofmt -w .`):
   ```sh
@@ -23,11 +23,11 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
   ```sh
   go vet ./...
   ```
-- **Run unit tests:**
+- **Run unit tests (with race detector, matching CI):**
   ```sh
-  go test ./...
+  go test -race ./...
   ```
-  (Use `go test -v ./...` for verbose test output.)
+  (Use `go test -v -race ./...` for verbose test output.)
 - **Build Windows CLI binary (matches CI):**
   ```powershell
   New-Item -ItemType Directory -Force -Path dist, gui/assets | Out-Null
@@ -44,6 +44,10 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
 - **Lint with Clippy in strict mode (warnings denied):**
   ```sh
   cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+  ```
+- **Run unit tests (matches CI):**
+  ```sh
+  cargo test --manifest-path gui/Cargo.toml
   ```
 - **Build release GUI binary (matches CI; requires `gui/assets/cloudrig.exe` to bundle CLI):**
   ```powershell
