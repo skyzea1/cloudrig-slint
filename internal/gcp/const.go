@@ -27,14 +27,6 @@ type MachinePreset struct {
 	Description     string   `json:"description"`
 }
 
-// RegionInfo describes a GCP region and default GPU zone.
-type RegionInfo struct {
-	Region      string `json:"region"`
-	DefaultZone string `json:"default_zone"`
-	Location    string `json:"location"`
-	Group       string `json:"group"`
-}
-
 // BuiltInGPUMachine returns true for GCP machine families that bundle GPUs directly
 // (e.g. g2-standard-* L4, g4-standard-* RTX PRO 6000, a2-* A100, a3-* H100/H200, a4-* B200).
 func BuiltInGPUMachine(machineType string) bool {
@@ -44,11 +36,6 @@ func BuiltInGPUMachine(machineType string) bool {
 		strings.HasPrefix(mt, "a2-") ||
 		strings.HasPrefix(mt, "a3-") ||
 		strings.HasPrefix(mt, "a4-")
-}
-
-// UsesBuiltInGPU is kept as a compatibility alias for BuiltInGPUMachine.
-func UsesBuiltInGPU(machineType string) bool {
-	return BuiltInGPUMachine(machineType)
 }
 
 // IsBuiltInOnlyAccelerator returns true for GCP GPUs that only exist on built-in
