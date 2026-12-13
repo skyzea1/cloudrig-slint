@@ -350,14 +350,47 @@ pub struct AwsSpendReport {
     pub console_url: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RegionLatency {
+    #[serde(default)]
+    pub region: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub median_ms: i32,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LatencyReport {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub recommended_region: String,
+    #[serde(default)]
+    pub recommended_ms: i32,
+    #[serde(default)]
+    pub duration_ms: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub regions: Vec<RegionLatency>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
     pub release_notes: String,
+    pub asset_name: String,
     pub asset_api_url: String,
     pub asset_size: u64,
+    pub checksums_api_url: String,
+    pub signature_api_url: String,
     pub private_hint: Option<String>,
     pub error: Option<String>,
 }
@@ -392,6 +425,8 @@ pub enum BackendEvent {
     AwsDiscovered(AwsDiscovery),
     QuotaLoaded(QuotaReport),
     AwsSpendLoaded(AwsSpendReport),
+    LatencyLoaded(LatencyReport),
+    LatencyError(String),
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
