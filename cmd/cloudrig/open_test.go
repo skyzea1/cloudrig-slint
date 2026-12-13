@@ -127,11 +127,11 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 
 func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.T) {
 	cases := []struct {
-		name         string
-		tsIP         string
-		tsKey        string
-		fallbackIP   string
-		wantSubstr   string
+		name       string
+		tsIP       string
+		tsKey      string
+		fallbackIP string
+		wantSubstr string
 	}{
 		{
 			name:       "tailscale peer not online yet",
