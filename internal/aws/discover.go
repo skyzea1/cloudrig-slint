@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
@@ -402,19 +405,102 @@ func fetchSpotPrices(ctx context.Context, region string, offered []string) map[s
 	return best
 }
 
+const awsOnDemandCacheTTL = 6 * time.Hour
+
+var awsPricingCacheDir = os.TempDir
+
+type onDemandPriceCacheEntry struct {
+	UpdatedAt time.Time          `json:"updated_at"`
+	Region    string             `json:"region"`
+	Prices    map[string]float64 `json:"prices"`
+}
+
+func onDemandPriceCachePath(region string) string {
+	safe := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return '_'
+	}, strings.ToLower(strings.TrimSpace(region)))
+	return filepath.Join(awsPricingCacheDir(), fmt.Sprintf("cloudrig-aws-ondemand-%s.json", safe))
+}
+
+func loadOnDemandPriceCache(region string) (map[string]float64, bool) {
+	raw, err := os.ReadFile(onDemandPriceCachePath(region))
+	if err != nil {
+		return nil, false
+	}
+	var entry onDemandPriceCacheEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, false
+	}
+	if entry.Region != region || time.Since(entry.UpdatedAt) > awsOnDemandCacheTTL || len(entry.Prices) == 0 {
+		return nil, false
+	}
+	return entry.Prices, true
+}
+
+func saveOnDemandPriceCache(region string, prices map[string]float64) {
+	if len(prices) == 0 {
+		return
+	}
+	merged := make(map[string]float64, len(prices))
+	if existing, ok := loadOnDemandPriceCache(region); ok {
+		for k, v := range existing {
+			if v > 0 {
+				merged[k] = v
+			}
+		}
+	}
+	for k, v := range prices {
+		if v > 0 {
+			merged[k] = v
+		}
+	}
+	if len(merged) == 0 {
+		return
+	}
+	entry := onDemandPriceCacheEntry{
+		UpdatedAt: time.Now().UTC(),
+		Region:    region,
+		Prices:    merged,
+	}
+	if b, err := json.Marshal(entry); err == nil {
+		_ = os.WriteFile(onDemandPriceCachePath(region), b, 0o600)
+	}
+}
+
 func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []string) (map[string]float64, string) {
 	if len(instanceTypes) == 0 {
 		return nil, ""
 	}
+
+	prices := make(map[string]float64, len(instanceTypes))
+	var misses []string
+	if cached, ok := loadOnDemandPriceCache(region); ok {
+		for _, mt := range instanceTypes {
+			if p, found := cached[mt]; found && p > 0 {
+				prices[mt] = p
+			} else {
+				misses = append(misses, mt)
+			}
+		}
+		if len(misses) == 0 {
+			return prices, ""
+		}
+	} else {
+		misses = instanceTypes
+	}
+
 	const maxWorkers = 6
 	sem := make(chan struct{}, maxWorkers)
 	var (
 		mu       sync.Mutex
-		prices   = make(map[string]float64, len(instanceTypes))
+		fetched  = make(map[string]float64, len(misses))
 		firstErr error
 		wg       sync.WaitGroup
 	)
-	for _, mt := range instanceTypes {
+	for _, mt := range misses {
 		wg.Add(1)
 		go func(instanceType string) {
 			defer wg.Done()
@@ -434,11 +520,16 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 				return
 			}
 			if p > 0 {
+				fetched[instanceType] = p
 				prices[instanceType] = p
 			}
 		}(mt)
 	}
 	wg.Wait()
+
+	if len(fetched) > 0 {
+		saveOnDemandPriceCache(region, fetched)
+	}
 
 	if len(prices) == 0 && firstErr != nil && ctx.Err() == nil {
 		return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %v", firstErr)

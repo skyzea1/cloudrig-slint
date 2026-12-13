@@ -1923,6 +1923,7 @@ impl AppController {
             gcp_disk_type_index: state.get_gcp_disk_type_index(),
             aws: Self::aws_settings_from_state(&state),
             aws_disk_gb: state.get_aws_disk_gb().to_string(),
+            aws_games_disk_gb: state.get_aws_games_disk_gb().to_string(),
             aws_disk_type_index: state.get_aws_disk_type_index(),
             use_spot: state.get_use_spot(),
             vm_os_mode_index: state.get_vm_os_mode_index(),
@@ -1980,6 +1981,7 @@ impl AppController {
         state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
         state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
         state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+        state.set_aws_games_disk_gb(get("AWS_GAMES_DISK_GB", "100").into());
         state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
             "AWS_DISK_TYPE",
             "gp3",
@@ -2720,7 +2722,15 @@ impl AppController {
                     format!("{boot} GB Boot + {games} GB Games ({disk_type_lbl})")
                 }
             }
-            Provider::Aws => format!("{} GB Root EBS ({disk_type_lbl})", state.get_aws_disk_gb()),
+            Provider::Aws => {
+                let root = state.get_aws_disk_gb();
+                let games = state.get_aws_games_disk_gb();
+                if games.trim() == "0" || games.trim().is_empty() {
+                    format!("{root} GB Root EBS ({disk_type_lbl})")
+                } else {
+                    format!("{root} GB Root EBS + {games} GB Games ({disk_type_lbl})")
+                }
+            }
         };
 
         let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
@@ -2971,7 +2981,11 @@ impl AppController {
                 let games_gb: f64 = state.get_gcp_games_disk_gb().trim().parse().unwrap_or(100.0);
                 os_gb + games_gb
             }
-            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
+            Provider::Aws => {
+                let root_gb: f64 = state.get_aws_disk_gb().trim().parse().unwrap_or(80.0);
+                let games_gb: f64 = state.get_aws_games_disk_gb().trim().parse().unwrap_or(100.0);
+                root_gb + games_gb
+            }
         };
         let (disk_rate_usd, disk_type_lbl) = self.disk_rate_and_label(ui);
         let monthly_disk_usd = total_disk_gb * disk_rate_usd;

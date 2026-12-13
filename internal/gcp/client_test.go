@@ -82,27 +82,34 @@ func TestBuildWindowsReinstallScriptStagesBootstrapForAWS(t *testing.T) {
 		},
 	}
 
-	awsScript := BuildWindowsReinstallScript(env, false)
+	bootstrap := BuildWindowsBootstrapScript(env)
+	awsScript := BuildWindowsReinstallScript(env, false, bootstrap)
+	if strings.Contains(awsScript, "set -euxo pipefail") {
+		t.Fatalf("expected set -x to be omitted so secrets are not traced")
+	}
 	if !strings.Contains(awsScript, "SetupComplete.cmd") {
 		t.Fatalf("expected AWS reinstall script to stage SetupComplete.cmd")
 	}
-	if !strings.Contains(awsScript, "cloudrig-bootstrap.ps1") {
-		t.Fatalf("expected AWS reinstall script to stage cloudrig-bootstrap.ps1")
-	}
-	if !strings.Contains(awsScript, "CLOUDRIG_WIN_BOOTSTRAP_EOF") {
+	if !strings.Contains(awsScript, "CLOUDRIG_BOOTSTRAP_B64") {
 		t.Fatalf("expected AWS reinstall script to embed base64 bootstrap payload")
+	}
+	if !strings.Contains(awsScript, "stage_cloudrig_windows_handoff") {
+		t.Fatalf("expected AWS reinstall script to invoke stage_cloudrig_windows_handoff")
 	}
 	if len(awsScript) >= 16384 {
 		t.Fatalf("AWS EC2 user-data script too large: %d bytes (limit 16384)", len(awsScript))
 	}
 
-	gcpScript := BuildWindowsReinstallScript(env, true)
-	if strings.Contains(gcpScript, "CLOUDRIG_WIN_BOOTSTRAP_EOF") {
-		t.Fatalf("expected GCP reinstall script to rely on GCE metadata instead of embedding bootstrap payload")
+	gcpScript := BuildWindowsReinstallScript(env, true, bootstrap)
+	if !strings.Contains(gcpScript, "--force-boot-mode bios") {
+		t.Fatalf("expected GCP reinstall script to include --force-boot-mode bios")
+	}
+	if !strings.Contains(gcpScript, "CLOUDRIG_BOOTSTRAP_B64") {
+		t.Fatalf("expected GCP reinstall script to also stage native first-boot handoff")
 	}
 }
 
-func TestBuildWindowsBootstrapScriptIncludesAWSIMDSv2AndIdempotency(t *testing.T) {
+func TestBuildWindowsBootstrapScriptIncludesAWSIMDSv2AndHardening(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
 			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
@@ -111,17 +118,28 @@ func TestBuildWindowsBootstrapScriptIncludesAWSIMDSv2AndIdempotency(t *testing.T
 	}
 	ps := BuildWindowsBootstrapScript(env)
 	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"Invoke-CloudRigDownload",
+		"Invoke-CloudRigInstaller",
+		"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/v24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe",
+		"@('47984-47990','48010')",
+		"New-Item -ItemType Directory -Force -Path $sunConfDir",
+		"Set-Disk -Number $_.Number -IsOffline $false",
 		"http://169.254.169.254/latest/api/token",
 		"http://169.254.169.254/latest/user-data",
 		"X-aws-ec2-metadata-token",
 		"<powershell>(.*?)</powershell>",
-		"runtimes.done",
 		"C:\\cloudrig-ready",
+		"C:\\cloudrig-failed",
 		"[cloudrig] Bootstrap complete",
+		"[cloudrig] Bootstrap failed:",
 	} {
 		if !strings.Contains(ps, want) {
 			t.Fatalf("BuildWindowsBootstrapScript missing %q", want)
 		}
+	}
+	if strings.Contains(ps, "releases/latest/download/Virtual.Display.Driver") {
+		t.Fatalf("broken /releases/latest/download/ VDD URL must not be used")
 	}
 }
 

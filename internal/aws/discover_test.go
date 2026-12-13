@@ -23,11 +23,15 @@ func stubDiscoverDeps(
 	t.Helper()
 	origAWS := runAWSFunc
 	origFX := fetchUSDToMYRFunc
+	origCacheDir := awsPricingCacheDir
+	cacheDir := t.TempDir()
 	runAWSFunc = awsFn
 	fetchUSDToMYRFunc = fxFn
+	awsPricingCacheDir = func() string { return cacheDir }
 	t.Cleanup(func() {
 		runAWSFunc = origAWS
 		fetchUSDToMYRFunc = origFX
+		awsPricingCacheDir = origCacheDir
 	})
 }
 

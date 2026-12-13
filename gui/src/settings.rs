@@ -261,6 +261,7 @@ pub struct AllSettings {
     pub gcp_disk_type_index: i32,
     pub aws: AwsSettings,
     pub aws_disk_gb: String,
+    pub aws_games_disk_gb: String,
     pub aws_disk_type_index: i32,
     pub use_spot: bool,
     pub vm_os_mode_index: i32,
@@ -348,7 +349,7 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(34);
+    let mut entries = Vec::with_capacity(35);
     entries.extend(serialize_gcp_settings(&s.gcp));
     entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
     entries.push(("GCP_DISK_GB".into(), s.gcp_disk_gb.trim().into()));
@@ -359,6 +360,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     ));
     entries.extend(serialize_aws_settings(&s.aws));
     entries.push(("AWS_DISK_GB".into(), s.aws_disk_gb.trim().into()));
+    entries.push(("AWS_GAMES_DISK_GB".into(), s.aws_games_disk_gb.trim().into()));
     entries.push((
         "AWS_DISK_TYPE".into(),
         aws_disk_type_to_env(s.aws_disk_type_index).into(),
@@ -632,6 +634,7 @@ mod tests {
                 custom_ami: " ami-abc ".into(),
             },
             aws_disk_gb: " 80 ".into(),
+            aws_games_disk_gb: " 100 ".into(),
             aws_disk_type_index: 2,
             use_spot: true,
             vm_os_mode_index: 1,
@@ -680,6 +683,7 @@ mod tests {
                 ("AWS_INSTANCE_NAME".into(), "aws-box".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-abc".into()),
                 ("AWS_DISK_GB".into(), "80".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
                 ("AWS_SPOT".into(), "1".into()),
                 ("VM_OS_MODE".into(), "windows".into()),

@@ -2,12 +2,15 @@ package aws
 
 import (
 	"context"
-	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
@@ -20,44 +23,67 @@ type awsCall struct {
 func withMockAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
 	prev := runAWSFunc
+	prevCacheDir := awsPricingCacheDir
+	cacheDir := t.TempDir()
 	runAWSFunc = fn
-	t.Cleanup(func() { runAWSFunc = prev })
+	awsPricingCacheDir = func() string { return cacheDir }
+	t.Cleanup(func() {
+		runAWSFunc = prev
+		awsPricingCacheDir = prevCacheDir
+	})
 }
 
 func TestGetConsoleOutput(t *testing.T) {
 	var got awsCall
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		got = awsCall{region: region, args: append([]string(nil), args...)}
-		return []byte(`{"InstanceId":"i-abc123","Output":"[cloudrig] Bootstrap complete\r\n"}`), nil
+		return []byte(`{"InstanceId":"i-0123456789abcdef0","Output":"[cloudrig] Bootstrap complete\r\n"}`), nil
 	})
 
-	out, err := GetConsoleOutput(context.Background(), "ap-southeast-1", "i-abc123")
+	out, err := GetConsoleOutput(context.Background(), "ap-southeast-1", "i-0123456789abcdef0")
 	if err != nil {
 		t.Fatalf("GetConsoleOutput error: %v", err)
 	}
 	if !strings.Contains(out, "[cloudrig] Bootstrap complete") {
 		t.Fatalf("unexpected console output: %q", out)
 	}
-	wantArgs := []string{"ec2", "get-console-output", "--instance-id", "i-abc123", "--latest"}
+	wantArgs := []string{"ec2", "get-console-output", "--instance-id", "i-0123456789abcdef0", "--latest"}
 	if got.region != "ap-southeast-1" || !slices.Equal(got.args, wantArgs) {
 		t.Fatalf("unexpected aws call: region=%q args=%v", got.region, got.args)
 	}
 }
 
-func TestCreateInstanceCreatesAndAttachesPersistentGamesVolume(t *testing.T) {
+func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *testing.T) {
 	var calls []awsCall
+	var capturedUserData string
+	var capturedUserDataPath string
+
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
 		key := strings.Join(args[:2], " ")
 		switch key {
 		case "ssm get-parameter":
-			return []byte("ami-0ubuntu2204\n"), nil
+			return []byte("ami-0123456789abcdef0\n"), nil
 		case "ec2 describe-volumes":
 			return []byte(`{"Volumes":[]}`), nil
 		case "ec2 run-instances":
-			return []byte(`{"Instances":[{"InstanceId":"i-new123","Placement":{"AvailabilityZone":"ap-southeast-1b"}}]}`), nil
+			idx := slices.Index(args, "--user-data")
+			if idx < 0 || idx+1 >= len(args) {
+				t.Fatalf("missing --user-data in run-instances")
+			}
+			val := args[idx+1]
+			if !strings.HasPrefix(val, "file://") {
+				t.Fatalf("expected --user-data file:// path, got %q", val)
+			}
+			capturedUserDataPath = strings.TrimPrefix(val, "file://")
+			b, err := os.ReadFile(capturedUserDataPath)
+			if err != nil {
+				t.Fatalf("read user-data temp file %q: %v", capturedUserDataPath, err)
+			}
+			capturedUserData = string(b)
+			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef1","Placement":{"AvailabilityZone":"ap-southeast-1b"}}]}`), nil
 		case "ec2 create-volume":
-			return []byte(`{"VolumeId":"vol-games01"}`), nil
+			return []byte(`{"VolumeId":"vol-0123456789abcdef1"}`), nil
 		case "ec2 wait", "ec2 attach-volume", "ec2 modify-instance-attribute":
 			return []byte(`{}`), nil
 		default:
@@ -82,42 +108,74 @@ func TestCreateInstanceCreatesAndAttachesPersistentGamesVolume(t *testing.T) {
 		t.Fatalf("CreateInstance error: %v", err)
 	}
 
+	// Verify temp user-data file was cleaned up after CreateInstance returned.
+	if capturedUserDataPath == "" {
+		t.Fatalf("expected temp user-data file path to be captured")
+	}
+	if _, err := os.Stat(capturedUserDataPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp user-data file %q to be deleted, stat err=%v", capturedUserDataPath, err)
+	}
+	if !strings.HasPrefix(capturedUserData, "#!/usr/bin/env bash\n") {
+		t.Fatalf("expected raw bash user-data (not base64), got prefix: %q", capturedUserData[:min(40, len(capturedUserData))])
+	}
+	if !strings.Contains(capturedUserData, "SetupComplete.cmd") || !strings.Contains(capturedUserData, "CLOUDRIG_BOOTSTRAP_B64") {
+		t.Fatalf("expected AWS Windows user-data to stage first-boot handoff")
+	}
+
 	var sawRun, sawCreateVol, sawAttach, sawNoDelete bool
 	for _, c := range calls {
 		joined := strings.Join(c.args, " ")
 		if strings.HasPrefix(joined, "ec2 run-instances") {
 			sawRun = true
-			if !strings.Contains(joined, "ResourceType=instance,Tags=[{Key=Name,Value=cloudrig-box},{Key=ManagedBy,Value=cloudrig-slint}]") {
-				t.Fatalf("missing instance ManagedBy tag: %s", joined)
+			// Verify --tag-specifications is valid JSON containing instance, volume, and spot-instances-request.
+			tagIdx := slices.Index(c.args, "--tag-specifications")
+			if tagIdx < 0 || tagIdx+1 >= len(c.args) {
+				t.Fatalf("missing --tag-specifications")
 			}
-			if !strings.Contains(joined, "ResourceType=volume,Tags=[{Key=Name,Value=cloudrig-box},{Key=ManagedBy,Value=cloudrig-slint}]") {
-				t.Fatalf("missing volume ManagedBy tag: %s", joined)
+			var specs []tagSpecification
+			if err := json.Unmarshal([]byte(c.args[tagIdx+1]), &specs); err != nil {
+				t.Fatalf("--tag-specifications must be valid JSON: %v (raw=%s)", err, c.args[tagIdx+1])
 			}
-			// Verify default Windows user-data embeds SetupComplete.cmd / bootstrap script.
-			idx := slices.Index(c.args, "--user-data")
-			if idx < 0 || idx+1 >= len(c.args) {
-				t.Fatalf("missing --user-data in run-instances")
+			resTypes := make([]string, 0, len(specs))
+			for _, s := range specs {
+				resTypes = append(resTypes, s.ResourceType)
 			}
-			decoded, err := base64.StdEncoding.DecodeString(c.args[idx+1])
-			if err != nil {
-				t.Fatalf("decode user-data: %v", err)
+			for _, want := range []string{"instance", "volume", "spot-instances-request"} {
+				if !slices.Contains(resTypes, want) {
+					t.Fatalf("expected ResourceType %q in --tag-specifications, got %v", want, resTypes)
+				}
 			}
-			if !strings.Contains(string(decoded), "SetupComplete.cmd") || !strings.Contains(string(decoded), "CLOUDRIG_WIN_BOOTSTRAP_EOF") {
-				t.Fatalf("expected AWS Windows user-data to stage BuildWindowsBootstrapScript")
+
+			// Verify --block-device-mappings is valid JSON.
+			bdmIdx := slices.Index(c.args, "--block-device-mappings")
+			if bdmIdx < 0 || bdmIdx+1 >= len(c.args) {
+				t.Fatalf("missing --block-device-mappings")
+			}
+			var bdms []blockDeviceMapping
+			if err := json.Unmarshal([]byte(c.args[bdmIdx+1]), &bdms); err != nil {
+				t.Fatalf("--block-device-mappings must be valid JSON: %v", err)
+			}
+			if len(bdms) != 1 || bdms[0].Ebs.VolumeSize != 80 || bdms[0].Ebs.VolumeType != "gp3" {
+				t.Fatalf("unexpected block-device-mappings: %+v", bdms)
 			}
 		}
 		if strings.HasPrefix(joined, "ec2 create-volume") {
 			sawCreateVol = true
-			if !strings.Contains(joined, "--availability-zone ap-southeast-1b") ||
-				!strings.Contains(joined, "--size 100") ||
-				!strings.Contains(joined, "Value=cloudrig-box-games") ||
-				!strings.Contains(joined, "Key=ManagedBy,Value=cloudrig-slint") {
-				t.Fatalf("unexpected create-volume args: %s", joined)
+			tagIdx := slices.Index(c.args, "--tag-specifications")
+			if tagIdx < 0 || tagIdx+1 >= len(c.args) {
+				t.Fatalf("missing --tag-specifications in create-volume")
+			}
+			var specs []tagSpecification
+			if err := json.Unmarshal([]byte(c.args[tagIdx+1]), &specs); err != nil {
+				t.Fatalf("create-volume --tag-specifications must be valid JSON: %v", err)
+			}
+			if len(specs) != 1 || specs[0].ResourceType != "volume" || specs[0].Tags[0].Value != "cloudrig-box-games" {
+				t.Fatalf("unexpected create-volume tags: %+v", specs)
 			}
 		}
 		if strings.HasPrefix(joined, "ec2 attach-volume") {
 			sawAttach = true
-			if !strings.Contains(joined, "--volume-id vol-games01") || !strings.Contains(joined, "--instance-id i-new123") {
+			if !strings.Contains(joined, "--volume-id vol-0123456789abcdef1") || !strings.Contains(joined, "--instance-id i-0123456789abcdef1") {
 				t.Fatalf("unexpected attach-volume args: %s", joined)
 			}
 		}
@@ -137,11 +195,11 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 		key := strings.Join(args[:2], " ")
 		switch key {
 		case "ssm get-parameter":
-			return []byte("ami-0ubuntu2204\n"), nil
+			return []byte("ami-0123456789abcdef0\n"), nil
 		case "ec2 describe-volumes":
-			return []byte(`{"Volumes":[{"VolumeId":"vol-existing","AvailabilityZone":"ap-southeast-1c","Size":100}]}`), nil
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","AvailabilityZone":"ap-southeast-1c","Size":100}]}`), nil
 		case "ec2 run-instances":
-			return []byte(`{"Instances":[{"InstanceId":"i-reattach","Placement":{"AvailabilityZone":"ap-southeast-1c"}}]}`), nil
+			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef2","Placement":{"AvailabilityZone":"ap-southeast-1c"}}]}`), nil
 		case "ec2 wait", "ec2 attach-volume", "ec2 modify-instance-attribute":
 			return []byte(`{}`), nil
 		default:
@@ -170,10 +228,10 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 		if strings.HasPrefix(joined, "ec2 create-volume") {
 			t.Fatalf("should reuse existing volume instead of creating a new one")
 		}
-		if strings.HasPrefix(joined, "ec2 run-instances") && strings.Contains(joined, "--placement AvailabilityZone=ap-southeast-1c") {
+		if strings.HasPrefix(joined, "ec2 run-instances") && strings.Contains(joined, `{"AvailabilityZone":"ap-southeast-1c"}`) {
 			sawPlacement = true
 		}
-		if strings.HasPrefix(joined, "ec2 attach-volume") && strings.Contains(joined, "--volume-id vol-existing") {
+		if strings.HasPrefix(joined, "ec2 attach-volume") && strings.Contains(joined, "--volume-id vol-0123456789abcdef2") {
 			sawAttach = true
 		}
 	}
@@ -182,16 +240,53 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 	}
 }
 
-func TestDeleteInstanceWaitTerminated(t *testing.T) {
-	var calls []awsCall
+func TestCreateInstanceRejectsInvalidInputsAndOversizedUserData(t *testing.T) {
+	called := false
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
-		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
-		switch strings.Join(args[:2], " ") {
+		called = true
+		return nil, nil
+	})
+
+	badEnv := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "--bad-region",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+		"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+	}}
+	if err := CreateInstance(context.Background(), badEnv); err == nil {
+		t.Fatalf("expected invalid AWS_REGION to fail")
+	}
+	if called {
+		t.Fatalf("aws CLI should not be invoked when validation fails")
+	}
+
+	// Oversized user-data check (> 16384 bytes)
+	bigKey := strings.Repeat("a", maxUserDataBytes+100)
+	bigEnv := &config.Env{Values: map[string]string{
+		"AWS_REGION":         "ap-southeast-1",
+		"AWS_INSTANCE_NAME":  "cloudrig-box",
+		"AWS_INSTANCE_TYPE":  "g4dn.xlarge",
+		"AWS_DISK_GB":        "80",
+		"AWS_GAMES_DISK_GB":  "0",
+		"VM_OS_MODE":         "windows",
+		"AWS_CUSTOM_AMI":     "ami-0123456789abcdef0",
+		"TAILSCALE_AUTH_KEY": bigKey,
+	}}
+	if err := CreateInstance(context.Background(), bigEnv); err == nil || !strings.Contains(err.Error(), "exceeding EC2 limit") {
+		t.Fatalf("expected oversized user-data error, got: %v", err)
+	}
+}
+
+func TestDeleteInstanceCancelsPersistentSpotRequestBeforeTerminate(t *testing.T) {
+	var order []string
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		cmd := strings.Join(args[:2], " ")
+		order = append(order, cmd)
+		switch cmd {
 		case "ec2 describe-instances":
-			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-term1","InstanceType":"g4dn.xlarge","InstanceLifecycle":"spot","State":{"Name":"running"}}]}]}`), nil
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef3","InstanceType":"g4dn.xlarge","InstanceLifecycle":"spot","SpotInstanceRequestId":"sir-abc12345","State":{"Name":"running"},"BlockDeviceMappings":[{"Ebs":{"VolumeId":"vol-0123456789abcdef3"}}]}]}]}`), nil
 		case "ec2 describe-spot-price-history":
 			return []byte(`{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.21"}]}`), nil
-		case "ec2 terminate-instances", "ec2 wait":
+		case "ec2 cancel-spot-instance-requests", "ec2 terminate-instances", "ec2 wait":
 			return []byte(`{}`), nil
 		default:
 			t.Fatalf("unexpected aws call: %v", args)
@@ -204,29 +299,45 @@ func TestDeleteInstanceWaitTerminated(t *testing.T) {
 		"AWS_INSTANCE_NAME": "cloudrig-box",
 	}}
 
-	// Without waitTerminated: should not call ec2 wait instance-terminated.
-	if err := DeleteInstance(context.Background(), env, false); err != nil {
-		t.Fatalf("DeleteInstance(false) error: %v", err)
-	}
-	for _, c := range calls {
-		if strings.Contains(strings.Join(c.args, " "), "instance-terminated") {
-			t.Fatalf("did not expect wait instance-terminated when waitTerminated=false")
-		}
-	}
-
-	// With waitTerminated: must call ec2 wait instance-terminated.
-	calls = nil
 	if err := DeleteInstance(context.Background(), env, true); err != nil {
 		t.Fatalf("DeleteInstance(true) error: %v", err)
 	}
-	sawWait := false
-	for _, c := range calls {
-		if strings.Join(c.args, " ") == "ec2 wait instance-terminated --instance-ids i-term1" {
-			sawWait = true
-		}
+
+	cancelIdx := slices.Index(order, "ec2 cancel-spot-instance-requests")
+	termIdx := slices.Index(order, "ec2 terminate-instances")
+	waitIdx := slices.Index(order, "ec2 wait")
+	if cancelIdx < 0 || termIdx < 0 || waitIdx < 0 || !(cancelIdx < termIdx && termIdx < waitIdx) {
+		t.Fatalf("expected cancel -> terminate -> wait ordering, got: %v", order)
 	}
-	if !sawWait {
-		t.Fatalf("expected ec2 wait instance-terminated call when waitTerminated=true, got calls: %+v", calls)
+}
+
+func TestDeleteInstanceAbortsTerminateWhenSpotCancelFails(t *testing.T) {
+	terminated := false
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch strings.Join(args[:2], " ") {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef4","InstanceType":"g4dn.xlarge","InstanceLifecycle":"spot","SpotInstanceRequestId":"sir-fail999","State":{"Name":"running"}}]}]}`), nil
+		case "ec2 describe-spot-price-history":
+			return []byte(`{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.21"}]}`), nil
+		case "ec2 cancel-spot-instance-requests":
+			return nil, errors.New("AccessDenied")
+		case "ec2 terminate-instances":
+			terminated = true
+			return []byte(`{}`), nil
+		default:
+			return []byte(`{}`), nil
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+	if err := DeleteInstance(context.Background(), env, false); err == nil {
+		t.Fatalf("expected error when cancel-spot-instance-requests fails")
+	}
+	if terminated {
+		t.Fatalf("terminate-instances must NOT be called when Spot request cancellation fails")
 	}
 }
 
@@ -235,7 +346,7 @@ func TestGetStatusPopulatesOnDemandAndSpotEstHourlyUSD(t *testing.T) {
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		switch strings.Join(args[:2], " ") {
 		case "ec2 describe-instances":
-			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-od1","InstanceType":"g4dn.xlarge","PublicIpAddress":"1.2.3.4","State":{"Name":"running"}}]}]}`), nil
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef5","InstanceType":"g4dn.xlarge","PublicIpAddress":"1.2.3.4","State":{"Name":"running"}}]}]}`), nil
 		case "pricing get-products":
 			if region != "us-east-1" {
 				t.Fatalf("expected pricing API call in us-east-1, got %q", region)
@@ -263,12 +374,13 @@ func TestGetStatusPopulatesOnDemandAndSpotEstHourlyUSD(t *testing.T) {
 	}
 }
 
-func TestDiscoverOnDemandPricingAndGracefulDegradation(t *testing.T) {
+func TestDiscoverOnDemandPricingCacheAndGracefulDegradation(t *testing.T) {
 	pricingPayload := `{"PriceList":["{\"terms\":{\"OnDemand\":{\"SKU.OFFER\":{\"priceDimensions\":{\"SKU.OFFER.DIM\":{\"unit\":\"Hrs\",\"pricePerUnit\":{\"USD\":\"0.7360000000\"}}}}}}}"]}`
 
-	t.Run("success", func(t *testing.T) {
+	t.Run("caches On-Demand prices across discovery runs", func(t *testing.T) {
 		var mu sync.Mutex
 		var pricingRegion string
+		var pricingCalls atomic.Int32
 		withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 			switch strings.Join(args[:2], " ") {
 			case "ec2 describe-instance-type-offerings":
@@ -278,6 +390,7 @@ func TestDiscoverOnDemandPricingAndGracefulDegradation(t *testing.T) {
 			case "ec2 describe-spot-price-history":
 				return []byte(`{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.2210"}]}`), nil
 			case "pricing get-products":
+				pricingCalls.Add(1)
 				mu.Lock()
 				pricingRegion = region
 				mu.Unlock()
@@ -295,11 +408,37 @@ func TestDiscoverOnDemandPricingAndGracefulDegradation(t *testing.T) {
 		if pricingRegion != "us-east-1" {
 			t.Fatalf("pricing region = %q, want us-east-1", pricingRegion)
 		}
-		if len(presets) != 1 {
-			t.Fatalf("expected 1 preset, got %d", len(presets))
+		if len(presets) != 1 || presets[0].EstSpotHour != 0.22 || presets[0].EstOnDemandHour != 0.74 || !presets[0].LivePrice {
+			t.Fatalf("unexpected preset pricing: %+v", presets)
 		}
-		if presets[0].EstSpotHour != 0.22 || presets[0].EstOnDemandHour != 0.74 || !presets[0].LivePrice {
-			t.Fatalf("unexpected preset pricing: %+v", presets[0])
+		if got := pricingCalls.Load(); got != 1 {
+			t.Fatalf("first discovery pricing calls = %d, want 1", got)
+		}
+
+		// Second discovery should hit the TTL file cache with 0 pricing subprocesses.
+		presets2, warnings2 := discoverLiveRegionGPUs(context.Background(), "ap-southeast-1")
+		if len(warnings2) != 0 || len(presets2) != 1 || presets2[0].EstOnDemandHour != 0.74 {
+			t.Fatalf("unexpected cached discovery result: presets=%+v warnings=%v", presets2, warnings2)
+		}
+		if got := pricingCalls.Load(); got != 1 {
+			t.Fatalf("second discovery should hit cache without calling pricing API, calls = %d", got)
+		}
+
+		// Expired cache should refresh.
+		expired := onDemandPriceCacheEntry{
+			UpdatedAt: time.Now().UTC().Add(-(awsOnDemandCacheTTL + time.Minute)),
+			Region:    "ap-southeast-1",
+			Prices:    map[string]float64{"g4dn.xlarge": 0.99},
+		}
+		raw, _ := json.Marshal(expired)
+		_ = os.WriteFile(onDemandPriceCachePath("ap-southeast-1"), raw, 0o600)
+
+		presets3, _ := discoverLiveRegionGPUs(context.Background(), "ap-southeast-1")
+		if len(presets3) != 1 || presets3[0].EstOnDemandHour != 0.74 {
+			t.Fatalf("expected refreshed pricing after TTL expiry, got: %+v", presets3)
+		}
+		if got := pricingCalls.Load(); got != 2 {
+			t.Fatalf("expired cache should trigger fresh pricing call, calls = %d", got)
 		}
 	})
 

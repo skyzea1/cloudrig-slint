@@ -305,10 +305,7 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func extractSerialBootstrapLines(raw string) (bool, []string) {
-	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
-		strings.Contains(raw, "C:\\cloudrig-ready") ||
-		strings.Contains(raw, "cloudrig-ready")
+func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
 	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
 	var relevant []string
 	var nonEmpty []string
@@ -319,7 +316,27 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 		}
 		nonEmpty = append(nonEmpty, t)
 		low := strings.ToLower(t)
+
+		isFailureLine := strings.Contains(low, "[cloudrig] bootstrap failed") ||
+			strings.Contains(low, "c:\\cloudrig-failed") ||
+			strings.Contains(low, "cloudrig-failed")
+		isReadyLine := strings.Contains(low, "[cloudrig] bootstrap complete") ||
+			((strings.Contains(low, "c:\\cloudrig-ready") || strings.Contains(low, "cloudrig-ready")) &&
+				!strings.Contains(low, "remove-item") &&
+				!strings.Contains(low, "if not exist") &&
+				!strings.Contains(low, "not created") &&
+				!strings.Contains(low, "skipping"))
+
+		if isFailureLine {
+			failed = true
+			ready = false
+		} else if isReadyLine {
+			ready = true
+			failed = false
+		}
+
 		if strings.Contains(low, "[cloudrig]") ||
+			strings.Contains(low, "cloudrig-failed") ||
 			strings.Contains(low, "startup-script") ||
 			strings.Contains(low, "reinstall") ||
 			strings.Contains(low, "tailscale") ||
@@ -342,7 +359,15 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script console output..."}
 	}
-	return ready, chosen
+	if failed {
+		ready = false
+	}
+	return ready, failed, chosen
+}
+
+func extractSerialBootstrapLines(raw string) (bool, []string) {
+	ready, failed, lines := parseSerialBootstrapStatus(raw)
+	return ready && !failed, lines
 }
 
 func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
@@ -354,7 +379,9 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 				return printJSONOrFail(out, bs)
 			}
 			state := "INSTALLING"
-			if bs.Ready {
+			if bs.Failed {
+				state = "FAILED"
+			} else if bs.Ready {
 				state = "READY"
 			}
 			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -387,17 +414,20 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 			out.Fail(err)
 			return 1
 		}
-		ready, lines := extractSerialBootstrapLines(serialRaw)
+		ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
 		bs := &stream.BootstrapStatus{
-			Host:  st.ExternalIP,
-			Ready: ready,
-			Lines: lines,
+			Host:   st.ExternalIP,
+			Ready:  ready && !failed,
+			Failed: failed,
+			Lines:  lines,
 		}
 		if out.JSON {
 			return printJSONOrFail(out, bs)
 		}
 		state := "INSTALLING (GCP Serial Console)"
-		if bs.Ready {
+		if bs.Failed {
+			state = "FAILED (GCP Serial Console)"
+		} else if bs.Ready {
 			state = "READY"
 		}
 		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -418,21 +448,24 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 		return 1
 	}
 	if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
-		ready, lines := extractSerialBootstrapLines(consoleRaw)
+		ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
 		host := st.ExternalIP
 		if host == "" {
 			host = st.InstanceID
 		}
 		bs := &stream.BootstrapStatus{
-			Host:  host,
-			Ready: ready,
-			Lines: lines,
+			Host:   host,
+			Ready:  ready && !failed,
+			Failed: failed,
+			Lines:  lines,
 		}
 		if out.JSON {
 			return printJSONOrFail(out, bs)
 		}
 		state := "INSTALLING (AWS EC2 Console)"
-		if bs.Ready {
+		if bs.Failed {
+			state = "FAILED (AWS EC2 Console)"
+		} else if bs.Ready {
 			state = "READY"
 		}
 		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -953,12 +986,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		if includeResources {
 			n, err := aws.DeleteRelatedVolumes(ctx, env)
-			if err != nil {
-				out.Fail(err)
-				return 1
-			}
 			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
+			}
+			if err != nil {
+				out.Warn("Could not delete related EBS volumes: " + err.Error())
 			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")

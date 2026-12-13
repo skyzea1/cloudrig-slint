@@ -10,16 +10,17 @@ import (
 
 // BootstrapStatus reports live VM bootstrap readiness and recent log lines.
 type BootstrapStatus struct {
-	Host  string   `json:"host"`
-	Ready bool     `json:"ready"`
-	Lines []string `json:"lines"`
+	Host   string   `json:"host"`
+	Ready  bool     `json:"ready"`
+	Failed bool     `json:"failed,omitempty"`
+	Lines  []string `json:"lines"`
 }
 
 // buildBootstrapLogSSHSpec returns the SSH target user and remote command for
 // inspecting bootstrap readiness and recent log lines on Linux or Windows VMs.
 func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
 	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
-		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
+		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-failed') { Write-Output '__FAILED__' } elseif (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
 		return "Administrator@" + host, remoteCmd
 	}
 	remoteCmd = "if [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
@@ -29,11 +30,19 @@ func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
 func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 	rawLines := strings.Split(strings.TrimRight(raw, "\r\n"), "\n")
 	ready := false
+	failed := false
 	lines := make([]string, 0, len(rawLines))
 	for _, l := range rawLines {
 		trimmed := strings.TrimSpace(l)
+		if trimmed == "__FAILED__" {
+			failed = true
+			ready = false
+			continue
+		}
 		if trimmed == "__READY__" {
-			ready = true
+			if !failed {
+				ready = true
+			}
 			continue
 		}
 		if trimmed == "__INSTALLING__" {
@@ -41,7 +50,7 @@ func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 		}
 		lines = append(lines, strings.TrimRight(l, "\r"))
 	}
-	return &BootstrapStatus{Host: host, Ready: ready, Lines: lines}
+	return &BootstrapStatus{Host: host, Ready: ready && !failed, Failed: failed, Lines: lines}
 }
 
 // FetchBootstrapLog queries the cloud VM over Tailscale SSH for bootstrap
