@@ -38,15 +38,31 @@ mod win_icon {
         let (v1x, v1y) = (px - bx, py - by);
         let (v2x, v2y) = (px - cx, py - cy);
 
-        let t0 = clamp((v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y + 1e-12), 0.0, 1.0);
-        let t1 = clamp((v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y + 1e-12), 0.0, 1.0);
-        let t2 = clamp((v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y + 1e-12), 0.0, 1.0);
+        let t0 = clamp(
+            (v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y + 1e-12),
+            0.0,
+            1.0,
+        );
+        let t1 = clamp(
+            (v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y + 1e-12),
+            0.0,
+            1.0,
+        );
+        let t2 = clamp(
+            (v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y + 1e-12),
+            0.0,
+            1.0,
+        );
 
         let (pq0x, pq0y) = (v0x - e0x * t0, v0y - e0y * t0);
         let (pq1x, pq1y) = (v1x - e1x * t1, v1y - e1y * t1);
         let (pq2x, pq2y) = (v2x - e2x * t2, v2y - e2y * t2);
 
-        let s = if (e0x * e2y - e0y * e2x) >= 0.0 { 1.0 } else { -1.0 };
+        let s = if (e0x * e2y - e0y * e2x) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         let d0 = pq0x * pq0x + pq0y * pq0y;
         let d1 = pq1x * pq1x + pq1y * pq1y;
         let d2 = pq2x * pq2x + pq2y * pq2y;
@@ -55,7 +71,11 @@ mod win_icon {
         let c2 = s * (v2x * e2y - v2y * e2x);
         let d = d0.min(d1).min(d2);
         let c = c0.min(c1).min(c2);
-        if c > 0.0 { -d.sqrt() } else { d.sqrt() }
+        if c > 0.0 {
+            -d.sqrt()
+        } else {
+            d.sqrt()
+        }
     }
 
     fn blend(bg: [f32; 4], fg: [f32; 3], alpha: f32) -> [f32; 4] {
@@ -106,7 +126,11 @@ mod win_icon {
                     let ct = clamp((nx + 0.6) / 1.2, 0.0, 1.0);
                     col = blend(
                         col,
-                        [lerp(37.0, 56.0, ct), lerp(99.0, 189.0, ct), lerp(235.0, 248.0, ct)],
+                        [
+                            lerp(37.0, 56.0, ct),
+                            lerp(99.0, 189.0, ct),
+                            lerp(235.0, 248.0, ct),
+                        ],
                         cloud_alpha,
                     );
                 }
@@ -123,7 +147,11 @@ mod win_icon {
                     let bt = clamp((ny + 0.34) / 0.80, 0.0, 1.0);
                     col = blend(
                         col,
-                        [lerp(255.0, 251.0, bt), lerp(255.0, 191.0, bt), lerp(255.0, 36.0, bt)],
+                        [
+                            lerp(255.0, 251.0, bt),
+                            lerp(255.0, 191.0, bt),
+                            lerp(255.0, 36.0, bt),
+                        ],
                         bolt_alpha,
                     );
                 }
