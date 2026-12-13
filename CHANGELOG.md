@@ -2,6 +2,19 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.0) — 2026-12-13
+- **Stdin & Restricted-File Secret Handling (`#47`):**
+  - Added `cloudrig config set --stdin` (supporting both `KEY=VALUE` lines and JSON objects) and `config.IsSecretKey`, rejecting secret keys (`GITHUB_TOKEN`, `TAILSCALE_AUTH_KEY`, `SUNSHINE_PASS`, `WIN_PASSWORD`) passed via CLI positional arguments so credentials never appear in process `argv`.
+  - Updated the Rust GUI `save_config_batch` worker to pipe config updates over `stdin` (`cloudrig config set --json --stdin`).
+  - Updated Linux (`lib/bootstrap.sh`) and Windows (`BuildWindowsBootScript`, `BuildWindowsBootstrapScript`, `lib/windows-bootstrap.ps1`) scripts to pass `TAILSCALE_AUTH_KEY` via restricted temporary files (`umask 077` / `0600` on Linux with cleanup trap; `icacls` SYSTEM/Admins-only ACL on Windows with `finally` cleanup) using `--authkey=file:...`.
+- **GCP Cloud Billing Field Mask & Atomic Global Region Cache (`#15`):**
+  - Added a `fields` projection mask on Cloud Billing Catalog API requests (preserving `resourceFamily` for `#9`'s early `Compute` filter), cutting catalog payload bytes by ~90%.
+  - Aggregated SKU pricing across all regions in a single pass and persisted an atomic 6-hour `cloudrig-gcp-billing-global.json` cache so region switches serve live pricing from disk with zero extra billing API calls.
+- **Virtualized GUI Log Ring Buffer & `ListView` (`#42`):**
+  - Replaced `O(M * N)` log syncing in `gui/src/controller.rs` with a pre-classified `VecDeque` `LogBuffer` ring buffer (600-line cap), batched single-pass `sync_log_models`, persistent `VecModel` reuse, and virtualized Slint `ListView` in `gui/ui/tabs/logs_tab.slint` (~82x faster 600-line bursts).
+- **Version Rollover & Documentation:**
+  - Automated semantic minor rollover from `v0.7.9` → `v0.8.0`; updated `README.md` for `cloudrig config set --stdin`, secret-free CLI/VM bootstrap handling, global billing cache, and virtualized logs.
+
 ## [v0.7.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.9) — 2026-12-13
 - **Windows 11 Pro First-Boot Handoff & Bootstrap Hardening (`#38`):**
   - Staged `C:\ProgramData\CloudRig\bootstrap.ps1`, `C:\ProgramData\CloudRig\boot.ps1`, and `SetupComplete.cmd` prior to reboot across both GCP and AWS default Windows 11 Pro launches, registering the `CloudRigBoot` scheduled task with GCP metadata and AWS EC2 IMDSv2/IMDSv1 support and removing bash `set -x` secret tracing.
