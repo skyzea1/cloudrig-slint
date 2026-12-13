@@ -240,7 +240,7 @@ impl AppController {
                     .update_info
                     .as_ref()
                     .map(|u| u.release_url.as_str())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| updater::validate_release_url(s).is_ok())
                     .unwrap_or(updater::RELEASES_PAGE_URL);
                 backend::open_url(url);
             });
@@ -1427,9 +1427,20 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
+        let Some((
+            asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
+            release_url,
+            latest_ver,
+            asset_size,
+        )) = self.update_info.as_ref().map(|info| {
             (
                 info.asset_api_url.clone(),
+                info.asset_name.clone(),
+                info.checksums_api_url.clone(),
+                info.signature_api_url.clone(),
                 info.release_url.clone(),
                 info.latest_version.clone(),
                 info.asset_size,
@@ -1438,7 +1449,12 @@ impl AppController {
             return;
         };
         if asset_url.is_empty() {
-            backend::open_url(&release_url);
+            let safe_url = if updater::validate_release_url(&release_url).is_ok() {
+                release_url.as_str()
+            } else {
+                updater::RELEASES_PAGE_URL
+            };
+            backend::open_url(safe_url);
             return;
         }
         self.updating = true;
@@ -1451,10 +1467,17 @@ impl AppController {
         state.set_banner_ok(true);
         state.set_banner_text(init_msg.into());
         let token = state.get_github_token().to_string();
-        self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Starting verified update download for CloudRig {latest_ver}..."),
+        );
         updater::apply_update(
             self.tx.clone(),
             asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
             latest_ver,
             asset_size,
             token,

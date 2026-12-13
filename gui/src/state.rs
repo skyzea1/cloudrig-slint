@@ -376,8 +376,11 @@ pub struct UpdateInfo {
     pub update_available: bool,
     pub release_url: String,
     pub release_notes: String,
+    pub asset_name: String,
     pub asset_api_url: String,
     pub asset_size: u64,
+    pub checksums_api_url: String,
+    pub signature_api_url: String,
     pub private_hint: Option<String>,
     pub error: Option<String>,
 }

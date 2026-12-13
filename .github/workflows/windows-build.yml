@@ -72,12 +72,93 @@ jobs:
         with:
           workspaces: gui
 
+      - name: Derive Ed25519 release public key
+        id: signing_key
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_SIGNING_KEY)) {
+            throw "RELEASE_SIGNING_KEY secret is not configured. Generate an Ed25519 private key (32-byte seed hex/base64, 64-byte private key hex/base64, or PKCS#8 PEM) and add it to repository Actions secrets as RELEASE_SIGNING_KEY."
+          }
+          $script = @'
+          package main
+
+          import (
+          	"crypto/ed25519"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/hex"
+          	"encoding/pem"
+          	"fmt"
+          	"os"
+          	"strings"
+          )
+
+          func parseKey(raw string) (ed25519.PrivateKey, error) {
+          	s := strings.TrimSpace(raw)
+          	if strings.Contains(s, "BEGIN ") {
+          		block, _ := pem.Decode([]byte(s))
+          		if block == nil {
+          			return nil, fmt.Errorf("invalid PEM block")
+          		}
+          		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+          		if err != nil {
+          			return nil, err
+          		}
+          		priv, ok := k.(ed25519.PrivateKey)
+          		if !ok {
+          			return nil, fmt.Errorf("PEM key is not Ed25519")
+          		}
+          		return priv, nil
+          	}
+          	if b, err := hex.DecodeString(s); err == nil {
+          		if len(b) == ed25519.SeedSize {
+          			return ed25519.NewKeyFromSeed(b), nil
+          		}
+          		if len(b) == ed25519.PrivateKeySize {
+          			return ed25519.PrivateKey(b), nil
+          		}
+          	}
+          	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+          		if len(b) == ed25519.SeedSize {
+          			return ed25519.NewKeyFromSeed(b), nil
+          		}
+          		if len(b) == ed25519.PrivateKeySize {
+          			return ed25519.PrivateKey(b), nil
+          		}
+          	}
+          	return nil, fmt.Errorf("unsupported Ed25519 private key format")
+          }
+
+          func main() {
+          	priv, err := parseKey(os.Getenv("RELEASE_SIGNING_KEY"))
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "parse RELEASE_SIGNING_KEY: %v\n", err)
+          		os.Exit(1)
+          	}
+          	pub := priv.Public().(ed25519.PublicKey)
+          	fmt.Print(hex.EncodeToString(pub))
+          }
+          '@
+          $tmpGo = Join-Path $env:RUNNER_TEMP "derive_pubkey.go"
+          [System.IO.File]::WriteAllText($tmpGo, $script, [System.Text.UTF8Encoding]::new($false))
+          $pubkey = (go run $tmpGo).Trim()
+          Remove-Item $tmpGo -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0 -or $pubkey.Length -ne 64) {
+            throw "Failed to derive 64-char Ed25519 public key hex from RELEASE_SIGNING_KEY."
+          }
+          "pubkey=$pubkey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Embedded Ed25519 release public key: $pubkey"
+
       - name: Build single-file Rust Slint GUI (cloudrig-slint-gui.exe)
         shell: pwsh
         working-directory: gui
         env:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
+          CLOUDRIG_RELEASE_PUBKEY: ${{ steps.signing_key.outputs.pubkey }}
         run: |
+          cargo test
           cargo build --release
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
@@ -123,6 +204,119 @@ jobs:
           }
           if (-not (Test-Path "release/cloudrig-setup-$tag.exe")) {
             throw "Expected installer release/cloudrig-setup-$tag.exe was not created."
+          }
+
+      - name: Generate and sign SHA256SUMS.txt
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $assets = @(
+            "cloudrig-setup-$tag.exe",
+            "cloudrig-slint-gui-$tag.exe",
+            "cloudrig-slint-cli-$tag.exe",
+            "cloudrig-slint-x64-$tag.zip"
+          )
+          $lines = @()
+          foreach ($name in $assets) {
+            $path = Join-Path "release" $name
+            if (-not (Test-Path $path)) {
+              throw "Missing release asset for checksum manifest: $path"
+            }
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$hash  $name"
+          }
+          $manifestPath = (Resolve-Path "release").Path + "\SHA256SUMS.txt"
+          $sigPath = (Resolve-Path "release").Path + "\SHA256SUMS.txt.sig"
+          $manifestContent = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText($manifestPath, $manifestContent, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $manifestPath
+
+          $script = @'
+          package main
+
+          import (
+          	"crypto/ed25519"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/hex"
+          	"encoding/pem"
+          	"fmt"
+          	"os"
+          	"strings"
+          )
+
+          func parseKey(raw string) (ed25519.PrivateKey, error) {
+          	s := strings.TrimSpace(raw)
+          	if strings.Contains(s, "BEGIN ") {
+          		block, _ := pem.Decode([]byte(s))
+          		if block == nil {
+          			return nil, fmt.Errorf("invalid PEM block")
+          		}
+          		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+          		if err != nil {
+          			return nil, err
+          		}
+          		priv, ok := k.(ed25519.PrivateKey)
+          		if !ok {
+          			return nil, fmt.Errorf("PEM key is not Ed25519")
+          		}
+          		return priv, nil
+          	}
+          	if b, err := hex.DecodeString(s); err == nil {
+          		if len(b) == ed25519.SeedSize {
+          			return ed25519.NewKeyFromSeed(b), nil
+          		}
+          		if len(b) == ed25519.PrivateKeySize {
+          			return ed25519.PrivateKey(b), nil
+          		}
+          	}
+          	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+          		if len(b) == ed25519.SeedSize {
+          			return ed25519.NewKeyFromSeed(b), nil
+          		}
+          		if len(b) == ed25519.PrivateKeySize {
+          			return ed25519.PrivateKey(b), nil
+          		}
+          	}
+          	return nil, fmt.Errorf("unsupported Ed25519 private key format")
+          }
+
+          func main() {
+          	if len(os.Args) != 3 {
+          		fmt.Fprintf(os.Stderr, "usage: sign <manifest> <sig_out>\n")
+          		os.Exit(1)
+          	}
+          	priv, err := parseKey(os.Getenv("RELEASE_SIGNING_KEY"))
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "parse RELEASE_SIGNING_KEY: %v\n", err)
+          		os.Exit(1)
+          	}
+          	data, err := os.ReadFile(os.Args[1])
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "read manifest: %v\n", err)
+          		os.Exit(1)
+          	}
+          	sig := ed25519.Sign(priv, data)
+          	pub := priv.Public().(ed25519.PublicKey)
+          	if !ed25519.Verify(pub, data, sig) {
+          		fmt.Fprintf(os.Stderr, "self-verification of Ed25519 signature failed\n")
+          		os.Exit(1)
+          	}
+          	if err := os.WriteFile(os.Args[2], []byte(hex.EncodeToString(sig)+"\n"), 0644); err != nil {
+          		fmt.Fprintf(os.Stderr, "write signature: %v\n", err)
+          		os.Exit(1)
+          	}
+          }
+          '@
+          $tmpGo = Join-Path $env:RUNNER_TEMP "sign_manifest.go"
+          [System.IO.File]::WriteAllText($tmpGo, $script, [System.Text.UTF8Encoding]::new($false))
+          go run $tmpGo $manifestPath $sigPath
+          Remove-Item $tmpGo -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sigPath)) {
+            throw "Failed to sign SHA256SUMS.txt."
           }
 
       - name: Upload Windows portable bundle (Actions artifact)
@@ -188,6 +382,7 @@ jobs:
           $lines += '- **Portable Single-File Slint GUI:** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
           $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
+          $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
           $lines += ''
           if ($prev) {
             $lines += "**Full Changelog:** https://github.com/$repo/compare/$prev...$tag"
@@ -209,3 +404,5 @@ jobs:
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
+            release/SHA256SUMS.txt
+            release/SHA256SUMS.txt.sig
