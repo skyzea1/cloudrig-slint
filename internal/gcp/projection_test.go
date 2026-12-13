@@ -575,12 +575,15 @@ func TestCheckGPUQuotasProjections(t *testing.T) {
 
 func TestWatchdogProjections(t *testing.T) {
 	var (
+		mu         sync.Mutex
 		getFields  string
 		opFields   string
 		listFields string
 		postCalled bool
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies/rig-existing-daily-stop":
 			getFields = r.URL.Query().Get("fields")
@@ -623,18 +626,29 @@ func TestWatchdogProjections(t *testing.T) {
 	ctx := context.Background()
 
 	ref, err := c.EnsureDailyStopSchedule(ctx, "rig-existing", "0 4 * * *", "UTC")
-	if err != nil || ref == "" || getFields != fieldsResourcePolicy {
-		t.Fatalf("EnsureDailyStopSchedule existing: ref=%q err=%v fields=%q", ref, err, getFields)
+	mu.Lock()
+	gotGetFields := getFields
+	mu.Unlock()
+	if err != nil || ref == "" || gotGetFields != fieldsResourcePolicy {
+		t.Fatalf("EnsureDailyStopSchedule existing: ref=%q err=%v fields=%q", ref, err, gotGetFields)
 	}
 
 	ref2, err := c.EnsureDailyStopSchedule(ctx, "rig-new", "0 4 * * *", "UTC")
-	if err != nil || ref2 == "" || !postCalled || getFields != fieldsResourcePolicy || opFields != fieldsOperation {
-		t.Fatalf("EnsureDailyStopSchedule new: ref=%q err=%v postCalled=%v fields=%q opFields=%q", ref2, err, postCalled, getFields, opFields)
+	mu.Lock()
+	gotGetFields2 := getFields
+	gotOpFields := opFields
+	gotPostCalled := postCalled
+	mu.Unlock()
+	if err != nil || ref2 == "" || !gotPostCalled || gotGetFields2 != fieldsResourcePolicy || gotOpFields != fieldsOperation {
+		t.Fatalf("EnsureDailyStopSchedule new: ref=%q err=%v postCalled=%v fields=%q opFields=%q", ref2, err, gotPostCalled, gotGetFields2, gotOpFields)
 	}
 
 	policies, err := c.ListResourcePolicies(ctx)
-	if err != nil || len(policies) != 1 || policies[0].Schedule != "0 4 * * *" || policies[0].TimeZone != "UTC" || listFields != fieldsResourcePoliciesList {
-		t.Fatalf("ListResourcePolicies: err=%v policies=%+v fields=%q", err, policies, listFields)
+	mu.Lock()
+	gotListFields := listFields
+	mu.Unlock()
+	if err != nil || len(policies) != 1 || policies[0].Schedule != "0 4 * * *" || policies[0].TimeZone != "UTC" || gotListFields != fieldsResourcePoliciesList {
+		t.Fatalf("ListResourcePolicies: err=%v policies=%+v fields=%q", err, policies, gotListFields)
 	}
 }
 

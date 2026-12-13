@@ -1244,11 +1244,15 @@ func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureDailyStopSchedule failed: %v", err)
 	}
-	if !created {
+	mu.Lock()
+	gotCreated := created
+	gotPolls := opPolls
+	mu.Unlock()
+	if !gotCreated {
 		t.Fatalf("expected resourcePolicy POST")
 	}
-	if opPolls < 2 {
-		t.Fatalf("expected regional operation to be polled until DONE, got %d polls", opPolls)
+	if gotPolls < 2 {
+		t.Fatalf("expected regional operation to be polled until DONE, got %d polls", gotPolls)
 	}
 	wantRef := "projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop"
 	if ref != wantRef {
@@ -1257,9 +1261,12 @@ func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
 }
 
 func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
+	var mu sync.Mutex
 	var calls []string
 	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1289,7 +1296,9 @@ func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
 	if _, err := c.EnsureDailyStopSchedule(context.Background(), "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur"); err != nil {
 		t.Fatalf("EnsureDailyStopSchedule drift recreate failed: %v", err)
 	}
+	mu.Lock()
 	joined := strings.Join(calls, "\n")
+	mu.Unlock()
 	for _, want := range []string{
 		"POST /projects/demo-proj/zones/asia-southeast1-b/instances/cloudrig-box/removeResourcePolicies",
 		"DELETE /projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop",
