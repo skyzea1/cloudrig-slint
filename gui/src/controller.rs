@@ -1427,14 +1427,18 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
-            (
-                info.asset_api_url.clone(),
-                info.release_url.clone(),
-                info.latest_version.clone(),
-                info.asset_size,
-            )
-        }) else {
+        let Some((asset_name, asset_url, checksum_url, release_url, latest_ver, asset_size)) =
+            self.update_info.as_ref().map(|info| {
+                (
+                    info.asset_name.clone(),
+                    info.asset_api_url.clone(),
+                    info.checksum_api_url.clone(),
+                    info.release_url.clone(),
+                    info.latest_version.clone(),
+                    info.asset_size,
+                )
+            })
+        else {
             return;
         };
         if asset_url.is_empty() {
@@ -1454,7 +1458,9 @@ impl AppController {
         self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
         updater::apply_update(
             self.tx.clone(),
+            asset_name,
             asset_url,
+            checksum_url,
             latest_ver,
             asset_size,
             token,

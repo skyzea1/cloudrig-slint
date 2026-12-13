@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-windows:
@@ -125,6 +127,36 @@ jobs:
             throw "Expected installer release/cloudrig-setup-$tag.exe was not created."
           }
 
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $assets = @(
+            "cloudrig-setup-$tag.exe",
+            "cloudrig-slint-gui-$tag.exe",
+            "cloudrig-slint-cli-$tag.exe",
+            "cloudrig-slint-x64-$tag.zip"
+          )
+          $checksumLines = foreach ($name in $assets) {
+            $path = Join-Path "release" $name
+            if (-not (Test-Path $path)) {
+              throw "Expected release asset not found for SHA-256 hashing: $path"
+            }
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $checksumLines -join "`n" | Set-Content -Path "release/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "release/SHA256SUMS.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/cloudrig-setup-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
+            release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
+
       - name: Upload Windows portable bundle (Actions artifact)
         uses: actions/upload-artifact@v4
         with:
@@ -188,6 +220,19 @@ jobs:
           $lines += '- **Portable Single-File Slint GUI:** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
           $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
+          $lines += '- **SHA-256 Checksums:** `SHA256SUMS.txt`'
+          $lines += ''
+          $lines += '### Verification'
+          $lines += 'Verify a downloaded file against `SHA256SUMS.txt` in PowerShell:'
+          $lines += '```powershell'
+          $lines += "Get-FileHash -Algorithm SHA256 .\cloudrig-setup-$tag.exe"
+          $lines += 'Get-Content .\SHA256SUMS.txt'
+          $lines += '```'
+          $lines += ''
+          $lines += 'Verify GitHub build provenance attestation with the GitHub CLI:'
+          $lines += '```powershell'
+          $lines += "gh attestation verify .\cloudrig-setup-$tag.exe --repo $repo"
+          $lines += '```'
           $lines += ''
           if ($prev) {
             $lines += "**Full Changelog:** https://github.com/$repo/compare/$prev...$tag"
@@ -209,3 +254,4 @@ jobs:
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
+            release/SHA256SUMS.txt
