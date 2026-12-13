@@ -10,6 +10,12 @@ set -euo pipefail
 LOG="/var/log/cloudrig-bootstrap.log"
 exec > >(tee -a "$LOG") 2>&1
 
+READY_FILE="/var/lib/cloudrig/cloudrig-ready"
+if [ -f "$READY_FILE" ]; then
+  echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — skipping."
+  exit 0
+fi
+
 echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"
 
 TS_AUTH_KEY="${CLOUDRIG_TS_AUTH_KEY:-}"
@@ -18,6 +24,32 @@ IDLE_MIN="${CLOUDRIG_IDLE_MIN:-15}"
 MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
 SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
 SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
+GAME_RES="${CLOUDRIG_GAME_RES:-1920x1080}"
+
+if [[ ! "$IDLE_MIN" =~ ^[0-9]+$ ]]; then
+  echo "[cloudrig] [WARN] Invalid CLOUDRIG_IDLE_MIN='$IDLE_MIN' — falling back to 15"
+  IDLE_MIN=15
+else
+  IDLE_MIN=$((10#$IDLE_MIN))
+fi
+
+if [[ ! "$MAX_SESSION_HOURS" =~ ^[0-9]+$ ]]; then
+  echo "[cloudrig] [WARN] Invalid CLOUDRIG_MAX_SESSION_HOURS='$MAX_SESSION_HOURS' — falling back to 6"
+  MAX_SESSION_HOURS=6
+else
+  MAX_SESSION_HOURS=$((10#$MAX_SESSION_HOURS))
+fi
+
+if [[ "$GAME_RES" =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
+  GAME_RES_W="${BASH_REMATCH[1]}"
+  GAME_RES_H="${BASH_REMATCH[2]}"
+  GAME_RES="${GAME_RES_W}x${GAME_RES_H}"
+else
+  echo "[cloudrig] [WARN] Invalid CLOUDRIG_GAME_RES='$GAME_RES' — falling back to 1920x1080"
+  GAME_RES="1920x1080"
+  GAME_RES_W=1920
+  GAME_RES_H=1080
+fi
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -135,8 +167,8 @@ Section "Screen"
     DefaultDepth    24
     SubSection     "Display"
         Depth       24
-        Virtual     1920 1080
-        Modes      "1920x1080"
+        Virtual     ${GAME_RES_W} ${GAME_RES_H}
+        Modes      "${GAME_RES}"
     EndSubSection
 EndSection
 XORG_EOF
@@ -172,16 +204,18 @@ fi
 if command -v sunshine >/dev/null 2>&1; then
   # Tune Sunshine for Tailscale's 1280-byte MTU (packet_size=1024 prevents UDP fragmentation stutter)
   mkdir -p /home/gamer/.config/sunshine
-  cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
+  if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
+    cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
 capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = wan
 csrf_allowed_origins = *
 SUNCONF_EOF
+  fi
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  su - gamer -c "sunshine --creds '${SUNSHINE_USER}' '${SUNSHINE_PASS}'" || true
+  runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
@@ -219,9 +253,9 @@ fi
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
 cat << CONF_EOF > /etc/cloudrig-watchdog.conf
-IDLE_LIMIT=${IDLE_MIN}
-MAX_SESSION_HOURS=${MAX_SESSION_HOURS}
-BOOT_GRACE=20
+IDLE_LIMIT='${IDLE_MIN}'
+MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'
+BOOT_GRACE='20'
 CONF_EOF
 
 cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh
@@ -363,6 +397,8 @@ TMR_EOF
 systemctl daemon-reload
 systemctl enable --now cloudrig-watchdog.timer
 
+mkdir -p "$(dirname "$READY_FILE")"
+touch "$READY_FILE"
 touch /var/run/cloudrig-ready
 echo "[cloudrig] Bootstrap complete at $(date -u +%FT%TZ)"
 
