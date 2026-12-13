@@ -3,16 +3,16 @@ package gcp
 import "testing"
 
 func TestBuiltInGPUAndRegionFromZone(t *testing.T) {
-	if !UsesBuiltInGPU("g2-standard-4") {
+	if !BuiltInGPUMachine("g2-standard-4") {
 		t.Fatalf("g2-standard-4 should have built-in L4 GPU")
 	}
-	if !UsesBuiltInGPU("g4-standard-6") {
+	if !BuiltInGPUMachine("g4-standard-6") {
 		t.Fatalf("g4-standard-6 should have built-in RTX PRO 6000 vGPU")
 	}
-	if !UsesBuiltInGPU("a4-highgpu-8g") {
+	if !BuiltInGPUMachine("a4-highgpu-8g") {
 		t.Fatalf("a4-highgpu-8g should have built-in GPU")
 	}
-	if UsesBuiltInGPU("n1-standard-4") {
+	if BuiltInGPUMachine("n1-standard-4") {
 		t.Fatalf("n1-standard-4 should require attached GPU")
 	}
 	if !IsBuiltInOnlyAccelerator("nvidia-rtx-pro-6000") {

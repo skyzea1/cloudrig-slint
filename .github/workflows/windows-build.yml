@@ -1,17 +1,59 @@
 name: Build Windows Release
 
 on:
+  pull_request:
+    branches: ["main"]
   push:
     branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
-  build-windows:
+  verify:
+    name: Verify Go & Rust
     runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Vet & test Go backend
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui
+
+      - name: Lint & test Rust Slint GUI
+        shell: pwsh
+        working-directory: gui
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  build-windows:
+    name: Build & Publish Windows Release
+    needs: [verify]
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -54,11 +96,9 @@ jobs:
         with:
           go-version: "1.23"
 
-      - name: Test & build Go backend (cloudrig.exe)
+      - name: Build Go backend (cloudrig.exe)
         shell: pwsh
         run: |
-          go vet ./...
-          go test ./...
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
           go build -ldflags="-s -w -X main.version=${{ steps.ver.outputs.tag }}" -o dist/cloudrig.exe ./cmd/cloudrig
