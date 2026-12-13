@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -777,12 +778,18 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
+		cronExpr := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON"))
+		if cronExpr == "" {
+			out.Die("GCP_DAILY_STOP_CRON is empty; set a valid cron expression (e.g. '0 4 * * *') before arming the daily stop schedule")
+			return 1
+		}
+		timeZone := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
 		out.Step("gcp-watchdog", "Attaching GCP cloud-side daily stop schedule...")
-		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
+		if err := c.AttachDailyStopSchedule(ctx, name, cronExpr, timeZone); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed (%s %s)", cronExpr, timeZone))
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")

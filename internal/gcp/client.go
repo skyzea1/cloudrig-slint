@@ -32,9 +32,10 @@ type Client struct {
 	CredFile string
 	HTTP     *http.Client
 
-	tokenMu     sync.Mutex
-	cachedToken string
-	tokenExpiry time.Time
+	tokenMu        sync.Mutex
+	cachedToken    string
+	tokenExpiry    time.Time
+	opPollInterval time.Duration
 }
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
@@ -162,25 +163,77 @@ type gceOperation struct {
 	} `json:"error"`
 }
 
+func (c *Client) pollInterval() time.Duration {
+	if c.opPollInterval > 0 {
+		return c.opPollInterval
+	}
+	return 3 * time.Second
+}
+
 func (c *Client) waitOp(ctx context.Context, opName string) error {
+	if strings.TrimSpace(opName) == "" {
+		return nil
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
 	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(c.pollInterval())
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		code, err := c.doJSON(ctx, http.MethodGet, url, nil, &op)
+		if err != nil {
 			return err
+		}
+		if code == http.StatusNotFound {
+			return fmt.Errorf("gcp operation %s not found", opName)
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
 				return fmt.Errorf("gcp operation %s failed (%s): %s", opName, e.Code, e.Message)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Client) waitRegionalOp(ctx context.Context, opName string) error {
+	if strings.TrimSpace(opName) == "" {
+		return nil
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
+		defer cancel()
+	}
+	region := c.EffectiveRegion()
+	url := fmt.Sprintf("%s/projects/%s/regions/%s/operations/%s", computeBaseURL, c.Project, region, opName)
+	ticker := time.NewTicker(c.pollInterval())
+	defer ticker.Stop()
+
+	for {
+		var op gceOperation
+		code, err := c.doJSON(ctx, http.MethodGet, url, nil, &op)
+		if err != nil {
+			return err
+		}
+		if code == http.StatusNotFound {
+			return fmt.Errorf("gcp regional operation %s not found", opName)
+		}
+		if op.Status == "DONE" {
+			if op.Error != nil && len(op.Error.Errors) > 0 {
+				e := op.Error.Errors[0]
+				return fmt.Errorf("gcp regional operation %s failed (%s): %s", opName, e.Code, e.Message)
 			}
 			return nil
 		}
@@ -472,8 +525,23 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 	return b.String()
 }
 
+func windowsWatchdogConfigScript(env *config.Env) string {
+	idleMin := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("GAME_IDLE_MIN")), "15"))
+	maxHours := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("GAME_MAX_SESSION_HOURS")), "6"))
+	var b strings.Builder
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	fmt.Fprintf(&b, "$wdIdleRaw = '%s'\n", idleMin)
+	fmt.Fprintf(&b, "$wdMaxRaw = '%s'\n", maxHours)
+	b.WriteString("$wdIdle = 15; if (-not [int]::TryParse($wdIdleRaw, [ref]$wdIdle)) { $wdIdle = 15 }\n")
+	b.WriteString("$wdMax = 6; if (-not [int]::TryParse($wdMaxRaw, [ref]$wdMax)) { $wdMax = 6 }\n")
+	b.WriteString("@{ IdleLimitMin = $wdIdle; MaxSessionHours = $wdMax; BootGraceMin = 20 } | ConvertTo-Json | Set-Content -Path (Join-Path $crDir 'watchdog.json') -Encoding UTF8\n")
+	return b.String()
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
-// pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
+// pre-baked Windows gaming images to ensure Tailscale and Sunshine are running
+// and to refresh Layer 2 watchdog thresholds.
 func BuildWindowsBootScript(env *config.Env) string {
 	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
 	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
@@ -483,6 +551,8 @@ func BuildWindowsBootScript(env *config.Env) string {
 		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString(windowsWatchdogConfigScript(env))
+	b.WriteString("if (Test-Path (Join-Path $crDir 'watchdog.ps1')) { schtasks /Change /TN 'CloudRigWatchdog' /ENABLE 2>$null | Out-Null }\n")
 	return b.String()
 }
 
@@ -613,6 +683,90 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("'@\n")
 	b.WriteString("Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
 	b.WriteString("schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
+
+	b.WriteString("# 12. Install Layer 2 Windows idle & max-session watchdog (SYSTEM scheduled task)\n")
+	b.WriteString(windowsWatchdogConfigScript(env))
+	b.WriteString("$watchdogScript = @'\n")
+	b.WriteString("$ErrorActionPreference = 'SilentlyContinue'\n")
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("$stateDir = Join-Path $crDir 'watchdog-state'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $stateDir | Out-Null\n")
+	b.WriteString("$cfgPath = Join-Path $crDir 'watchdog.json'\n")
+	b.WriteString("$logPath = Join-Path $crDir 'watchdog.log'\n")
+	b.WriteString("$idleLimit = 15\n")
+	b.WriteString("$maxHours = 6\n")
+	b.WriteString("$bootGrace = 20\n")
+	b.WriteString("$txThreshold = 204800\n")
+	b.WriteString("$rxThreshold = 10485760\n")
+	b.WriteString("if (Test-Path $cfgPath) {\n")
+	b.WriteString("  try {\n")
+	b.WriteString("    $cfg = Get-Content -Path $cfgPath -Raw | ConvertFrom-Json\n")
+	b.WriteString("    if ($null -ne $cfg.IdleLimitMin) { $idleLimit = [int]$cfg.IdleLimitMin }\n")
+	b.WriteString("    if ($null -ne $cfg.MaxSessionHours) { $maxHours = [int]$cfg.MaxSessionHours }\n")
+	b.WriteString("    if ($null -ne $cfg.BootGraceMin) { $bootGrace = [int]$cfg.BootGraceMin }\n")
+	b.WriteString("  } catch {}\n")
+	b.WriteString("}\n")
+	b.WriteString("$os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue\n")
+	b.WriteString("if ($os -and $os.LastBootUpTime) {\n")
+	b.WriteString("  $uptimeSec = [int][math]::Floor(((Get-Date) - $os.LastBootUpTime).TotalSeconds)\n")
+	b.WriteString("} else {\n")
+	b.WriteString("  $uptimeSec = [int][math]::Floor([System.Diagnostics.Stopwatch]::GetTimestamp() / [System.Diagnostics.Stopwatch]::Frequency)\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($uptimeSec -lt 0) { $uptimeSec = 0 }\n")
+	b.WriteString("$uptimeMin = [math]::Floor($uptimeSec / 60)\n")
+	b.WriteString("if ($maxHours -gt 0 -and $uptimeSec -ge ($maxHours * 3600)) {\n")
+	b.WriteString("  Add-Content -Path $logPath -Value \"$(Get-Date -Format o) Max session limit (${maxHours}h) reached. Powering off.\"\n")
+	b.WriteString("  shutdown.exe /s /t 0 /f /c 'cloudrig max session cap'\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("}\n")
+	b.WriteString("$idleFile = Join-Path $stateDir 'idle.txt'\n")
+	b.WriteString("if ($uptimeMin -lt $bootGrace) {\n")
+	b.WriteString("  Set-Content -Path $idleFile -Value '0' -Encoding Ascii\n")
+	b.WriteString("  exit 0\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($idleLimit -le 0) { exit 0 }\n")
+	b.WriteString("function Get-CounterDelta([string]$key, [long]$now) {\n")
+	b.WriteString("  $p = Join-Path $stateDir \"$key.txt\"\n")
+	b.WriteString("  $prev = $now\n")
+	b.WriteString("  if (Test-Path $p) {\n")
+	b.WriteString("    $parsed = 0L\n")
+	b.WriteString("    if ([long]::TryParse((Get-Content -Path $p -Raw).Trim(), [ref]$parsed)) { $prev = $parsed }\n")
+	b.WriteString("  }\n")
+	b.WriteString("  Set-Content -Path $p -Value $now -Encoding Ascii\n")
+	b.WriteString("  $d = $now - $prev\n")
+	b.WriteString("  if ($d -lt 0) { $d = 0 }\n")
+	b.WriteString("  return $d\n")
+	b.WriteString("}\n")
+	b.WriteString("[long]$tsSent = 0\n")
+	b.WriteString("[long]$wanRecv = 0\n")
+	b.WriteString("foreach ($a in (Get-NetAdapter -ErrorAction SilentlyContinue)) {\n")
+	b.WriteString("  $st = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue\n")
+	b.WriteString("  if (-not $st) { continue }\n")
+	b.WriteString("  if ($a.Name -like '*Tailscale*' -or $a.InterfaceDescription -like '*Tailscale*') {\n")
+	b.WriteString("    $tsSent += [long]$st.SentBytes\n")
+	b.WriteString("  } elseif ($a.Status -eq 'Up' -and $a.InterfaceDescription -notlike '*Loopback*') {\n")
+	b.WriteString("    $wanRecv += [long]$st.ReceivedBytes\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	b.WriteString("$txDelta = Get-CounterDelta 'tx' $tsSent\n")
+	b.WriteString("$rxDelta = Get-CounterDelta 'rx' $wanRecv\n")
+	b.WriteString("$streaming = ($txDelta -ge $txThreshold)\n")
+	b.WriteString("$downloading = ($rxDelta -ge $rxThreshold)\n")
+	b.WriteString("$idle = 0\n")
+	b.WriteString("if (Test-Path $idleFile) {\n")
+	b.WriteString("  $parsedIdle = 0\n")
+	b.WriteString("  if ([int]::TryParse((Get-Content -Path $idleFile -Raw).Trim(), [ref]$parsedIdle)) { $idle = $parsedIdle }\n")
+	b.WriteString("}\n")
+	b.WriteString("if ($streaming -or $downloading) { $idle = 0 } else { $idle += 1 }\n")
+	b.WriteString("Set-Content -Path $idleFile -Value $idle -Encoding Ascii\n")
+	b.WriteString("Add-Content -Path $logPath -Value \"$(Get-Date -Format o) tx=${txDelta}B rx=${rxDelta}B streaming=$streaming downloading=$downloading idle=$idle/$idleLimit\"\n")
+	b.WriteString("if ($idle -ge $idleLimit) {\n")
+	b.WriteString("  Add-Content -Path $logPath -Value \"$(Get-Date -Format o) Idle limit (${idleLimit}m) reached with no active stream or download. Powering off.\"\n")
+	b.WriteString("  shutdown.exe /s /t 0 /f /c 'cloudrig idle watchdog'\n")
+	b.WriteString("}\n")
+	b.WriteString("'@\n")
+	b.WriteString("Set-Content -Path (Join-Path $crDir 'watchdog.ps1') -Value $watchdogScript -Encoding UTF8\n")
+	b.WriteString("schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\watchdog.ps1' 2>$null | Out-Null\n")
 
 	b.WriteString("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
 	b.WriteString("Stop-Transcript -ErrorAction SilentlyContinue\n")
@@ -770,9 +924,13 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	// Best-effort: attach cloud-side daily stop schedule if configured without blocking VM creation.
+	// Attach cloud-side daily stop schedule if configured; abort VM creation if schedule setup fails.
 	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
-		if policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE")); err == nil && policyRef != "" {
+		policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE"))
+		if err != nil {
+			return fmt.Errorf("ensure daily stop schedule: %w", err)
+		}
+		if policyRef != "" {
 			payload["resourcePolicies"] = []string{policyRef}
 		}
 	}
