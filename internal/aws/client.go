@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	awsRunner      = execAWS
+	runAWSFunc     = execAWS
 	startPollDelay = defaultStartPollDelay
 )
 
@@ -72,7 +72,7 @@ func execAWS(ctx context.Context, region string, args ...string) ([]byte, error)
 }
 
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
-	return awsRunner(ctx, region, args...)
+	return runAWSFunc(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.

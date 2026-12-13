@@ -39,10 +39,10 @@ func testAWSEnv(t *testing.T) *config.Env {
 }
 
 func TestStartInstanceWaitsForRunning(t *testing.T) {
-	origRunner := awsRunner
+	origRunner := runAWSFunc
 	origDelay := startPollDelay
 	t.Cleanup(func() {
-		awsRunner = origRunner
+		runAWSFunc = origRunner
 		startPollDelay = origDelay
 	})
 	startPollDelay = 5 * time.Millisecond
@@ -59,7 +59,7 @@ func TestStartInstanceWaitsForRunning(t *testing.T) {
 	describeCalls := 0
 	startCalls := 0
 
-	awsRunner = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		if len(args) >= 2 && args[1] == "start-instances" {
 			startCalls++
 			return []byte(`{}`), nil
@@ -89,15 +89,15 @@ func TestStartInstanceWaitsForRunning(t *testing.T) {
 }
 
 func TestWaitUntilRunningHonorsContextCancel(t *testing.T) {
-	origRunner := awsRunner
+	origRunner := runAWSFunc
 	origDelay := startPollDelay
 	t.Cleanup(func() {
-		awsRunner = origRunner
+		runAWSFunc = origRunner
 		startPollDelay = origDelay
 	})
 	startPollDelay = 50 * time.Millisecond
 
-	awsRunner = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		return mockDescribePayload("i-0123456789abcdef0", "pending", ""), nil
 	}
 
@@ -115,15 +115,15 @@ func TestWaitUntilRunningHonorsContextCancel(t *testing.T) {
 }
 
 func TestWaitUntilRunningFailsOnTerminated(t *testing.T) {
-	origRunner := awsRunner
+	origRunner := runAWSFunc
 	origDelay := startPollDelay
 	t.Cleanup(func() {
-		awsRunner = origRunner
+		runAWSFunc = origRunner
 		startPollDelay = origDelay
 	})
 	startPollDelay = 5 * time.Millisecond
 
-	awsRunner = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		return mockDescribePayload("i-0123456789abcdef0", "terminated", ""), nil
 	}
 
