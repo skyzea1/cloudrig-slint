@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
 import { Card, ActionButton, SegmentedOption, StatusPill } from "../components.slint";
@@ -128,28 +128,35 @@ export component LogsTab inherits VerticalLayout {
             vertical-stretch: 0;
             clip: true;
 
-            ScrollView {
+            if AppState.all-logs.length == 0 : VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 18px;
+                alignment: start;
+
+                Text {
+                    text: AppState.log-total-count == 0
+                        ? "No log entries yet."
+                        : "No log entries match the selected filter.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-family: "Consolas";
+                }
+            }
+
+            if AppState.all-logs.length > 0 : logs-list := ListView {
                 width: 100%;
                 height: 100%;
 
-                VerticalLayout {
+                for row[idx] in AppState.all-logs : HorizontalLayout {
+                    width: logs-list.visible-width;
                     padding-left: 14px;
                     padding-right: 14px;
-                    padding-top: 12px;
-                    padding-bottom: 18px;
-                    spacing: 6px;
-                    alignment: start;
+                    padding-top: idx == 0 ? 12px : 3px;
+                    padding-bottom: idx == AppState.all-logs.length - 1 ? 18px : 3px;
 
-                    if AppState.all-logs.length == 0 : Text {
-                        text: AppState.log-total-count == 0
-                            ? "No log entries yet."
-                            : "No log entries match the selected filter.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        font-family: "Consolas";
-                    }
-
-                    for row in AppState.all-logs : Text {
+                    Text {
                         text: row.text;
                         color: row.level == "error" ? Theme.accent-red
                             : row.level == "ok" ? Theme.accent-green
