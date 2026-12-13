@@ -726,6 +726,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
+	b.WriteString("umask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
@@ -1024,7 +1025,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
+		b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
+		b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")
@@ -1042,10 +1045,13 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
+	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
-	b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-	b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $LASTEXITCODE\"\n")
+	b.WriteString("  $sunExitCode = $LASTEXITCODE\n")
+	b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("  if ($sunExitCode -ne 0) {\n")
+	b.WriteString("    $script:LastExitCode = $sunExitCode\n")
+	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $sunExitCode\"\n")
 	b.WriteString("  }\n")
 	b.WriteString("  Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 

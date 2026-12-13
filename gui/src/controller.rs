@@ -4046,27 +4046,247 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
-        let state = ui.global::<AppState>();
-        let mut out = String::new();
-        out.push_str("=== CloudRig Diagnostics Log ===\n");
-        out.push_str(&format!("App Version : {}\n", APP_VERSION));
-        out.push_str(&format!("Config File : {}\n", self.env_path));
-        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
-        out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
-        out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
-        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
-        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
-        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
-        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
-        out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
-        out.push_str("================================\n\n");
-        for line in self.logs.iter_texts() {
-            out.push_str(&Self::ascii_safe(line));
-            out.push('\n');
+    fn consume_value_token(bytes: &[u8], start: usize) -> usize {
+        let mut i = start;
+        let len = bytes.len();
+        while i < len {
+            match bytes[i] {
+                b'\'' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'\'') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'"' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'\\' if i + 1 < len => {
+                    i += 2;
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn is_secret_config_key(key: &str) -> bool {
+        let up = key.to_ascii_uppercase();
+        matches!(
+            up.as_str(),
+            "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
+        ) || up.contains("TOKEN")
+            || up.contains("PASS")
+            || up.contains("SECRET")
+            || up.contains("AUTH_KEY")
+            || up.contains("API_KEY")
+    }
+
+    fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
+        // 0. Scrub active secret values from configuration (longest-first).
+        let mut scrubbed = input.to_string();
+        let mut secret_vals: Vec<&str> = config
+            .iter()
+            .filter(|(k, v)| Self::is_secret_config_key(k) && !v.trim().is_empty())
+            .map(|(_, v)| v.as_str())
+            .collect();
+        secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        secret_vals.dedup();
+        for secret in secret_vals {
+            if scrubbed.contains(secret) {
+                scrubbed = scrubbed.replace(secret, "[REDACTED]");
+            }
+        }
+
+        let input = scrubbed.as_str();
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+
+        const ENV_KEYS: &[&str] = &[
+            "CLOUDRIG_TS_AUTH_KEY=",
+            "CLOUDRIG_SUNSHINE_PASS=",
+            "TAILSCALE_AUTH_KEY=",
+            "SUNSHINE_PASS=",
+            "WIN_PASSWORD=",
+            "GITHUB_TOKEN=",
+        ];
+
+        const TOKEN_PREFIXES: &[&str] = &["tskey-", "ghp_", "github_pat_"];
+
+        while i < len {
+            // 1. --password / --authkey / --creds / --user-data flags (case-insensitive)
+            let mut matched = false;
+            if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                for &(flag, max_args) in &[
+                    ("--password", 1usize),
+                    ("--authkey", 1usize),
+                    ("--user-data", 1usize),
+                    ("--creds", 2usize),
+                ] {
+                    let flen = flag.len();
+                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                        let sep_start = i + flen;
+                        let mut sep_end = sep_start;
+                        if bytes[sep_start] == b'=' {
+                            sep_end += 1;
+                        } else if bytes[sep_start].is_ascii_whitespace() {
+                            while sep_end < len && bytes[sep_end].is_ascii_whitespace() {
+                                sep_end += 1;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let val_end = Self::consume_value_token(bytes, sep_end);
+                        if val_end > sep_end {
+                            let mut end = val_end;
+                            if max_args == 2 {
+                                let mut ws = val_end;
+                                while ws < len && bytes[ws].is_ascii_whitespace() {
+                                    ws += 1;
+                                }
+                                if ws > val_end && ws < len {
+                                    let second_end = Self::consume_value_token(bytes, ws);
+                                    if second_end > ws {
+                                        end = second_end;
+                                    }
+                                }
+                            }
+                            out.push_str(&input[i..sep_end]);
+                            out.push_str("[REDACTED]");
+                            i = end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 2. Secret environment variable assignments (case-insensitive, word boundary)
+            let at_word_boundary = i == 0 || !Self::is_ident_byte(bytes[i - 1]);
+            if at_word_boundary {
+                for &key in ENV_KEYS {
+                    let klen = key.len();
+                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                        let val_start = i + klen;
+                        let val_end = Self::consume_value_token(bytes, val_start);
+                        if val_end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 3. Raw token prefixes: tskey-..., ghp_..., github_pat_...
+            for &prefix in TOKEN_PREFIXES {
+                if i + prefix.len() < len && bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut end = i + prefix.len();
+                    while end < len
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'-'
+                            || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > i + prefix.len() {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // Copy next UTF-8 character verbatim
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_diagnostics_bundle_from_fields(
+        app_version: &str,
+        env_path: &str,
+        backend_bin: &str,
+        provider_label: &str,
+        vm_state: &str,
+        vm_location: &str,
+        machine: &str,
+        os_mode: &str,
+        storage: &str,
+        streaming: &str,
+        logs: &[String],
+        config: &BTreeMap<String, String>,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str("=== CloudRig Diagnostics Log ===\n");
+        out.push_str(&format!("App Version : {}\n", app_version));
+        out.push_str(&format!("Config File : {}\n", env_path));
+        out.push_str(&format!("Backend Bin : {}\n", backend_bin));
+        out.push_str(&format!("Provider    : {}\n", provider_label));
+        out.push_str(&format!("VM State    : {}\n", vm_state));
+        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(vm_location)));
+        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(machine)));
+        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(os_mode)));
+        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(storage)));
+        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(streaming)));
+        out.push_str(&format!("Log Entries : {}\n", logs.len()));
+        out.push_str("================================\n\n");
+        for line in logs {
+            out.push_str(&Self::redact_secrets(&Self::ascii_safe(line), config));
+            out.push('\n');
+        }
+        Self::redact_secrets(&out, config)
+    }
+
+    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
+        let state = ui.global::<AppState>();
+        let backend_bin = backend::find_backend().display().to_string();
+        let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
+        Self::format_diagnostics_bundle_from_fields(
+            APP_VERSION,
+            &self.env_path,
+            &backend_bin,
+            self.provider.short_label(),
+            &state.get_vm_state(),
+            &state.get_vm_location(),
+            &state.get_spec_machine_text(),
+            &state.get_spec_os_text(),
+            &state.get_spec_storage_text(),
+            &state.get_spec_stream_text(),
+            &logs,
+            &self.config,
+        )
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
@@ -4122,7 +4342,8 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        self.logs.append(line)
+        let redacted = Self::redact_secrets(&line, &self.config);
+        self.logs.append(redacted)
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
@@ -4411,6 +4632,105 @@ mod tests {
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_secrets_masks_flags_env_vars_tokens_and_active_config() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveSunPass".into());
+        config.insert("WIN_PASSWORD".into(), "ActiveSunPassExtended!".into());
+        config.insert(
+            "GITHUB_TOKEN".into(),
+            "github_pat_11ACTIVESECRET_XYZ".into(),
+        );
+        config.insert("GCP_PROJECT".into(), "my-safe-project".into());
+
+        let input = concat!(
+            "reinstall.sh windows --password='MARKER_WIN_PASS_12345' --allow-ping\n",
+            "tailscale.exe up --authkey='MARKER_TS_KEY_67890' --hostname='cloudrig-box'\n",
+            "sunshine.exe --creds 'cloudrig' 'MARKER_SUN_PASS_54321' 2>$null\n",
+            "aws ec2 run-instances --user-data IyEvdXNyL2Jpbi9lbnYgYmFzaAo= --image-id ami-123\n",
+            "export CLOUDRIG_TS_AUTH_KEY=\"tskey-auth-k123456CNTRL-abcdef987654\"\n",
+            "export CLOUDRIG_SUNSHINE_PASS=\"SuperSecretSun99\"\n",
+            "token seen: tskey-auth-k99999CNTRL-zyxwvu123456 and ghp_AbCdEf0123456789 in serial log\n",
+            "active creds ActiveSunPassExtended! and ActiveSunPass and github_pat_11ACTIVESECRET_XYZ in my-safe-project\n",
+            "[cloudrig] Bootstrap complete"
+        );
+        let redacted = AppController::redact_secrets(input, &config);
+
+        for secret in [
+            "MARKER_WIN_PASS_12345",
+            "MARKER_TS_KEY_67890",
+            "MARKER_SUN_PASS_54321",
+            "IyEvdXNyL2Jpbi9lbnYgYmFzaAo=",
+            "tskey-auth-k123456CNTRL-abcdef987654",
+            "SuperSecretSun99",
+            "tskey-auth-k99999CNTRL-zyxwvu123456",
+            "ghp_AbCdEf0123456789",
+            "ActiveSunPassExtended!",
+            "ActiveSunPass",
+            "github_pat_11ACTIVESECRET_XYZ",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "expected secret {secret} to be redacted, got:\n{redacted}"
+            );
+        }
+
+        assert!(redacted.contains("--password=[REDACTED] --allow-ping"));
+        assert!(redacted.contains("--authkey=[REDACTED] --hostname='cloudrig-box'"));
+        assert!(redacted.contains("--creds [REDACTED] 2>$null"));
+        assert!(redacted.contains("--user-data [REDACTED] --image-id ami-123"));
+        assert!(redacted.contains("CLOUDRIG_TS_AUTH_KEY=[REDACTED]"));
+        assert!(redacted.contains("CLOUDRIG_SUNSHINE_PASS=[REDACTED]"));
+        assert!(redacted.contains("token seen: [REDACTED] and [REDACTED] in serial log"));
+        assert!(
+            redacted.contains("active creds [REDACTED] and [REDACTED] and [REDACTED] in my-safe-project")
+        );
+        assert!(redacted.contains("[cloudrig] Bootstrap complete"));
+    }
+
+    #[test]
+    fn format_diagnostics_bundle_redacts_secrets_in_logs() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveBundlePass99!".into());
+        config.insert("WIN_PASSWORD".into(), "WinAdmin#2026Pass".into());
+
+        let logs = vec![
+            "[12:00:00] + bash /root/reinstall.sh dd --password=MARKER_WIN_PASS_12345 --allow-ping"
+                .to_string(),
+            "[12:00:01] tailscale up --authkey tskey-auth-k111-secret222 --ssh".to_string(),
+            "[12:00:02] su - gamer -c \"sunshine --creds 'cloudrig' 'MARKER_SUN_PASS_54321'\""
+                .to_string(),
+            "[12:00:03] active values ActiveBundlePass99! and WinAdmin#2026Pass".to_string(),
+            "[12:00:04] [cloudrig] Bootstrap complete".to_string(),
+        ];
+
+        let bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "asia-southeast1-b",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &logs,
+            &config,
+        );
+
+        assert!(!bundle.contains("MARKER_WIN_PASS_12345"));
+        assert!(!bundle.contains("tskey-auth-k111-secret222"));
+        assert!(!bundle.contains("MARKER_SUN_PASS_54321"));
+        assert!(!bundle.contains("ActiveBundlePass99!"));
+        assert!(!bundle.contains("WinAdmin#2026Pass"));
+        assert!(bundle.contains("--password=[REDACTED] --allow-ping"));
+        assert!(bundle.contains("--authkey [REDACTED] --ssh"));
+        assert!(bundle.contains("sunshine --creds [REDACTED]\""));
+        assert!(bundle.contains("active values [REDACTED] and [REDACTED]"));
+        assert!(bundle.contains("[cloudrig] Bootstrap complete"));
     }
 
     #[test]
