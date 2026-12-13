@@ -28,6 +28,28 @@ const (
 	defaultOpTimeout       = 15 * time.Minute
 	managedByLabelValue    = "cloudrig-slint"
 	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+
+	// Explicit Compute Engine partial-response field projections matching the
+	// exact JSON fields decoded by each caller.
+	fieldsNameOnly                   = "name"
+	fieldsItemsNameOnly              = "items(name)"
+	fieldsOperation                  = "name,status,error(errors(code,message))"
+	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsSerialPortOutput           = "contents"
+	fieldsAggregatedInstances        = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsZoneInstances              = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsAggregatedDisks            = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsZoneDisks                  = "items(name,sizeGb,type,status,users)"
+	fieldsFirewallsList              = "items(name,network,allowed(IPProtocol,ports))"
+	fieldsAcceleratorType            = "name,description,maximumCardsPerInstance"
+	fieldsAcceleratorTypesList       = "items(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedAcceleratorTypes = "items/*/acceleratorTypes(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
+	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
+	fieldsDiskSize                   = "sizeGb"
+	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
+	fieldsQuotas                     = "quotas(metric,limit,usage)"
+	fieldsResourcePoliciesList       = "items(name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule)))"
 )
 
 // Client talks directly to Google Compute Engine v1 REST API.
@@ -275,17 +297,19 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
-	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
+		if err != nil {
+			return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
+		}
 		return resp.StatusCode, formatGCEAPIError(method, rawURL, resp.StatusCode, raw)
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
 			return resp.StatusCode, fmt.Errorf("decode GCP response: %w", err)
 		}
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGCPResponseBytes))
 	}
 	return resp.StatusCode, nil
 }
@@ -414,7 +438,7 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 	if opName == "" {
 		return fmt.Errorf("gcp zonal operation name is empty")
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "operations", opName)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsOperation}}, "projects", c.Project, "zones", c.Zone, "operations", opName)
 	if err != nil {
 		return err
 	}
@@ -459,11 +483,11 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	)
 	switch {
 	case strings.TrimSpace(c.Zone) != "":
-		reqURL, err = c.computeURL("projects", c.Project, "zones", strings.TrimSpace(c.Zone))
+		reqURL, err = c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "zones", strings.TrimSpace(c.Zone))
 	case strings.TrimSpace(c.Region) != "":
-		reqURL, err = c.computeURL("projects", c.Project, "regions", strings.TrimSpace(c.Region))
+		reqURL, err = c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "regions", strings.TrimSpace(c.Region))
 	default:
-		reqURL, err = c.computeURLWithQuery(url.Values{"maxResults": {"1"}}, "projects", c.Project, "zones")
+		reqURL, err = c.computeURLWithQuery(url.Values{"maxResults": {"1"}, "fields": {fieldsItemsNameOnly}}, "projects", c.Project, "zones")
 	}
 	if err != nil {
 		return err
@@ -570,7 +594,7 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			Status:   "NOT_FOUND",
 		}, nil
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
 	if err != nil {
 		return nil, err
 	}
@@ -792,6 +816,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
+	b.WriteString("umask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
@@ -1090,7 +1115,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
+		b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
+		b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")
@@ -1108,10 +1135,13 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
+	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
-	b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-	b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $LASTEXITCODE\"\n")
+	b.WriteString("  $sunExitCode = $LASTEXITCODE\n")
+	b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("  if ($sunExitCode -ne 0) {\n")
+	b.WriteString("    $script:LastExitCode = $sunExitCode\n")
+	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $sunExitCode\"\n")
 	b.WriteString("  }\n")
 	b.WriteString("  Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 
@@ -1415,7 +1445,7 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 	if opName == "" {
 		return fmt.Errorf("gcp global operation name is empty")
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "global", "operations", opName)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsOperation}}, "projects", c.Project, "global", "operations", opName)
 	if err != nil {
 		return err
 	}
@@ -1435,7 +1465,7 @@ func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, 
 	if !found {
 		return "", fmt.Errorf("GCP instance %q not found in project %s", name, c.Project)
 	}
-	reqURL, err := c.computeURLWithQuery(url.Values{"port": {"1"}}, "projects", c.Project, "zones", c.Zone, "instances", name, "serialPort")
+	reqURL, err := c.computeURLWithQuery(url.Values{"port": {"1"}, "fields": {fieldsSerialPortOutput}}, "projects", c.Project, "zones", c.Zone, "instances", name, "serialPort")
 	if err != nil {
 		return "", err
 	}
