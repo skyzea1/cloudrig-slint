@@ -69,6 +69,26 @@ func testAWSEnv(overrides map[string]string) *config.Env {
 	return &config.Env{Values: vals}
 }
 
+func makeTestEnv(overrides map[string]string) *config.Env {
+	vals := map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+		"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+		"AWS_DISK_GB":       "80",
+		"AWS_DISK_TYPE":     "gp3",
+		"AWS_SPOT":          "1",
+		"AWS_KEY_NAME":      "",
+		"AWS_CUSTOM_AMI":    "",
+		"VM_OS_MODE":        "linux",
+		"SUNSHINE_USER":     "cloudrig",
+		"SUNSHINE_PASS":     "cloudrig-pass",
+	}
+	for k, v := range overrides {
+		vals[k] = v
+	}
+	return &config.Env{Values: vals}
+}
+
 func findArgValue(args []string, flag string) (string, bool) {
 	for i := 0; i+1 < len(args); i++ {
 		if args[i] == flag {
@@ -198,7 +218,7 @@ func TestGetStatusDecodesSpotRequestAndVolumes(t *testing.T) {
 		return []byte(`{
 			"Reservations": [{
 				"Instances": [{
-					"InstanceId": "i-0abc123",
+					"InstanceId": "i-0abc1234",
 					"InstanceType": "g4dn.xlarge",
 					"PublicIpAddress": "203.0.113.10",
 					"InstanceLifecycle": "spot",
@@ -218,7 +238,7 @@ func TestGetStatusDecodesSpotRequestAndVolumes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStatus() error: %v", err)
 	}
-	if !st.Exists || st.InstanceID != "i-0abc123" || !st.Spot {
+	if !st.Exists || st.InstanceID != "i-0abc1234" || !st.Spot {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 	if st.SpotInstanceRequestID != "sir-98765432" {
@@ -241,11 +261,11 @@ func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
 			return []byte(`{
 				"Reservations": [{
 					"Instances": [{
-						"InstanceId": "i-spot001",
+						"InstanceId": "i-0123456789abcdef1",
 						"InstanceLifecycle": "spot",
 						"SpotInstanceRequestId": "sir-spot001",
 						"State": {"Name": "running"},
-						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-root001"}}]
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-0123456789abcdef1"}}]
 					}]
 				}]
 			}`), nil
@@ -255,8 +275,8 @@ func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
 			}
 			return []byte(`{}`), nil
 		case len(args) >= 2 && args[1] == "terminate-instances":
-			if !slices.Contains(args, "i-spot001") {
-				t.Fatalf("expected i-spot001 in terminate args, got %v", args)
+			if !slices.Contains(args, "i-0123456789abcdef1") {
+				t.Fatalf("expected i-0123456789abcdef1 in terminate args, got %v", args)
 			}
 			return []byte(`{}`), nil
 		default:
@@ -286,7 +306,7 @@ func TestDeleteInstanceSpotCancelFailureSkipsTerminate(t *testing.T) {
 			return []byte(`{
 				"Reservations": [{
 					"Instances": [{
-						"InstanceId": "i-spot002",
+						"InstanceId": "i-0123456789abcdef2",
 						"InstanceLifecycle": "spot",
 						"SpotInstanceRequestId": "sir-spot002",
 						"State": {"Name": "running"}
@@ -327,7 +347,7 @@ func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
 			return []byte(`{
 				"Reservations": [{
 					"Instances": [{
-						"InstanceId": "i-ondemand001",
+						"InstanceId": "i-0123456789abcdef3",
 						"State": {"Name": "stopped"}
 					}]
 				}]
@@ -353,6 +373,13 @@ func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
 }
 
 func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
+	const (
+		volLegacyUntagged = "vol-0000000000000001"
+		volAutoDeleted    = "vol-0000000000000002"
+		volTaggedShared   = "vol-0000000000000003"
+		volTaggedOrphan   = "vol-0000000000000004"
+	)
+
 	legacyPolls := 0
 	var deletedIDs []string
 
@@ -362,14 +389,14 @@ func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
 			return []byte(`{
 				"Reservations": [{
 					"Instances": [{
-						"InstanceId": "i-legacy001",
+						"InstanceId": "i-0123456789abcdef4",
 						"InstanceLifecycle": "spot",
 						"SpotInstanceRequestId": "sir-legacy001",
 						"State": {"Name": "running"},
 						"BlockDeviceMappings": [
-							{"Ebs": {"VolumeId": "vol-legacy-untagged"}},
-							{"Ebs": {"VolumeId": "vol-auto-deleted"}},
-							{"Ebs": {"VolumeId": "vol-tagged-shared"}}
+							{"Ebs": {"VolumeId": "` + volLegacyUntagged + `"}},
+							{"Ebs": {"VolumeId": "` + volAutoDeleted + `"}},
+							{"Ebs": {"VolumeId": "` + volTaggedShared + `"}}
 						]
 					}]
 				}]
@@ -381,25 +408,39 @@ func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
 			volID := args[slices.Index(args, "--volume-ids")+1]
 			switch volID {
-			case "vol-legacy-untagged":
+			case volLegacyUntagged:
 				legacyPolls++
 				if legacyPolls == 1 {
-					return []byte(`{"Volumes":[{"VolumeId":"vol-legacy-untagged","State":"in-use"}]}`), nil
+					return []byte(`{"Volumes":[{"VolumeId":"` + volLegacyUntagged + `","State":"in-use"}]}`), nil
 				}
-				return []byte(`{"Volumes":[{"VolumeId":"vol-legacy-untagged","State":"available"}]}`), nil
-			case "vol-auto-deleted":
+				return []byte(`{"Volumes":[{"VolumeId":"` + volLegacyUntagged + `","State":"available"}]}`), nil
+			case volAutoDeleted:
 				return nil, errors.New("An error occurred (InvalidVolume.NotFound) when calling the DescribeVolumes operation")
-			case "vol-tagged-shared":
-				return []byte(`{"Volumes":[{"VolumeId":"vol-tagged-shared","State":"available"}]}`), nil
+			case volTaggedShared:
+				return []byte(`{"Volumes":[{"VolumeId":"` + volTaggedShared + `","State":"available"}]}`), nil
 			default:
 				t.Fatalf("unexpected volume poll: %s", volID)
 				return nil, nil
 			}
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
-			if !slices.Contains(args, "Name=tag:ManagedBy,Values=cloudrig-slint") {
-				t.Fatalf("expected ManagedBy=cloudrig-slint filter, got %v", args)
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters value in %v", args)
 			}
-			return []byte(`{"Volumes":[{"VolumeId":"vol-tagged-shared"},{"VolumeId":"vol-tagged-orphan"}]}`), nil
+			var gotFilters []ec2Filter
+			if err := json.Unmarshal([]byte(rawFilters), &gotFilters); err != nil {
+				t.Fatalf("unmarshal --filters %q: %v", rawFilters, err)
+			}
+			hasManagedBy := false
+			for _, f := range gotFilters {
+				if f.Name == "tag:ManagedBy" && slices.Equal(f.Values, []string{"cloudrig-slint"}) {
+					hasManagedBy = true
+				}
+			}
+			if !hasManagedBy {
+				t.Fatalf("expected ManagedBy=cloudrig-slint JSON filter, got %+v", gotFilters)
+			}
+			return []byte(`{"Volumes":[{"VolumeId":"` + volTaggedShared + `"},{"VolumeId":"` + volTaggedOrphan + `"}]}`), nil
 		case len(args) >= 2 && args[1] == "delete-volume":
 			volID := args[slices.Index(args, "--volume-id")+1]
 			deletedIDs = append(deletedIDs, volID)
@@ -421,7 +462,7 @@ func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
 	if n != 3 {
 		t.Fatalf("deleted count = %d, want 3", n)
 	}
-	wantDeleted := []string{"vol-tagged-shared", "vol-legacy-untagged", "vol-tagged-orphan"}
+	wantDeleted := []string{volTaggedShared, volLegacyUntagged, volTaggedOrphan}
 	if !slices.Equal(deletedIDs, wantDeleted) {
 		t.Fatalf("deleted volume IDs = %v, want %v", deletedIDs, wantDeleted)
 	}
@@ -431,15 +472,21 @@ func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
 }
 
 func TestDeleteRelatedVolumesDetachTimeoutAndDeleteError(t *testing.T) {
+	const (
+		volStuck = "vol-00000000000000a1"
+		volOK    = "vol-00000000000000a2"
+		volFail  = "vol-00000000000000a3"
+	)
+
 	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		switch {
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
-			return []byte(`{"Volumes":[{"VolumeId":"vol-stuck","State":"in-use"}]}`), nil
+			return []byte(`{"Volumes":[{"VolumeId":"` + volStuck + `","State":"in-use"}]}`), nil
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
-			return []byte(`{"Volumes":[{"VolumeId":"vol-ok"},{"VolumeId":"vol-fail"}]}`), nil
+			return []byte(`{"Volumes":[{"VolumeId":"` + volOK + `"},{"VolumeId":"` + volFail + `"}]}`), nil
 		case len(args) >= 2 && args[1] == "delete-volume":
 			volID := args[slices.Index(args, "--volume-id")+1]
-			if volID == "vol-fail" {
+			if volID == volFail {
 				return nil, errors.New("UnauthorizedOperation")
 			}
 			return []byte(`{}`), nil
@@ -449,21 +496,179 @@ func TestDeleteRelatedVolumesDetachTimeoutAndDeleteError(t *testing.T) {
 		}
 	})
 
-	n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(nil), "vol-stuck")
+	n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(nil), volStuck)
 	if n != 1 {
 		t.Fatalf("deleted count = %d, want 1", n)
 	}
 	if err == nil {
 		t.Fatal("expected error for detach timeout and delete-volume failure, got nil")
 	}
-	if !strings.Contains(err.Error(), "vol-stuck") {
-		t.Fatalf("expected timeout error mentioning vol-stuck, got: %v", err)
+	if !strings.Contains(err.Error(), volStuck) {
+		t.Fatalf("expected timeout error mentioning %s, got: %v", volStuck, err)
 	}
-	if !strings.Contains(err.Error(), "vol-fail") {
-		t.Fatalf("expected delete error mentioning vol-fail, got: %v", err)
+	if !strings.Contains(err.Error(), volFail) {
+		t.Fatalf("expected delete error mentioning %s, got: %v", volFail, err)
 	}
 }
 
+func TestCreateInstanceRejectsMalformedInputsBeforeExec(t *testing.T) {
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{}`), nil
+	})
+
+	cases := []struct {
+		name      string
+		overrides map[string]string
+	}{
+		{
+			name:      "json quote injection in AWS_DISK_TYPE",
+			overrides: map[string]string{"AWS_DISK_TYPE": `gp3","SnapshotId":"snap-test`},
+		},
+		{
+			name:      "leading dash in AWS_REGION",
+			overrides: map[string]string{"AWS_REGION": "--endpoint-url"},
+		},
+		{
+			name:      "leading dash in AWS_INSTANCE_TYPE",
+			overrides: map[string]string{"AWS_INSTANCE_TYPE": "--dry-run"},
+		},
+		{
+			name:      "leading dash in AWS_KEY_NAME",
+			overrides: map[string]string{"AWS_KEY_NAME": "--key"},
+		},
+		{
+			name:      "leading dash in AWS_INSTANCE_NAME",
+			overrides: map[string]string{"AWS_INSTANCE_NAME": "--dry-run"},
+		},
+		{
+			name: "malformed AWS_CUSTOM_AMI in windows mode",
+			overrides: map[string]string{
+				"VM_OS_MODE":     "windows",
+				"AWS_CUSTOM_AMI": "--image-id",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := makeTestEnv(tc.overrides)
+			if err := CreateInstance(context.Background(), env); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	if len(calls) > 0 {
+		t.Fatalf("expected aws CLI never to be executed, got calls: %v", calls)
+	}
+}
+
+func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		if len(args) >= 2 && args[1] == "get-parameter" {
+			return []byte("ami-0123456789abcdef0\n"), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[]}`), nil
+		}
+		return []byte(`{}`), nil
+	})
+
+	// Shorthand delimiters in AWS_INSTANCE_NAME must be safely JSON-encoded, not parsed as shorthand.
+	injectedName := "box},{Key=Injected,Value=1"
+	env := makeTestEnv(map[string]string{
+		"AWS_INSTANCE_NAME": injectedName,
+		"AWS_DISK_TYPE":     "gp3",
+	})
+
+	if err := CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance failed: %v", err)
+	}
+	if _, err := GetStatus(context.Background(), env); err != nil {
+		t.Fatalf("GetStatus failed: %v", err)
+	}
+
+	var allArgs []string
+	for _, c := range calls {
+		allArgs = append(allArgs, c...)
+	}
+	joined := strings.Join(allArgs, "\n")
+
+	if strings.Contains(joined, "{Key=Injected,Value=1}") {
+		t.Fatalf("shorthand tag injection reproduced in aws argv:\n%s", joined)
+	}
+	if strings.Contains(joined, "ResourceType=instance") {
+		t.Fatalf("expected JSON encoding for --tag-specifications, got shorthand:\n%s", joined)
+	}
+	if strings.Contains(joined, "Name=tag:Name,Values=") {
+		t.Fatalf("expected JSON encoding for --filters, got shorthand:\n%s", joined)
+	}
+
+	// Verify the marshaled JSON arguments parse cleanly back to the exact expected structures.
+	commonTags := []ec2Tag{
+		{Key: "Name", Value: injectedName},
+		{Key: "ManagedBy", Value: "cloudrig-slint"},
+	}
+	expectedTags, _ := json.Marshal([]tagSpecification{
+		{ResourceType: "instance", Tags: commonTags},
+		{ResourceType: "volume", Tags: commonTags},
+		{ResourceType: "spot-instances-request", Tags: commonTags},
+	})
+	if !slices.Contains(allArgs, string(expectedTags)) {
+		t.Fatalf("expected JSON tag specification %s in args:\n%s", string(expectedTags), joined)
+	}
+
+	expectedBlockDev, _ := json.Marshal([]blockDeviceMapping{
+		{
+			DeviceName: "/dev/sda1",
+			Ebs: ebsBlockDevice{
+				VolumeSize:          80,
+				VolumeType:          "gp3",
+				DeleteOnTermination: true,
+			},
+		},
+	})
+	if !slices.Contains(allArgs, string(expectedBlockDev)) {
+		t.Fatalf("expected JSON block device mapping %s in args:\n%s", string(expectedBlockDev), joined)
+	}
+
+	expectedFilters, _ := json.Marshal([]ec2Filter{
+		{Name: "tag:Name", Values: []string{injectedName}},
+		{Name: "instance-state-name", Values: []string{"pending", "running", "stopping", "stopped"}},
+	})
+	if !slices.Contains(allArgs, string(expectedFilters)) {
+		t.Fatalf("expected JSON filters %s in args:\n%s", string(expectedFilters), joined)
+	}
+}
+
+func TestStopInstanceByIDValidation(t *testing.T) {
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{}`), nil
+	})
+
+	for _, badID := range []string{"", "--dry-run", "-i", "i-123", "i-ZZZZZZZZ", "i-0123456789abcdef0 --dry-run"} {
+		if err := StopInstanceByID(context.Background(), "ap-southeast-1", badID); err == nil {
+			t.Errorf("expected StopInstanceByID to reject %q", badID)
+		}
+	}
+	if len(calls) > 0 {
+		t.Fatalf("expected aws CLI not to run on invalid IDs, got: %v", calls)
+	}
+
+	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0"); err != nil {
+		t.Fatalf("expected valid instance ID to succeed, got: %v", err)
+	}
+	want := []string{"ec2", "stop-instances", "--instance-ids", "i-0123456789abcdef0"}
+	if len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Fatalf("unexpected aws stop args: got %v, want %v", calls, want)
+	}
+}
 func TestGetStatusOffline(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
@@ -537,15 +742,15 @@ func TestLifecycleHelpersOffline(t *testing.T) {
 	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, strings.Join(args, " "))
 		if len(args) >= 2 && args[1] == "describe-instances" {
-			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-123","State":{"Name":"stopped"}}]}]}`), nil
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"stopped"}}]}]}`), nil
 		}
 		if len(args) >= 2 && args[1] == "describe-volumes" {
-			return []byte(`{"Volumes":[{"VolumeId":"vol-1"},{"VolumeId":"vol-2"}]}`), nil
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef0"},{"VolumeId":"vol-0123456789abcdef1"}]}`), nil
 		}
 		return []byte(`{}`), nil
 	})
 
-	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-123"); err != nil {
+	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0"); err != nil {
 		t.Fatalf("StopInstanceByID failed: %v", err)
 	}
 	if err := StartInstance(context.Background(), env); err != nil {
@@ -578,7 +783,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE": "linux",
 			},
 			wantSSM: true,
-			wantAMI: "ami-ubuntu2204",
+			wantAMI: "ami-0123456789abcdef0",
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := gcp.BuildStartupScript(env)
@@ -596,7 +801,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"AWS_CUSTOM_AMI": "",
 			},
 			wantSSM: true,
-			wantAMI: "ami-ubuntu2204",
+			wantAMI: "ami-0123456789abcdef0",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
 				return gcp.BuildWindowsReinstallScript(env, false)
 			},
@@ -606,10 +811,10 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			name: "custom windows AMI mode passes raw powershell script via file://",
 			overrides: map[string]string{
 				"VM_OS_MODE":     "windows",
-				"AWS_CUSTOM_AMI": "ami-customwin11",
+				"AWS_CUSTOM_AMI": "ami-abcdef01234567890",
 			},
 			wantSSM: false,
-			wantAMI: "ami-customwin11",
+			wantAMI: "ami-abcdef01234567890",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
 				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			},
@@ -636,7 +841,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				}
 				if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
 					ssmCalls++
-					return []byte("ami-ubuntu2204\n"), nil
+					return []byte("ami-0123456789abcdef0\n"), nil
 				}
 				if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
 					runCalls++
@@ -711,7 +916,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 func TestCreateInstanceRejectsOversizedUserData(t *testing.T) {
 	env := baseAWSEnv(map[string]string{
 		"VM_OS_MODE":         "windows",
-		"AWS_CUSTOM_AMI":     "ami-customwin11",
+		"AWS_CUSTOM_AMI":     "ami-abcdef01234567890",
 		"TAILSCALE_AUTH_KEY": strings.Repeat("a", maxUserDataBytes+1),
 	})
 
@@ -736,7 +941,7 @@ func TestCreateInstanceRejectsOversizedUserData(t *testing.T) {
 func TestCreateInstanceRemovesTempFileOnRunAWSError(t *testing.T) {
 	env := baseAWSEnv(map[string]string{
 		"VM_OS_MODE":     "windows",
-		"AWS_CUSTOM_AMI": "ami-customwin11",
+		"AWS_CUSTOM_AMI": "ami-abcdef01234567890",
 	})
 
 	var tmpFilePath string
