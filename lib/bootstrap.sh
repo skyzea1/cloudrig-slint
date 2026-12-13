@@ -215,7 +215,11 @@ SUNCONF_EOF
   fi
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"
+  if [ -n "$SUNSHINE_PASS" ]; then
+    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"
+  else
+    echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+  fi
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
@@ -268,7 +272,40 @@ cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh
 set -euo pipefail
 
 if [[ -r /etc/cloudrig-watchdog.conf ]]; then
-  . /etc/cloudrig-watchdog.conf
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    [[ -z "$key" || "$key" == \#* ]] && continue
+    val="${val%$'\r'}"
+    if [[ "$val" == \'*\' ]]; then
+      val="${val#\'}"
+      val="${val%\'}"
+    elif [[ "$val" == \"*\" ]]; then
+      val="${val#\"}"
+      val="${val%\"}"
+    fi
+    case "$key" in
+      IFACE)
+        if [[ "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then IFACE="$val"; fi
+        ;;
+      IDLE_LIMIT)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then IDLE_LIMIT=$((10#$val)); fi
+        ;;
+      MAX_SESSION_HOURS)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then MAX_SESSION_HOURS=$((10#$val)); fi
+        ;;
+      THRESHOLD)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then THRESHOLD=$((10#$val)); fi
+        ;;
+      RX_THRESHOLD)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then RX_THRESHOLD=$((10#$val)); fi
+        ;;
+      BOOT_GRACE)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then BOOT_GRACE=$((10#$val)); fi
+        ;;
+      STEAM_QUIET)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then STEAM_QUIET=$((10#$val)); fi
+        ;;
+    esac
+  done < /etc/cloudrig-watchdog.conf
 fi
 
 IFACE="${IFACE:-tailscale0}"
