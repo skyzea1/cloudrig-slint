@@ -118,8 +118,11 @@ jobs:
             throw "Invalid semantic version tag: '$tag'. Expected format vMAJOR.MINOR.PATCH (e.g. v1.2.3)."
           }
           if (-not ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/"))) {
-            git rev-parse -q --verify "refs/tags/$tag" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+            $existingTag = (git tag -l $tag | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to check existing git tags for $tag."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($existingTag)) {
               throw "Tag $tag already exists in repository history. Aborting release to avoid overwriting existing assets."
             }
           }
@@ -311,6 +314,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-windows.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: CloudRig Slint ${{ needs.build-windows.outputs.tag }}
           prerelease: false
           make_latest: true
