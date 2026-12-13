@@ -259,7 +259,7 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 	}
 	mtLower := strings.ToLower(strings.TrimSpace(machineType))
 	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	for _, z := range candidates {
 		if mtLower != "" {
 			machines := c.listMachineTypesInZone(ctx, z)
@@ -748,7 +748,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		},
 	}
 
-	if !UsesBuiltInGPU(mt) && gpuType != "" {
+	if !BuiltInGPUMachine(mt) && gpuType != "" {
 		accel := gpuType
 		if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
 			accel = accel + "-vws"
