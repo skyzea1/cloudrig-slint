@@ -520,6 +520,70 @@ func TestBuildStartupScriptTailscaleAuthkeyFile(t *testing.T) {
 	}
 }
 
+func TestGetStatusPopulatesHourlyCostAndLastStartTime(t *testing.T) {
+	region := "test-region-pricing"
+	zone := region + "-b"
+	prevDir := billingCacheDir
+	billingCacheDir = t.TempDir()
+	defer func() { billingCacheDir = prevDir }()
+
+	saveBillingCache(map[string]regionBillingRates{
+		region: {
+			Spot: map[string]float64{
+				"nvidia-l4": 0.25,
+				"g2_cpu":    0.02,
+				"g2_ram":    0.005,
+			},
+			OnDemand: map[string]float64{
+				"nvidia-l4": 0.70,
+				"g2_cpu":    0.05,
+				"g2_ram":    0.01,
+			},
+		},
+	})
+
+	mockBody := `{
+		"name": "cloudrig-box",
+		"status": "RUNNING",
+		"machineType": "https://compute.googleapis.com/compute/v1/projects/p/zones/test-region-pricing-b/machineTypes/g2-standard-4",
+		"lastStartTimestamp": "2026-12-12T10:15:30.123-08:00",
+		"scheduling": { "provisioningModel": "SPOT", "preemptible": true },
+		"guestAccelerators": [{ "acceleratorType": "projects/p/zones/test-region-pricing-b/acceleratorTypes/nvidia-l4", "acceleratorCount": 1 }],
+		"networkInterfaces": [{ "networkIP": "10.0.0.2", "accessConfigs": [{ "natIP": "34.1.2.3", "networkTier": "STANDARD" }] }]
+	}`
+
+	c := &Client{
+		Project: "test-proj",
+		Zone:    zone,
+		Region:  region,
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(mockBody)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+
+	st, err := c.GetStatus(context.Background(), "cloudrig-box")
+	if err != nil {
+		t.Fatalf("GetStatus failed: %v", err)
+	}
+	if !st.Exists || st.Status != "RUNNING" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+	// Expected Spot hourly: 1*0.25 (L4) + 4*0.02 (CPU) + 16*0.005 (RAM) = 0.25 + 0.08 + 0.08 = 0.41
+	if st.EstHourlyUSD != 0.41 {
+		t.Fatalf("EstHourlyUSD = %.2f, want 0.41", st.EstHourlyUSD)
+	}
+	if st.LastStartTime != "2026-12-12T18:15:30Z" {
+		t.Fatalf("LastStartTime = %q, want 2026-12-12T18:15:30Z", st.LastStartTime)
+	}
+}
+
 func extractHeredocB64(t *testing.T, script, marker string) string {
 	t.Helper()
 	re := regexp.MustCompile(`(?s)<<'` + regexp.QuoteMeta(marker) + `'[^\n]*\n([A-Za-z0-9+/=\r\n]+)\n` + regexp.QuoteMeta(marker))

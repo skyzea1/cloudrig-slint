@@ -946,6 +946,151 @@ func round2(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
+// inferBuiltInGPUType maps a built-in GPU machine type to its implicit accelerator SKU key
+// when GCE omits guestAccelerators (e.g. fractional G4 vGPU shapes or pre-populated names).
+func inferBuiltInGPUType(machineType string) string {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	switch {
+	case strings.HasPrefix(mt, "g2-"):
+		return "nvidia-l4"
+	case strings.HasPrefix(mt, "g4-"):
+		return "nvidia-rtx-pro-6000"
+	case strings.HasPrefix(mt, "a2-ultragpu-"):
+		return "nvidia-a100-80gb"
+	case strings.HasPrefix(mt, "a2-"):
+		return "nvidia-tesla-a100"
+	case strings.HasPrefix(mt, "a3-megagpu-"):
+		return "nvidia-h100-mega-80gb"
+	case strings.HasPrefix(mt, "a3-ultragpu-"):
+		return "nvidia-h200-141gb"
+	case strings.HasPrefix(mt, "a3-"):
+		return "nvidia-h100-80gb"
+	case strings.HasPrefix(mt, "a4-"):
+		return "nvidia-b200"
+	default:
+		return ""
+	}
+}
+
+// parseStandardMachineSpec derives (vCPUs, RAM GB) for common GCP GPU machine shapes
+// without an extra API round-trip, falling back to 0, 0 for unrecognized custom names.
+func parseStandardMachineSpec(machineType string) (int, int) {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	parts := strings.Split(mt, "-")
+	if len(parts) < 3 {
+		return 0, 0
+	}
+	vcpus, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || vcpus <= 0 {
+		return 0, 0
+	}
+	fam := parts[0]
+	series := parts[1]
+	switch fam {
+	case "n1":
+		switch series {
+		case "standard":
+			return vcpus, int(math.Round(float64(vcpus) * 3.75))
+		case "highmem":
+			return vcpus, int(math.Round(float64(vcpus) * 6.5))
+		case "highcpu":
+			return vcpus, int(math.Round(float64(vcpus) * 0.9))
+		}
+	case "g2":
+		return vcpus, vcpus * 4
+	case "g4":
+		return vcpus, vcpus * 4
+	case "a2":
+		if series == "ultragpu" {
+			return vcpus, int(math.Round(float64(vcpus) * 14.1667))
+		}
+		return vcpus, int(math.Round(float64(vcpus) * 7.0833))
+	case "a3":
+		return vcpus, vcpus * 9
+	}
+	return vcpus, vcpus * 4
+}
+
+// estimateInstanceHourlyUSD computes the live or cached hourly USD estimate for an existing
+// GCP instance using cached Cloud Billing SKU data first and degrading gracefully to 0
+// within a bounded timeout if pricing APIs are unreachable.
+func (c *Client) estimateInstanceHourlyUSD(ctx context.Context, zone, machineType, gpuType string, gpuCount int, spot bool) float64 {
+	mt := strings.ToLower(strings.TrimSpace(machineType))
+	if mt == "" {
+		return 0
+	}
+	region := RegionFromZone(zone)
+	if region == "" {
+		region = c.EffectiveRegion()
+	}
+	if region == "" {
+		return 0
+	}
+
+	spotSkus, odSkus, ok := loadBillingCache(region)
+	if !ok {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if tok, err := c.getToken(pctx); err == nil {
+			hc := c.HTTP
+			if hc == nil {
+				hc = &http.Client{Timeout: 2 * time.Second}
+			}
+			s, od, err := fetchRegionBillingRates(pctx, hc, tok, c.Project, region)
+			if err == nil {
+				spotSkus, odSkus = s, od
+			}
+		}
+	}
+
+	skus := odSkus
+	if spot {
+		skus = spotSkus
+	}
+	if len(skus) == 0 {
+		return 0
+	}
+
+	gpu := strings.ToLower(strings.TrimSpace(gpuType))
+	if gpu == "" && BuiltInGPUMachine(mt) {
+		gpu = inferBuiltInGPUType(mt)
+	}
+
+	var effGPUCount float64
+	if BuiltInGPUMachine(mt) {
+		effGPUCount = InferBuiltInGPUCount(mt, gpuCount)
+		if effGPUCount <= 0 && gpu != "" {
+			effGPUCount = 1
+		}
+	} else if gpu != "" {
+		if gpuCount > 0 {
+			effGPUCount = float64(gpuCount)
+		} else {
+			effGPUCount = 1
+		}
+	}
+
+	vcpus, ramGB := parseStandardMachineSpec(mt)
+	fam := MachineFamily(mt)
+
+	total := 0.0
+	if gpu != "" && effGPUCount > 0 {
+		if gpuRate, ok := skus[gpu]; ok && gpuRate > 0 {
+			total += effGPUCount * gpuRate
+		}
+	}
+	if vcpus > 0 {
+		total += float64(vcpus) * skus[fam+"_cpu"]
+	}
+	if ramGB > 0 {
+		total += float64(ramGB) * skus[fam+"_ram"]
+	}
+	if total <= 0 {
+		return 0
+	}
+	return round2(total)
+}
+
 type presetPricing struct {
 	ramGB           int
 	gpuSpotHour     float64
