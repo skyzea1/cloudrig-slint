@@ -645,6 +645,9 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 			if !isSpot && !isOnDemand {
 				continue
 			}
+			if s.Category.ResourceFamily != "" && !strings.EqualFold(s.Category.ResourceFamily, "Compute") {
+				continue
+			}
 			if len(s.ServiceRegions) == 0 || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 				continue
 			}
@@ -675,7 +678,7 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 				continue
 			}
 
-			key := classifyBillingSKU(desc, strings.ToLower(s.Category.ResourceGroup))
+			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
 			if key == "" {
 				continue
 			}
@@ -718,10 +721,26 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 	return spot, ondemand, nil
 }
 
+type machineFamilyMatcher struct {
+	spacePattern string
+	dashPattern  string
+	cpuKey       string
+	ramKey       string
+}
+
+var billingMachineFamilyMatchers = [...]machineFamilyMatcher{
+	{spacePattern: "g4 ", dashPattern: "g4-", cpuKey: "g4_cpu", ramKey: "g4_ram"},
+	{spacePattern: "g2 ", dashPattern: "g2-", cpuKey: "g2_cpu", ramKey: "g2_ram"},
+	{spacePattern: "a4 ", dashPattern: "a4-", cpuKey: "a4_cpu", ramKey: "a4_ram"},
+	{spacePattern: "a3 ", dashPattern: "a3-", cpuKey: "a3_cpu", ramKey: "a3_ram"},
+	{spacePattern: "a2 ", dashPattern: "a2-", cpuKey: "a2_cpu", ramKey: "a2_ram"},
+	{spacePattern: "n1 ", dashPattern: "n1-", cpuKey: "n1_cpu", ramKey: "n1_ram"},
+}
+
 // classifyBillingSKU maps a Compute Engine billing SKU description to a normalized GPU or machine-family CPU/RAM key.
 func classifyBillingSKU(desc, resGroup string) string {
 	// GPU SKUs
-	if resGroup == "gpu" || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
+	if strings.EqualFold(resGroup, "gpu") || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
 		switch {
 		case strings.Contains(desc, "rtx pro 6000") || strings.Contains(desc, "rtx-pro-6000"):
 			return "nvidia-rtx-pro-6000"
@@ -758,13 +777,12 @@ func classifyBillingSKU(desc, resGroup string) string {
 	if !isCore && !isRam {
 		return ""
 	}
-	suffix := "_ram"
-	if isCore {
-		suffix = "_cpu"
-	}
-	for _, fam := range []string{"g4", "g2", "a4", "a3", "a2", "n1"} {
-		if strings.Contains(desc, fam+" ") || strings.HasPrefix(desc, fam+" ") || strings.Contains(desc, " "+fam+" ") || strings.Contains(desc, fam+"-") {
-			return fam + suffix
+	for _, m := range billingMachineFamilyMatchers {
+		if strings.Contains(desc, m.spacePattern) || strings.Contains(desc, m.dashPattern) {
+			if isCore {
+				return m.cpuKey
+			}
+			return m.ramKey
 		}
 	}
 	return ""
