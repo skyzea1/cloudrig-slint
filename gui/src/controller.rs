@@ -316,7 +316,6 @@ pub struct AppController {
     logs: LogBuffer,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
-    pending_action_after_save: Option<(Vec<String>, String)>,
 
     tx: Sender<BackendEvent>,
     rx: Receiver<BackendEvent>,
@@ -367,7 +366,6 @@ impl AppController {
             logs: LogBuffer::new(MAX_LOG_LINES),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
-            pending_action_after_save: None,
             tx,
             rx,
         }
@@ -1438,11 +1436,6 @@ impl AppController {
                         }
                     } else if ok && refresh_cloud {
                         self.refresh_all(ui);
-                    }
-                    if let Some((args, label)) = self.pending_action_after_save.take() {
-                        if ok {
-                            self.start_action(ui, args, &label);
-                        }
                     }
                 }
                 BackendEvent::StatusLoaded(st) => {
@@ -2532,6 +2525,9 @@ impl AppController {
             self.show_toast(ui, false, msg);
             return;
         }
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
         let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
         let label = format!("Arm {} Daily Stop", self.provider.short_label());
         let entries = self.collect_safety_entries(ui);
@@ -2542,12 +2538,9 @@ impl AppController {
                 .any(|(k, v)| self.config.get(k).map(|s| s.trim()) != Some(v.as_str()));
 
         if has_unsaved_diff {
-            self.apply_config_entries(&entries);
-            self.pending_action_after_save = Some((args, label));
-            self.save_entries(ui, "safety", "Safety settings", entries, false);
-        } else {
-            self.start_action(ui, args, &label);
+            state.set_safety_dirty(true);
         }
+        self.start_action(ui, args, &label);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
@@ -5370,6 +5363,62 @@ mod tests {
                 Some("120")
             );
             assert!(ctrl_rc.borrow().busy);
+        });
+    }
+
+    #[test]
+    fn arm_daily_stop_uses_pending_action_pipeline() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Invalid cron must fail validation without queuing pending_action
+            state.set_gcp_daily_stop_cron("bad cron".into());
+            ctrl.arm_daily_stop(&ui);
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(state.get_safety_has_errors());
+
+            // Valid dirty safety settings queue save-then-act via pending_action
+            state.set_gcp_daily_stop_cron("30 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            state.set_safety_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.arm_daily_stop(&ui);
+            ctrl.rx = rx;
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "watchdog".into()],
+                    label: "Arm GCP Daily Stop".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
+
+            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_safety_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Arm GCP Daily Stop..."
+            );
         });
     }
 }
