@@ -1,7 +1,10 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -103,5 +106,78 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	}
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
+	}
+}
+
+func TestEmptyEnvHasNoDefaultSunshinePass(t *testing.T) {
+	emptyEnv := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(emptyEnv, []byte(""), 0o600); err != nil {
+		t.Fatalf("write empty .env: %v", err)
+	}
+	env := Load(emptyEnv)
+	if got := env.Get("SUNSHINE_PASS"); got != "" {
+		t.Fatalf("expected empty SUNSHINE_PASS, got %q", got)
+	}
+	if got := env.Get("WIN_PASSWORD"); got != "" {
+		t.Fatalf("expected empty WIN_PASSWORD, got %q", got)
+	}
+}
+
+func TestGeneratePasswordAndEnsureCredentials(t *testing.T) {
+	p1, err := GeneratePassword(24)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	p2, err := GeneratePassword(24)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	if len(p1) != 24 || p1 == p2 {
+		t.Fatalf("expected unique 24-char passwords, got %q and %q", p1, p2)
+	}
+	if strings.ContainsAny(p1, "'\"`$\r\n\\ ") {
+		t.Fatalf("generated password contains unsafe shell/PowerShell characters: %q", p1)
+	}
+
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+	if err := env.EnsureProvisioningCredentials(true); err != nil {
+		t.Fatalf("EnsureProvisioningCredentials(true): %v", err)
+	}
+	sunPass := env.Get("SUNSHINE_PASS")
+	winPass := env.Get("WIN_PASSWORD")
+	if len(sunPass) < 16 || len(winPass) < 16 || sunPass == winPass {
+		t.Fatalf("expected distinct strong passwords, got sun=%q win=%q", sunPass, winPass)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(envPath)
+		if err != nil {
+			t.Fatalf("stat saved .env: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("expected .env mode 0600, got %o", mode)
+		}
+	}
+
+	// Reloading preserves generated credentials without regenerating.
+	reloaded := Load(envPath)
+	if err := reloaded.EnsureProvisioningCredentials(true); err != nil {
+		t.Fatalf("EnsureProvisioningCredentials on reloaded env: %v", err)
+	}
+	if reloaded.Get("SUNSHINE_PASS") != sunPass || reloaded.Get("WIN_PASSWORD") != winPass {
+		t.Fatalf("expected existing strong passwords to be preserved")
+	}
+
+	// Legacy defaults must be rejected.
+	for _, bad := range []string{"cloudrig-pass", "CloudRig2026!", "CLOUDRIG-PASS"} {
+		badEnv := &Env{Values: map[string]string{"SUNSHINE_PASS": bad}}
+		if err := badEnv.EnsureProvisioningCredentials(false); err == nil {
+			t.Fatalf("expected legacy SUNSHINE_PASS %q to be rejected", bad)
+		}
+		badWin := &Env{Values: map[string]string{"SUNSHINE_PASS": sunPass, "WIN_PASSWORD": bad}}
+		if err := badWin.EnsureProvisioningCredentials(true); err == nil {
+			t.Fatalf("expected legacy WIN_PASSWORD %q to be rejected", bad)
+		}
 	}
 }

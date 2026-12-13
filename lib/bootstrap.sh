@@ -17,7 +17,7 @@ TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
 IDLE_MIN="${CLOUDRIG_IDLE_MIN:-15}"
 MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
 SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
-SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
+SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-}"
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -43,11 +43,10 @@ apt-get install -y --no-install-recommends \
   xorg xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
 
-# 2. Create gaming user if missing
+# 2. Create gaming user if missing (restricted to non-root desktop/streaming groups)
 echo "[cloudrig] [2/8] Configuring gamer user..."
 if ! id -u gamer >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G sudo,video,audio,render,input gamer
-  echo "gamer ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/gamer
+  useradd -m -s /bin/bash -G video,audio,render,input gamer
 fi
 
 # 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
@@ -176,12 +175,16 @@ if command -v sunshine >/dev/null 2>&1; then
 capture = x11
 encoder = nvenc
 packet_size = 1024
-origin_web_ui_allowed = wan
-csrf_allowed_origins = *
+origin_web_ui_allowed = lan
 SUNCONF_EOF
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  su - gamer -c "sunshine --creds '${SUNSHINE_USER}' '${SUNSHINE_PASS}'" || true
+  if [ -n "$SUNSHINE_PASS" ]; then
+    CLOUDRIG_SUNSHINE_USER="$SUNSHINE_USER" CLOUDRIG_SUNSHINE_PASS="$SUNSHINE_PASS" \
+      su -w CLOUDRIG_SUNSHINE_USER,CLOUDRIG_SUNSHINE_PASS - gamer -c 'sunshine --creds "$CLOUDRIG_SUNSHINE_USER" "$CLOUDRIG_SUNSHINE_PASS"' >/dev/null 2>&1 || true
+  else
+    echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+  fi
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]

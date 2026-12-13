@@ -9,10 +9,13 @@ param(
     [string]$TailscaleAuthKey = "",
     [string]$TailscaleHostname = "cloudrig-box",
     [string]$SunshineUser = "cloudrig",
-    [string]$SunshinePass = "cloudrig-pass"
+    [string]$SunshinePass = ""
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($SunshinePass)) {
+    throw "SunshinePass is required. Pass -SunshinePass '<strong-password>'."
+}
 Write-Host "=== CloudRig Windows Cloud Gaming Image Setup ===" -ForegroundColor Cyan
 
 # 1. Install Tailscale
@@ -37,10 +40,10 @@ if (Test-Path "C:\Program Files\Sunshine\sunshine.exe") {
     Start-Service -Name "SunshineService" -ErrorAction SilentlyContinue
 }
 
-# 3. Allow Sunshine ports through Windows Firewall (for Tailscale private interface)
+# 3. Allow Sunshine ports through Windows Firewall (scoped to Tailscale CGNAT IPv4/IPv6)
 Write-Host "`n[3/4] Configuring Windows Firewall for Sunshine/Moonlight..." -ForegroundColor Yellow
-New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
-New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "CloudRig Sunshine TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10,fd7a:115c:a1e0::/48 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "CloudRig Sunshine UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10,fd7a:115c:a1e0::/48 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 
 # 4. Next manual steps before saving your Custom Image / AMI
 Write-Host "`n[4/4] Final Driver Checklist before creating your Custom Image / AMI:" -ForegroundColor Green

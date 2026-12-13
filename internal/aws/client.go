@@ -117,13 +117,16 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
+		return err
+	}
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := env.Get("AWS_INSTANCE_TYPE")
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	useSpot := env.Get("AWS_SPOT") != "0"
 	keyName := env.Get("AWS_KEY_NAME")
-	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	var amiID string
 	var userDataB64 string
