@@ -1,0 +1,45 @@
+{
+  "provider": "aws",
+  "regions": [
+    "ap-southeast-1",
+    "us-east-1"
+  ],
+  "presets": [
+    {
+      "machine_type": "g4dn.xlarge",
+      "gpu_label": "NVIDIA T4 (16 GB VRAM, 4 vCPU / 16 GB)",
+      "gpu_count": 1,
+      "vcpu": 4,
+      "ram_gb": 16,
+      "est_spot_usd_per_hour": 0.16,
+      "live_price": true,
+      "in_region": true
+    }
+  ],
+  "instances": [
+    {
+      "name": "cloudrig-spot",
+      "instance_id": "i-0abc1234567890def",
+      "status": "RUNNING",
+      "machine_type": "g4dn.xlarge",
+      "external_ip": "198.51.100.10",
+      "spot": true
+    },
+    {
+      "name": "i-0fed0987654321cba",
+      "instance_id": "i-0fed0987654321cba",
+      "status": "STOPPED",
+      "machine_type": "g4dn.xlarge",
+      "spot": false
+    }
+  ],
+  "disks": [
+    {
+      "name": "vol-0123456789abcdef0",
+      "size_gb": "100",
+      "type": "gp3",
+      "status": "in-use"
+    }
+  ],
+  "usd_to_myr": 4.45
+}
