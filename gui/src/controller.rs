@@ -13,17 +13,21 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const DEFAULT_TOAST_TIMEOUT_SECS: u64 = 4;
+const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 
 fn toast_timeout_secs_from_index(idx: i32) -> u64 {
     match idx {
@@ -121,6 +125,14 @@ impl ToastTimer {
         self.paused = false;
     }
 
+    fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        if self.paused {
+            return None;
+        }
+        self.expires_at
+            .map(|exp| exp.saturating_duration_since(now))
+    }
+
     fn check_expired(&mut self, now: Instant) -> bool {
         if self.paused {
             return false;
@@ -134,6 +146,79 @@ impl ToastTimer {
         }
         false
     }
+}
+
+thread_local! {
+    static ACTIVE_CONTROLLER: RefCell<Option<RcWeak<RefCell<AppController>>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct CoalescingEventQueue<T> {
+    queue: Mutex<VecDeque<T>>,
+    wakeup_scheduled: AtomicBool,
+}
+
+impl<T> CoalescingEventQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            wakeup_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Pushes an event into the shared queue and returns `true` only when the
+    /// wakeup flag transitions from `false` to `true`, coalescing burst events
+    /// into a single UI-thread wakeup.
+    pub(crate) fn push(&self, event: T) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(event);
+        !self.wakeup_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Resets the wakeup flag if scheduling a UI-thread wakeup failed.
+    pub(crate) fn reset_wakeup(&self) {
+        let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.wakeup_scheduled.store(false, Ordering::Release);
+    }
+
+    /// Drains all queued events until empty, clearing the wakeup flag under
+    /// the queue lock so concurrent pushes cannot lose a wakeup.
+    pub(crate) fn drain(&self, mut handle: impl FnMut(T)) {
+        loop {
+            let batch = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    self.wakeup_scheduled.store(false, Ordering::Release);
+                    break;
+                }
+                std::mem::take(&mut *q)
+            };
+            for ev in batch {
+                handle(ev);
+            }
+        }
+    }
+}
+
+fn spawn_event_relay<T, F>(
+    rx: Receiver<T>,
+    event_queue: Arc<CoalescingEventQueue<T>>,
+    mut wake_ui: F,
+) -> thread::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: FnMut() -> bool + Send + 'static,
+{
+    thread::Builder::new()
+        .name("backend-event-relay".into())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if event_queue.push(ev) && !wake_ui() {
+                    event_queue.reset_wakeup();
+                }
+            }
+        })
+        .expect("failed to spawn backend-event-relay thread")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,16 +505,21 @@ pub struct AppController {
     hours_per_week: f32,
     running_since: Option<Instant>,
     running_started_unix: Option<i64>,
+    last_rendered_session_sec: Option<u64>,
+    session_timer: Timer,
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
     toast_timer: ToastTimer,
+    toast_slint_timer: Timer,
     logs: LogBuffer,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
 
+    self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
-    rx: Receiver<BackendEvent>,
+    rx: Option<Receiver<BackendEvent>>,
+    event_queue: Arc<CoalescingEventQueue<BackendEvent>>,
 }
 
 impl AppController {
@@ -470,20 +560,30 @@ impl AppController {
             hours_per_week: 10.0,
             running_since: None,
             running_started_unix: None,
+            last_rendered_session_sec: None,
+            session_timer: Timer::default(),
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
             toast_timer: ToastTimer::new(),
+            toast_slint_timer: Timer::default(),
             logs: LogBuffer::new(MAX_LOG_LINES),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
+            self_weak: None,
             tx,
-            rx,
+            rx: Some(rx),
+            event_queue: Arc::new(CoalescingEventQueue::new()),
         }
     }
 
     pub fn init_and_bind(ui: &AppWindow) -> Rc<RefCell<Self>> {
         let controller = Rc::new(RefCell::new(Self::new()));
+        let ctrl_weak = Rc::downgrade(&controller);
+        controller.borrow_mut().self_weak = Some(ctrl_weak.clone());
+        ACTIVE_CONTROLLER.with(|slot| {
+            *slot.borrow_mut() = Some(ctrl_weak);
+        });
 
         {
             let mut ctrl = controller.borrow_mut();
@@ -534,6 +634,28 @@ impl AppController {
         }
 
         Self::bind_callbacks(ui, &controller);
+
+        let (rx, event_queue) = {
+            let mut ctrl = controller.borrow_mut();
+            (ctrl.rx.take(), Arc::clone(&ctrl.event_queue))
+        };
+        if let Some(rx) = rx {
+            let ui_weak = ui.as_weak();
+            let _ = spawn_event_relay(rx, event_queue, move || {
+                let ui_weak = ui_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(window) = ui_weak.upgrade() {
+                        let ctrl = ACTIVE_CONTROLLER
+                            .with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+                        if let Some(ctrl_rc) = ctrl {
+                            ctrl_rc.borrow_mut().poll_events(&window);
+                        }
+                    }
+                })
+                .is_ok()
+            });
+        }
+
         controller
     }
 
@@ -634,7 +756,9 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_toast(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().toast_timer.dismiss();
+                    let mut c = ctrl.borrow_mut();
+                    c.toast_timer.dismiss();
+                    c.toast_slint_timer.stop();
                     let state = ui.global::<AppState>();
                     state.set_toast_visible(false);
                     state.set_toast_paused(false);
@@ -647,10 +771,11 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_set_toast_paused(move |paused| {
                 if let Some(ui) = weak.upgrade() {
+                    let now = Instant::now();
                     ui.global::<AppState>().set_toast_paused(paused);
-                    ctrl.borrow_mut()
-                        .toast_timer
-                        .set_paused(paused, Instant::now());
+                    let mut c = ctrl.borrow_mut();
+                    c.toast_timer.set_paused(paused, now);
+                    c.sync_toast_slint_timer(&ui, now);
                 }
             });
         }
@@ -1475,9 +1600,24 @@ impl AppController {
     }
 
     pub fn poll_events(&mut self, ui: &AppWindow) {
+        if let Some(rx) = &self.rx {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = self.event_queue.push(ev);
+            }
+        }
+        let queue = Arc::clone(&self.event_queue);
         let mut logs_dirty = false;
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
+        queue.drain(|ev| {
+            logs_dirty |= self.handle_backend_event(ui, ev);
+        });
+        if logs_dirty {
+            self.sync_log_models(ui);
+        }
+    }
+
+    fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
+        let mut logs_dirty = false;
+        match ev {
                 BackendEvent::ConfigPathLoaded(path) => {
                     self.env_path = path.clone();
                     ui.global::<AppState>().set_env_path(path.into());
@@ -1493,6 +1633,7 @@ impl AppController {
                             .unwrap_or("4"),
                     );
                     self.toast_timer.set_timeout_secs(toast_secs);
+                    self.sync_toast_slint_timer(ui, Instant::now());
                     if !dirty.gcp {
                         self.selected_gpu_count = Self::parse_gpu_count(
                             self.config
@@ -1578,17 +1719,18 @@ impl AppController {
                 BackendEvent::StatusLoaded(st) => {
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                     if is_running {
-                        if let Some(unix_ts) = parse_rfc3339_to_unix_secs(&st.last_start_time) {
-                            self.running_started_unix = Some(unix_ts);
-                        } else {
-                            self.running_started_unix = None;
+                        let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
+                        if self.running_started_unix != parsed_unix {
+                            self.running_started_unix = parsed_unix;
+                            self.last_rendered_session_sec = None;
                         }
                         if self.running_since.is_none() {
                             self.running_since = Some(Instant::now());
+                            self.last_rendered_session_sec = None;
                         }
+                        self.start_session_timer(ui);
                     } else {
-                        self.running_started_unix = None;
-                        self.running_since = None;
+                        self.stop_session_timer();
                     }
                     self.status = st;
                     self.sync_hero_metrics(ui);
@@ -1874,23 +2016,34 @@ impl AppController {
                         backend::fetch_config(self.tx.clone());
                     }
                 }
-            }
         }
-        if logs_dirty {
-            self.sync_log_models(ui);
-        }
+        logs_dirty
+    }
 
-        // Auto-dismiss success toast after timeout (paused while hovered or focused; errors stay until dismissed)
-        if self.toast_timer.check_expired(Instant::now()) {
-            let state = ui.global::<AppState>();
-            state.set_toast_visible(false);
-            state.set_toast_paused(false);
+    fn start_session_timer(&mut self, ui: &AppWindow) {
+        if self.session_timer.running() {
+            return;
         }
+        let ui_weak = ui.as_weak();
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        self.session_timer.start(
+            TimerMode::Repeated,
+            SESSION_TIMER_INTERVAL,
+            move || {
+                if let (Some(window), Some(ctrl_rc)) = (ui_weak.upgrade(), ctrl_weak.upgrade()) {
+                    ctrl_rc.borrow_mut().sync_session_timer(&window, false);
+                }
+            },
+        );
+    }
 
-        // Live 1-second session timer refresh while VM is running
-        if self.running_started_unix.is_some() || self.running_since.is_some() {
-            self.sync_session_timer(ui);
-        }
+    fn stop_session_timer(&mut self) {
+        self.running_since = None;
+        self.running_started_unix = None;
+        self.last_rendered_session_sec = None;
+        self.session_timer.stop();
     }
 
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
@@ -1901,8 +2054,7 @@ impl AppController {
         self.selected_vm_name = None;
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
-        self.running_since = None;
-        self.running_started_unix = None;
+        self.stop_session_timer();
         self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
@@ -2465,14 +2617,50 @@ impl AppController {
         state.set_toast_ok(ok);
         state.set_toast_text(message.into().into());
         state.set_toast_visible(true);
+        let now = Instant::now();
         state.set_toast_paused(already_paused);
-        self.toast_timer.show(ok, already_paused, Instant::now());
+        self.toast_timer.show(ok, already_paused, now);
+        self.sync_toast_slint_timer(ui, now);
+    }
+
+    fn sync_toast_slint_timer(&mut self, ui: &AppWindow, now: Instant) {
+        let Some(delay) = self.toast_timer.next_timeout(now) else {
+            self.toast_slint_timer.stop();
+            return;
+        };
+        if delay.is_zero() {
+            self.handle_toast_timer_fired(ui);
+            return;
+        }
+        let ui_weak = ui.as_weak();
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        self.toast_slint_timer
+            .start(TimerMode::SingleShot, delay, move || {
+                if let (Some(window), Some(ctrl_rc)) = (ui_weak.upgrade(), ctrl_weak.upgrade()) {
+                    ctrl_rc.borrow_mut().handle_toast_timer_fired(&window);
+                }
+            });
+    }
+
+    fn handle_toast_timer_fired(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        if self.toast_timer.check_expired(now) {
+            self.toast_slint_timer.stop();
+            let state = ui.global::<AppState>();
+            state.set_toast_visible(false);
+            state.set_toast_paused(false);
+        } else {
+            self.sync_toast_slint_timer(ui, now);
+        }
     }
 
     fn select_toast_timeout(&mut self, ui: &AppWindow, idx: i32) {
         let secs = toast_timeout_secs_from_index(idx);
         let normalized_idx = toast_timeout_index_from_secs(secs);
         self.toast_timer.set_timeout_secs(secs);
+        self.sync_toast_slint_timer(ui, Instant::now());
         ui.global::<AppState>()
             .set_toast_timeout_index(normalized_idx);
         let val = secs.to_string();
@@ -2903,7 +3091,7 @@ impl AppController {
         }
     }
 
-    fn sync_hero_metrics(&self, ui: &AppWindow) {
+    fn sync_hero_metrics(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let raw_state = if self.status.state.is_empty() {
             if state.get_setup_incomplete() {
@@ -2984,31 +3172,49 @@ impl AppController {
         state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
-        self.sync_session_timer(ui);
+        self.sync_session_timer(ui, true);
     }
 
-    fn sync_session_timer(&self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
+    fn format_session_timer_text_at(
+        &mut self,
+        now: Instant,
+        now_unix: Option<i64>,
+        force: bool,
+    ) -> Option<String> {
         let elapsed_secs = if let Some(start_unix) = self.running_started_unix {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(start_unix);
-            Some(now_unix.saturating_sub(start_unix).max(0) as u64)
+            let current_unix = now_unix.unwrap_or(start_unix);
+            Some(current_unix.saturating_sub(start_unix).max(0) as u64)
         } else {
-            self.running_since.map(|started| started.elapsed().as_secs())
+            self.running_since
+                .map(|started| now.saturating_duration_since(started).as_secs())
         };
 
         if let Some(secs) = elapsed_secs {
+            if !force && self.last_rendered_session_sec == Some(secs) {
+                return None;
+            }
+            self.last_rendered_session_sec = Some(secs);
             let hrs = secs / 3600;
             let mins = (secs % 3600) / 60;
             let rem = secs % 60;
             let usd = (secs as f64 / 3600.0) * self.current_spot_usd_per_hr();
-            state.set_vm_session_timer(
-                format!("{hrs:02}:{mins:02}:{rem:02} ({})", self.format_money(usd)).into(),
-            );
+            Some(format!(
+                "{hrs:02}:{mins:02}:{rem:02} ({})",
+                self.format_money(usd)
+            ))
         } else {
-            state.set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+            self.last_rendered_session_sec = None;
+            Some(format!("Idle ({})", self.format_money(0.0)))
+        }
+    }
+
+    fn sync_session_timer(&mut self, ui: &AppWindow, force: bool) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64);
+        if let Some(text) = self.format_session_timer_text_at(Instant::now(), now_unix, force) {
+            ui.global::<AppState>().set_vm_session_timer(text.into());
         }
     }
 
@@ -4229,27 +4435,247 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
-        let state = ui.global::<AppState>();
-        let mut out = String::new();
-        out.push_str("=== CloudRig Diagnostics Log ===\n");
-        out.push_str(&format!("App Version : {}\n", APP_VERSION));
-        out.push_str(&format!("Config File : {}\n", self.env_path));
-        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
-        out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
-        out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
-        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
-        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
-        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
-        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
-        out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
-        out.push_str("================================\n\n");
-        for line in self.logs.iter_texts() {
-            out.push_str(&Self::ascii_safe(line));
-            out.push('\n');
+    fn consume_value_token(bytes: &[u8], start: usize) -> usize {
+        let mut i = start;
+        let len = bytes.len();
+        while i < len {
+            match bytes[i] {
+                b'\'' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'\'') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'"' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'\\' if i + 1 < len => {
+                    i += 2;
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn is_secret_config_key(key: &str) -> bool {
+        let up = key.to_ascii_uppercase();
+        matches!(
+            up.as_str(),
+            "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
+        ) || up.contains("TOKEN")
+            || up.contains("PASS")
+            || up.contains("SECRET")
+            || up.contains("AUTH_KEY")
+            || up.contains("API_KEY")
+    }
+
+    fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
+        // 0. Scrub active secret values from configuration (longest-first).
+        let mut scrubbed = input.to_string();
+        let mut secret_vals: Vec<&str> = config
+            .iter()
+            .filter(|(k, v)| Self::is_secret_config_key(k) && !v.trim().is_empty())
+            .map(|(_, v)| v.as_str())
+            .collect();
+        secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        secret_vals.dedup();
+        for secret in secret_vals {
+            if scrubbed.contains(secret) {
+                scrubbed = scrubbed.replace(secret, "[REDACTED]");
+            }
+        }
+
+        let input = scrubbed.as_str();
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+
+        const ENV_KEYS: &[&str] = &[
+            "CLOUDRIG_TS_AUTH_KEY=",
+            "CLOUDRIG_SUNSHINE_PASS=",
+            "TAILSCALE_AUTH_KEY=",
+            "SUNSHINE_PASS=",
+            "WIN_PASSWORD=",
+            "GITHUB_TOKEN=",
+        ];
+
+        const TOKEN_PREFIXES: &[&str] = &["tskey-", "ghp_", "github_pat_"];
+
+        while i < len {
+            // 1. --password / --authkey / --creds / --user-data flags (case-insensitive)
+            let mut matched = false;
+            if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                for &(flag, max_args) in &[
+                    ("--password", 1usize),
+                    ("--authkey", 1usize),
+                    ("--user-data", 1usize),
+                    ("--creds", 2usize),
+                ] {
+                    let flen = flag.len();
+                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                        let sep_start = i + flen;
+                        let mut sep_end = sep_start;
+                        if bytes[sep_start] == b'=' {
+                            sep_end += 1;
+                        } else if bytes[sep_start].is_ascii_whitespace() {
+                            while sep_end < len && bytes[sep_end].is_ascii_whitespace() {
+                                sep_end += 1;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let val_end = Self::consume_value_token(bytes, sep_end);
+                        if val_end > sep_end {
+                            let mut end = val_end;
+                            if max_args == 2 {
+                                let mut ws = val_end;
+                                while ws < len && bytes[ws].is_ascii_whitespace() {
+                                    ws += 1;
+                                }
+                                if ws > val_end && ws < len {
+                                    let second_end = Self::consume_value_token(bytes, ws);
+                                    if second_end > ws {
+                                        end = second_end;
+                                    }
+                                }
+                            }
+                            out.push_str(&input[i..sep_end]);
+                            out.push_str("[REDACTED]");
+                            i = end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 2. Secret environment variable assignments (case-insensitive, word boundary)
+            let at_word_boundary = i == 0 || !Self::is_ident_byte(bytes[i - 1]);
+            if at_word_boundary {
+                for &key in ENV_KEYS {
+                    let klen = key.len();
+                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                        let val_start = i + klen;
+                        let val_end = Self::consume_value_token(bytes, val_start);
+                        if val_end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 3. Raw token prefixes: tskey-..., ghp_..., github_pat_...
+            for &prefix in TOKEN_PREFIXES {
+                if i + prefix.len() < len && bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut end = i + prefix.len();
+                    while end < len
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'-'
+                            || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > i + prefix.len() {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // Copy next UTF-8 character verbatim
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_diagnostics_bundle_from_fields(
+        app_version: &str,
+        env_path: &str,
+        backend_bin: &str,
+        provider_label: &str,
+        vm_state: &str,
+        vm_location: &str,
+        machine: &str,
+        os_mode: &str,
+        storage: &str,
+        streaming: &str,
+        logs: &[String],
+        config: &BTreeMap<String, String>,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str("=== CloudRig Diagnostics Log ===\n");
+        out.push_str(&format!("App Version : {}\n", app_version));
+        out.push_str(&format!("Config File : {}\n", env_path));
+        out.push_str(&format!("Backend Bin : {}\n", backend_bin));
+        out.push_str(&format!("Provider    : {}\n", provider_label));
+        out.push_str(&format!("VM State    : {}\n", vm_state));
+        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(vm_location)));
+        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(machine)));
+        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(os_mode)));
+        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(storage)));
+        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(streaming)));
+        out.push_str(&format!("Log Entries : {}\n", logs.len()));
+        out.push_str("================================\n\n");
+        for line in logs {
+            out.push_str(&Self::redact_secrets(&Self::ascii_safe(line), config));
+            out.push('\n');
+        }
+        Self::redact_secrets(&out, config)
+    }
+
+    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
+        let state = ui.global::<AppState>();
+        let backend_bin = backend::find_backend().display().to_string();
+        let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
+        Self::format_diagnostics_bundle_from_fields(
+            APP_VERSION,
+            &self.env_path,
+            &backend_bin,
+            self.provider.short_label(),
+            &state.get_vm_state(),
+            &state.get_vm_location(),
+            &state.get_spec_machine_text(),
+            &state.get_spec_os_text(),
+            &state.get_spec_storage_text(),
+            &state.get_spec_stream_text(),
+            &logs,
+            &self.config,
+        )
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
@@ -4305,7 +4731,8 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        self.logs.append(line)
+        let redacted = Self::redact_secrets(&line, &self.config);
+        self.logs.append(redacted)
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
@@ -4505,6 +4932,7 @@ mod tests {
     use std::fs;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -4594,6 +5022,105 @@ mod tests {
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_secrets_masks_flags_env_vars_tokens_and_active_config() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveSunPass".into());
+        config.insert("WIN_PASSWORD".into(), "ActiveSunPassExtended!".into());
+        config.insert(
+            "GITHUB_TOKEN".into(),
+            "github_pat_11ACTIVESECRET_XYZ".into(),
+        );
+        config.insert("GCP_PROJECT".into(), "my-safe-project".into());
+
+        let input = concat!(
+            "reinstall.sh windows --password='MARKER_WIN_PASS_12345' --allow-ping\n",
+            "tailscale.exe up --authkey='MARKER_TS_KEY_67890' --hostname='cloudrig-box'\n",
+            "sunshine.exe --creds 'cloudrig' 'MARKER_SUN_PASS_54321' 2>$null\n",
+            "aws ec2 run-instances --user-data IyEvdXNyL2Jpbi9lbnYgYmFzaAo= --image-id ami-123\n",
+            "export CLOUDRIG_TS_AUTH_KEY=\"tskey-auth-k123456CNTRL-abcdef987654\"\n",
+            "export CLOUDRIG_SUNSHINE_PASS=\"SuperSecretSun99\"\n",
+            "token seen: tskey-auth-k99999CNTRL-zyxwvu123456 and ghp_AbCdEf0123456789 in serial log\n",
+            "active creds ActiveSunPassExtended! and ActiveSunPass and github_pat_11ACTIVESECRET_XYZ in my-safe-project\n",
+            "[cloudrig] Bootstrap complete"
+        );
+        let redacted = AppController::redact_secrets(input, &config);
+
+        for secret in [
+            "MARKER_WIN_PASS_12345",
+            "MARKER_TS_KEY_67890",
+            "MARKER_SUN_PASS_54321",
+            "IyEvdXNyL2Jpbi9lbnYgYmFzaAo=",
+            "tskey-auth-k123456CNTRL-abcdef987654",
+            "SuperSecretSun99",
+            "tskey-auth-k99999CNTRL-zyxwvu123456",
+            "ghp_AbCdEf0123456789",
+            "ActiveSunPassExtended!",
+            "ActiveSunPass",
+            "github_pat_11ACTIVESECRET_XYZ",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "expected secret {secret} to be redacted, got:\n{redacted}"
+            );
+        }
+
+        assert!(redacted.contains("--password=[REDACTED] --allow-ping"));
+        assert!(redacted.contains("--authkey=[REDACTED] --hostname='cloudrig-box'"));
+        assert!(redacted.contains("--creds [REDACTED] 2>$null"));
+        assert!(redacted.contains("--user-data [REDACTED] --image-id ami-123"));
+        assert!(redacted.contains("CLOUDRIG_TS_AUTH_KEY=[REDACTED]"));
+        assert!(redacted.contains("CLOUDRIG_SUNSHINE_PASS=[REDACTED]"));
+        assert!(redacted.contains("token seen: [REDACTED] and [REDACTED] in serial log"));
+        assert!(
+            redacted.contains("active creds [REDACTED] and [REDACTED] and [REDACTED] in my-safe-project")
+        );
+        assert!(redacted.contains("[cloudrig] Bootstrap complete"));
+    }
+
+    #[test]
+    fn format_diagnostics_bundle_redacts_secrets_in_logs() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveBundlePass99!".into());
+        config.insert("WIN_PASSWORD".into(), "WinAdmin#2026Pass".into());
+
+        let logs = vec![
+            "[12:00:00] + bash /root/reinstall.sh dd --password=MARKER_WIN_PASS_12345 --allow-ping"
+                .to_string(),
+            "[12:00:01] tailscale up --authkey tskey-auth-k111-secret222 --ssh".to_string(),
+            "[12:00:02] su - gamer -c \"sunshine --creds 'cloudrig' 'MARKER_SUN_PASS_54321'\""
+                .to_string(),
+            "[12:00:03] active values ActiveBundlePass99! and WinAdmin#2026Pass".to_string(),
+            "[12:00:04] [cloudrig] Bootstrap complete".to_string(),
+        ];
+
+        let bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "asia-southeast1-b",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &logs,
+            &config,
+        );
+
+        assert!(!bundle.contains("MARKER_WIN_PASS_12345"));
+        assert!(!bundle.contains("tskey-auth-k111-secret222"));
+        assert!(!bundle.contains("MARKER_SUN_PASS_54321"));
+        assert!(!bundle.contains("ActiveBundlePass99!"));
+        assert!(!bundle.contains("WinAdmin#2026Pass"));
+        assert!(bundle.contains("--password=[REDACTED] --allow-ping"));
+        assert!(bundle.contains("--authkey [REDACTED] --ssh"));
+        assert!(bundle.contains("sunshine --creds [REDACTED]\""));
+        assert!(bundle.contains("active values [REDACTED] and [REDACTED]"));
+        assert!(bundle.contains("[cloudrig] Bootstrap complete"));
     }
 
     #[test]
@@ -5037,6 +5564,38 @@ mod tests {
     }
 
     #[test]
+    fn next_timeout_tracks_active_paused_and_disabled_states() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        assert_eq!(timer.next_timeout(t0), None);
+
+        // Error toast has no scheduled timeout
+        timer.show(false, false, t0);
+        assert_eq!(timer.next_timeout(t0), None);
+
+        // Success toast schedules configured duration
+        timer.show(true, false, t0);
+        assert_eq!(timer.next_timeout(t0), Some(Duration::from_secs(4)));
+        assert_eq!(
+            timer.next_timeout(t0 + Duration::from_secs(1)),
+            Some(Duration::from_secs(3))
+        );
+
+        // Pausing stops the scheduled timeout; resuming returns remaining duration
+        timer.set_paused(true, t0 + Duration::from_secs(1));
+        assert_eq!(timer.next_timeout(t0 + Duration::from_secs(2)), None);
+        timer.set_paused(false, t0 + Duration::from_secs(10));
+        assert_eq!(
+            timer.next_timeout(t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(3))
+        );
+
+        // Disabling auto-dismiss cancels any pending timeout
+        timer.set_timeout_secs(0);
+        assert_eq!(timer.next_timeout(t0 + Duration::from_secs(10)), None);
+    }
+
+    #[test]
     fn timeout_index_mapping_round_trips() {
         for (idx, secs) in [(0, 4), (1, 10), (2, 20), (3, 0)] {
             assert_eq!(toast_timeout_secs_from_index(idx), secs);
@@ -5210,6 +5769,263 @@ mod tests {
     }
 
     #[test]
+    fn session_timer_deduplicates_within_same_second_and_updates_on_next_second() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 1.0;
+
+        let first = ctrl.format_session_timer_text_at(t0, None, false);
+        assert_eq!(first.as_deref(), Some("00:00:00 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(0));
+
+        // Repeated ticks within the same second are skipped.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(100), None, false),
+            None
+        );
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(999), None, false),
+            None
+        );
+
+        // Next elapsed second triggers exactly one render.
+        let second = ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), None, false);
+        assert_eq!(second.as_deref(), Some("00:00:01 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(1));
+
+        // Subsequent tick in second 1 is skipped again.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(1500), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn session_timer_deduplicates_with_running_started_unix_and_clears_on_stop() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        let start_unix = 1_700_000_000i64;
+        ctrl.running_started_unix = Some(start_unix);
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Usd;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.40;
+
+        // 1 hour after start_unix renders restored elapsed time & cost.
+        let one_hr = start_unix + 3600;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr), false)
+                .as_deref(),
+            Some("01:00:00 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3600));
+
+        // Same Unix second is deduplicated even if Instant advances.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(400), Some(one_hr), false),
+            None
+        );
+
+        // Next Unix second triggers one render.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), Some(one_hr + 1), false)
+                .as_deref(),
+            Some("01:00:01 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3601));
+
+        // Stopping clears running_started_unix, running_since, and last_rendered_session_sec.
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr + 2), true)
+                .as_deref(),
+            Some("Idle ($0.00)")
+        );
+    }
+
+    #[test]
+    fn session_timer_force_refresh_repaints_on_currency_and_pricing_changes() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Myr;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 3.6;
+
+        let t_one_hr = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr, None, false)
+                .as_deref(),
+            Some("01:00:00 (RM 16.02)")
+        );
+
+        // Unforced tick in the same second is deduplicated.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, false),
+            None
+        );
+
+        // Currency toggle forces immediate repaint in the same second.
+        ctrl.currency = Currency::Usd;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, true)
+                .as_deref(),
+            Some("01:00:00 ($3.60)")
+        );
+
+        // Pricing update forces immediate repaint in the same second.
+        ctrl.status.est_hourly_usd = 7.2;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(400), None, true)
+                .as_deref(),
+            Some("01:00:00 ($7.20)")
+        );
+    }
+
+    #[test]
+    fn session_timer_clears_state_when_stopped() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        assert!(ctrl
+            .format_session_timer_text_at(t0 + Duration::from_secs(5), None, false)
+            .is_some());
+        assert_eq!(ctrl.last_rendered_session_sec, Some(5));
+
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(5), None, true)
+                .as_deref(),
+            Some("Idle (RM 0.00)")
+        );
+    }
+
+    #[test]
+    fn coalescing_queue_coalesces_bursts_and_rearms_after_drain() {
+        let queue = CoalescingEventQueue::new();
+        let mut wakeups = 0usize;
+        for i in 0..50usize {
+            if queue.push(i) {
+                wakeups += 1;
+            }
+        }
+        assert_eq!(wakeups, 1, "burst of 50 events should schedule 1 wakeup");
+
+        let mut drained = Vec::new();
+        queue.drain(|ev| drained.push(ev));
+        assert_eq!(drained, (0..50).collect::<Vec<_>>());
+
+        // Pushing after drain must re-arm the wakeup flag.
+        assert!(queue.push(99));
+        let mut drained2 = Vec::new();
+        queue.drain(|ev| drained2.push(ev));
+        assert_eq!(drained2, vec![99]);
+    }
+
+    #[test]
+    fn coalescing_relay_drains_concurrent_bursts_without_lost_events_or_wakeups() {
+        let (tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wakeup_count = Arc::new(AtomicUsize::new(0));
+
+        let relay_handle = {
+            let wake_count = Arc::clone(&wakeup_count);
+            spawn_event_relay(rx, Arc::clone(&queue), move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+                wake_tx.send(()).is_ok()
+            })
+        };
+
+        let threads = 4usize;
+        let per_thread = 500usize;
+        let total = threads * per_thread;
+
+        let mut producers = Vec::new();
+        for t in 0..threads {
+            let tx_clone = tx.clone();
+            producers.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    tx_clone.send(t * per_thread + i).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+
+        // Simulate the UI thread waking only when signalled by the relay.
+        let mut received = Vec::with_capacity(total);
+        while received.len() < total {
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for UI wakeup — possible lost wakeup");
+            queue.drain(|ev| received.push(ev));
+        }
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        // Relay thread must exit cleanly once all senders are dropped.
+        relay_handle.join().unwrap();
+
+        received.sort_unstable();
+        assert_eq!(received.len(), total);
+        assert_eq!(received, (0..total).collect::<Vec<_>>());
+        assert!(
+            wakeup_count.load(Ordering::Relaxed) <= total,
+            "wakeups should never exceed event count"
+        );
+    }
+
+    #[test]
+    fn measure_idle_and_running_wakeup_rates() {
+        // Idle state: no active timers, relay blocked on rx.recv() -> 0 wakeups/sec.
+        let (_tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let idle_wakeups = Arc::new(AtomicUsize::new(0));
+        let idle_wakeups_ref = Arc::clone(&idle_wakeups);
+        let relay = spawn_event_relay(rx, Arc::clone(&queue), move || {
+            idle_wakeups_ref.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            idle_wakeups.load(Ordering::Relaxed),
+            0,
+            "idle UI should receive 0 wakeups/sec (down from 10/sec with 100ms polling)"
+        );
+        drop(_tx);
+        relay.join().unwrap();
+
+        // Running state: 100ms ticks (10 Hz) vs 1 Hz second-guarded renders over 3 simulated seconds.
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.5;
+        let mut renders_at_10hz_calls = 0usize;
+        for step in 0..30u64 {
+            if ctrl
+                .format_session_timer_text_at(t0 + Duration::from_millis(step * 100), None, false)
+                .is_some()
+            {
+                renders_at_10hz_calls += 1;
+            }
+        }
+        assert_eq!(
+            renders_at_10hz_calls, 3,
+            "3 seconds should render at most 3 times (1/sec), not 30 times (10/sec)"
+        );
+    }
+
+    #[test]
     fn config_loaded_preserves_dirty_sections_and_refreshes_clean_sections() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -5240,7 +6056,7 @@ mod tests {
             incoming.insert("GAME_IDLE_MIN".into(), "30".into());
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5317,7 +6133,7 @@ mod tests {
             };
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5400,7 +6216,7 @@ mod tests {
             // Detach backend channel before triggering so we drive SettingsSaved deterministically
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.busy);
             assert_eq!(
@@ -5449,7 +6265,7 @@ mod tests {
             state.set_windows_dirty(true);
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.pending_action.is_some());
 
@@ -5494,7 +6310,7 @@ mod tests {
             logic.invoke_select_game_res(2); // 2560x1440
             {
                 let mut c = ctrl_rc.borrow_mut();
-                c.rx = rx;
+                c.rx = Some(rx);
                 assert_eq!(
                     c.config.get("GAME_RES").map(String::as_str),
                     Some("2560x1440")
