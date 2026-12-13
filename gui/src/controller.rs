@@ -1424,20 +1424,23 @@ impl AppController {
                         "{} [CONFIG] {detail}",
                         if ok { "[OK]" } else { "[ERROR]" }
                     ));
-                    if let Some(pending) = self.pending_action.take() {
-                        if ok {
-                            self.start_action(ui, pending.args, &pending.label);
-                        } else {
-                            let err_msg = format!(
-                                "Aborted {} because saving settings failed: {message}",
-                                pending.label
-                            );
-                            state.set_banner_ok(false);
-                            state.set_banner_text(err_msg.clone().into());
-                            self.show_toast(ui, false, err_msg.clone());
-                            logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
+                    if self.pending_action.is_some() && (!ok || !self.saving_settings) {
+                        if let Some(pending) = self.pending_action.take() {
+                            if ok {
+                                self.start_action(ui, pending.args, &pending.label);
+                            } else {
+                                let err_msg = format!(
+                                    "Aborted {} because saving settings failed: {message}",
+                                    pending.label
+                                );
+                                state.set_banner_ok(false);
+                                state.set_banner_text(err_msg.clone().into());
+                                self.show_toast(ui, false, err_msg.clone());
+                                logs_dirty |=
+                                    self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
+                            }
                         }
-                    } else if ok && refresh_cloud {
+                    } else if self.pending_action.is_none() && ok && refresh_cloud {
                         self.refresh_all(ui);
                     }
                 }
@@ -2008,7 +2011,7 @@ impl AppController {
     }
 
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+        if !self.backend_ok || self.effective_busy() || self.pending_action.is_some() {
             return;
         }
         if DirtySections::from_state(&ui.global::<AppState>()).any() {
@@ -5380,6 +5383,19 @@ mod tests {
             assert!(!state.get_gcp_dirty());
             assert!(ctrl.busy);
             assert_eq!(state.get_banner_text().as_str(), "Running Create Box...");
+        });
+    }
+
+    #[test]
+    fn start_action_rejects_launch_while_settings_save_in_flight() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+
+            ctrl.start_action(&ui, vec!["gcp".into(), "start".into()], "Start Box");
+            assert!(!ctrl.busy, "start_action must not launch while a save is in flight");
+            assert!(ctrl.pending_action.is_none());
         });
     }
 
