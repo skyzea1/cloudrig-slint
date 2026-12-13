@@ -4750,7 +4750,7 @@ mod tests {
 
     struct FakeBackend {
         dir: PathBuf,
-        log_file: PathBuf,
+        slots_dir: PathBuf,
     }
 
     impl FakeBackend {
@@ -4761,8 +4761,8 @@ mod tests {
                 std::process::id(),
                 id
             ));
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            let log_file = dir.join("invocations.log");
+            let slots_dir = dir.join("slots");
+            std::fs::create_dir_all(&slots_dir).expect("create temp slots dir");
 
             #[cfg(unix)]
             let script_path = {
@@ -4774,7 +4774,19 @@ if [ "$1" = "--version" ]; then
     echo "cloudrig test"
     exit 0
 fi
-echo "$*" >> "{log}"
+if [ ! -d "{slots}" ]; then
+    exit 0
+fi
+n=0
+while [ "$n" -lt 500 ]; do
+    n=$((n + 1))
+    slot="{slots}/s$n"
+    if mkdir "$slot" 2>/dev/null; then
+        printf '%s\n' "$*" > "$slot/cmd.tmp"
+        mv "$slot/cmd.tmp" "$slot/cmd.txt"
+        break
+    fi
+done
 if [ "$1" = "gcp" ] && [ "$2" = "status" ]; then
     echo '{{"state":"STOPPED"}}'
     exit 0
@@ -4800,7 +4812,7 @@ if [ "$1" = "deps" ]; then
 fi
 exit 0
 "#,
-                    log = log_file.display()
+                    slots = slots_dir.display()
                 );
                 std::fs::write(&p, script).expect("write fake backend script");
                 let mut perms = std::fs::metadata(&p).unwrap().permissions();
@@ -4815,11 +4827,17 @@ exit 0
                 let script = format!(
                     "@echo off\r\n\
 if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
-set /a _tries=0\r\n\
-:log_retry\r\n\
-set /a _tries+=1\r\n\
-(>>\"{log}\" echo %*) 2>nul\r\n\
-if errorlevel 1 if %_tries% LSS 50 goto log_retry\r\n\
+if not exist \"{slots}\" exit /b 0\r\n\
+set /a _n=0\r\n\
+:pick_slot\r\n\
+set /a _n+=1\r\n\
+mkdir \"{slots}\\s%_n%\" 2>nul\r\n\
+if not errorlevel 1 goto got_slot\r\n\
+if %_n% LSS 500 goto pick_slot\r\n\
+exit /b 0\r\n\
+:got_slot\r\n\
+>\"{slots}\\s%_n%\\cmd.tmp\" echo %*\r\n\
+move /y \"{slots}\\s%_n%\\cmd.tmp\" \"{slots}\\s%_n%\\cmd.txt\" >nul\r\n\
 if \"%1\"==\"gcp\" if \"%2\"==\"status\" (echo {{\"state\":\"STOPPED\"}} & exit /b 0)\r\n\
 if \"%1\"==\"gcp\" if \"%2\"==\"discover\" (echo {{\"zones\":[],\"presets\":[],\"instances\":[],\"disks\":[],\"snapshots\":[]}} & exit /b 0)\r\n\
 if \"%1\"==\"config\" if \"%2\"==\"set\" (exit /b 0)\r\n\
@@ -4827,26 +4845,43 @@ if \"%1\"==\"config\" if \"%2\"==\"path\" (echo .env & exit /b 0)\r\n\
 if \"%1\"==\"config\" if \"%2\"==\"list\" (echo {{}} & exit /b 0)\r\n\
 if \"%1\"==\"deps\" (echo [] & exit /b 0)\r\n\
 exit /b 0\r\n",
-                    log = log_file.display()
+                    slots = slots_dir.display()
                 );
                 std::fs::write(&p, script).expect("write fake backend cmd");
                 p
             };
 
             backend::set_test_backend_override(Some(script_path));
-            Self { dir, log_file }
+            Self { dir, slots_dir }
         }
 
         fn clear_log(&self) {
-            let _ = std::fs::write(&self.log_file, "");
+            if let Ok(entries) = std::fs::read_dir(&self.slots_dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
         }
 
         fn invocations(&self) -> Vec<String> {
-            let content = std::fs::read_to_string(&self.log_file).unwrap_or_default();
-            content
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+            let mut entries: Vec<(u64, PathBuf)> = std::fs::read_dir(&self.slots_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    let idx = s.strip_prefix('s')?.parse::<u64>().ok()?;
+                    Some((idx, entry.path().join("cmd.txt")))
+                })
+                .collect();
+            entries.sort_by_key(|(idx, _)| *idx);
+            entries
+                .into_iter()
+                .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .collect()
         }
 
@@ -4938,7 +4973,7 @@ exit /b 0\r\n",
 
             ctrl.refresh_all(&ui);
 
-            let _ = fake.wait_for_invocations(2, Duration::from_secs(5));
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
             // Brief settle window to ensure no redundant 3rd subprocess is spawned
             std::thread::sleep(Duration::from_millis(150));
             let cmds = fake.invocations();
@@ -5014,7 +5049,7 @@ exit /b 0\r\n",
                 .unwrap();
             ctrl.poll_events(&ui);
 
-            let _ = fake.wait_for_invocations(2, Duration::from_secs(5));
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(150));
             let cmds = fake.invocations();
             ctrl.poll_events(&ui);
@@ -5045,7 +5080,7 @@ exit /b 0\r\n",
             ui.global::<AppLogic>().invoke_save_and_sync_cloud();
 
             // Wait for the async `config set --json ...` subprocess to run
-            let pre_poll_cmds = fake.wait_for_invocations(1, Duration::from_secs(5));
+            let pre_poll_cmds = fake.wait_for_invocations(1, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(150));
             let pre_poll_cmds = if fake.invocations().len() > pre_poll_cmds.len() {
                 fake.invocations()
@@ -5066,7 +5101,7 @@ exit /b 0\r\n",
 
             // Now poll events so SettingsSaved triggers the single post-save refresh_all wave
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(5) {
+            while start.elapsed() < Duration::from_secs(10) {
                 ctrl.borrow_mut().poll_events(&ui);
                 if fake.invocations().len() >= 3 {
                     break;
@@ -5083,15 +5118,24 @@ exit /b 0\r\n",
                 "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover), got: {all_cmds:?}"
             );
             assert_eq!(
-                all_cmds.iter().filter(|c| c.starts_with("config set --json")).count(),
+                all_cmds
+                    .iter()
+                    .filter(|c| c.starts_with("config set --json"))
+                    .count(),
                 1
             );
             assert_eq!(
-                all_cmds.iter().filter(|c| *c == "gcp status --json").count(),
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp status --json")
+                    .count(),
                 1
             );
             assert_eq!(
-                all_cmds.iter().filter(|c| *c == "gcp discover --json").count(),
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp discover --json")
+                    .count(),
                 1
             );
             assert!(

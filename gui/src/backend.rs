@@ -879,9 +879,8 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     }
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    let mut cmd = hidden_command(&bin);
+fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command(bin);
     cmd.args(args);
     let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -895,6 +894,11 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
+}
+
+fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+    let bin = find_backend();
+    run_json_cmd_with_bin(&bin, args)
 }
 
 enum JsonFetchErrorPolicy {
@@ -984,11 +988,12 @@ fn spawn_json_fetch<T, F, A>(
     F: FnOnce(T) -> BackendEvent + Send + 'static,
     A: AsRef<[&'static str]> + Send + 'static,
 {
+    let bin = find_backend();
     thread::spawn(move || {
         if let Some(msg) = pre_log {
             let _ = tx.send(BackendEvent::LogLine(msg));
         }
-        let result = run_json_cmd(args.as_ref());
+        let result = run_json_cmd_with_bin(&bin, args.as_ref());
         dispatch_json_result(&tx, result, on_ok, error_policy);
     });
 }
