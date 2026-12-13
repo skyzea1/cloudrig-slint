@@ -5,15 +5,24 @@ use crate::state::{
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
+const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Bounded timeout for short JSON query commands (status, discover, quota, config, etc.).
+const JSON_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+
+static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
@@ -26,28 +35,79 @@ fn hidden_command(program: &Path) -> Command {
     cmd
 }
 
-#[cfg(all(windows, has_bundled_backend))]
-fn extract_embedded_backend() -> Option<PathBuf> {
-    if EMBEDDED_BACKEND.is_empty() {
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if bytes.is_empty() {
         return None;
     }
+    std::fs::create_dir_all(dir).ok()?;
+
+    let target_name = format!("cloudrig-{version}.exe");
+    let target = dir.join(&target_name);
+    let expected_len = bytes.len() as u64;
+
+    let is_size_matched = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.len() == expected_len)
+            .unwrap_or(false)
+    };
+
+    if !is_size_matched(&target) {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".cloudrig-{version}.exe.tmp.{}.{seq}",
+            std::process::id()
+        ));
+
+        let write_ok = std::fs::File::create(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(bytes)?;
+                f.flush()
+            })
+            .is_ok();
+        if !write_ok {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+
+        if std::fs::rename(&tmp_path, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            // Another GUI instance may have raced and extracted the exact same version.
+            if !is_size_matched(&target) {
+                return None;
+            }
+        }
+    }
+
+    // Best-effort pruning of older versioned binaries; ignore locked-file errors on Windows.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str() {
+                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    Some(target)
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn extract_embedded_backend() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("CloudRig").join("bin");
-    let _ = std::fs::create_dir_all(&dir);
-    let target = dir.join(format!("cloudrig-{}.exe", crate::APP_VERSION));
-    if !target.exists()
-        || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) != EMBEDDED_BACKEND.len() as u64
-    {
-        if std::fs::write(&target, EMBEDDED_BACKEND).is_err() {
-            return None;
-        }
-    }
-    Some(target)
+    extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
 }
 
-pub fn find_backend() -> PathBuf {
+fn resolve_backend_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(if cfg!(windows) {
@@ -69,6 +129,10 @@ pub fn find_backend() -> PathBuf {
     } else {
         "cloudrig"
     })
+}
+
+pub fn find_backend() -> PathBuf {
+    BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
 pub fn backend_is_available() -> bool {
@@ -627,30 +691,79 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
     }
 }
 
-pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
-    let label = label.into();
-    let bin = find_backend();
-    thread::spawn(move || {
-        let mut cmd = hidden_command(&bin);
-        cmd.arg("--json")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    WaitError(std::io::Error),
+}
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    ok: false,
-                    message: format!("Failed to start backend: {e}"),
-                    error_hint: Some("Check that cloudrig.exe is available.".to_string()),
-                });
-                return;
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> WaitOutcome {
+    let deadline = Instant::now() + timeout;
+    let poll_interval = Duration::from_millis(25);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return WaitOutcome::Exited(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WaitOutcome::TimedOut;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(poll_interval.min(remaining));
             }
-        };
+            Err(e) => return WaitOutcome::WaitError(e),
+        }
+    }
+}
 
-        let mut last_error_text = String::new();
-        if let Some(stderr) = child.stderr.take() {
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn run_action_with_command(
+    tx: Sender<BackendEvent>,
+    mut cmd: Command,
+    label: String,
+    timeout: Duration,
+) {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                ok: false,
+                message: format!("Failed to start backend: {e}"),
+                error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+            });
+            return;
+        }
+    };
+
+    // Drain stdout and stderr concurrently on worker threads so child pipes never deadlock.
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        let tx_out = tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = tx_out.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let tx_err = tx.clone();
+        thread::spawn(move || {
+            let mut last_error_text = String::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
@@ -671,55 +784,122 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
                         } else {
                             "[INFO]"
                         };
-                        let _ = tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                        let _ = tx_err.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
                     }
                 } else {
                     last_error_text = trimmed.to_string();
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                    let _ = tx_err.send(BackendEvent::LogLine(trimmed.to_string()));
                 }
             }
-        }
-
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
-                }
-            }
-        }
-
-        let status = child.wait();
-        let ok = status.map(|s| s.success()).unwrap_or(false);
-
-        let hint = if ok {
-            None
-        } else {
-            translate_error_hint(&last_error_text)
-        };
-        let message = if ok {
-            format!("{label} completed.")
-        } else if !last_error_text.is_empty() {
-            format!("{label} failed: {last_error_text}")
-        } else {
-            format!("{label} failed.")
-        };
-
-        let _ = tx.send(BackendEvent::ActionFinished {
-            ok,
-            message,
-            error_hint: hint,
-        });
+            last_error_text
+        })
     });
+
+    match wait_child_with_timeout(&mut child, timeout) {
+        WaitOutcome::TimedOut => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                ok: false,
+                message: format!("{label} timed out after {}.", format_timeout(timeout)),
+                error_hint: Some(
+                    "The backend process stopped responding and was terminated. Check your network connection or cloud console and try again."
+                        .to_string(),
+                ),
+            });
+        }
+        WaitOutcome::WaitError(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                ok: false,
+                message: format!("{label} failed: {e}"),
+                error_hint: None,
+            });
+        }
+        WaitOutcome::Exited(status) => {
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+
+            let ok = status.success();
+            let hint = if ok {
+                None
+            } else {
+                translate_error_hint(&last_error_text)
+            };
+            let message = if ok {
+                format!("{label} completed.")
+            } else if !last_error_text.is_empty() {
+                format!("{label} failed: {last_error_text}")
+            } else {
+                format!("{label} failed.")
+            };
+
+            let _ = tx.send(BackendEvent::ActionFinished {
+                ok,
+                message,
+                error_hint: hint,
+            });
+        }
+    }
+}
+
+pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
+    let label = label.into();
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.arg("--json").args(&args);
+        run_action_with_command(tx, cmd, label, ACTION_TIMEOUT);
+    });
+}
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn backend: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    match wait_child_with_timeout(&mut child, timeout) {
+        WaitOutcome::Exited(status) => {
+            let stdout = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        WaitOutcome::TimedOut => Err(format!(
+            "backend command timed out after {}",
+            format_timeout(timeout)
+        )),
+        WaitOutcome::WaitError(e) => Err(format!("wait backend: {e}")),
+    }
 }
 
 fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     let bin = find_backend();
-    let out = hidden_command(&bin)
-        .args(args)
-        .output()
-        .map_err(|e| format!("spawn backend: {e}"))?;
+    let mut cmd = hidden_command(&bin);
+    cmd.args(args);
+    let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() && stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1072,6 +1252,20 @@ pub fn save_config_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-backend-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
 
     #[test]
     fn config_set_args_never_contain_secrets() {
@@ -1148,5 +1342,206 @@ mod tests {
                 "expected invalid URL to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn atomic_extraction_writes_target_and_prunes_stale_versions() {
+        let dir = make_temp_dir("extract");
+        let old_v1 = dir.join("cloudrig-v0.4.0.exe");
+        let old_v2 = dir.join("cloudrig-v0.4.9.exe");
+        let unrelated = dir.join("keep.txt");
+        std::fs::write(&old_v1, b"old1").unwrap();
+        std::fs::write(&old_v2, b"old2").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let payload = b"fake-cloudrig-binary-v0.5.0-payload";
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.5.0", payload).expect("extraction should succeed");
+        assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+
+        // Older versioned binaries pruned; unrelated file preserved; no temp files left behind
+        assert!(!old_v1.exists(), "old v0.4.0 binary should be pruned");
+        assert!(!old_v2.exists(), "old v0.4.9 binary should be pruned");
+        assert!(unrelated.exists(), "unrelated files should be preserved");
+
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            !remaining.iter().any(|n| n.contains(".tmp.")),
+            "no temp files should remain: {remaining:?}"
+        );
+
+        // Corrupt/truncate target and re-extract -> atomically replaced
+        std::fs::write(&extracted, b"short").unwrap();
+        let re_extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
+            .expect("re-extraction should replace size-mismatched file");
+        assert_eq!(std::fs::read(&re_extracted).unwrap(), payload);
+
+        // Empty payload returns None
+        assert!(extract_backend_to_dir(&dir, "v0.5.1", b"").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_extraction_succeeds_without_corruption() {
+        let dir = make_temp_dir("concurrent-extract");
+        let payload = vec![0x5Au8; 64 * 1024];
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = dir.clone();
+            let p = payload.clone();
+            handles.push(thread::spawn(move || {
+                extract_backend_to_dir(&d, "v0.5.0", &p)
+            }));
+        }
+
+        for h in handles {
+            let path = h.join().expect("thread panicked").expect("extract failed");
+            assert_eq!(path, dir.join("cloudrig-v0.5.0.exe"));
+            assert_eq!(std::fs::read(&path).unwrap().len(), payload.len());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_timeout_exceeds_json_cmd_timeout() {
+        assert!(ACTION_TIMEOUT > JSON_CMD_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_large_stdout_and_stderr_without_deadlock() {
+        // Emit >256 KB to stdout (exceeding Linux 64 KB pipe buffer) before stderr closes,
+        // alongside NDJSON stderr lines. Sequential stderr-then-stdout draining would deadlock.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"
+            printf '{"t":"info","state":"ok","text":"starting job"}\n' >&2
+            yes "stdout-line-0123456789abcdef0123456789abcdef" | head -n 6000
+            printf '{"t":"warn","state":"","text":"almost done"}\n' >&2
+            "#,
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        run_action_with_command(
+            tx,
+            cmd,
+            "Large output test".to_string(),
+            Duration::from_secs(10),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "should finish quickly without pipe deadlock"
+        );
+
+        let mut stdout_count = 0usize;
+        let mut saw_ok_ndjson = false;
+        let mut saw_warn_ndjson = false;
+        let mut finished = None;
+
+        for ev in rx.try_iter() {
+            match ev {
+                BackendEvent::LogLine(line) => {
+                    if line == "stdout-line-0123456789abcdef0123456789abcdef" {
+                        stdout_count += 1;
+                    } else if line == "[OK] starting job" {
+                        saw_ok_ndjson = true;
+                    } else if line == "[WARN] almost done" {
+                        saw_warn_ndjson = true;
+                    }
+                }
+                BackendEvent::ActionFinished {
+                    ok,
+                    message,
+                    error_hint,
+                } => {
+                    finished = Some((ok, message, error_hint));
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(stdout_count, 6000);
+        assert!(saw_ok_ndjson, "expected formatted NDJSON [OK] log line");
+        assert!(saw_warn_ndjson, "expected formatted NDJSON [WARN] log line");
+        let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted");
+        assert!(ok, "action should succeed: {message}");
+        assert_eq!(message, "Large output test completed.");
+        assert!(error_hint.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_terminates_stalled_subprocess_on_timeout() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        run_action_with_command(
+            tx,
+            cmd,
+            "Stalled action".to_string(),
+            Duration::from_millis(200),
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timed-out action took too long: {elapsed:?}"
+        );
+
+        let finished = rx.try_iter().find_map(|ev| match ev {
+            BackendEvent::ActionFinished {
+                ok,
+                message,
+                error_hint,
+            } => Some((ok, message, error_hint)),
+            _ => None,
+        });
+        let (ok, message, error_hint) =
+            finished.expect("ActionFinished must be emitted on timeout");
+        assert!(!ok, "timed-out action must report ok=false");
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+        assert!(error_hint.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_drains_large_output_and_enforces_timeout() {
+        // Large output succeeds without deadlock
+        let mut large_cmd = Command::new("/bin/sh");
+        large_cmd.args([
+            "-c",
+            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2",
+        ]);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10))
+            .expect("large output command should succeed");
+        assert!(out.status.success());
+        assert!(out.stdout.len() > 256 * 1024);
+        assert!(out.stderr.len() > 32 * 1024);
+
+        // Stalled command times out and is terminated
+        let mut slow_cmd = Command::new("sleep");
+        slow_cmd.arg("30");
+        let start = Instant::now();
+        let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
+            .expect_err("stalled command should time out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
     }
 }
