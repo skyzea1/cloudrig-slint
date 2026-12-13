@@ -273,7 +273,10 @@ pub struct AllSettings {
 
 pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
     vec![
-        ("GCP_CREDENTIALS_FILE".into(), s.credentials_file.trim().into()),
+        (
+            "GCP_CREDENTIALS_FILE".into(),
+            s.credentials_file.trim().into(),
+        ),
         ("GCP_PROJECT".into(), s.project.trim().into()),
         ("GCP_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         (
@@ -319,11 +322,20 @@ pub fn serialize_own_pc_settings(s: &OwnPcSettings) -> Vec<(String, String)> {
 
 pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, String)> {
     vec![
-        ("TAILSCALE_AUTH_KEY".into(), s.tailscale_auth_key.trim().into()),
-        ("TAILSCALE_HOSTNAME".into(), s.tailscale_hostname.trim().into()),
+        (
+            "TAILSCALE_AUTH_KEY".into(),
+            s.tailscale_auth_key.trim().into(),
+        ),
+        (
+            "TAILSCALE_HOSTNAME".into(),
+            s.tailscale_hostname.trim().into(),
+        ),
         ("GAME_RES".into(), s.game_res.trim().into()),
         ("GAME_FPS".into(), s.game_fps.trim().into()),
-        ("GAME_BITRATE_KBPS".into(), s.game_bitrate_kbps.trim().into()),
+        (
+            "GAME_BITRATE_KBPS".into(),
+            s.game_bitrate_kbps.trim().into(),
+        ),
         (
             "GAME_DISPLAY_MODE".into(),
             game_display_mode_to_env(s.display_mode_index).into(),
@@ -332,7 +344,10 @@ pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, Strin
             "GAME_VIDEO_CODEC".into(),
             game_video_codec_to_env(s.video_codec_index).into(),
         ),
-        ("GAME_PERF_OVERLAY".into(), bool_to_env(s.perf_overlay).into()),
+        (
+            "GAME_PERF_OVERLAY".into(),
+            bool_to_env(s.perf_overlay).into(),
+        ),
     ]
 }
 
@@ -352,7 +367,10 @@ pub fn serialize_safety_settings(
         ),
     ];
     if include_gcp_schedule {
-        entries.push(("GCP_DAILY_STOP_CRON".into(), s.gcp_daily_stop_cron.trim().into()));
+        entries.push((
+            "GCP_DAILY_STOP_CRON".into(),
+            s.gcp_daily_stop_cron.trim().into(),
+        ));
         entries.push(("GCP_TIMEZONE".into(), s.gcp_timezone.trim().into()));
     }
     entries
@@ -365,10 +383,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
     }
     entries.extend(serialize_aws_settings(&s.aws));
-    entries.push((
-        spot_key(s.provider).into(),
-        bool_to_env(s.use_spot).into(),
-    ));
+    entries.push((spot_key(s.provider).into(), bool_to_env(s.use_spot).into()));
     entries.push((
         "VM_OS_MODE".into(),
         vm_os_mode_to_env(s.vm_os_mode_index).into(),
@@ -417,7 +432,10 @@ mod tests {
         assert_eq!(disk_rate_and_label(Provider::Gcp, 0), (0.10, "pd-balanced"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 1), (0.17, "pd-ssd"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 2), (0.04, "pd-standard"));
-        assert_eq!(disk_rate_and_label(Provider::Gcp, 42), (0.10, "pd-balanced"));
+        assert_eq!(
+            disk_rate_and_label(Provider::Gcp, 42),
+            (0.10, "pd-balanced")
+        );
 
         assert_eq!(disk_rate_and_label(Provider::Aws, 0), (0.08, "gp3"));
         assert_eq!(disk_rate_and_label(Provider::Aws, 1), (0.10, "gp2"));
@@ -555,7 +573,10 @@ mod tests {
         assert_eq!(
             win,
             vec![
-                ("WIN_DD_IMAGE_URL".into(), "https://example.com/win.img".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.img".into()
+                ),
                 ("WIN_PASSWORD".into(), "secret".into()),
             ]
         );
