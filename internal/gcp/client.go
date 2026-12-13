@@ -33,7 +33,7 @@ const (
 	fieldsNameOnly             = "name"
 	fieldsItemsNameOnly        = "items(name)"
 	fieldsOperation            = "name,status,error(errors(code,message))"
-	fieldsInstanceStatus       = "name,status,machineType,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible)"
+	fieldsInstanceStatus       = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
 	fieldsSerialPortOutput     = "contents"
 	fieldsAggregatedInstances  = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsZoneInstances        = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
@@ -792,6 +792,30 @@ reboot
 	return b.String()
 }
 
+// writePowerShellTailscaleUp writes PowerShell statements that store the
+// Tailscale auth key in a restricted temporary file under %SystemRoot%\Temp,
+// invoke `tailscale.exe up --authkey=file:<path>`, and delete the file in a
+// finally block so the raw key never appears on the tailscale.exe command line.
+func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkExit bool) {
+	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
+	b.WriteString("try {\n")
+	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
+	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
+	fmt.Fprintf(b, "  [System.IO.File]::WriteAllText($tsKeyFile, '%s', (New-Object System.Text.UTF8Encoding($false)))\n", tsKey)
+	if checkExit {
+		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended *>$null\n", tsHost)
+		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
+		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
+		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
+		b.WriteString("  }\n")
+	} else {
+		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended 2>$null\n", tsHost)
+	}
+	b.WriteString("} finally {\n")
+	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
@@ -800,7 +824,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	return b.String()
@@ -959,11 +983,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
-		fmt.Fprintf(&b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended *>$null\n", tsKey, tsHost)
-		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
-		b.WriteString("  }\n")
+		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")

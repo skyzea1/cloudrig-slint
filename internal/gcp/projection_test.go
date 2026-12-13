@@ -663,15 +663,44 @@ func TestRegressionRequiredFieldsProjections(t *testing.T) {
 	}
 }
 
+func TestWave3ProjectionAndURLCompatibility(t *testing.T) {
+	// #15: Cloud Billing catalog field mask must retain resourceFamily.
+	if !strings.Contains(billingCatalogFields, "resourceFamily") {
+		t.Fatalf("billingCatalogFields missing resourceFamily: %q", billingCatalogFields)
+	}
+
+	// #72: GetStatus projection must retain lastStartTimestamp and guestAccelerators.acceleratorCount.
+	for _, want := range []string{"lastStartTimestamp", "guestAccelerators(acceleratorType,acceleratorCount)"} {
+		if !strings.Contains(fieldsInstanceStatus, want) {
+			t.Fatalf("fieldsInstanceStatus missing %q: %q", want, fieldsInstanceStatus)
+		}
+	}
+
+	// #20: computeURL / computeURLWithQuery must accept aggregated/machineTypes,
+	// aggregated/acceleratorTypes, and zones/<zone>/acceleratorTypes/<gpu>.
+	c := &Client{Project: "demo-proj", Zone: "us-central1-a"}
+	q := url.Values{"filter": {`name="g2-standard-4"`}, "returnPartialSuccess": {"true"}}
+	if got, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "machineTypes"); err != nil || !strings.Contains(got, "/aggregated/machineTypes?") {
+		t.Fatalf("aggregated/machineTypes failed: got=%q err=%v", got, err)
+	}
+	if got, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "acceleratorTypes"); err != nil || !strings.Contains(got, "/aggregated/acceleratorTypes?") {
+		t.Fatalf("aggregated/acceleratorTypes failed: got=%q err=%v", got, err)
+	}
+	if got, err := c.computeURL("projects", c.Project, "zones", "us-central1-a", "acceleratorTypes", "nvidia-l4"); err != nil || !strings.HasSuffix(got, "/zones/us-central1-a/acceleratorTypes/nvidia-l4") {
+		t.Fatalf("zones/.../acceleratorTypes/<gpu> failed: got=%q err=%v", got, err)
+	}
+}
+
 func buildFullInstanceFixture() []byte {
 	bootstrapScript := strings.Repeat("# bootstrap line setting up GPU drivers, sunshine, and tailscale\n", 200) // ~13 KB
 	payload := map[string]any{
-		"kind":              "compute#instance",
-		"id":                "1234567890123456789",
-		"creationTimestamp": "2026-01-01T00:00:00.000-08:00",
-		"name":              "rig-1",
-		"status":            "RUNNING",
-		"machineType":       "https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4",
+		"kind":               "compute#instance",
+		"id":                 "1234567890123456789",
+		"creationTimestamp":  "2026-01-01T00:00:00.000-08:00",
+		"lastStartTimestamp": "2026-01-01T00:05:00.000-08:00",
+		"name":               "rig-1",
+		"status":             "RUNNING",
+		"machineType":        "https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4",
 		"networkInterfaces": []map[string]any{
 			{
 				"network":   "https://compute.googleapis.com/compute/v1/projects/demo-proj/global/networks/default",
@@ -706,7 +735,7 @@ func buildFullInstanceFixture() []byte {
 }
 
 func buildProjectedInstanceFixture() []byte {
-	return []byte(`{"name":"rig-1","status":"RUNNING","machineType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4","networkInterfaces":[{"networkIP":"10.128.0.2","accessConfigs":[{"natIP":"34.1.2.3","networkTier":"STANDARD"}]}],"guestAccelerators":[{"acceleratorType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/acceleratorTypes/nvidia-l4"}],"scheduling":{"provisioningModel":"SPOT","preemptible":true}}`)
+	return []byte(`{"name":"rig-1","status":"RUNNING","machineType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4","lastStartTimestamp":"2026-01-01T00:05:00.000-08:00","networkInterfaces":[{"networkIP":"10.128.0.2","accessConfigs":[{"natIP":"34.1.2.3","networkTier":"STANDARD"}]}],"guestAccelerators":[{"acceleratorType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/acceleratorTypes/nvidia-l4","acceleratorCount":1}],"scheduling":{"provisioningModel":"SPOT","preemptible":true}}`)
 }
 
 func buildFullAggregatedInstancesFixture() []byte {
