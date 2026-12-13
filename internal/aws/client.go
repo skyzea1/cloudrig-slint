@@ -160,6 +160,7 @@ type InstanceStatus struct {
 	Status                string   `json:"status"`
 	ExternalIP            string   `json:"external_ip,omitempty"`
 	EstHourlyUSD          float64  `json:"est_hourly_usd"`
+	LastStartTime         string   `json:"last_start_time,omitempty"`
 }
 
 var (
@@ -283,6 +284,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				PublicIpAddress       string `json:"PublicIpAddress"`
 				InstanceLifecycle     string `json:"InstanceLifecycle"`
 				SpotInstanceRequestId string `json:"SpotInstanceRequestId"`
+				LaunchTime            string `json:"LaunchTime"`
 				State                 struct {
 					Name string `json:"Name"`
 				} `json:"State"`
@@ -313,7 +315,6 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				volumeIDs = append(volumeIDs, volID)
 			}
 			isSpot := inst.InstanceLifecycle == "spot"
-			estHourly := lookupInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot)
 			return &InstanceStatus{
 				Provider:              "aws",
 				Exists:                true,
@@ -326,7 +327,8 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				Spot:                  isSpot,
 				Status:                strings.ToUpper(inst.State.Name),
 				ExternalIP:            inst.PublicIpAddress,
-				EstHourlyUSD:          estHourly,
+				EstHourlyUSD:          estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot),
+				LastStartTime:         normalizeRFC3339(inst.LaunchTime),
 			}, nil
 		}
 	}
@@ -339,16 +341,15 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}, nil
 }
 
-func lookupInstanceHourlyUSD(ctx context.Context, region, instanceType string, isSpot bool) float64 {
-	if instanceType == "" {
-		return 0
+func normalizeRFC3339(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	if isSpot {
-		prices := fetchSpotPrices(ctx, region, []string{instanceType})
-		return prices[instanceType]
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
 	}
-	prices, _ := fetchOnDemandPrices(ctx, region, []string{instanceType})
-	return prices[instanceType]
+	return s
 }
 
 // GetConsoleOutput fetches the latest EC2 console output for an instance
