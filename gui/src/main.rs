@@ -3,6 +3,7 @@
 mod backend;
 mod controller;
 mod regions;
+mod settings;
 mod state;
 mod updater;
 

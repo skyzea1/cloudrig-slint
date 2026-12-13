@@ -18,16 +18,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
-#[cfg(windows)]
 fn hidden_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
-}
-
-#[cfg(not(windows))]
-fn hidden_command(program: &Path) -> Command {
-    Command::new(program)
 }
 
 #[cfg(all(windows, has_bundled_backend))]
@@ -41,12 +37,12 @@ fn extract_embedded_backend() -> Option<PathBuf> {
     let dir = base.join("CloudRig").join("bin");
     let _ = std::fs::create_dir_all(&dir);
     let target = dir.join(format!("cloudrig-{}.exe", crate::APP_VERSION));
-    if (!target.exists()
-        || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0)
-            != EMBEDDED_BACKEND.len() as u64)
-        && std::fs::write(&target, EMBEDDED_BACKEND).is_err()
+    if !target.exists()
+        || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0) != EMBEDDED_BACKEND.len() as u64
     {
-        return None;
+        if std::fs::write(&target, EMBEDDED_BACKEND).is_err() {
+            return None;
+        }
     }
     Some(target)
 }
@@ -781,7 +777,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     thread::spawn(move || match run_json_cmd(&["bootstrap-log", "--json"]) {
         Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
             Ok(bs) => {

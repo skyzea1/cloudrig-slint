@@ -1,54 +1,94 @@
-# AGENTS.md
+# AGENTS.md — CloudRig (Slint Edition)
 
-## Repository Overview
+This guide defines the canonical local verification commands and guardrails for contributors and coding agents working on `cloudrig-slint`.
 
-CloudRig (Slint Edition) consists of two codebases in this repository:
-- **Go backend** (`go.mod`, `cmd/`, `internal/`, `lib/`): Go 1.23 CLI backend (`cloudrig.exe`).
-- **Rust + Slint GUI** (`gui/`): Rust edition 2021 frontend (`cloudrig-gui`).
+## Repository Layout
 
-## Local Verification Commands
+- **Go CLI Backend (Go 1.27+, repository root `go.mod`):** `cmd/cloudrig/`, `internal/`, `lib/`, `embed.go`
+- **Rust + Slint GUI (`gui/Cargo.toml`):** `gui/src/`, `gui/ui/`, `gui/build.rs`
+- **Windows Packaging:** `packaging/cloudrig.iss`
+- **CI Release Workflow:** `.github/workflows/windows-build.yml`
 
-Run the following checks locally before pushing. These commands match the strict checks enforced in `.github/workflows/windows-build.yml`.
+## Canonical Verification Commands
 
-### Go (run from repository root)
+Run all commands below from the **repository root** unless noted otherwise. Every check must pass in strict mode with exit code `0`.
 
-```bash
-# Check formatting (must produce no output)
-gofmt -l .
+### Go Backend (Go 1.27+)
 
-# Run static analysis and unit tests
-go vet ./...
-go test ./...
-```
+- **Check formatting** (must produce empty output; fix with `gofmt -w .`):
+  ```sh
+  gofmt -l .
+  ```
+- **Vet all packages:**
+  ```sh
+  go vet ./...
+  ```
+- **Run unit tests (with race detector, matching CI):**
+  ```sh
+  go test -race ./...
+  ```
+  (Use `go test -v -race ./...` for verbose test output.)
+- **Build Windows CLI binary (matches CI):**
+  ```powershell
+  New-Item -ItemType Directory -Force -Path dist, gui/assets | Out-Null
+  go build -ldflags="-s -w" -o dist/cloudrig.exe ./cmd/cloudrig
+  Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
+  ```
 
-To auto-format Go files:
+### Rust + Slint GUI (`gui/` Crate)
 
-```bash
-gofmt -w .
-```
+- **Check formatting** (fix with `cargo fmt --manifest-path gui/Cargo.toml`):
+  ```sh
+  cargo fmt --manifest-path gui/Cargo.toml --check
+  ```
+- **Lint with Clippy in strict mode (warnings denied):**
+  ```sh
+  cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+  ```
+- **Run unit tests (matches CI):**
+  ```sh
+  cargo test --manifest-path gui/Cargo.toml
+  ```
+- **Build release GUI binary (matches CI; requires `gui/assets/cloudrig.exe` to bundle CLI):**
+  ```powershell
+  Set-Location gui
+  cargo build --release
+  ```
+  Or from the repository root:
+  ```sh
+  cargo build --manifest-path gui/Cargo.toml --release
+  ```
 
-### Rust (run from `gui/`)
+### Pre-Commit Hooks (Lefthook)
 
-Ensure the `rustfmt` and `clippy` components are installed (`rustup component add rustfmt clippy`):
+Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by staged file globs.
 
-```bash
-cd gui
-
-# Check formatting
-cargo fmt --check
-
-# Run Clippy in strict mode across all targets
-cargo clippy --all-targets -- -D warnings
-```
-
-To auto-format Rust files:
-
-```bash
-cd gui
-cargo fmt
-```
+- **Install Lefthook (native binary, no Python/WSL/Docker required):**
+  ```powershell
+  go install github.com/evilmartians/lefthook@latest
+  # or on Windows:
+  winget install evilmartians.lefthook
+  ```
+- **Activate Git hooks (run once after cloning):**
+  ```sh
+  lefthook install
+  ```
+- **Validate hook configuration:**
+  ```sh
+  lefthook dump
+  ```
+- **Run pre-commit hooks manually:**
+  ```sh
+  lefthook run pre-commit
+  ```
+  To force checks across all tracked files regardless of staging status:
+  ```sh
+  lefthook run pre-commit --all-files
+  ```
 
 ## Guardrails
 
-- Keep all formatting and lint checks passing in strict mode.
-- Do not suppress Clippy rules (`#[allow(...)]`), bypass `go vet ./...`, or weaken existing tests to make CI pass.
+- **Strict mode only:** Do not weaken, disable, or bypass `gofmt`, `go vet`, `go test`, `cargo fmt --check`, or `cargo clippy --all-targets -- -D warnings`.
+- **Preserve existing lint directives:** Keep intentional lint attributes such as `#[allow(clippy::too_many_arguments)]` in `gui/build.rs`.
+- **Never commit secrets:** The `secret-files` pre-commit hook blocks staged paths matching `.gitignore` credential patterns (`.env`, `*.pem`, `*.key`, `*service-account*.json`, `gcp-key.json`). Keep `.env.example` sanitized.
+- **Native Windows stack:** Keep tooling and scripts compatible with native Windows PowerShell and Git Bash without introducing Python, WSL, or Docker dependencies.
