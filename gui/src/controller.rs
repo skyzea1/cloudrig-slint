@@ -4432,7 +4432,11 @@ exit 0
                 let script = format!(
                     "@echo off\r\n\
 if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
-echo %*>>\"{log}\"\r\n\
+set /a _tries=0\r\n\
+:log_retry\r\n\
+set /a _tries+=1\r\n\
+(>>\"{log}\" echo %*) 2>nul\r\n\
+if errorlevel 1 if %_tries% LSS 50 goto log_retry\r\n\
 if \"%1\"==\"gcp\" if \"%2\"==\"status\" (echo {{\"state\":\"STOPPED\"}} & exit /b 0)\r\n\
 if \"%1\"==\"gcp\" if \"%2\"==\"discover\" (echo {{\"zones\":[],\"presets\":[],\"instances\":[],\"disks\":[],\"snapshots\":[]}} & exit /b 0)\r\n\
 if \"%1\"==\"config\" if \"%2\"==\"set\" (exit /b 0)\r\n\
