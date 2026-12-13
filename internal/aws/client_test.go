@@ -743,31 +743,48 @@ func TestGetStatusOffline(t *testing.T) {
 	}
 
 	t.Run("running spot instance", func(t *testing.T) {
+		_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
+		t.Cleanup(func() {
+			_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
+		})
 		stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
 			if region != "ap-southeast-1" {
 				t.Fatalf("unexpected region %q", region)
 			}
-			if len(args) < 2 || args[0] != "ec2" || args[1] != "describe-instances" {
+			if len(args) < 2 || args[0] != "ec2" {
 				t.Fatalf("unexpected args %v", args)
 			}
-			return []byte(`{
-				"Reservations": [{
-					"Instances": [{
-						"InstanceId": "i-0abc1234567890def",
-						"InstanceType": "g4dn.xlarge",
-						"PublicIpAddress": "198.51.100.10",
-						"InstanceLifecycle": "spot",
-						"State": {"Name": "running"}
+			switch args[1] {
+			case "describe-instances":
+				return []byte(`{
+					"Reservations": [{
+						"Instances": [{
+							"InstanceId": "i-0abc1234567890def",
+							"InstanceType": "g4dn.xlarge",
+							"PublicIpAddress": "198.51.100.10",
+							"InstanceLifecycle": "spot",
+							"State": {"Name": "running"}
+						}]
 					}]
-				}]
-			}`), nil
+				}`), nil
+			case "describe-spot-price-history":
+				return []byte(`{
+					"SpotPriceHistory": [{
+						"InstanceType": "g4dn.xlarge",
+						"SpotPrice": "0.19"
+					}]
+				}`), nil
+			default:
+				t.Fatalf("unexpected args %v", args)
+				return nil, nil
+			}
 		})
 
 		st, err := GetStatus(context.Background(), env)
 		if err != nil {
 			t.Fatalf("GetStatus failed: %v", err)
 		}
-		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" {
+		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" || st.EstHourlyUSD != 0.19 {
 			t.Fatalf("unexpected status: %+v", st)
 		}
 	})
