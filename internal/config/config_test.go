@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -182,3 +184,69 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 }
 
+func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file mode check is not applicable on Windows")
+	}
+
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+
+	// Pre-create a loose 0644 .env file to ensure Save tightens it to 0600.
+	if err := os.WriteFile(envPath, []byte("SUNSHINE_PASS=old\n"), 0o644); err != nil {
+		t.Fatalf("seed loose .env: %v", err)
+	}
+	if err := os.Chmod(envPath, 0o644); err != nil {
+		t.Fatalf("chmod loose .env: %v", err)
+	}
+
+	// Pre-create a predictable .env.tmp symlink pointing to a decoy file.
+	decoyPath := filepath.Join(dir, "decoy.txt")
+	if err := os.WriteFile(decoyPath, []byte("untouched"), 0o644); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	tmpLink := envPath + ".tmp"
+	if err := os.Symlink(decoyPath, tmpLink); err != nil {
+		t.Fatalf("create symlink %s: %v", tmpLink, err)
+	}
+
+	env := Load(envPath)
+	if err := env.Set("SUNSHINE_PASS", "MARKER_SECRET"); err != nil {
+		t.Fatalf("env.Set failed: %v", err)
+	}
+
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat .env: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected .env mode 0600, got %04o", perm)
+	}
+
+	decoyData, err := os.ReadFile(decoyPath)
+	if err != nil {
+		t.Fatalf("read decoy: %v", err)
+	}
+	if string(decoyData) != "untouched" {
+		t.Fatalf("expected decoy file untouched, got %q", string(decoyData))
+	}
+
+	// Verify restrictFilePath tightens a loose file (direct-write fallback path).
+	loosePath := filepath.Join(dir, "fallback.env")
+	if err := os.WriteFile(loosePath, []byte("SECRET=1\n"), 0o644); err != nil {
+		t.Fatalf("write fallback.env: %v", err)
+	}
+	if err := os.Chmod(loosePath, 0o644); err != nil {
+		t.Fatalf("chmod fallback.env: %v", err)
+	}
+	if err := restrictFilePath(loosePath); err != nil {
+		t.Fatalf("restrictFilePath failed: %v", err)
+	}
+	fbInfo, err := os.Stat(loosePath)
+	if err != nil {
+		t.Fatalf("stat fallback.env: %v", err)
+	}
+	if perm := fbInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
+	}
+}
