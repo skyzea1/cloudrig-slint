@@ -4,7 +4,6 @@ package aws
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +18,16 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+type ec2Tag struct {
+	Key   string `json:"Key"`
+	Value string `json:"Value"`
+}
+
+type tagSpecification struct {
+	ResourceType string   `json:"ResourceType"`
+	Tags         []ec2Tag `json:"Tags"`
+}
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
@@ -87,14 +96,30 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+const maxUserDataBytes = 16384
+
 var runAWSFunc = defaultRunAWS
+
+func redactAWSArgs(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i := 0; i < len(redacted); i++ {
+		if redacted[i] == "--user-data" && i+1 < len(redacted) {
+			redacted[i+1] = "<redacted>"
+			i++
+		} else if strings.HasPrefix(redacted[i], "--user-data=") {
+			redacted[i] = "--user-data=<redacted>"
+		}
+	}
+	return redacted
+}
 
 func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(redactAWSArgs(args), " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
 }
@@ -192,7 +217,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	var amiID string
-	var userDataB64 string
+	var userData string
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
@@ -205,11 +230,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			script := gcp.BuildWindowsReinstallScript(env, false)
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+			userData = gcp.BuildWindowsReinstallScript(env, false)
 		} else {
-			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+			userData = "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 		}
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
@@ -224,7 +247,34 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		if err != nil {
 			return err
 		}
-		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+		userData = script
+	}
+
+	if len(userData) > maxUserDataBytes {
+		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	}
+
+	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*")
+	if err != nil {
+		return fmt.Errorf("create user-data temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod user-data temp file: %w", err)
+		}
+	}
+
+	if _, err := tmpFile.WriteString(userData); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write user-data temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close user-data temp file: %w", err)
 	}
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
@@ -232,14 +282,23 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		diskType = "gp3"
 	}
 	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"%s","DeleteOnTermination":true}}]`, diskGB, diskType)
-	tagSpecs := []string{
-		fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
-		fmt.Sprintf(`ResourceType=volume,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
+	commonTags := []ec2Tag{
+		{Key: "Name", Value: name},
+		{Key: "ManagedBy", Value: "cloudrig-slint"},
+	}
+	tagSpecs := []tagSpecification{
+		{ResourceType: "instance", Tags: commonTags},
+		{ResourceType: "volume", Tags: commonTags},
 	}
 	if useSpot {
-		tagSpecs = append(tagSpecs,
-			fmt.Sprintf(`ResourceType=spot-instances-request,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name),
-		)
+		tagSpecs = append(tagSpecs, tagSpecification{
+			ResourceType: "spot-instances-request",
+			Tags:         commonTags,
+		})
+	}
+	tagsJSON, err := json.Marshal(tagSpecs)
+	if err != nil {
+		return fmt.Errorf("encode EC2 tag specifications: %w", err)
 	}
 
 	args := []string{
@@ -247,10 +306,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", blockDev,
-		"--user-data", userDataB64,
-		"--tag-specifications",
+		"--user-data", "file://" + tmpPath,
+		"--tag-specifications", string(tagsJSON),
 	}
-	args = append(args, tagSpecs...)
 	if keyName != "" {
 		args = append(args, "--key-name", keyName)
 	}
@@ -258,7 +316,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err := runAWS(ctx, region, args...)
+	_, err = runAWS(ctx, region, args...)
 	return err
 }
 
