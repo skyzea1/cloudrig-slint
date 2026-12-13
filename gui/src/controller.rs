@@ -1,11 +1,12 @@
 use crate::backend;
 use crate::regions::{
-    aws_region_label, gcp_region_from_zone, gcp_region_label, gcp_zone_label,
+    aws_region_label, format_region_label_with_latency, gcp_region_from_zone, gcp_region_label,
+    gcp_zone_label, latency_tier, sort_regions_by_latency,
 };
 use crate::settings;
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
-    GcpDiscovery, GcpPreset, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
+    GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::{
@@ -43,6 +44,7 @@ pub struct AppController {
     busy: bool,
     pending_action: Option<PendingAction>,
     updating: bool,
+    testing_latency: bool,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
@@ -60,6 +62,8 @@ pub struct AppController {
     aws_disc: Option<AwsDiscovery>,
     quota_report: Option<QuotaReport>,
     aws_spend: Option<AwsSpendReport>,
+    gcp_latency: Option<LatencyReport>,
+    aws_latency: Option<LatencyReport>,
     update_info: Option<UpdateInfo>,
 
     gcp_all_zones: Vec<String>,
@@ -90,6 +94,7 @@ impl AppController {
             busy: false,
             pending_action: None,
             updating: false,
+            testing_latency: false,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
@@ -106,6 +111,8 @@ impl AppController {
             aws_disc: None,
             quota_report: None,
             aws_spend: None,
+            gcp_latency: None,
+            aws_latency: None,
             update_info: None,
             gcp_all_zones: Vec::new(),
             region_codes: Vec::new(),
@@ -331,7 +338,7 @@ impl AppController {
                     .update_info
                     .as_ref()
                     .map(|u| u.release_url.as_str())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| updater::validate_release_url(s).is_ok())
                     .unwrap_or(updater::RELEASES_PAGE_URL);
                 backend::open_url(url);
             });
@@ -542,6 +549,26 @@ impl AppController {
             logic.on_select_zone(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().select_zone(&ui, idx);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_test_latency(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().test_latency(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_use_fastest_region(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().use_fastest_region(&ui);
                 }
             });
         }
@@ -1332,6 +1359,53 @@ impl AppController {
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
                 }
+                BackendEvent::LatencyLoaded(rep) => {
+                    self.testing_latency = false;
+                    let state = ui.global::<AppState>();
+                    state.set_testing_latency(false);
+                    let rep_provider = if rep.provider.eq_ignore_ascii_case("aws") {
+                        Provider::Aws
+                    } else {
+                        Provider::Gcp
+                    };
+                    let rec = rep.recommended_region.clone();
+                    let rec_ms = rep.recommended_ms;
+                    let reachable_count = rep.regions.iter().filter(|r| r.reachable).count();
+                    let total_count = rep.regions.len();
+                    let dur_ms = rep.duration_ms;
+
+                    match rep_provider {
+                        Provider::Gcp => self.gcp_latency = Some(rep),
+                        Provider::Aws => self.aws_latency = Some(rep),
+                    }
+                    if rep_provider == self.provider {
+                        self.sync_region_model(ui);
+                    }
+                    let msg = if !rec.is_empty() {
+                        format!(
+                            "{} latency test complete ({reachable_count}/{total_count} reachable in {dur_ms} ms) — fastest: {rec} ({rec_ms} ms).",
+                            rep_provider.short_label()
+                        )
+                    } else {
+                        format!(
+                            "{} latency test complete ({total_count} regions timed out in {dur_ms} ms).",
+                            rep_provider.short_label()
+                        )
+                    };
+                    state.set_banner_ok(reachable_count > 0);
+                    state.set_banner_text(msg.clone().into());
+                    self.push_ui_log(ui, if reachable_count > 0 { "ok" } else { "warn" }, msg);
+                }
+                BackendEvent::LatencyError(err) => {
+                    self.testing_latency = false;
+                    let state = ui.global::<AppState>();
+                    state.set_testing_latency(false);
+                    let msg = format!("Latency test failed: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
+                }
                 BackendEvent::UpdateChecked(info) => {
                     self.update_info = Some(info);
                     self.sync_update_ui(ui);
@@ -1381,8 +1455,22 @@ impl AppController {
                     );
                     if ok {
                         if let Some(exe) = restart_exe {
-                            let _ = std::process::Command::new(exe).spawn();
-                            let _ = ui.hide();
+                            let exe_path = std::path::PathBuf::from(&exe);
+                            match restart_or_rollback(&exe_path, |p| {
+                                std::process::Command::new(p).spawn().map(|_| ())
+                            }) {
+                                Ok(()) => {
+                                    let _ = ui.hide();
+                                }
+                                Err(err_msg) => {
+                                    state.set_update_progress(0.0);
+                                    state.set_update_progress_percent(0);
+                                    state.set_update_progress_text(SharedString::default());
+                                    state.set_banner_ok(false);
+                                    state.set_banner_text(err_msg.clone().into());
+                                    self.push_log(ui, format!("[ERROR] {err_msg}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -1628,9 +1716,20 @@ impl AppController {
         if self.updating {
             return;
         }
-        let Some((asset_url, release_url, latest_ver, asset_size)) = self.update_info.as_ref().map(|info| {
+        let Some((
+            asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
+            release_url,
+            latest_ver,
+            asset_size,
+        )) = self.update_info.as_ref().map(|info| {
             (
                 info.asset_api_url.clone(),
+                info.asset_name.clone(),
+                info.checksums_api_url.clone(),
+                info.signature_api_url.clone(),
                 info.release_url.clone(),
                 info.latest_version.clone(),
                 info.asset_size,
@@ -1639,7 +1738,12 @@ impl AppController {
             return;
         };
         if asset_url.is_empty() {
-            backend::open_url(&release_url);
+            let safe_url = if updater::validate_release_url(&release_url).is_ok() {
+                release_url.as_str()
+            } else {
+                updater::RELEASES_PAGE_URL
+            };
+            backend::open_url(safe_url);
             return;
         }
         self.updating = true;
@@ -1652,10 +1756,17 @@ impl AppController {
         state.set_banner_ok(true);
         state.set_banner_text(init_msg.into());
         let token = state.get_github_token().to_string();
-        self.push_ui_log(ui, "ui", format!("Starting update download for CloudRig {latest_ver}..."));
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Starting verified update download for CloudRig {latest_ver}..."),
+        );
         updater::apply_update(
             self.tx.clone(),
             asset_url,
+            asset_name,
+            checksums_url,
+            signature_url,
             latest_ver,
             asset_size,
             token,
@@ -1899,6 +2010,7 @@ impl AppController {
                 self.config.insert("GCP_ZONE".into(), String::new());
                 self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (Zone: Any)"));
                 self.sync_zone_dropdown(ui, &code, "");
+                self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
                 self.save_entries(
                     ui,
@@ -1915,6 +2027,7 @@ impl AppController {
                 self.config.insert("AWS_REGION".into(), code.clone());
                 self.push_ui_log(ui, "ui", format!("AWS Region changed to {code}"));
                 ui.global::<AppState>().set_selected_region_index(idx);
+                self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
                 self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], true);
             }
@@ -2526,7 +2639,113 @@ impl AppController {
         state.set_selected_zone_index(selected_idx);
     }
 
+    fn active_latency_report(&self) -> Option<&LatencyReport> {
+        match self.provider {
+            Provider::Gcp => self.gcp_latency.as_ref(),
+            Provider::Aws => self.aws_latency.as_ref(),
+        }
+    }
+
+    fn test_latency(&mut self, ui: &AppWindow) {
+        if !self.backend_ok || self.testing_latency {
+            return;
+        }
+        self.testing_latency = true;
+        let state = ui.global::<AppState>();
+        state.set_testing_latency(true);
+        let msg = format!(
+            "Testing TCP latency across {} regions...",
+            self.provider.short_label()
+        );
+        state.set_banner_ok(true);
+        state.set_banner_text(msg.clone().into());
+        self.push_ui_log(ui, "ui", msg);
+        backend::fetch_latency(self.tx.clone(), self.provider, self.region_codes.clone());
+    }
+
+    fn use_fastest_region(&mut self, ui: &AppWindow) {
+        let Some(fastest) = self
+            .active_latency_report()
+            .map(|r| r.recommended_region.clone())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if let Some(pos) = self.region_codes.iter().position(|r| r == &fastest) {
+            self.select_region(ui, pos as i32);
+        }
+    }
+
+    fn sync_latency_ui(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(rep) = self.active_latency_report() else {
+            state.set_has_latency_report(false);
+            state.set_fastest_region_label(SharedString::default());
+            state.set_selected_region_latency_text(SharedString::default());
+            state.set_selected_region_latency_tier(SharedString::default());
+            state.set_can_use_fastest_region(false);
+            return;
+        };
+
+        state.set_has_latency_report(true);
+
+        let is_gcp = self.provider == Provider::Gcp;
+        if !rep.recommended_region.is_empty() {
+            let place = if is_gcp {
+                gcp_region_label(&rep.recommended_region)
+            } else {
+                aws_region_label(&rep.recommended_region)
+            };
+            state.set_fastest_region_label(
+                format!("Fastest: {place} · {} ms", rep.recommended_ms).into(),
+            );
+        } else {
+            state.set_fastest_region_label("No reachable regions".into());
+        }
+
+        let sel_idx = state.get_selected_region_index();
+        let active_region = self
+            .region_codes
+            .get(sel_idx as usize)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(entry) = rep.regions.iter().find(|r| r.region == active_region) {
+            let (tier, tier_label) = latency_tier(entry.reachable, entry.median_ms);
+            let text = if entry.reachable {
+                format!("Current: {} ms ({tier_label})", entry.median_ms)
+            } else {
+                "Current: Timeout".to_string()
+            };
+            state.set_selected_region_latency_text(text.into());
+            state.set_selected_region_latency_tier(tier.into());
+        } else {
+            state.set_selected_region_latency_text(SharedString::default());
+            state.set_selected_region_latency_tier(SharedString::default());
+        }
+
+        let can_use_fastest = !rep.recommended_region.is_empty()
+            && !active_region.is_empty()
+            && active_region != rep.recommended_region
+            && self.region_codes.iter().any(|r| r == &rep.recommended_region);
+        state.set_can_use_fastest_region(can_use_fastest);
+    }
+
     fn sync_region_model(&mut self, ui: &AppWindow) {
+        let latency_map: HashMap<String, (bool, i32)> = self
+            .active_latency_report()
+            .map(|rep| {
+                rep.regions
+                    .iter()
+                    .map(|r| (r.region.clone(), (r.reachable, r.median_ms)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let best_region = self
+            .active_latency_report()
+            .map(|rep| rep.recommended_region.clone())
+            .unwrap_or_default();
+
         match self.provider {
             Provider::Gcp => {
                 let mut zones = self
@@ -2558,11 +2777,26 @@ impl AppController {
                         regions.push(r);
                     }
                 }
+                if regions.is_empty() {
+                    if let Some(rep) = &self.gcp_latency {
+                        for r in &rep.regions {
+                            if !regions.iter().any(|x| x == &r.region) {
+                                regions.push(r.region.clone());
+                            }
+                        }
+                    }
+                }
                 let cfg_region = self
                     .config
                     .get("GCP_REGION")
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
+                if !cfg_region.is_empty() && !regions.iter().any(|r| r == &cfg_region) {
+                    regions.push(cfg_region.clone());
+                }
+                if !latency_map.is_empty() {
+                    sort_regions_by_latency(&mut regions, &latency_map);
+                }
                 let cur_region = if !cur_zone.is_empty() {
                     gcp_region_from_zone(&cur_zone)
                 } else if !cfg_region.is_empty() {
@@ -2580,7 +2814,11 @@ impl AppController {
                 };
                 let region_labels: Vec<SharedString> = regions
                     .iter()
-                    .map(|r| SharedString::from(gcp_region_label(r)))
+                    .map(|r| {
+                        let lat = latency_map.get(r).copied();
+                        let is_best = !best_region.is_empty() && r == &best_region;
+                        SharedString::from(format_region_label_with_latency(true, r, lat, is_best))
+                    })
                     .collect();
                 self.region_codes = regions;
 
@@ -2589,6 +2827,7 @@ impl AppController {
                 state.set_selected_region_index(selected_region_idx);
 
                 self.sync_zone_dropdown(ui, &cur_region, &cur_zone);
+                self.sync_latency_ui(ui);
             }
             Provider::Aws => {
                 let mut list = self
@@ -2596,6 +2835,15 @@ impl AppController {
                     .as_ref()
                     .map(|d| d.regions.clone())
                     .unwrap_or_default();
+                if list.is_empty() {
+                    if let Some(rep) = &self.aws_latency {
+                        for r in &rep.regions {
+                            if !list.iter().any(|x| x == &r.region) {
+                                list.push(r.region.clone());
+                            }
+                        }
+                    }
+                }
                 let current = self
                     .config
                     .get("AWS_REGION")
@@ -2604,6 +2852,9 @@ impl AppController {
                 if !current.is_empty() && !list.iter().any(|c| c == &current) {
                     list.insert(0, current.clone());
                 }
+                if !latency_map.is_empty() {
+                    sort_regions_by_latency(&mut list, &latency_map);
+                }
                 let selected_idx = if list.is_empty() {
                     -1
                 } else {
@@ -2611,7 +2862,11 @@ impl AppController {
                 };
                 let labels: Vec<SharedString> = list
                     .iter()
-                    .map(|c| SharedString::from(aws_region_label(c)))
+                    .map(|c| {
+                        let lat = latency_map.get(c).copied();
+                        let is_best = !best_region.is_empty() && c == &best_region;
+                        SharedString::from(format_region_label_with_latency(false, c, lat, is_best))
+                    })
                     .collect();
                 self.region_codes = list;
                 self.zone_codes.clear();
@@ -2621,6 +2876,7 @@ impl AppController {
                 state.set_selected_region_index(selected_idx);
                 state.set_zone_options(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
                 state.set_selected_zone_index(-1);
+                self.sync_latency_ui(ui);
             }
         }
     }
@@ -3861,6 +4117,32 @@ pub(crate) fn has_aws_credentials_in(
     false
 }
 
+fn restart_or_rollback(
+    exe_path: &std::path::Path,
+    spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match spawn_fn(exe_path) {
+        Ok(()) => Ok(()),
+        Err(spawn_err) => {
+            let old_path = std::path::PathBuf::from(format!("{}.old", exe_path.display()));
+            if old_path.exists() {
+                match updater::replace_file_atomic(&old_path, exe_path) {
+                    Ok(()) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}). Restored previous binary."
+                    )),
+                    Err(rb_err) => Err(format!(
+                        "Failed to restart updated CloudRig ({spawn_err}) and failed to restore backup ({rb_err})."
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "Failed to restart updated CloudRig ({spawn_err}); no .old backup found."
+                ))
+            }
+        }
+    }
+}
+
 pub(crate) fn parse_log_line(line: &str) -> (bool, String) {
     let bytes = line.as_bytes();
     let has_ts = bytes.len() >= 10
@@ -3931,6 +4213,46 @@ pub(crate) fn estimate_vm_hourly_usd(
 mod tests {
     use super::*;
     use crate::state::{AwsPreset, GcpPreset};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-controller-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restart_or_rollback_restores_old_binary_on_spawn_error() {
+        let dir = unique_temp_dir("rollback");
+        let exe = dir.join("cloudrig-gui.exe");
+        let old = dir.join("cloudrig-gui.exe.old");
+        fs::write(&exe, b"broken-new-binary").unwrap();
+        fs::write(&old, b"working-old-binary").unwrap();
+
+        let err = restart_or_rollback(&exe, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated spawn failure",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("simulated spawn failure"));
+        assert!(err.contains("Restored previous binary"));
+        assert_eq!(fs::read(&exe).unwrap(), b"working-old-binary");
+        assert!(!old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn aws_credentials_missing_returns_false() {
