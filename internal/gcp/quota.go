@@ -50,7 +50,11 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	regionalOK := false
 
 	// 1. Global project quota: GPUS_ALL_REGIONS
-	projURL := fmt.Sprintf("%s/projects/%s", computeBaseURL, c.Project)
+	projURL := withQueryParams(
+		fmt.Sprintf("%s/projects/%s", c.apiBaseURL(), c.Project),
+		fieldsQuotas,
+		"",
+	)
 	var projResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}
@@ -87,7 +91,11 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	}
 
 	// 2. Regional GPU quotas
-	regURL := fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, region)
+	regURL := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/regions/%s", c.apiBaseURL(), c.Project, region),
+		fieldsQuotas,
+		"",
+	)
 	var regResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}

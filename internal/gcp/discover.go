@@ -397,10 +397,11 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 	out := make(map[string]accelInfo)
 	pageToken := ""
 	for page := 0; page < 10; page++ {
-		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorTypes?maxResults=500", computeBaseURL, c.Project, zone)
+		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorTypes?maxResults=500", c.apiBaseURL(), c.Project, zone)
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
+		endpoint = withQueryParams(endpoint, fieldsAcceleratorTypesList, "")
 		var resp struct {
 			Items []struct {
 				Name                    string `json:"name"`
@@ -442,10 +443,11 @@ func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []mach
 	var out []machineInfo
 	pageToken := ""
 	for page := 0; page < 10; page++ {
-		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/machineTypes?maxResults=500", computeBaseURL, c.Project, zone)
+		endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/machineTypes?maxResults=500", c.apiBaseURL(), c.Project, zone)
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
+		endpoint = withQueryParams(endpoint, fieldsMachineTypesList, "")
 		var resp struct {
 			Items []struct {
 				Name         string `json:"name"`
@@ -964,11 +966,14 @@ func fetchProjectsGcloud(ctx context.Context) []string {
 }
 
 func (c *Client) listZones(ctx context.Context) []string {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones", computeBaseURL, c.Project)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones", c.apiBaseURL(), c.Project),
+		fieldsItemsNameOnly,
+		"status=UP",
+	)
 	var resp struct {
 		Items []struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
+			Name string `json:"name"`
 		} `json:"items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
@@ -976,7 +981,7 @@ func (c *Client) listZones(ctx context.Context) []string {
 	}
 	out := make([]string, 0, len(resp.Items))
 	for _, z := range resp.Items {
-		if z.Status == "UP" && z.Name != "" {
+		if z.Name != "" {
 			out = append(out, z.Name)
 		}
 	}
@@ -984,7 +989,11 @@ func (c *Client) listZones(ctx context.Context) []string {
 }
 
 func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/instances", computeBaseURL, c.Project)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/aggregated/instances", c.apiBaseURL(), c.Project),
+		fieldsAggregatedInstances,
+		"",
+	)
 	var resp struct {
 		Items map[string]struct {
 			Instances []gceInstanceResp `json:"instances"`
@@ -1035,7 +1044,11 @@ func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/instances", c.apiBaseURL(), c.Project, c.Zone),
+		fieldsZoneInstances,
+		"",
+	)
 	var resp struct {
 		Items []gceInstanceResp `json:"items"`
 	}
@@ -1060,7 +1073,11 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/aggregated/disks", computeBaseURL, c.Project)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/aggregated/disks", c.apiBaseURL(), c.Project),
+		fieldsAggregatedDisks,
+		"",
+	)
 	var resp struct {
 		Items map[string]struct {
 			Disks []struct {
@@ -1099,7 +1116,11 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/disks", computeBaseURL, c.Project, c.Zone)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/disks", c.apiBaseURL(), c.Project, c.Zone),
+		fieldsZoneDisks,
+		"",
+	)
 	var resp struct {
 		Items []struct {
 			Name   string   `json:"name"`
@@ -1127,7 +1148,11 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listFirewalls(ctx context.Context) []FirewallInfo {
-	endpoint := fmt.Sprintf("%s/projects/%s/global/firewalls", computeBaseURL, c.Project)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/global/firewalls", c.apiBaseURL(), c.Project),
+		fieldsFirewallsList,
+		"",
+	)
 	var resp struct {
 		Items []struct {
 			Name    string `json:"name"`

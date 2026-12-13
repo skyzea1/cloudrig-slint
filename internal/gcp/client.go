@@ -5,9 +5,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,25 @@ const (
 	maxGCPResponseBytes = 8 << 20 // 8 MiB
 	defaultOpTimeout    = 15 * time.Minute
 	managedByLabelValue = "cloudrig-slint"
+
+	// Explicit Compute Engine partial-response field projections matching the
+	// exact JSON fields decoded by each caller.
+	fieldsNameOnly             = "name"
+	fieldsItemsNameOnly        = "items(name)"
+	fieldsOperation            = "name,status,error(errors(code,message))"
+	fieldsInstanceStatus       = "name,status,machineType,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible)"
+	fieldsSerialPortOutput     = "contents"
+	fieldsAggregatedInstances  = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsZoneInstances        = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)))"
+	fieldsAggregatedDisks      = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsZoneDisks            = "items(name,sizeGb,type,status,users)"
+	fieldsFirewallsList        = "items(name,network,allowed(IPProtocol,ports))"
+	fieldsAcceleratorTypesList = "items(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsMachineTypesList     = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
+	fieldsDiskSize             = "sizeGb"
+	fieldsSnapshotsList        = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
+	fieldsQuotas               = "quotas(metric,limit,usage)"
+	fieldsResourcePoliciesList = "items(name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule)))"
 )
 
 // Client talks directly to Google Compute Engine v1 REST API.
@@ -31,6 +52,8 @@ type Client struct {
 	Region   string
 	CredFile string
 	HTTP     *http.Client
+
+	baseURL string
 
 	tokenMu     sync.Mutex
 	cachedToken string
@@ -101,7 +124,32 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, out any) (int, error) {
+func (c *Client) apiBaseURL() string {
+	if b := strings.TrimRight(strings.TrimSpace(c.baseURL), "/"); b != "" {
+		return b
+	}
+	return computeBaseURL
+}
+
+// withQueryParams appends URL-encoded fields and optional filter query parameters
+// to a Compute Engine endpoint while preserving any existing query parameters.
+func withQueryParams(endpoint, fields, filter string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	q := u.Query()
+	if fields != "" {
+		q.Set("fields", fields)
+	}
+	if filter != "" {
+		q.Set("filter", filter)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody any, out any) (int, error) {
 	tok, err := c.getToken(ctx)
 	if err != nil {
 		return 0, err
@@ -114,7 +162,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, ou
 		}
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return 0, err
 	}
@@ -133,20 +181,23 @@ func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, ou
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
-	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, url, err)
-	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return http.StatusNotFound, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("gcp API %s %s failed (%d): %s", method, url, resp.StatusCode, strings.TrimSpace(string(raw)))
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
+		if err != nil {
+			return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, endpoint, err)
+		}
+		return resp.StatusCode, fmt.Errorf("gcp API %s %s failed (%d): %s", method, endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
 			return resp.StatusCode, fmt.Errorf("decode GCP response: %w", err)
 		}
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGCPResponseBytes))
 	}
 	return resp.StatusCode, nil
 }
@@ -168,13 +219,17 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", c.apiBaseURL(), c.Project, c.Zone, opName),
+		fieldsOperation,
+		"",
+	)
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &op); err != nil {
 			return err
 		}
 		if op.Status == "DONE" {
@@ -222,16 +277,28 @@ func (c *Client) EffectiveRegion() string {
 
 // TestConnection verifies GCP auth and Compute Engine API access in the chosen zone.
 func (c *Client) TestConnection(ctx context.Context) error {
-	var url string
+	var endpoint string
 	switch {
 	case c.Zone != "":
-		url = fmt.Sprintf("%s/projects/%s/zones/%s", computeBaseURL, c.Project, c.Zone)
+		endpoint = withQueryParams(
+			fmt.Sprintf("%s/projects/%s/zones/%s", c.apiBaseURL(), c.Project, c.Zone),
+			fieldsNameOnly,
+			"",
+		)
 	case c.Region != "":
-		url = fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, c.Region)
+		endpoint = withQueryParams(
+			fmt.Sprintf("%s/projects/%s/regions/%s", c.apiBaseURL(), c.Project, c.Region),
+			fieldsNameOnly,
+			"",
+		)
 	default:
-		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", computeBaseURL, c.Project)
+		endpoint = withQueryParams(
+			fmt.Sprintf("%s/projects/%s/zones?maxResults=1", c.apiBaseURL(), c.Project),
+			fieldsItemsNameOnly,
+			"",
+		)
 	}
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, nil)
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -239,6 +306,16 @@ func (c *Client) TestConnection(ctx context.Context) error {
 		return fmt.Errorf("project %q or location %q not found", c.Project, cmp.Or(c.Zone, c.Region))
 	}
 	return nil
+}
+
+func (c *Client) hasMachineTypeInZone(ctx context.Context, zone, machineType string) bool {
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/machineTypes/%s", c.apiBaseURL(), c.Project, zone, url.PathEscape(machineType)),
+		fieldsNameOnly,
+		"",
+	)
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil)
+	return err == nil && code == http.StatusOK
 }
 
 // ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
@@ -261,18 +338,8 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
 	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
 	for _, z := range candidates {
-		if mtLower != "" {
-			machines := c.listMachineTypesInZone(ctx, z)
-			hasMT := false
-			for _, m := range machines {
-				if strings.EqualFold(m.Name, mtLower) {
-					hasMT = true
-					break
-				}
-			}
-			if !hasMT {
-				continue
-			}
+		if mtLower != "" && !c.hasMachineTypeInZone(ctx, z, mtLower) {
+			continue
 		}
 		if needAccelCheck {
 			accels := c.listAcceleratorTypesInZone(ctx, z)
@@ -319,9 +386,13 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			}, nil
 		}
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", c.apiBaseURL(), c.Project, c.Zone, name),
+		fieldsInstanceStatus,
+		"",
+	)
 	var inst gceInstanceResp
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &inst)
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &inst)
 	if err != nil {
 		return nil, err
 	}
@@ -777,9 +848,9 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances", c.apiBaseURL(), c.Project, c.Zone)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &op); err != nil {
 		return err
 	}
 	return c.waitOp(ctx, op.Name)
@@ -787,9 +858,9 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 
 // StartInstance boots a stopped GCP VM.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, c.Zone, name)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", c.apiBaseURL(), c.Project, c.Zone, name)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, nil, &op); err != nil {
 		return err
 	}
 	return c.waitOp(ctx, op.Name)
@@ -797,9 +868,9 @@ func (c *Client) StartInstance(ctx context.Context, name string) error {
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", c.apiBaseURL(), c.Project, c.Zone, name)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, nil, &op); err != nil {
 		return err
 	}
 	return c.waitOp(ctx, op.Name)
@@ -808,9 +879,9 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
 // persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", c.apiBaseURL(), c.Project, c.Zone, name)
 	var op gceOperation
-	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
+	code, err := c.doJSON(ctx, http.MethodDelete, endpoint, nil, &op)
 	if err != nil {
 		return err
 	}
@@ -826,13 +897,17 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", computeBaseURL, c.Project, opName)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/global/operations/%s", c.apiBaseURL(), c.Project, opName),
+		fieldsOperation,
+		"",
+	)
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &op); err != nil {
 			return err
 		}
 		if op.Status == "DONE" {
@@ -853,11 +928,15 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
 // the GCP Compute API (works without SSH keys or Tailscale during first boot).
 func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, error) {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, c.Zone, name)
+	endpoint := withQueryParams(
+		fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", c.apiBaseURL(), c.Project, c.Zone, name),
+		fieldsSerialPortOutput,
+		"",
+	)
 	var resp struct {
 		Contents string `json:"contents"`
 	}
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp)
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp)
 	if err != nil {
 		return "", err
 	}
@@ -895,9 +974,9 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 			"managed-by": managedByLabelValue,
 		},
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/images", computeBaseURL, c.Project)
+	endpoint := fmt.Sprintf("%s/projects/%s/global/images", c.apiBaseURL(), c.Project)
 	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &op); err != nil {
 		return "", err
 	}
 	if err := c.waitGlobalOp(ctx, op.Name); err != nil {
