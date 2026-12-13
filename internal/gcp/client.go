@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,10 +32,18 @@ type Client struct {
 	Region   string
 	CredFile string
 	HTTP     *http.Client
+	BaseURL  string
 
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
+}
+
+func (c *Client) baseURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"); u != "" {
+		return u
+	}
+	return computeBaseURL
 }
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
@@ -60,13 +69,26 @@ func NewClient(env *config.Env) (*Client, error) {
 	if proj == "" {
 		return nil, fmt.Errorf("GCP_PROJECT is not set (configure it in Cloud Config or .env)")
 	}
+	if err := validateProjectID(proj); err != nil {
+		return nil, fmt.Errorf("invalid GCP_PROJECT: %w", err)
+	}
 	zone := strings.TrimSpace(env.Get("GCP_ZONE"))
 	if strings.EqualFold(zone, "any") {
 		zone = ""
 	}
+	if zone != "" {
+		if err := validateGCPName("zone", zone); err != nil {
+			return nil, fmt.Errorf("invalid GCP_ZONE: %w", err)
+		}
+	}
 	region := strings.TrimSpace(env.Get("GCP_REGION"))
 	if region == "" && zone != "" {
 		region = RegionFromZone(zone)
+	}
+	if region != "" {
+		if err := validateGCPName("region", region); err != nil {
+			return nil, fmt.Errorf("invalid GCP_REGION: %w", err)
+		}
 	}
 	return &Client{
 		Project:  proj,
@@ -101,7 +123,10 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, out any) (int, error) {
+func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any, out any) (int, error) {
+	if err := validateComputeRequestURL(rawURL, c.BaseURL); err != nil {
+		return 0, err
+	}
 	tok, err := c.getToken(ctx)
 	if err != nil {
 		return 0, err
@@ -114,7 +139,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, ou
 		}
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
 		return 0, err
 	}
@@ -135,13 +160,13 @@ func (c *Client) doJSON(ctx context.Context, method, url string, reqBody any, ou
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
 	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, url, err)
+		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return http.StatusNotFound, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, fmt.Errorf("gcp API %s %s failed (%d): %s", method, url, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return resp.StatusCode, fmt.Errorf("gcp API %s %s failed (%d): %s", method, rawURL, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -162,25 +187,24 @@ type gceOperation struct {
 	} `json:"error"`
 }
 
-func (c *Client) waitOp(ctx context.Context, opName string) error {
+func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time.Duration, errPrefix string) error {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		if _, err := c.doJSON(ctx, http.MethodGet, opURL, nil, &op); err != nil {
 			return err
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp operation %s failed (%s): %s", opName, e.Code, e.Message)
+				return fmt.Errorf("%s %s failed (%s): %s", errPrefix, opName, e.Code, e.Message)
 			}
 			return nil
 		}
@@ -190,6 +214,22 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (c *Client) postAndWait(ctx context.Context, url string, payload any, wait func(context.Context, string) error) error {
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+		return err
+	}
+	return wait(ctx, op.Name)
+}
+
+func (c *Client) waitOp(ctx context.Context, opName string) error {
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "operations", opName)
+	if err != nil {
+		return err
+	}
+	return c.pollOp(ctx, reqURL, opName, 3*time.Second, "gcp operation")
 }
 
 type gceInstanceResp struct {
@@ -222,16 +262,22 @@ func (c *Client) EffectiveRegion() string {
 
 // TestConnection verifies GCP auth and Compute Engine API access in the chosen zone.
 func (c *Client) TestConnection(ctx context.Context) error {
-	var url string
+	var (
+		reqURL string
+		err    error
+	)
 	switch {
 	case c.Zone != "":
-		url = fmt.Sprintf("%s/projects/%s/zones/%s", computeBaseURL, c.Project, c.Zone)
+		reqURL, err = c.computeURL("projects", c.Project, "zones", c.Zone)
 	case c.Region != "":
-		url = fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, c.Region)
+		reqURL, err = c.computeURL("projects", c.Project, "regions", c.Region)
 	default:
-		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", computeBaseURL, c.Project)
+		reqURL, err = c.computeURLWithQuery(url.Values{"maxResults": {"1"}}, "projects", c.Project, "zones")
 	}
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, nil)
+	if err != nil {
+		return err
+	}
+	code, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -258,7 +304,7 @@ func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType
 
 	mtLower := strings.ToLower(strings.TrimSpace(machineType))
 	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 
 	var (
 		zones      []string
@@ -317,6 +363,9 @@ func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType
 
 // GetStatus returns the live Compute Engine instance status.
 func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, error) {
+	if err := validateGCPName("instance", name); err != nil {
+		return nil, err
+	}
 	if c.Zone == "" {
 		vms, err := c.listAllInstances(ctx)
 		if err != nil {
@@ -347,9 +396,12 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			}, nil
 		}
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name)
+	if err != nil {
+		return nil, err
+	}
 	var inst gceInstanceResp
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &inst)
+	code, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &inst)
 	if err != nil {
 		return nil, err
 	}
@@ -655,6 +707,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 //   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
 func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	name := env.Get("GCP_INSTANCE_NAME")
+	if err := validateGCPName("instance", name); err != nil {
+		return err
+	}
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
 	resolvedMaxCards := 0
@@ -779,7 +834,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		},
 	}
 
-	if !UsesBuiltInGPU(mt) && gpuType != "" {
+	if !BuiltInGPUMachine(mt) && gpuType != "" {
 		accel := gpuType
 		if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
 			accel = accel + "-vws"
@@ -812,40 +867,40 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
+	if err != nil {
 		return err
 	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, payload, c.waitOp)
 }
 
 // StartInstance boots a stopped GCP VM.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name, "start")
+	if err != nil {
 		return err
 	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, nil, c.waitOp)
 }
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name, "stop")
+	if err != nil {
 		return err
 	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, nil, c.waitOp)
 }
 
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
 // persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name)
+	if err != nil {
+		return err
+	}
 	var op gceOperation
-	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
+	code, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op)
 	if err != nil {
 		return err
 	}
@@ -856,43 +911,24 @@ func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 }
 
 func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
-		defer cancel()
+	reqURL, err := c.computeURL("projects", c.Project, "global", "operations", opName)
+	if err != nil {
+		return err
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", computeBaseURL, c.Project, opName)
-	ticker := time.NewTicker(4 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
-			return err
-		}
-		if op.Status == "DONE" {
-			if op.Error != nil && len(op.Error.Errors) > 0 {
-				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp global operation %s failed (%s): %s", opName, e.Code, e.Message)
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	return c.pollOp(ctx, reqURL, opName, 4*time.Second, "gcp global operation")
 }
 
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
 // the GCP Compute API (works without SSH keys or Tailscale during first boot).
 func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, error) {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, c.Zone, name)
+	reqURL, err := c.computeURLWithQuery(url.Values{"port": {"1"}}, "projects", c.Project, "zones", c.Zone, "instances", name, "serialPort")
+	if err != nil {
+		return "", err
+	}
 	var resp struct {
 		Contents string `json:"contents"`
 	}
-	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp)
+	code, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &resp)
 	if err != nil {
 		return "", err
 	}
@@ -922,6 +958,9 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 		clean := strings.ToLower(strings.ReplaceAll(instanceName, "_", "-"))
 		imageName = fmt.Sprintf("cloudrig-%s-%s", clean, time.Now().UTC().Format("20060102-1504"))
 	}
+	if err := validateGCPName("image", imageName); err != nil {
+		return "", err
+	}
 	payload := map[string]any{
 		"name":        imageName,
 		"sourceDisk":  fmt.Sprintf("zones/%s/disks/%s", c.Zone, instanceName),
@@ -930,12 +969,11 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 			"managed-by": managedByLabelValue,
 		},
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/images", computeBaseURL, c.Project)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+	reqURL, err := c.computeURL("projects", c.Project, "global", "images")
+	if err != nil {
 		return "", err
 	}
-	if err := c.waitGlobalOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, reqURL, payload, c.waitGlobalOp); err != nil {
 		return "", err
 	}
 	return imageName, nil

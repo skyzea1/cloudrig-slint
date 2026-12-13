@@ -110,3 +110,130 @@ pub fn aws_region_label(region: &str) -> String {
         format!("{region} — {place}")
     }
 }
+
+/// Latency status tier for color-coded UI pills:
+/// green ("good") under 50 ms, amber ("warn") 50..=100 ms, red ("error") above 100 ms or unreachable.
+pub fn latency_tier(reachable: bool, median_ms: i32) -> (&'static str, &'static str) {
+    if !reachable {
+        ("error", "Timeout")
+    } else if median_ms < 50 {
+        ("good", "Good")
+    } else if median_ms <= 100 {
+        ("warn", "Moderate")
+    } else {
+        ("error", "High")
+    }
+}
+
+/// Format a region dropdown label with optional measured RTT in milliseconds,
+/// a `Best` tag for the fastest reachable region, or `Timeout` when unreachable.
+pub fn format_region_label_with_latency(
+    is_gcp: bool,
+    region: &str,
+    latency: Option<(bool, i32)>,
+    is_best: bool,
+) -> String {
+    let base = if is_gcp {
+        gcp_region_label(region)
+    } else {
+        aws_region_label(region)
+    };
+    match latency {
+        Some((true, ms)) if is_best => format!("{base} — {ms} ms (Best)"),
+        Some((true, ms)) => format!("{base} — {ms} ms"),
+        Some((false, _)) => format!("{base} — Timeout"),
+        None => base,
+    }
+}
+
+/// Sort region codes by lowest measured median RTT first, followed by unmeasured
+/// or timed-out regions in alphabetical order.
+pub fn sort_regions_by_latency(
+    regions: &mut [String],
+    latency_map: &std::collections::HashMap<String, (bool, i32)>,
+) {
+    regions.sort_by(|a, b| {
+        let la = latency_map.get(a).copied();
+        let lb = latency_map.get(b).copied();
+        let key_a = match la {
+            Some((true, ms)) => (0u8, ms),
+            _ => (1u8, i32::MAX),
+        };
+        let key_b = match lb {
+            Some((true, ms)) => (0u8, ms),
+            _ => (1u8, i32::MAX),
+        };
+        key_a.cmp(&key_b).then_with(|| a.cmp(b))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_latency_tier_boundaries() {
+        assert_eq!(latency_tier(true, 18), ("good", "Good"));
+        assert_eq!(latency_tier(true, 49), ("good", "Good"));
+        assert_eq!(latency_tier(true, 50), ("warn", "Moderate"));
+        assert_eq!(latency_tier(true, 100), ("warn", "Moderate"));
+        assert_eq!(latency_tier(true, 101), ("error", "High"));
+        assert_eq!(latency_tier(false, 0), ("error", "Timeout"));
+    }
+
+    #[test]
+    fn test_format_region_label_with_latency() {
+        assert_eq!(
+            format_region_label_with_latency(true, "asia-southeast1", Some((true, 18)), true),
+            "asia-southeast1 (Singapore) — 18 ms (Best)"
+        );
+        assert_eq!(
+            format_region_label_with_latency(true, "asia-east1", Some((true, 46)), false),
+            "asia-east1 (Taiwan) — 46 ms"
+        );
+        assert_eq!(
+            format_region_label_with_latency(true, "us-west1", Some((false, 0)), false),
+            "us-west1 (Oregon) — Timeout"
+        );
+        assert_eq!(
+            format_region_label_with_latency(false, "ap-southeast-1", Some((true, 22)), true),
+            "ap-southeast-1 — Singapore — 22 ms (Best)"
+        );
+        assert_eq!(
+            format_region_label_with_latency(true, "us-central1", None, false),
+            "us-central1 (Iowa)"
+        );
+    }
+
+    #[test]
+    fn test_sort_regions_by_latency() {
+        let mut regions = vec![
+            "us-west1".to_string(),
+            "me-central1".to_string(),
+            "asia-east1".to_string(),
+            "africa-south1".to_string(),
+            "asia-southeast1".to_string(),
+            "europe-west1".to_string(),
+        ];
+        let mut map = HashMap::new();
+        map.insert("us-west1".to_string(), (true, 142));
+        map.insert("asia-east1".to_string(), (true, 46));
+        map.insert("asia-southeast1".to_string(), (true, 18));
+        map.insert("me-central1".to_string(), (false, 0));
+        // africa-south1 and europe-west1 are unmeasured
+
+        sort_regions_by_latency(&mut regions, &map);
+        assert_eq!(
+            regions,
+            vec![
+                "asia-southeast1",
+                "asia-east1",
+                "us-west1",
+                "africa-south1",
+                "europe-west1",
+                "me-central1",
+            ]
+        );
+    }
+}

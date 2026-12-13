@@ -1,0 +1,54 @@
+# Lefthook pre-commit guardrails for CloudRig (Slint Edition)
+# Install once after cloning:
+#   go install github.com/evilmartians/lefthook@latest
+#   # or on Windows: winget install evilmartians.lefthook
+#   lefthook install
+#
+# Run manually:
+#   lefthook run pre-commit
+
+pre-commit:
+  parallel: true
+  commands:
+    go-fmt:
+      glob: "{*.go,**/*.go}"
+      run: |
+        unformatted=$(gofmt -l {staged_files})
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files detected. Run 'gofmt -w .' to fix:"
+          printf '%s\n' "$unformatted"
+          exit 1
+        fi
+
+    go-vet:
+      glob: "{*.go,**/*.go,go.mod,go.sum}"
+      run: go vet ./...
+
+    go-test:
+      glob: "{*.go,**/*.go,go.mod,go.sum}"
+      run: go test ./...
+
+    rust-fmt:
+      glob: "{gui/*.rs,gui/**/*.rs}"
+      run: cargo fmt --manifest-path gui/Cargo.toml --check
+
+    rust-clippy:
+      glob: "{gui/*.rs,gui/**/*.rs,gui/Cargo.toml,gui/Cargo.lock,gui/ui/*.slint,gui/ui/**/*.slint}"
+      run: cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+
+    secret-files:
+      run: |
+        blocked=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR | while IFS= read -r path; do
+          base="${path##*/}"
+          case "$base" in
+            .env|*.pem|*.key|*service-account*.json|gcp-key.json)
+              printf '%s\n' "$path"
+              ;;
+          esac
+        done)
+        if [ -n "$blocked" ]; then
+          echo "Blocked commit: staged secret/credential file(s) matching .gitignore patterns:"
+          printf '%s\n' "$blocked"
+          echo "Unstage them with: git reset HEAD -- <file>"
+          exit 1
+        fi
