@@ -161,7 +161,9 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+var runAWSFunc = defaultRunAWS
+
+func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	if err := ValidateRegion(region); err != nil {
 		return nil, err
 	}
@@ -172,6 +174,13 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
+}
+
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
+	return runAWSFunc(ctx, region, args...)
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.

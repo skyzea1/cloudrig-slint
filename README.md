@@ -157,6 +157,21 @@ cargo build --release
 Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 ```
 
+### Pre-commit Hooks (Lefthook)
+
+Install [Lefthook](https://github.com/evilmartians/lefthook) (native binary, no Python required) and activate the repository's pre-commit hooks to run Go formatting/vet/tests, Rust formatting/Clippy (`gui/`), and secret-file checks automatically before each commit:
+
+```powershell
+# Install via Go or winget
+go install github.com/evilmartians/lefthook@latest
+# or: winget install evilmartians.lefthook
+
+# Activate git pre-commit hooks (run once after cloning)
+lefthook install
+```
+
+See [AGENTS.md](AGENTS.md) for the full list of canonical local verification commands.
+
 ---
 
 ## Changelog & Releases

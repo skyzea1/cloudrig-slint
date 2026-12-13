@@ -3,49 +3,21 @@ package aws
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
-	"runtime"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
-func setupMockAWS(t *testing.T) (logPath string) {
+func stubExecAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell mock used in Linux/macOS test environment")
-	}
-	dir := t.TempDir()
-	logPath = filepath.Join(dir, "aws-argv.log")
-	mockScript := filepath.Join(dir, "aws")
-	script := `#!/bin/sh
-printf 'CALL:' >> "$MOCK_AWS_LOG"
-for arg in "$@"; do
-  printf ' [%s]' "$arg" >> "$MOCK_AWS_LOG"
-done
-printf '\n' >> "$MOCK_AWS_LOG"
-
-# Return minimal valid responses for ssm and ec2 calls.
-for arg in "$@"; do
-  if [ "$arg" = "get-parameter" ]; then
-    echo "ami-0123456789abcdef0"
-    exit 0
-  fi
-  if [ "$arg" = "describe-instances" ]; then
-    echo '{"Reservations":[]}'
-    exit 0
-  fi
-done
-echo '{}'
-`
-	if err := os.WriteFile(mockScript, []byte(script), 0o755); err != nil {
-		t.Fatalf("write mock aws: %v", err)
-	}
-	t.Setenv("MOCK_AWS_LOG", logPath)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return logPath
+	orig := runAWSFunc
+	runAWSFunc = fn
+	t.Cleanup(func() {
+		runAWSFunc = orig
+	})
 }
 
 func makeTestEnv(overrides map[string]string) *config.Env {
@@ -69,7 +41,11 @@ func makeTestEnv(overrides map[string]string) *config.Env {
 }
 
 func TestCreateInstanceRejectsMalformedInputsBeforeExec(t *testing.T) {
-	logPath := setupMockAWS(t)
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{}`), nil
+	})
 
 	cases := []struct {
 		name      string
@@ -113,13 +89,23 @@ func TestCreateInstanceRejectsMalformedInputsBeforeExec(t *testing.T) {
 		})
 	}
 
-	if data, err := os.ReadFile(logPath); err == nil && len(data) > 0 {
-		t.Fatalf("expected mock aws never to be executed, got log:\n%s", string(data))
+	if len(calls) > 0 {
+		t.Fatalf("expected aws CLI never to be executed, got calls: %v", calls)
 	}
 }
 
 func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
-	logPath := setupMockAWS(t)
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		if len(args) >= 2 && args[1] == "get-parameter" {
+			return []byte("ami-0123456789abcdef0\n"), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[]}`), nil
+		}
+		return []byte(`{}`), nil
+	})
 
 	// Shorthand delimiters in AWS_INSTANCE_NAME must be safely JSON-encoded, not parsed as shorthand.
 	injectedName := "box},{Key=Injected,Value=1"
@@ -135,20 +121,20 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 		t.Fatalf("GetStatus failed: %v", err)
 	}
 
-	rawLog, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read mock aws log: %v", err)
+	var allArgs []string
+	for _, c := range calls {
+		allArgs = append(allArgs, c...)
 	}
-	logStr := string(rawLog)
+	joined := strings.Join(allArgs, "\n")
 
-	if strings.Contains(logStr, "{Key=Injected,Value=1}") {
-		t.Fatalf("shorthand tag injection reproduced in aws argv:\n%s", logStr)
+	if strings.Contains(joined, "{Key=Injected,Value=1}") {
+		t.Fatalf("shorthand tag injection reproduced in aws argv:\n%s", joined)
 	}
-	if strings.Contains(logStr, "ResourceType=instance") {
-		t.Fatalf("expected JSON encoding for --tag-specifications, got shorthand:\n%s", logStr)
+	if strings.Contains(joined, "ResourceType=instance") {
+		t.Fatalf("expected JSON encoding for --tag-specifications, got shorthand:\n%s", joined)
 	}
-	if strings.Contains(logStr, "Name=tag:Name,Values=") {
-		t.Fatalf("expected JSON encoding for --filters, got shorthand:\n%s", logStr)
+	if strings.Contains(joined, "Name=tag:Name,Values=") {
+		t.Fatalf("expected JSON encoding for --filters, got shorthand:\n%s", joined)
 	}
 
 	// Verify the marshaled JSON arguments parse cleanly back to the exact expected structures.
@@ -161,8 +147,8 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 			},
 		},
 	})
-	if !strings.Contains(logStr, "["+string(expectedTags)+"]") {
-		t.Fatalf("expected JSON tag specification %s in log:\n%s", string(expectedTags), logStr)
+	if !slices.Contains(allArgs, string(expectedTags)) {
+		t.Fatalf("expected JSON tag specification %s in args:\n%s", string(expectedTags), joined)
 	}
 
 	expectedBlockDev, _ := json.Marshal([]blockDeviceMapping{
@@ -175,39 +161,139 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 			},
 		},
 	})
-	if !strings.Contains(logStr, "["+string(expectedBlockDev)+"]") {
-		t.Fatalf("expected JSON block device mapping %s in log:\n%s", string(expectedBlockDev), logStr)
+	if !slices.Contains(allArgs, string(expectedBlockDev)) {
+		t.Fatalf("expected JSON block device mapping %s in args:\n%s", string(expectedBlockDev), joined)
 	}
 
 	expectedFilters, _ := json.Marshal([]ec2Filter{
 		{Name: "tag:Name", Values: []string{injectedName}},
 		{Name: "instance-state-name", Values: []string{"pending", "running", "stopping", "stopped"}},
 	})
-	if !strings.Contains(logStr, "["+string(expectedFilters)+"]") {
-		t.Fatalf("expected JSON filters %s in log:\n%s", string(expectedFilters), logStr)
+	if !slices.Contains(allArgs, string(expectedFilters)) {
+		t.Fatalf("expected JSON filters %s in args:\n%s", string(expectedFilters), joined)
 	}
 }
 
 func TestStopInstanceByIDValidation(t *testing.T) {
-	logPath := setupMockAWS(t)
+	var calls [][]string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, slices.Clone(args))
+		return []byte(`{}`), nil
+	})
 
 	for _, badID := range []string{"", "--dry-run", "-i", "i-123", "i-ZZZZZZZZ", "i-0123456789abcdef0 --dry-run"} {
 		if err := StopInstanceByID(context.Background(), "ap-southeast-1", badID); err == nil {
 			t.Errorf("expected StopInstanceByID to reject %q", badID)
 		}
 	}
-	if data, err := os.ReadFile(logPath); err == nil && len(data) > 0 {
-		t.Fatalf("expected mock aws not to run on invalid IDs, got:\n%s", string(data))
+	if len(calls) > 0 {
+		t.Fatalf("expected aws CLI not to run on invalid IDs, got: %v", calls)
 	}
 
 	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0"); err != nil {
 		t.Fatalf("expected valid instance ID to succeed, got: %v", err)
 	}
-	rawLog, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read mock aws log: %v", err)
+	want := []string{"ec2", "stop-instances", "--instance-ids", "i-0123456789abcdef0"}
+	if len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Fatalf("unexpected aws stop args: got %v, want %v", calls, want)
 	}
-	if !strings.Contains(string(rawLog), "[--instance-ids] [i-0123456789abcdef0]") {
-		t.Fatalf("unexpected aws stop argv log:\n%s", string(rawLog))
+}
+
+func TestGetStatusOffline(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-spot",
+		},
+	}
+
+	t.Run("running spot instance", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
+			if region != "ap-southeast-1" {
+				t.Fatalf("unexpected region %q", region)
+			}
+			if len(args) < 2 || args[0] != "ec2" || args[1] != "describe-instances" {
+				t.Fatalf("unexpected args %v", args)
+			}
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0abc1234567890def",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.10",
+						"InstanceLifecycle": "spot",
+						"State": {"Name": "running"}
+					}]
+				}]
+			}`), nil
+		})
+
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if !st.Exists || !st.Spot || st.Status != "RUNNING" || st.InstanceID != "i-0abc1234567890def" || st.MachineType != "g4dn.xlarge" || st.ExternalIP != "198.51.100.10" {
+			t.Fatalf("unexpected status: %+v", st)
+		}
+	})
+
+	t.Run("not found when reservations empty", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"Reservations": []}`), nil
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.Exists || st.Status != "NOT_FOUND" {
+			t.Fatalf("expected NOT_FOUND, got %+v", st)
+		}
+	})
+
+	t.Run("propagates CLI error", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, errors.New("credentials expired")
+		})
+		if _, err := GetStatus(context.Background(), env); err == nil {
+			t.Fatalf("expected error from GetStatus")
+		}
+	})
+}
+
+func TestLifecycleHelpersOffline(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-spot",
+		},
+	}
+
+	var calls []string
+	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"stopped"}}]}]}`), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-volumes" {
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef0"},{"VolumeId":"vol-0123456789abcdef1"}]}`), nil
+		}
+		return []byte(`{}`), nil
+	})
+
+	if err := StopInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0"); err != nil {
+		t.Fatalf("StopInstanceByID failed: %v", err)
+	}
+	if err := StartInstance(context.Background(), env); err != nil {
+		t.Fatalf("StartInstance failed: %v", err)
+	}
+	if err := DeleteInstance(context.Background(), env); err != nil {
+		t.Fatalf("DeleteInstance failed: %v", err)
+	}
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteRelatedVolumes = (%d, %v), want (2, nil)", n, err)
+	}
+	if len(calls) == 0 {
+		t.Fatalf("expected stubbed AWS calls to be recorded")
 	}
 }
