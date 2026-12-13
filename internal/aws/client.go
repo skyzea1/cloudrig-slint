@@ -237,6 +237,16 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 	return runAWSFunc(ctx, region, args...)
 }
 
+func wrapEC2PowerShellUserData(script string) (string, error) {
+	if strings.Contains(strings.ToLower(script), "</powershell>") {
+		return "", fmt.Errorf("windows boot script must not contain closing </powershell> tag")
+	}
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
+	return "<powershell>\n" + script + "</powershell>\n", nil
+}
+
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
 func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
@@ -370,12 +380,12 @@ func normalizeRFC3339(raw string) string {
 	return s
 }
 
-func buildWindowsUserData(env *config.Env, customAMI string) string {
+func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	if strings.TrimSpace(customAMI) == "" {
 		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
-		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript)
+		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript), nil
 	}
-	return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
 // CreateInstance launches either:
@@ -433,12 +443,19 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			userData = buildWindowsUserData(env, "")
+			userData, err = buildWindowsUserData(env, "")
+			if err != nil {
+				return err
+			}
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			userData = buildWindowsUserData(env, amiID)
+			var err error
+			userData, err = buildWindowsUserData(env, amiID)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
