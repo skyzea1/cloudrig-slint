@@ -410,10 +410,49 @@ func (c *Client) TestConnection(ctx context.Context) error {
 // ResolveZoneForMachine resolves a concrete zone when GCP_ZONE is empty ("Any"),
 // picking the first live zone in c.Region that actually supports the requested machine & GPU.
 func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, error) {
+	zone, _, err := c.resolveZoneForMachine(ctx, machineType, gpuType)
+	return zone, err
+}
+
+func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType string) (string, int, error) {
 	if c.Zone != "" {
-		return c.Zone, nil
+		return c.Zone, 0, nil
 	}
-	zones := c.listZones(ctx)
+	if _, err := c.getToken(ctx); err != nil {
+		return "", 0, err
+	}
+
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
+
+	var (
+		zones      []string
+		mtZones    map[string]bool
+		accelZones map[string]accelInfo
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		zones = c.listZones(ctx)
+	}()
+	if mtLower != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mtZones = c.listZonesWithMachineType(ctx, mtLower)
+		}()
+	}
+	if needAccelCheck {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			accelZones = c.listZonesWithAcceleratorType(ctx, gpuLower)
+		}()
+	}
+	wg.Wait()
+
 	var candidates []string
 	for _, z := range zones {
 		if c.Region == "" || RegionFromZone(z) == c.Region {
@@ -421,36 +460,25 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 		}
 	}
 	if len(candidates) == 0 {
-		return "", fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
+		return "", 0, fmt.Errorf("no live zones found for region %q (sync cloud and select a region)", c.Region)
 	}
-	mtLower := strings.ToLower(strings.TrimSpace(machineType))
-	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	for _, z := range candidates {
-		if mtLower != "" {
-			machines := c.listMachineTypesInZone(ctx, z)
-			hasMT := false
-			for _, m := range machines {
-				if strings.EqualFold(m.Name, mtLower) {
-					hasMT = true
-					break
-				}
-			}
-			if !hasMT {
-				continue
-			}
+		if mtLower != "" && !mtZones[z] {
+			continue
 		}
+		maxCards := 0
 		if needAccelCheck {
-			accels := c.listAcceleratorTypesInZone(ctx, z)
-			if _, ok := accels[gpuLower]; !ok {
+			info, ok := accelZones[z]
+			if !ok {
 				continue
 			}
+			maxCards = info.MaxCards
 		}
 		c.Zone = z
-		return z, nil
+		return z, maxCards, nil
 	}
 	c.Zone = candidates[0]
-	return c.Zone, nil
+	return c.Zone, 0, nil
 }
 
 // GetStatus returns the live Compute Engine instance status.
@@ -1049,8 +1077,11 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 	mt := env.Get("GCP_MACHINE_TYPE")
 	gpuType := env.Get("GCP_GPU_TYPE")
+	resolvedMaxCards := 0
 	if c.Zone == "" {
-		if _, err := c.ResolveZoneForMachine(ctx, mt, gpuType); err != nil {
+		var err error
+		_, resolvedMaxCards, err = c.resolveZoneForMachine(ctx, mt, gpuType)
+		if err != nil {
 			return err
 		}
 	}
@@ -1178,10 +1209,14 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		if gpuCount < 1 {
 			gpuCount = 1
 		}
-		if accels := c.listAcceleratorTypes(ctx); len(accels) > 0 {
-			if info, ok := accels[strings.ToLower(gpuType)]; ok && info.MaxCards > 0 && gpuCount > info.MaxCards {
-				gpuCount = info.MaxCards
+		maxCards := resolvedMaxCards
+		if maxCards <= 0 {
+			if info, ok := c.getAcceleratorTypeInZone(ctx, c.Zone, gpuType); ok {
+				maxCards = info.MaxCards
 			}
+		}
+		if maxCards > 0 && gpuCount > maxCards {
+			gpuCount = maxCards
 		}
 		payload["guestAccelerators"] = []map[string]any{
 			{
