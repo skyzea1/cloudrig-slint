@@ -31,10 +31,18 @@ type Client struct {
 	Region   string
 	CredFile string
 	HTTP     *http.Client
+	BaseURL  string
 
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
+}
+
+func (c *Client) baseURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"); u != "" {
+		return u
+	}
+	return computeBaseURL
 }
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
@@ -201,7 +209,7 @@ func (c *Client) postAndWait(ctx context.Context, url string, payload any, wait 
 }
 
 func (c *Client) waitOp(ctx context.Context, opName string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", computeBaseURL, c.Project, c.Zone, opName)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s", c.baseURL(), c.Project, c.Zone, opName)
 	return c.pollOp(ctx, url, opName, 3*time.Second, "gcp operation")
 }
 
@@ -240,11 +248,11 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	var url string
 	switch {
 	case c.Zone != "":
-		url = fmt.Sprintf("%s/projects/%s/zones/%s", computeBaseURL, c.Project, c.Zone)
+		url = fmt.Sprintf("%s/projects/%s/zones/%s", c.baseURL(), c.Project, c.Zone)
 	case c.Region != "":
-		url = fmt.Sprintf("%s/projects/%s/regions/%s", computeBaseURL, c.Project, c.Region)
+		url = fmt.Sprintf("%s/projects/%s/regions/%s", c.baseURL(), c.Project, c.Region)
 	default:
-		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", computeBaseURL, c.Project)
+		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", c.baseURL(), c.Project)
 	}
 	code, err := c.doJSON(ctx, http.MethodGet, url, nil, nil)
 	if err != nil {
@@ -334,7 +342,7 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			}, nil
 		}
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", c.baseURL(), c.Project, c.Zone, name)
 	var inst gceInstanceResp
 	code, err := c.doJSON(ctx, http.MethodGet, url, nil, &inst)
 	if err != nil {
@@ -809,26 +817,26 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", computeBaseURL, c.Project, c.Zone)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances", c.baseURL(), c.Project, c.Zone)
 	return c.postAndWait(ctx, url, payload, c.waitOp)
 }
 
 // StartInstance boots a stopped GCP VM.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", computeBaseURL, c.Project, c.Zone, name)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/start", c.baseURL(), c.Project, c.Zone, name)
 	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
 func (c *Client) StopInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", computeBaseURL, c.Project, c.Zone, name)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/stop", c.baseURL(), c.Project, c.Zone, name)
 	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
 // persistent games disk is preserved).
 func (c *Client) DeleteInstance(ctx context.Context, name string) error {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", computeBaseURL, c.Project, c.Zone, name)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s", c.baseURL(), c.Project, c.Zone, name)
 	var op gceOperation
 	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op)
 	if err != nil {
@@ -841,14 +849,14 @@ func (c *Client) DeleteInstance(ctx context.Context, name string) error {
 }
 
 func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
-	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", computeBaseURL, c.Project, opName)
+	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", c.baseURL(), c.Project, opName)
 	return c.pollOp(ctx, url, opName, 4*time.Second, "gcp global operation")
 }
 
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
 // the GCP Compute API (works without SSH keys or Tailscale during first boot).
 func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, error) {
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", computeBaseURL, c.Project, c.Zone, name)
+	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/serialPort?port=1", c.baseURL(), c.Project, c.Zone, name)
 	var resp struct {
 		Contents string `json:"contents"`
 	}
@@ -890,7 +898,7 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 			"managed-by": managedByLabelValue,
 		},
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/images", computeBaseURL, c.Project)
+	url := fmt.Sprintf("%s/projects/%s/global/images", c.baseURL(), c.Project)
 	if err := c.postAndWait(ctx, url, payload, c.waitGlobalOp); err != nil {
 		return "", err
 	}
