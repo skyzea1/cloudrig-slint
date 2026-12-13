@@ -2,6 +2,15 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.7.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.8) — 2026-12-13
+- **AWS Persistent Spot Teardown & EBS Volume Cleanup (`#29`):**
+  - Updated `aws.CreateInstance` to tag EC2 `instance`, `volume`, and `spot-instances-request` resources (`Name` + `ManagedBy=cloudrig-slint`) via typed `encoding/json` specs.
+  - Updated `aws.DeleteInstance` to cancel persistent `SpotInstanceRequestId` before calling `ec2 terminate-instances` (aborting termination if Spot cancellation fails so EC2 never respawns a replacement VM).
+  - Updated `aws.DeleteRelatedVolumes` to poll detached volumes recorded from the terminated instance with a bounded 60s timeout and surface volume cleanup errors as warnings in `cloudrig aws destroy`.
+- **GCP On-Demand Zone Resolution & Typed HTTP 404 Errors (`#37`):**
+  - Replaced `(404, nil)` in `gcp.Client.doJSON` with typed `*APIError` and `IsNotFound(err)`, making mutators and `waitOp`/`waitGlobalOp` fail fast on HTTP 404 or empty operation names instead of polling for 15 minutes.
+  - Added `resolveInstanceZone` and `resolveDiskZone` across GCP lifecycle, disk, snapshot, serial console, and watchdog methods so **Any zone** (`GCP_ZONE=""`) works reliably with regional preference and explicit multi-zone ambiguity errors.
+
 ## [v0.7.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.7.7) — 2026-12-13
 - **Updater Supply-Chain Security & SLSA Provenance (`#50`):**
   - Added Ed25519-signed `SHA256SUMS.txt` verification (`sha2` + `ed25519-dalek`) and `scripts/release-sign` helper with unit tests, plus GitHub build provenance attestation (`actions/attest-build-provenance@v2`) in `.github/workflows/windows-build.yml`.
