@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -26,7 +30,10 @@ jobs:
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
             $tag = "${{ github.ref_name }}"
           } else {
-            git fetch --tags --force
+            git fetch origin --tags --force
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to fetch remote tags from origin."
+            }
             $latest = git tag -l "v*.*.*" --sort=-v:refname | Select-Object -First 1
             if (-not $latest) {
               $tag = "v0.5.0"
@@ -195,6 +202,21 @@ jobs:
 
           $lines -join "`n" | Set-Content -Path release_notes.txt -Encoding utf8
           Get-Content release_notes.txt
+
+      - name: Verify computed tag does not exist on origin
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          COMPUTED_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          $existing = git ls-remote --tags origin "refs/tags/$env:COMPUTED_TAG"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to query remote tags on origin for $env:COMPUTED_TAG."
+          }
+          if (-not [string]::IsNullOrWhiteSpace(($existing | Out-String))) {
+            throw "Tag $env:COMPUTED_TAG already exists on origin. Aborting release to avoid overwriting existing assets."
+          }
+          Write-Host "Verified tag $env:COMPUTED_TAG does not exist on origin."
 
       - name: Publish versioned GitHub Release
         uses: softprops/action-gh-release@v2
