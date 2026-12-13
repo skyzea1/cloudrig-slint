@@ -4,7 +4,6 @@ package aws
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -161,7 +160,23 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+const maxUserDataBytes = 16384
+
 var runAWSFunc = defaultRunAWS
+
+func redactAWSArgs(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i := 0; i < len(redacted); i++ {
+		if redacted[i] == "--user-data" && i+1 < len(redacted) {
+			redacted[i+1] = "<redacted>"
+			i++
+		} else if strings.HasPrefix(redacted[i], "--user-data=") {
+			redacted[i] = "--user-data=<redacted>"
+		}
+	}
+	return redacted
+}
 
 func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	if err := ValidateRegion(region); err != nil {
@@ -171,7 +186,7 @@ func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, 
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(redactAWSArgs(args), " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
 }
@@ -286,7 +301,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 
 	var amiID string
-	var userDataB64 string
+	var userData string
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
@@ -299,14 +314,12 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			script := gcp.BuildWindowsReinstallScript(env, false)
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+			userData = gcp.BuildWindowsReinstallScript(env, false)
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
-			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
+			userData = "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 		}
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
@@ -321,7 +334,34 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		if err != nil {
 			return err
 		}
-		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
+		userData = script
+	}
+
+	if len(userData) > maxUserDataBytes {
+		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	}
+
+	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*")
+	if err != nil {
+		return fmt.Errorf("create user-data temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod user-data temp file: %w", err)
+		}
+	}
+
+	if _, err := tmpFile.WriteString(userData); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write user-data temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close user-data temp file: %w", err)
 	}
 
 	if err := ValidateAMIID(amiID); err != nil {
@@ -359,7 +399,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", string(blockDevJSON),
-		"--user-data", userDataB64,
+		"--user-data", "file://" + tmpPath,
 		"--tag-specifications", string(tagsJSON),
 	}
 	if keyName != "" {

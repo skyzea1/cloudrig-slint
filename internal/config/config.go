@@ -311,8 +311,9 @@ func isValidHostOrIP(host string) bool {
 	return len(host) <= 253 && reHostname.MatchString(host)
 }
 
-// Validate checks a value against Registry rules and rejects control characters,
-// leading-dash flags, and malformed identifiers/hostnames without echoing secret values.
+// Validate checks a value against Registry rules and rejects newline/control-character
+// injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
+// and malformed identifiers/hostnames without echoing secret values.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
@@ -378,8 +379,17 @@ func validateKeySpecific(key, value string) string {
 		if !isValidHostOrIP(value) {
 			return "must be a valid hostname or IP address"
 		}
-	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME",
-		"GCP_MACHINE_TYPE", "GCP_GPU_TYPE", "GCP_CUSTOM_IMAGE":
+	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
+		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
+			return ""
+		}
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
+			return "must not contain '/', '\\', '..', '?', or '#'"
+		}
+	case "GCP_MACHINE_TYPE", "GCP_GPU_TYPE", "GCP_CUSTOM_IMAGE":
 		if strings.HasPrefix(value, "-") {
 			return "must not start with '-'"
 		}
