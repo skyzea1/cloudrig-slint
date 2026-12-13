@@ -7,10 +7,14 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -261,10 +265,7 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
-func extractSerialBootstrapLines(raw string) (bool, []string) {
-	ready := strings.Contains(raw, "[cloudrig] Bootstrap complete") ||
-		strings.Contains(raw, "C:\\cloudrig-ready") ||
-		strings.Contains(raw, "cloudrig-ready")
+func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
 	allLines := strings.Split(strings.ReplaceAll(raw, "\r", ""), "\n")
 	var relevant []string
 	var nonEmpty []string
@@ -275,9 +276,30 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 		}
 		nonEmpty = append(nonEmpty, t)
 		low := strings.ToLower(t)
+
+		isFailureLine := strings.Contains(low, "[cloudrig] bootstrap failed") ||
+			strings.Contains(low, "c:\\cloudrig-failed") ||
+			strings.Contains(low, "cloudrig-failed")
+		isReadyLine := strings.Contains(low, "[cloudrig] bootstrap complete") ||
+			((strings.Contains(low, "c:\\cloudrig-ready") || strings.Contains(low, "cloudrig-ready")) &&
+				!strings.Contains(low, "remove-item") &&
+				!strings.Contains(low, "if not exist") &&
+				!strings.Contains(low, "not created") &&
+				!strings.Contains(low, "skipping"))
+
+		if isFailureLine {
+			failed = true
+			ready = false
+		} else if isReadyLine {
+			ready = true
+			failed = false
+		}
+
 		if strings.Contains(low, "[cloudrig]") ||
+			strings.Contains(low, "cloudrig-failed") ||
 			strings.Contains(low, "startup-script") ||
 			strings.Contains(low, "reinstall") ||
+			strings.Contains(low, "setupcomplete") ||
 			strings.Contains(low, "tailscale") ||
 			strings.Contains(low, "sunshine") ||
 			strings.Contains(low, "nvidia") ||
@@ -295,7 +317,15 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 	if len(chosen) == 0 {
 		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
 	}
-	return ready, chosen
+	if failed {
+		ready = false
+	}
+	return ready, failed, chosen
+}
+
+func extractSerialBootstrapLines(raw string) (bool, []string) {
+	ready, failed, lines := parseSerialBootstrapStatus(raw)
+	return ready && !failed, lines
 }
 
 func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
@@ -339,17 +369,20 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 			out.Fail(err)
 			return 1
 		}
-		ready, lines := extractSerialBootstrapLines(serialRaw)
+		ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
 		bs := &stream.BootstrapStatus{
-			Host:  st.ExternalIP,
-			Ready: ready,
-			Lines: lines,
+			Host:   st.ExternalIP,
+			Ready:  ready && !failed,
+			Failed: failed,
+			Lines:  lines,
 		}
 		if out.JSON {
 			return printJSONOrFail(out, bs)
 		}
 		state := "INSTALLING (GCP Serial Console)"
-		if bs.Ready {
+		if bs.Failed {
+			state = "FAILED (GCP Serial Console)"
+		} else if bs.Ready {
 			state = "READY"
 		}
 		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -964,6 +997,68 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 }
 
 func handleConfig(env *config.Env, args []string, out *output.Out) int {
+	return handleConfigWithInput(env, args, os.Stdin, out)
+}
+
+func parseConfigSetStdin(r io.Reader) ([][2]string, error) {
+	const maxStdinBytes = 1 << 20 // 1 MiB
+	raw, err := io.ReadAll(io.LimitReader(r, maxStdinBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read config from stdin: %w", err)
+	}
+	if len(raw) > maxStdinBytes {
+		return nil, fmt.Errorf("config stdin input exceeds %d bytes", maxStdinBytes)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, fmt.Errorf("no config entries provided on stdin")
+	}
+
+	// Support JSON object payload: {"KEY": "VALUE", ...}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return nil, fmt.Errorf("invalid JSON object on stdin: %w", err)
+		}
+		if len(obj) == 0 {
+			return nil, fmt.Errorf("no config entries provided on stdin")
+		}
+		entries := make([][2]string, 0, len(obj))
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			norm := strings.ToUpper(strings.TrimSpace(k))
+			if norm == "" {
+				return nil, fmt.Errorf("invalid stdin JSON: empty config key")
+			}
+			entries = append(entries, [2]string{norm, obj[k]})
+		}
+		return entries, nil
+	}
+
+	// Line-by-line KEY=VALUE payload
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	entries := make([][2]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid stdin line: expected KEY=VALUE")
+		}
+		k = strings.ToUpper(strings.TrimSpace(k))
+		if k == "" {
+			return nil, fmt.Errorf("invalid stdin line: empty config key")
+		}
+		entries = append(entries, [2]string{k, v})
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no config entries provided on stdin")
+	}
+	return entries, nil
+}
+
+func handleConfigWithInput(env *config.Env, args []string, stdin io.Reader, out *output.Out) int {
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -997,12 +1092,29 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		return 0
 	case "set":
 		if len(args) < 2 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
 			return 1
 		}
 		absPath, err := filepath.Abs(env.Path)
 		if err != nil {
 			absPath = env.Path
+		}
+		if args[1] == "--stdin" {
+			if len(args) > 2 {
+				out.Die("usage: cloudrig config set --stdin (pass KEY=VALUE lines or JSON object on stdin without positional arguments)")
+				return 1
+			}
+			entries, err := parseConfigSetStdin(stdin)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if err := env.SetBatch(entries); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("config-set", fmt.Sprintf("Saved %d setting(s) to %s", len(entries), absPath))
+			return 0
 		}
 		// Batch mode: one or more KEY=VALUE arguments
 		allKV := true
@@ -1018,7 +1130,11 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 				k, v, _ := strings.Cut(a, "=")
 				k = strings.ToUpper(strings.TrimSpace(k))
 				if k == "" {
-					out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+					out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
+					return 1
+				}
+				if config.IsSecretKey(k) {
+					out.Die(fmt.Sprintf("secret key %s cannot be passed via command-line arguments; pass it via `cloudrig config set --stdin` instead", k))
 					return 1
 				}
 				entries = append(entries, [2]string{k, v})
@@ -1031,13 +1147,17 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 			return 0
 		}
 		if len(args) < 3 {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
 			return 1
 		}
 		key := strings.ToUpper(strings.TrimSpace(args[1]))
 		val := args[2]
 		if key == "" {
-			out.Die("usage: cloudrig config set <KEY> <VALUE> (or <KEY>=<VALUE> ...)")
+			out.Die("usage: cloudrig config set [--stdin | <KEY> <VALUE> | <KEY>=<VALUE> ...]")
+			return 1
+		}
+		if config.IsSecretKey(key) {
+			out.Die(fmt.Sprintf("secret key %s cannot be passed via command-line arguments; pass it via `cloudrig config set --stdin` instead", key))
 			return 1
 		}
 		if err := env.Set(key, val); err != nil {
@@ -1047,7 +1167,7 @@ func handleConfig(env *config.Env, args []string, out *output.Out) int {
 		out.OK("config-set", fmt.Sprintf("Saved %s to %s", key, absPath))
 		return 0
 	default:
-		out.Die("usage: cloudrig config [list|path|get <KEY>|set <KEY> <VALUE>]")
+		out.Die("usage: cloudrig config [list|path|get <KEY>|set [--stdin|<KEY> <VALUE>]]")
 		return 1
 	}
 }
