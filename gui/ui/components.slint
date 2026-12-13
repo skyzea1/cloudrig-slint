@@ -55,7 +55,25 @@ export component ActionButton inherits Rectangle {
     in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    out property <bool> has-focus: focus-scope.has-focus;
     callback clicked();
+
+    forward-focus: focus-scope;
+
+    public function focus-button() {
+        if (root.enabled) {
+            focus-scope.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
@@ -102,6 +120,22 @@ export component ActionButton inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
+    focus-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     HorizontalLayout {
         padding-left: root.compact ? 11px : 14px;
         padding-right: root.compact ? 11px : 14px;
@@ -116,7 +150,18 @@ export component ActionButton inherits Rectangle {
             font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "danger") ? 700 : 600;
             vertical-alignment: center;
             horizontal-alignment: center;
+            accessible-role: none;
         }
+    }
+
+    if root.has-focus && root.enabled : Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: root.variant == "primary" ? Theme.text-primary : Theme.accent-sky;
     }
 }
 

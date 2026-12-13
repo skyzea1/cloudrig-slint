@@ -33,8 +33,156 @@ export {
     ResourceRow,
 }
 
+component ConfirmDestroyModal inherits Rectangle {
+    callback dismiss();
+    callback confirm();
+
+    private property <string> modal-description: AppState.destroy-include-resources
+        ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
+        : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000aa;
+
+    init => {
+        cancel-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!include-resources-cb.has-focus && !cancel-btn.has-focus && !confirm-btn.has-focus) {
+                cancel-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (confirm-btn.has-focus) {
+                        cancel-btn.focus-button();
+                    } else if (cancel-btn.has-focus) {
+                        include-resources-cb.focus();
+                    } else {
+                        confirm-btn.focus-button();
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (include-resources-cb.has-focus) {
+                        cancel-btn.focus-button();
+                    } else if (cancel-btn.has-focus) {
+                        confirm-btn.focus-button();
+                    } else {
+                        include-resources-cb.focus();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 490px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: Theme.accent-red;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+
+                    accessible-role: groupbox;
+                    accessible-label: "Confirm Delete Cloud VM";
+                    accessible-description: root.modal-description;
+
+                    VerticalLayout {
+                        padding: Theme.space-xl;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        Text {
+                            text: "Confirm Delete Cloud VM";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-title;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: root.modal-description;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-body;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            background: Theme.bg-input;
+                            border-color: AppState.destroy-include-resources ? Theme.accent-red : Theme.border-subtle;
+                            border-width: 1px;
+                            border-radius: Theme.radius-sm;
+                            vertical-stretch: 0;
+
+                            HorizontalLayout {
+                                padding: 10px;
+                                include-resources-cb := CheckBox {
+                                    text: AppState.provider-index == 0
+                                        ? "Include disks and related resources (games disk, snapshots, daily schedule)"
+                                        : "Include detached CloudRig EBS volumes and related resources";
+                                    checked <=> AppState.destroy-include-resources;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: end;
+
+                            cancel-btn := ActionButton {
+                                text: "Cancel";
+                                clicked => { root.dismiss(); }
+                            }
+                            confirm-btn := ActionButton {
+                                text: AppState.destroy-include-resources ? "Yes, Delete VM & Resources" : "Yes, Delete VM";
+                                variant: "danger";
+                                clicked => { root.confirm(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <image> window-icon;
+    private property <int> home-restore-focus-seq: 0;
+
+    function close-destroy-modal(confirmed: bool) {
+        AppState.confirm-destroy-open = false;
+        if (confirmed) {
+            AppLogic.confirm-destroy-box(AppState.destroy-include-resources);
+        }
+        AppState.destroy-include-resources = false;
+        root.home-restore-focus-seq += 1;
+    }
     title: "CloudRig Slint \{AppState.app-version} — Spot Cloud Gaming";
     icon: root.window-icon;
     preferred-width: 1140px;
@@ -347,7 +495,12 @@ export component AppWindow inherits Window {
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    if AppState.active-tab == 0 : HomeTab { }
+                    if AppState.active-tab == 0 : HomeTab {
+                        restore-delete-focus-seq: root.home-restore-focus-seq;
+                        open-destroy-modal => {
+                            AppState.confirm-destroy-open = true;
+                        }
+                    }
                     if AppState.active-tab == 1 : MachineTab { }
                     if AppState.active-tab == 2 : SafetyTab { }
                     if AppState.active-tab == 3 : SpendingTab { }
@@ -403,92 +556,8 @@ export component AppWindow inherits Window {
     }
 
     // Confirm Destroy Cloud VM Modal Overlay (compact centered dialog)
-    if AppState.confirm-destroy-open : Rectangle {
-        x: 0;
-        y: 0;
-        width: 100%;
-        height: 100%;
-        background: #000000aa;
-
-        TouchArea { } // swallow background clicks
-
-        VerticalLayout {
-            alignment: center;
-
-            HorizontalLayout {
-                alignment: center;
-
-                Rectangle {
-                    width: 490px;
-                    vertical-stretch: 0;
-                    background: Theme.bg-card;
-                    border-color: Theme.accent-red;
-                    border-width: 1px;
-                    border-radius: Theme.radius-lg;
-
-                    VerticalLayout {
-                        padding: Theme.space-xl;
-                        spacing: Theme.space-md;
-                        alignment: start;
-
-                        Text {
-                            text: "Confirm Delete Cloud VM";
-                            color: Theme.text-primary;
-                            font-size: Theme.font-title;
-                            font-weight: 700;
-                        }
-
-                        Text {
-                            text: AppState.destroy-include-resources
-                                ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
-                                : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-body;
-                            wrap: word-wrap;
-                        }
-
-                        Rectangle {
-                            background: Theme.bg-input;
-                            border-color: AppState.destroy-include-resources ? Theme.accent-red : Theme.border-subtle;
-                            border-width: 1px;
-                            border-radius: Theme.radius-sm;
-                            vertical-stretch: 0;
-
-                            HorizontalLayout {
-                                padding: 10px;
-                                CheckBox {
-                                    text: AppState.provider-index == 0
-                                        ? "Include disks and related resources (games disk, snapshots, daily schedule)"
-                                        : "Include detached CloudRig EBS volumes and related resources";
-                                    checked <=> AppState.destroy-include-resources;
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: Theme.space-sm;
-                            alignment: end;
-
-                            ActionButton {
-                                text: "Cancel";
-                                clicked => {
-                                    AppState.confirm-destroy-open = false;
-                                    AppState.destroy-include-resources = false;
-                                }
-                            }
-                            ActionButton {
-                                text: AppState.destroy-include-resources ? "Yes, Delete VM & Resources" : "Yes, Delete VM";
-                                variant: "danger";
-                                clicked => {
-                                    AppState.confirm-destroy-open = false;
-                                    AppLogic.confirm-destroy-box(AppState.destroy-include-resources);
-                                    AppState.destroy-include-resources = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if AppState.confirm-destroy-open : ConfirmDestroyModal {
+        dismiss => { root.close-destroy-modal(false); }
+        confirm => { root.close-destroy-modal(true); }
     }
 }

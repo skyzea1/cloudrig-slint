@@ -4,6 +4,23 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
+    in property <int> restore-delete-focus-seq: 0;
+    callback open-destroy-modal();
+
+    public function restore-delete-focus() {
+        if (delete-vm-btn.enabled) {
+            delete-vm-btn.focus-button();
+        } else if (refresh-btn.enabled) {
+            refresh-btn.focus-button();
+        } else {
+            home-focus-fallback.focus();
+        }
+    }
+
+    changed restore-delete-focus-seq => {
+        root.restore-delete-focus();
+    }
+
     spacing: Theme.space-md;
     alignment: start;
 
@@ -181,14 +198,24 @@ export component HomeTab inherits VerticalLayout {
                 enabled: !AppState.busy && AppState.backend-ok;
                 clicked => { AppLogic.bake-gcp-image(); }
             }
-            ActionButton {
+            delete-vm-btn := ActionButton {
                 text: "Delete VM";
                 variant: "danger";
                 enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
-                clicked => { AppState.confirm-destroy-open = true; }
+                clicked => { root.open-destroy-modal(); }
             }
-            Rectangle { horizontal-stretch: 1; }
-            ActionButton {
+            Rectangle {
+                horizontal-stretch: 1;
+                home-focus-fallback := FocusScope {
+                    x: 0;
+                    y: 0;
+                    width: 0;
+                    height: 0;
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                }
+            }
+            refresh-btn := ActionButton {
                 text: "Refresh";
                 variant: "secondary";
                 compact: true;
