@@ -2,7 +2,9 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -67,5 +69,134 @@ EOF
 	}
 	if !strings.Contains(joined, "[REDACTED]") {
 		t.Errorf("expected [REDACTED] markers in output, got:\n%s", joined)
+	}
+}
+
+func TestFetchBootstrapLogEmptyHost(t *testing.T) {
+	_, err := FetchBootstrapLog(context.Background(), "")
+	if err == nil {
+		t.Fatalf("expected error for empty host")
+	}
+}
+
+func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
+	orig := runSSHOutput
+	t.Cleanup(func() { runSSHOutput = orig })
+
+	t.Run("checks both persistent and legacy ready markers and parses ready state", func(t *testing.T) {
+		var gotHost, gotCmd string
+		runSSHOutput = func(_ context.Context, host, remoteCmd string) ([]byte, error) {
+			gotHost = host
+			gotCmd = remoteCmd
+			return []byte("__READY__\n[cloudrig] Bootstrap complete\n"), nil
+		}
+
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		if err != nil {
+			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
+		}
+		if gotHost != "100.64.0.10" {
+			t.Errorf("host = %q, want 100.64.0.10", gotHost)
+		}
+		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-ready") {
+			t.Errorf("remoteCmd missing persistent marker check: %q", gotCmd)
+		}
+		if !strings.Contains(gotCmd, "/var/run/cloudrig-ready") {
+			t.Errorf("remoteCmd missing legacy marker check: %q", gotCmd)
+		}
+		if !status.Ready {
+			t.Errorf("expected Ready=true")
+		}
+		if len(status.Lines) != 1 || status.Lines[0] != "[cloudrig] Bootstrap complete" {
+			t.Errorf("unexpected lines: %#v", status.Lines)
+		}
+	})
+
+	t.Run("parses installing state", func(t *testing.T) {
+		runSSHOutput = func(_ context.Context, _, _ string) ([]byte, error) {
+			return []byte("__INSTALLING__\n[cloudrig] [4/8] Installing NVIDIA driver...\n"), nil
+		}
+
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		if err != nil {
+			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
+		}
+		if status.Ready {
+			t.Errorf("expected Ready=false")
+		}
+		if len(status.Lines) != 1 || status.Lines[0] != "[cloudrig] [4/8] Installing NVIDIA driver..." {
+			t.Errorf("unexpected lines: %#v", status.Lines)
+		}
+	})
+
+	t.Run("propagates ssh error", func(t *testing.T) {
+		runSSHOutput = func(_ context.Context, _, _ string) ([]byte, error) {
+			return []byte("Connection timed out"), errors.New("exit status 255")
+		}
+
+		_, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		if err == nil {
+			t.Fatalf("expected error on ssh failure")
+		}
+		if !strings.Contains(err.Error(), "gamer@100.64.0.10") || !strings.Contains(err.Error(), "Connection timed out") {
+			t.Errorf("unexpected error message: %v", err)
+		}
+	})
+}
+
+func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash behavioral test runs on Unix")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	tmpDir := t.TempDir()
+	persistent := filepath.Join(tmpDir, "lib-ready")
+	legacy := filepath.Join(tmpDir, "run-ready")
+	logFile := filepath.Join(tmpDir, "bootstrap.log")
+	if err := os.WriteFile(logFile, []byte("[cloudrig] ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-ready", persistent)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
+
+	// Neither exists -> __INSTALLING__
+	out, err := exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__INSTALLING__\n") {
+		t.Fatalf("expected __INSTALLING__ when neither marker exists, got: %q", string(out))
+	}
+
+	// Only persistent exists -> __READY__
+	if err := os.WriteFile(persistent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__READY__\n") {
+		t.Fatalf("expected __READY__ when persistent marker exists, got: %q", string(out))
+	}
+
+	// Only legacy exists -> __READY__
+	if err := os.Remove(persistent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__READY__\n") {
+		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
 	}
 }

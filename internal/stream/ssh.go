@@ -15,13 +15,9 @@ type BootstrapStatus struct {
 	Lines []string `json:"lines"`
 }
 
-// FetchBootstrapLog queries the cloud VM over Tailscale SSH for
-// /var/run/cloudrig-ready and the last 40 lines of /var/log/cloudrig-bootstrap.log.
-func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, error) {
-	if host == "" {
-		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
-	}
-	remoteCmd := "if [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
+const bootstrapLogRemoteCmd = "if [ -f /var/lib/cloudrig/cloudrig-ready ] || [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
+
+var runSSHOutput = func(ctx context.Context, host, remoteCmd string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "ssh",
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "ConnectTimeout=6",
@@ -29,7 +25,17 @@ func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, erro
 		"gamer@"+host,
 		remoteCmd,
 	)
-	out, err := cmd.CombinedOutput()
+	return cmd.CombinedOutput()
+}
+
+// FetchBootstrapLog queries the cloud VM over Tailscale SSH for
+// /var/lib/cloudrig/cloudrig-ready (or legacy /var/run/cloudrig-ready)
+// and the last 40 lines of /var/log/cloudrig-bootstrap.log.
+func FetchBootstrapLog(ctx context.Context, host string) (*BootstrapStatus, error) {
+	if host == "" {
+		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")
+	}
+	out, err := runSSHOutput(ctx, host, bootstrapLogRemoteCmd)
 	if err != nil {
 		return nil, fmt.Errorf("ssh to gamer@%s failed (VM may still be booting): %s: %w", host, RedactSecrets(strings.TrimSpace(string(out))), err)
 	}
