@@ -10,6 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const JSON_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn configured_action_timeout() -> Duration {
+    std::env::var("CLOUDRIG_ACTION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_ACTION_TIMEOUT)
+}
 
 /// Tracks an active backend CLI subprocess so the GUI can cancel a slow boot
 /// wait cleanly without leaving orphaned background processes.
@@ -310,6 +324,7 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
 
 pub fn run_winget_install(
     tx: Sender<BackendEvent>,
+    action_id: u64,
     winget_id: String,
     tool_name: String,
     force_reinstall: bool,
@@ -351,6 +366,7 @@ pub fn run_winget_install(
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
                     cancelled: false,
                     message: format!("Could not run winget: {e}"),
@@ -442,6 +458,7 @@ pub fn run_winget_install(
                     stage: format!("Installed {tool_name}."),
                 });
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: true,
                     cancelled: false,
                     message: format!("Installed {tool_name}. Refreshing tool check..."),
@@ -450,6 +467,7 @@ pub fn run_winget_install(
             }
             Ok(st) if st.success() && skipped_already_installed => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: true,
                     cancelled: false,
                     message: format!(
@@ -470,6 +488,7 @@ pub fn run_winget_install(
                 };
                 let force_flag = if force_reinstall { " --force" } else { "" };
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
                     cancelled: false,
                     message: format!("winget install for {tool_name} failed: {detail}"),
@@ -480,6 +499,7 @@ pub fn run_winget_install(
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
                     cancelled: false,
                     message: format!("winget process wait error for {tool_name}: {e}"),
@@ -613,26 +633,63 @@ pub fn parse_ndjson_line(line: &str) -> Option<NdjsonEvent> {
     serde_json::from_str::<NdjsonEvent>(trimmed).ok()
 }
 
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    cancel_handle: Option<&ActiveProcess>,
+) -> (Option<std::process::ExitStatus>, bool) {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (Some(status), false),
+            Ok(None) => {}
+            Err(_) => return (None, false),
+        }
+        if cancel_handle.is_some_and(|h| h.is_cancelled()) {
+            let _ = child.kill();
+            let status = child.wait().ok();
+            return (status, false);
+        }
+        if started.elapsed() >= timeout {
+            kill_process_tree(child.id());
+            let _ = child.kill();
+            let status = child.wait().ok();
+            return (status, true);
+        }
+        thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+    }
+}
+
 pub fn run_action(
     tx: Sender<BackendEvent>,
+    action_id: u64,
     args: Vec<String>,
     label: impl Into<String>,
 ) -> Arc<ActiveProcess> {
-    let label = label.into();
     let bin = find_backend();
+    let mut cmd = hidden_command(&bin);
+    cmd.arg("--json").args(&args);
+    run_action_with_command(tx, action_id, cmd, label, configured_action_timeout())
+}
+
+fn run_action_with_command(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
+    label: impl Into<String>,
+    timeout: Duration,
+) -> Arc<ActiveProcess> {
+    let label = label.into();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-        let mut cmd = hidden_command(&bin);
-        cmd.arg("--json")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
                     cancelled: false,
                     message: format!("Failed to start backend: {e}"),
@@ -644,65 +701,92 @@ pub fn run_action(
 
         worker_handle.set_pid(child.id());
 
-        let mut last_error_text = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Some(ev) = parse_ndjson_line(trimmed) {
-                    if ev.t == "step" && !ev.id.is_empty() {
-                        let _ = tx.send(BackendEvent::StageEvent {
-                            id: ev.id.clone(),
-                            state: ev.state.clone(),
-                            text: ev.text.clone(),
-                        });
+        // Drain stdout and stderr concurrently on dedicated helper threads so
+        // large output on either pipe can never deadlock on OS pipe buffers.
+        let stdout_tx = tx.clone();
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
                     }
-                    if !ev.text.is_empty() {
-                        if ev.t == "error" {
-                            last_error_text = ev.text.clone();
+                }
+            })
+        });
+
+        let stderr_tx = tx.clone();
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            thread::spawn(move || {
+                let mut last_error_text = String::new();
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(ev) = parse_ndjson_line(trimmed) {
+                        if ev.t == "step" && !ev.id.is_empty() {
+                            let _ = stderr_tx.send(BackendEvent::StageEvent {
+                                action_id,
+                                id: ev.id.clone(),
+                                state: ev.state.clone(),
+                                text: ev.text.clone(),
+                            });
                         }
-                        let prefix = if ev.t == "error" {
-                            "[ERROR]"
-                        } else if ev.t == "warn" {
-                            "[WARN]"
-                        } else if ev.state == "ok" {
-                            "[OK]"
-                        } else {
-                            "[INFO]"
-                        };
-                        let _ = tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                        if !ev.text.is_empty() {
+                            if ev.t == "error" {
+                                last_error_text = ev.text.clone();
+                            }
+                            let prefix = if ev.t == "error" {
+                                "[ERROR]"
+                            } else if ev.t == "warn" {
+                                "[WARN]"
+                            } else if ev.state == "ok" {
+                                "[OK]"
+                            } else {
+                                "[INFO]"
+                            };
+                            let _ = stderr_tx
+                                .send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                        }
+                    } else {
+                        last_error_text = trimmed.to_string();
+                        let _ = stderr_tx.send(BackendEvent::LogLine(trimmed.to_string()));
                     }
-                } else {
-                    last_error_text = trimmed.to_string();
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
                 }
-            }
-        }
+                last_error_text
+            })
+        });
 
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
-                }
-            }
-        }
+        let (status, timed_out) =
+            wait_child_with_timeout(&mut child, timeout, Some(&worker_handle));
 
-        let status = child.wait();
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        let last_error_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         let cancelled = worker_handle.is_cancelled();
-        let ok = !cancelled && status.map(|s| s.success()).unwrap_or(false);
+        let ok = !cancelled && !timed_out && status.map(|s| s.success()).unwrap_or(false);
 
         let hint = if ok || cancelled {
             None
+        } else if timed_out {
+            Some(format!(
+                "{label} exceeded the {}s timeout and was terminated.",
+                timeout.as_secs()
+            ))
         } else {
             translate_error_hint(&last_error_text)
         };
         let message = if cancelled {
             format!("{label} cancelled.")
+        } else if timed_out {
+            format!("{label} timed out after {}s.", timeout.as_secs())
         } else if ok {
             format!("{label} completed.")
         } else if !last_error_text.is_empty() {
@@ -712,6 +796,7 @@ pub fn run_action(
         };
 
         let _ = tx.send(BackendEvent::ActionFinished {
+            action_id,
             ok,
             cancelled,
             message,
@@ -721,18 +806,47 @@ pub fn run_action(
     proc_handle
 }
 
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(std::process::ExitStatus, String, String), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn backend: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let (status, timed_out) = wait_child_with_timeout(&mut child, timeout, None);
+    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    if timed_out {
+        return Err(format!("backend command timed out after {}s", timeout.as_secs()));
+    }
+    let st = status.ok_or_else(|| "backend process wait failed".to_string())?;
+    Ok((st, stdout, stderr))
+}
+
 fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     let bin = find_backend();
-    let out = hidden_command(&bin)
-        .args(args)
-        .output()
-        .map_err(|e| format!("spawn backend: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() && stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut cmd = hidden_command(&bin);
+    cmd.args(args);
+    let (status, raw_stdout, raw_stderr) = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
+    let stdout = raw_stdout.trim().to_string();
+    if !status.success() && stdout.is_empty() {
+        let stderr = raw_stderr.trim().to_string();
         let clean = extract_clean_stderr(&stderr);
         return Err(if clean.is_empty() {
-            format!("backend exited with {}", out.status)
+            format!("backend exited with {status}")
         } else {
             clean
         });
@@ -740,18 +854,20 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
             Ok(st) => {
                 let _ = tx.send(BackendEvent::StatusLoaded {
                     provider,
+                    generation,
                     status: st,
                 });
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::StatusFailed {
                     provider,
+                    generation,
                     error: format!("Could not parse status JSON: {e}"),
                 });
             }
@@ -759,6 +875,7 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
         Err(e) => {
             let _ = tx.send(BackendEvent::StatusFailed {
                 provider,
+                generation,
                 error: e,
             });
         }
@@ -1035,6 +1152,69 @@ mod tests {
         assert!(!handle.is_cancelled());
         handle.cancel();
         assert!(handle.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        // Emit >128 KiB to stdout AND NDJSON to stderr so sequential reading would deadlock.
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
+        ]);
+        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+
+        let mut saw_stage = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::StageEvent { action_id, id, state, .. } => {
+                        if action_id == 7 && id == "vm-start" && state == "ok" {
+                            saw_stage = true;
+                        }
+                    }
+                    BackendEvent::ActionFinished { action_id, ok, cancelled, .. } => {
+                        finished = Some((action_id, ok, cancelled));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_stage, "expected StageEvent from stderr");
+        assert_eq!(finished, Some((7, true, false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_enforces_bounded_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        let _handle = run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ActionFinished on timeout");
+        match ev {
+            BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                ..
+            } => {
+                assert_eq!(action_id, 9);
+                assert!(!ok);
+                assert!(!cancelled);
+                assert!(message.contains("timed out"), "unexpected message: {message}");
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
     }
 }
 

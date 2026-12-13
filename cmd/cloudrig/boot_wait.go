@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -13,12 +14,49 @@ import (
 )
 
 const (
-	defaultBootWaitTimeout   = 180 * time.Second
-	defaultBootPollInterval  = 3 * time.Second
-	defaultIPRefreshTimeout  = 30 * time.Second
-	defaultTCPProbeTimeout   = 3 * time.Second
-	defaultStatusProbeBudget = 1500 * time.Millisecond
+	defaultBootWaitTimeout        = 180 * time.Second
+	defaultBootPollInterval       = 3 * time.Second
+	defaultIPRefreshTimeout       = 30 * time.Second
+	defaultTCPProbeTimeout        = 3 * time.Second
+	defaultStatusTailscaleBudget  = 500 * time.Millisecond
+	defaultStatusTCPProbeBudget   = 500 * time.Millisecond
+	defaultMinSessionDuration     = 5 * time.Second
+	defaultDetachedStopTimeout    = 2 * time.Minute
 )
+
+// probeTCPContext checks whether host:port accepts a TCP connection within
+// timeout, aborting immediately if ctx is cancelled.
+func probeTCPContext(ctx context.Context, host, port string, timeout time.Duration) bool {
+	if host == "" || ctx.Err() != nil {
+		return false
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// stopVMDetached runs stopFn with a fresh bounded cleanup context derived from
+// context.WithoutCancel(ctx) so Layer 1 auto-stop completes even after SIGINT/SIGTERM.
+func stopVMDetached(ctx context.Context, out *output.Out, vmLabel string, timeout time.Duration, reason string, stopFn func(context.Context) error) error {
+	if timeout <= 0 {
+		timeout = defaultDetachedStopTimeout
+	}
+	out.Step("auto-stop", reason)
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if err := stopFn(stopCtx); err != nil {
+		out.Fail(err)
+		return err
+	}
+	out.OK("auto-stop", fmt.Sprintf("%s stopped (GPU billing halted)", vmLabel))
+	return nil
+}
 
 type vmStatusSnapshot struct {
 	Exists     bool
@@ -34,6 +72,7 @@ type bootWaitConfig struct {
 	TailscaleAuthKey string
 	ResolveTailscale func(ctx context.Context, host string) string
 	ProbeTCP         func(host, port string, timeout time.Duration) bool
+	ProbeTCPCtx      func(ctx context.Context, host, port string, timeout time.Duration) bool
 }
 
 func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
@@ -48,7 +87,7 @@ func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
 		TailscaleHost:    strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
 		TailscaleAuthKey: strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
 		ResolveTailscale: stream.ResolveTailscaleIP,
-		ProbeTCP:         probeTCP,
+		ProbeTCPCtx:      probeTCPContext,
 	}
 }
 
@@ -127,8 +166,16 @@ func waitForStreamingReady(
 	if cfg.ResolveTailscale == nil {
 		cfg.ResolveTailscale = stream.ResolveTailscaleIP
 	}
-	if cfg.ProbeTCP == nil {
-		cfg.ProbeTCP = probeTCP
+	probeFn := cfg.ProbeTCPCtx
+	if probeFn == nil {
+		if cfg.ProbeTCP != nil {
+			legacy := cfg.ProbeTCP
+			probeFn = func(_ context.Context, host, port string, timeout time.Duration) bool {
+				return legacy(host, port, timeout)
+			}
+		} else {
+			probeFn = probeTCPContext
+		}
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
@@ -195,7 +242,7 @@ func waitForStreamingReady(
 			sunshineStepEmitted = true
 		}
 
-		if probeTarget != "" && cfg.ProbeTCP(probeTarget, "47989", cfg.ProbeTimeout) {
+		if probeTarget != "" && probeFn(waitCtx, probeTarget, "47989", cfg.ProbeTimeout) {
 			if !networkDone {
 				target = probeTarget
 				networkDone = true
@@ -267,7 +314,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
 	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
 	if tsHost != "" {
-		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusProbeBudget)
+		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
 		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
 		cancel()
 	}
@@ -276,7 +323,119 @@ func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP
 		target = strings.TrimSpace(externalIP)
 	}
 	if target != "" {
-		sunshineReady = probeTCP(target, "47989", defaultStatusProbeBudget)
+		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
+}
+
+type openSessionOptions struct {
+	VMLabel            string
+	FallbackIP         string
+	StartedVM          bool
+	AutoStop           bool
+	BootCfg            bootWaitConfig
+	LaunchMoonlight    func(ctx context.Context, target string, waitForExit bool) error
+	StopVM             func(ctx context.Context) error
+	MinSessionDuration time.Duration
+	StopTimeout        time.Duration
+	Now                func() time.Time
+}
+
+// runOpenSession coordinates the bounded NDJSON boot-wait loop, Moonlight launch,
+// MoonlightExitError pre/post-launch classification, and detached Layer 1 auto-stop.
+func runOpenSession(ctx context.Context, out *output.Out, opts openSessionOptions) int {
+	if opts.MinSessionDuration <= 0 {
+		opts.MinSessionDuration = defaultMinSessionDuration
+	}
+	if opts.StopTimeout <= 0 {
+		opts.StopTimeout = defaultDetachedStopTimeout
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+
+	res, err := waitForStreamingReady(ctx, opts.BootCfg, out, opts.VMLabel, opts.FallbackIP)
+	if err != nil {
+		if ctx.Err() != nil {
+			if opts.StartedVM && opts.AutoStop && opts.StopVM != nil {
+				_ = stopVMDetached(
+					ctx,
+					out,
+					opts.VMLabel,
+					opts.StopTimeout,
+					fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", opts.VMLabel),
+					opts.StopVM,
+				)
+			} else {
+				out.Warn("Boot wait cancelled — " + opts.VMLabel + " was left running.")
+			}
+			return 130
+		}
+		out.Die(err.Error())
+		return 1
+	}
+	target := res.TargetHost
+
+	if opts.AutoStop {
+		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
+	} else {
+		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
+	}
+
+	startedAt := opts.Now()
+	launchErr := opts.LaunchMoonlight(ctx, target, opts.AutoStop)
+
+	var exitErr *stream.MoonlightExitError
+	isPostLaunchErr := errors.As(launchErr, &exitErr)
+	if launchErr != nil && !isPostLaunchErr {
+		// Pre-launch error (e.g. Moonlight binary not found or process failed to start).
+		// Do not trigger auto-stop.
+		out.Fail(launchErr)
+		return 1
+	}
+
+	cancelled := ctx.Err() != nil || (exitErr != nil && exitErr.Cancelled)
+	elapsed := opts.Now().Sub(startedAt)
+
+	if launchErr == nil {
+		out.OK("moonlight", "Moonlight session ended")
+	} else if cancelled {
+		out.Warn("Signal received — closing Moonlight session.")
+	} else {
+		out.Warn(fmt.Sprintf("Moonlight exited with error: %v", exitErr.Err))
+	}
+
+	if !opts.AutoStop {
+		if cancelled {
+			return 130
+		}
+		if exitErr != nil {
+			out.Fail(exitErr)
+			return 1
+		}
+		return 0
+	}
+
+	if !cancelled && elapsed < opts.MinSessionDuration {
+		out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", opts.VMLabel))
+		if exitErr != nil {
+			out.Fail(exitErr)
+			return 1
+		}
+		return 0
+	}
+
+	reason := fmt.Sprintf("Moonlight closed — auto-stopping %s to halt GPU billing...", opts.VMLabel)
+	if cancelled {
+		reason = fmt.Sprintf("Session interrupted — auto-stopping %s to halt GPU billing...", opts.VMLabel)
+	}
+	if opts.StopVM != nil {
+		if stopErr := stopVMDetached(ctx, out, opts.VMLabel, opts.StopTimeout, reason, opts.StopVM); stopErr != nil {
+			return 1
+		}
+	}
+	if cancelled {
+		return 130
+	}
+	return 0
 }

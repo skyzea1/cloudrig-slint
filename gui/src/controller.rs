@@ -12,10 +12,10 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -92,8 +92,14 @@ pub struct AppController {
     boot_wait_active: bool,
     boot_wait_started_at: Option<Instant>,
     active_process: Option<Arc<backend::ActiveProcess>>,
-    status_in_flight: [bool; 2],
-    last_status_poll: Instant,
+    next_action_id: u64,
+    active_action_id: Option<u64>,
+    provider_generation: u64,
+    status_in_flight_gen: [Option<u64>; 2],
+    status_poll_timer: Timer,
+    boot_elapsed_timer: Timer,
+    self_weak: Option<RcWeak<RefCell<Self>>>,
+    ui_weak: Option<Weak<AppWindow>>,
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
@@ -140,8 +146,14 @@ impl AppController {
             boot_wait_active: false,
             boot_wait_started_at: None,
             active_process: None,
-            status_in_flight: [false, false],
-            last_status_poll: Instant::now(),
+            next_action_id: 0,
+            active_action_id: None,
+            provider_generation: 1,
+            status_in_flight_gen: [None, None],
+            status_poll_timer: Timer::default(),
+            boot_elapsed_timer: Timer::default(),
+            self_weak: None,
+            ui_weak: None,
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
@@ -158,6 +170,8 @@ impl AppController {
 
         {
             let mut ctrl = controller.borrow_mut();
+            ctrl.self_weak = Some(Rc::downgrade(&controller));
+            ctrl.ui_weak = Some(ui.as_weak());
             let state = ui.global::<AppState>();
             state.set_app_version(APP_VERSION.into());
             state.set_backend_ok(ctrl.backend_ok);
@@ -177,6 +191,7 @@ impl AppController {
                 backend::fetch_config(ctrl.tx.clone());
                 backend::fetch_deps(ctrl.tx.clone());
                 ctrl.request_status_poll();
+                ctrl.schedule_status_poll_timer();
                 backend::fetch_gcp_discover(ctrl.tx.clone());
                 backend::fetch_snapshots(ctrl.tx.clone());
             }
@@ -930,6 +945,8 @@ impl AppController {
             logic.on_install_dep(move |winget_id, name, force_reinstall| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    let action_id = c.allocate_action_id();
+                    c.active_action_id = Some(action_id);
                     c.busy = true;
                     let verb = if force_reinstall {
                         "Reinstalling"
@@ -948,6 +965,7 @@ impl AppController {
                     state.set_banner_text(status.into());
                     backend::run_winget_install(
                         c.tx.clone(),
+                        action_id,
                         winget_id.to_string(),
                         name.to_string(),
                         force_reinstall,
@@ -1148,11 +1166,17 @@ impl AppController {
                         self.refresh_all(ui);
                     }
                 }
-                BackendEvent::StatusLoaded { provider, status: st } => {
+                BackendEvent::StatusLoaded {
+                    provider,
+                    generation,
+                    status: st,
+                } => {
                     let slot = provider.to_index() as usize;
-                    self.status_in_flight[slot] = false;
-                    // Discard stale status responses after a provider switch.
-                    if provider != self.provider {
+                    if self.status_in_flight_gen[slot] == Some(generation) {
+                        self.status_in_flight_gen[slot] = None;
+                    }
+                    // Discard stale status responses from an older provider generation.
+                    if !self.is_current_provider_event(provider, generation) {
                         continue;
                     }
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
@@ -1165,16 +1189,31 @@ impl AppController {
                     }
                     self.status = st;
                     self.sync_hero_metrics(ui);
+                    self.schedule_status_poll_timer();
                 }
-                BackendEvent::StatusFailed { provider, error } => {
+                BackendEvent::StatusFailed {
+                    provider,
+                    generation,
+                    error,
+                } => {
                     let slot = provider.to_index() as usize;
-                    self.status_in_flight[slot] = false;
-                    if provider == self.provider {
+                    if self.status_in_flight_gen[slot] == Some(generation) {
+                        self.status_in_flight_gen[slot] = None;
+                    }
+                    if self.is_current_provider_event(provider, generation) {
                         self.push_log(ui, format!("[WARN] [BACKEND] {error}"));
+                        self.schedule_status_poll_timer();
                     }
                 }
-                BackendEvent::StageEvent { id, state, text } => {
-                    self.apply_stage_event(ui, &id, &state, &text);
+                BackendEvent::StageEvent {
+                    action_id,
+                    id,
+                    state,
+                    text,
+                } => {
+                    if self.is_active_action(action_id) {
+                        self.apply_stage_event(ui, &id, &state, &text);
+                    }
                 }
                 BackendEvent::DepsLoaded(deps) => {
                     self.deps = deps;
@@ -1358,11 +1397,18 @@ impl AppController {
                     self.push_log(ui, line);
                 }
                 BackendEvent::ActionFinished {
+                    action_id,
                     ok,
                     cancelled,
                     message,
                     error_hint,
                 } => {
+                    // Ignore late ActionFinished events from previously cancelled actions
+                    // so they cannot clobber `busy` or state for a newly started action.
+                    if !self.is_active_action(action_id) {
+                        continue;
+                    }
+                    self.active_action_id = None;
                     self.busy = false;
                     self.active_process = None;
                     if self.boot_wait_active {
@@ -1415,20 +1461,22 @@ impl AppController {
         if self.running_since.is_some() {
             self.sync_session_timer(ui);
         }
+    }
 
-        // Live elapsed boot timer while Start & Play is waiting for readiness
-        if self.boot_wait_active {
-            self.sync_boot_elapsed(ui);
+    fn allocate_action_id(&mut self) -> u64 {
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        if self.next_action_id == 0 {
+            self.next_action_id = 1;
         }
+        self.next_action_id
+    }
 
-        // Adaptive background status polling (5s transitional, 30s steady, max 1 in-flight/provider)
-        if self.backend_ok {
-            let slot = self.provider.to_index() as usize;
-            let interval = status_poll_interval(self.boot_wait_active, &self.status);
-            if !self.status_in_flight[slot] && self.last_status_poll.elapsed() >= interval {
-                self.request_status_poll();
-            }
-        }
+    pub(crate) fn is_active_action(&self, action_id: u64) -> bool {
+        self.active_action_id == Some(action_id)
+    }
+
+    pub(crate) fn is_current_provider_event(&self, provider: Provider, generation: u64) -> bool {
+        provider == self.provider && generation == self.provider_generation
     }
 
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
@@ -1436,6 +1484,7 @@ impl AppController {
             return;
         }
         self.provider = provider;
+        self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
         self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
@@ -1455,6 +1504,7 @@ impl AppController {
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
         self.refresh_all(ui);
+        self.schedule_status_poll_timer();
     }
 
     fn refresh_all(&mut self, ui: &AppWindow) {
@@ -1489,12 +1539,52 @@ impl AppController {
             return;
         }
         let slot = self.provider.to_index() as usize;
-        if self.status_in_flight[slot] {
+        if self.status_in_flight_gen[slot] == Some(self.provider_generation) {
             return;
         }
-        self.status_in_flight[slot] = true;
-        self.last_status_poll = Instant::now();
-        backend::fetch_status(self.tx.clone(), self.provider);
+        let gen = self.provider_generation;
+        self.status_in_flight_gen[slot] = Some(gen);
+        backend::fetch_status(self.tx.clone(), self.provider, gen);
+    }
+
+    /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
+    /// transitional states / unready running VMs, 30s in steady states).
+    /// Independent of the 100ms event loop so it continues working when #39
+    /// removes the 100ms polling timer.
+    fn schedule_status_poll_timer(&self) {
+        if !self.backend_ok {
+            self.status_poll_timer.stop();
+            return;
+        }
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        let interval = status_poll_interval(self.boot_wait_active, &self.status);
+        self.status_poll_timer.start(TimerMode::SingleShot, interval, move || {
+            if let Some(ctrl_rc) = ctrl_weak.upgrade() {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.request_status_poll();
+                ctrl.schedule_status_poll_timer();
+            }
+        });
+    }
+
+    fn sync_boot_elapsed_timer(&self, active: bool) {
+        if !active {
+            self.boot_elapsed_timer.stop();
+            return;
+        }
+        let (Some(ctrl_weak), Some(ui_weak)) = (self.self_weak.clone(), self.ui_weak.clone()) else {
+            return;
+        };
+        self.boot_elapsed_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let (Some(ctrl_rc), Some(ui)) = (ctrl_weak.upgrade(), ui_weak.upgrade()) {
+                let ctrl = ctrl_rc.borrow();
+                if ctrl.boot_wait_active {
+                    ctrl.sync_boot_elapsed(&ui);
+                }
+            }
+        });
     }
 
     fn reset_boot_stepper(&mut self, ui: &AppWindow, active: bool) {
@@ -1513,6 +1603,8 @@ impl AppController {
         state.set_boot_step_4_state("pending".into());
         state.set_boot_step_4_title("Waiting for Sunshine (47989)...".into());
         state.set_boot_step_4_detail("Pending".into());
+        self.sync_boot_elapsed_timer(active);
+        self.schedule_status_poll_timer();
     }
 
     fn sync_boot_elapsed(&self, ui: &AppWindow) {
@@ -1610,6 +1702,9 @@ impl AppController {
     }
 
     fn cancel_wait(&mut self, ui: &AppWindow) {
+        // Disassociate the cancelled action immediately so its late ActionFinished
+        // cannot clear `busy` if the user starts a new action right away.
+        self.active_action_id = None;
         if let Some(proc_handle) = self.active_process.take() {
             proc_handle.cancel();
         }
@@ -1627,6 +1722,8 @@ impl AppController {
         if !self.backend_ok || self.busy {
             return;
         }
+        let action_id = self.allocate_action_id();
+        self.active_action_id = Some(action_id);
         self.busy = true;
         self.push_ui_log(ui, "ui", format!("Action started: {label} (cloudrig {})", args.join(" ")));
         let state = ui.global::<AppState>();
@@ -1634,7 +1731,7 @@ impl AppController {
         state.set_banner_ok(true);
         state.set_banner_text(format!("Running {label}...").into());
         state.set_error_hint(SharedString::default());
-        self.active_process = Some(backend::run_action(self.tx.clone(), args, label));
+        self.active_process = Some(backend::run_action(self.tx.clone(), action_id, args, label));
     }
 
     fn start_update(&mut self, ui: &AppWindow) {
@@ -3807,6 +3904,41 @@ mod tests {
         assert_eq!(extract_parenthesized_value("No parens"), None);
         assert_eq!(format_elapsed_mm_ss(Duration::from_secs(42)), "00:42");
         assert_eq!(format_elapsed_mm_ss(Duration::from_secs(125)), "02:05");
+    }
+
+    #[test]
+    fn action_id_guards_against_late_cancelled_action_finished() {
+        let mut ctrl = AppController::new();
+        let first_id = ctrl.allocate_action_id();
+        ctrl.active_action_id = Some(first_id);
+        ctrl.busy = true;
+        assert!(ctrl.is_active_action(first_id));
+
+        // Simulate cancel_wait clearing active_action_id, followed immediately by a new action.
+        ctrl.active_action_id = None;
+        assert!(!ctrl.is_active_action(first_id));
+
+        let second_id = ctrl.allocate_action_id();
+        assert_ne!(first_id, second_id);
+        ctrl.active_action_id = Some(second_id);
+        assert!(!ctrl.is_active_action(first_id));
+        assert!(ctrl.is_active_action(second_id));
+    }
+
+    #[test]
+    fn provider_generation_rejects_stale_response_after_roundtrip_switch() {
+        let mut ctrl = AppController::new();
+        let initial_gen = ctrl.provider_generation;
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, initial_gen));
+
+        // Rapid GCP -> AWS -> GCP switch bumps generation twice.
+        ctrl.provider = Provider::Aws;
+        ctrl.provider_generation += 1;
+        ctrl.provider = Provider::Gcp;
+        ctrl.provider_generation += 1;
+
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, initial_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, ctrl.provider_generation));
     }
 }
 

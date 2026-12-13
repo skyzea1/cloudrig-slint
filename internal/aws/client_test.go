@@ -136,3 +136,66 @@ func TestWaitUntilRunningFailsOnTerminated(t *testing.T) {
 		t.Fatalf("expected TERMINATED in error, got: %v", err)
 	}
 }
+
+func TestStartInstanceByIDWaitsForRunningAndReadsNameTag(t *testing.T) {
+	origRunner := runAWSFunc
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		runAWSFunc = origRunner
+		startPollDelay = origDelay
+	})
+	startPollDelay = 5 * time.Millisecond
+
+	describeCalls := 0
+	startCalls := 0
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[1] == "start-instances" {
+			startCalls++
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			describeCalls++
+			state := "pending"
+			ip := ""
+			if describeCalls >= 2 {
+				state = "running"
+				ip = "54.169.99.10"
+			}
+			payload := map[string]any{
+				"Reservations": []any{
+					map[string]any{
+						"Instances": []any{
+							map[string]any{
+								"InstanceId":        "i-target123",
+								"InstanceType":      "g4dn.xlarge",
+								"PublicIpAddress":   ip,
+								"InstanceLifecycle": "spot",
+								"State":             map[string]any{"Name": state},
+								"Tags":              []any{map[string]any{"Key": "Name", "Value": "cloudrig-dev"}},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(payload)
+			return b, nil
+		}
+		t.Fatalf("unexpected aws args: %v", args)
+		return nil, nil
+	}
+
+	if err := StartInstanceByID(context.Background(), "ap-southeast-1", "i-target123"); err != nil {
+		t.Fatalf("StartInstanceByID() error: %v", err)
+	}
+	if startCalls != 1 || describeCalls != 2 {
+		t.Fatalf("expected 1 start + 2 describe calls, got start=%d describe=%d", startCalls, describeCalls)
+	}
+
+	st, err := GetStatusByID(context.Background(), "ap-southeast-1", "i-target123")
+	if err != nil {
+		t.Fatalf("GetStatusByID() error: %v", err)
+	}
+	if st.Name != "cloudrig-dev" || st.ExternalIP != "54.169.99.10" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+}

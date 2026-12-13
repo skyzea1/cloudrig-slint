@@ -172,43 +172,51 @@ func probeTCP(host, port string, timeout time.Duration) bool {
 	return true
 }
 
-func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, stopFn func(context.Context) error) int {
-	res, err := waitForStreamingReady(ctx, defaultBootWaitConfig(env), out, vmLabel, fallbackIP)
-	if err != nil {
-		if ctx.Err() != nil {
-			out.Warn("Boot wait cancelled — " + vmLabel + " was left running.")
-			return 130
-		}
-		out.Die(err.Error())
-		return 1
-	}
-	target := res.TargetHost
+func openWithMoonlight(ctx context.Context, env *config.Env, out *output.Out, vmLabel, fallbackIP string, startedVM bool, stopFn func(context.Context) error) int {
+	return runOpenSession(ctx, out, openSessionOptions{
+		VMLabel:    vmLabel,
+		FallbackIP: fallbackIP,
+		StartedVM:  startedVM,
+		AutoStop:   env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
+		BootCfg:    defaultBootWaitConfig(env),
+		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
+			return launchMoonlightForEnv(launchCtx, env, target, waitForExit)
+		},
+		StopVM: stopFn,
+	})
+}
 
-	autoStop := env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
-	if autoStop {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
-	} else {
-		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
-	}
-	startedAt := time.Now()
-	if err := launchMoonlightForEnv(ctx, env, target, autoStop); err != nil {
-		out.Fail(err)
-		return 1
-	}
-	out.OK("moonlight", "Moonlight session ended")
-	if autoStop {
-		if time.Since(startedAt) < 5*time.Second {
-			out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", vmLabel))
-			return 0
+type targetFlags struct {
+	Name       string
+	Zone       string
+	InstanceID string
+	IncludeAll bool
+}
+
+func parseTargetFlags(args []string) targetFlags {
+	var f targetFlags
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--name":
+			if i+1 < len(args) {
+				f.Name = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--zone":
+			if i+1 < len(args) {
+				f.Zone = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--instance-id":
+			if i+1 < len(args) {
+				f.InstanceID = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--include-disks", "--all", "--purge":
+			f.IncludeAll = true
 		}
-		out.Step("auto-stop", fmt.Sprintf("Moonlight closed — auto-stopping %s to halt GPU billing...", vmLabel))
-		if err := stopFn(ctx); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		out.OK("auto-stop", fmt.Sprintf("%s stopped (GPU billing halted)", vmLabel))
 	}
-	return 0
+	return f
 }
 
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
@@ -505,7 +513,15 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, zone=%s)", c.Project, c.Zone))
 		return 0
 	case "status":
-		st, err := c.GetStatus(ctx, name)
+		flags := parseTargetFlags(args[1:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -528,27 +544,37 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-create", "GCP GPU VM created! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.")
 		return 0
 	case "start", "open":
-		st, err := c.GetStatus(ctx, name)
+		flags := parseTargetFlags(args[1:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if !st.Exists {
-			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", name))
+			out.Die(fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", targetName))
 			return 1
 		}
+		startedVM := false
 		if st.Status != "RUNNING" {
-			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s...", name))
-			if err := c.StartInstance(ctx, name); err != nil {
+			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, c.Zone))
+			if err := c.StartInstance(ctx, targetName); err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("vm-start", "GCP VM is running")
+			startedVM = true
+			out.OK("vm-start", fmt.Sprintf("GCP VM %s is running", targetName))
 		} else {
-			out.OK("vm-start", "GCP VM is already running")
+			out.OK("vm-start", fmt.Sprintf("GCP VM %s is already running", targetName))
 		}
 		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
-			cur, err := c.GetStatus(fetchCtx, name)
+			cur, err := c.GetStatus(fetchCtx, targetName)
 			if err != nil {
 				return vmStatusSnapshot{}, err
 			}
@@ -560,14 +586,20 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}, defaultBootPollInterval, defaultIPRefreshTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
+				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultDetachedStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
+						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) },
+					)
+				}
 				return 130
 			}
 			out.Fail(err)
 			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "GCP VM "+name, freshIP, func(stopCtx context.Context) error {
-				return c.StopInstance(stopCtx, name)
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, func(stopCtx context.Context) error {
+				return c.StopInstance(stopCtx, targetName)
 			})
 		}
 		return 0
@@ -842,7 +874,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		return 0
 	case "status":
-		st, err := aws.GetStatus(ctx, env)
+		flags := parseTargetFlags(args[1:])
+		var (
+			st  *aws.InstanceStatus
+			err error
+		)
+		if flags.InstanceID != "" {
+			st, err = aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		} else {
+			st, err = aws.GetStatus(ctx, env)
+		}
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -864,27 +905,68 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-create", "AWS EC2 GPU VM launched")
 		return 0
 	case "start", "open":
-		st, err := aws.GetStatus(ctx, env)
+		flags := parseTargetFlags(args[1:])
+		region := env.Get("AWS_REGION")
+		var (
+			st  *aws.InstanceStatus
+			err error
+		)
+		if flags.InstanceID != "" {
+			st, err = aws.GetStatusByID(ctx, region, flags.InstanceID)
+		} else {
+			st, err = aws.GetStatus(ctx, env)
+		}
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if !st.Exists {
-			out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
+			if flags.InstanceID != "" {
+				out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
+			} else {
+				out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
+			}
 			return 1
 		}
+		vmLabel := "AWS EC2 VM"
+		if st.Name != "" {
+			vmLabel = "AWS EC2 VM " + st.Name
+		} else if flags.InstanceID != "" {
+			vmLabel = "AWS EC2 VM " + flags.InstanceID
+		}
+		stopAWS := func(stopCtx context.Context) error {
+			if flags.InstanceID != "" {
+				return aws.StopInstanceByID(stopCtx, region, flags.InstanceID)
+			}
+			return aws.StopInstance(stopCtx, env)
+		}
+		startedVM := false
 		if st.Status != "RUNNING" {
-			out.Step("vm-start", "Starting AWS EC2 VM and waiting for running state...")
-			if err := aws.StartInstance(ctx, env); err != nil {
+			out.Step("vm-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
+			if flags.InstanceID != "" {
+				err = aws.StartInstanceByID(ctx, region, flags.InstanceID)
+			} else {
+				err = aws.StartInstance(ctx, env)
+			}
+			if err != nil {
 				out.Fail(err)
 				return 1
 			}
-			out.OK("vm-start", "AWS EC2 VM is running")
+			startedVM = true
+			out.OK("vm-start", fmt.Sprintf("%s is running", vmLabel))
 		} else {
-			out.OK("vm-start", "AWS EC2 VM is already running")
+			out.OK("vm-start", fmt.Sprintf("%s is already running", vmLabel))
 		}
 		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
-			cur, err := aws.GetStatus(fetchCtx, env)
+			var (
+				cur *aws.InstanceStatus
+				err error
+			)
+			if flags.InstanceID != "" {
+				cur, err = aws.GetStatusByID(fetchCtx, region, flags.InstanceID)
+			} else {
+				cur, err = aws.GetStatus(fetchCtx, env)
+			}
 			if err != nil {
 				return vmStatusSnapshot{}, err
 			}
@@ -896,15 +978,19 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}, defaultBootPollInterval, defaultIPRefreshTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
+				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, vmLabel, defaultDetachedStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+						stopAWS,
+					)
+				}
 				return 130
 			}
 			out.Fail(err)
 			return 1
 		}
 		if sub == "open" {
-			return openWithMoonlight(ctx, env, out, "AWS EC2 VM", freshIP, func(stopCtx context.Context) error {
-				return aws.StopInstance(stopCtx, env)
-			})
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, stopAWS)
 		}
 		return 0
 	case "stop":

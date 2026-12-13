@@ -387,13 +387,16 @@ pub enum BackendEvent {
     },
     StatusLoaded {
         provider: Provider,
+        generation: u64,
         status: BoxStatus,
     },
     StatusFailed {
         provider: Provider,
+        generation: u64,
         error: String,
     },
     StageEvent {
+        action_id: u64,
         id: String,
         state: String,
         text: String,
@@ -425,6 +428,7 @@ pub enum BackendEvent {
     },
     LogLine(String),
     ActionFinished {
+        action_id: u64,
         ok: bool,
         cancelled: bool,
         message: String,
