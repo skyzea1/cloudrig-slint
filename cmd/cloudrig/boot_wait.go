@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	defaultBootWaitTimeout        = 180 * time.Second
-	defaultBootPollInterval       = 3 * time.Second
-	defaultIPRefreshTimeout       = 30 * time.Second
-	defaultTCPProbeTimeout        = 3 * time.Second
-	defaultStatusTailscaleBudget  = 500 * time.Millisecond
-	defaultStatusTCPProbeBudget   = 500 * time.Millisecond
-	defaultMinSessionDuration     = 5 * time.Second
-	defaultDetachedStopTimeout    = 2 * time.Minute
+	defaultBootWaitTimeout       = 180 * time.Second
+	defaultBootPollInterval      = 3 * time.Second
+	defaultIPRefreshTimeout      = 30 * time.Second
+	defaultTCPProbeTimeout       = 3 * time.Second
+	defaultStatusTailscaleBudget = 500 * time.Millisecond
+	defaultStatusTCPProbeBudget  = 500 * time.Millisecond
+	defaultMinSessionDuration    = 5 * time.Second
+	defaultDetachedStopTimeout   = 2 * time.Minute
 )
 
 // probeTCPContext checks whether host:port accepts a TCP connection within
