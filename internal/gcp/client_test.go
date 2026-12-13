@@ -2204,7 +2204,7 @@ func TestPollOpContextCancellation(t *testing.T) {
 
 func TestWaitOpSuccessAndErrorPrefix(t *testing.T) {
 	const opName = "op-zonal-123"
-	const wantURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/" + opName
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/" + opName + "?" + url.Values{"fields": {fieldsOperation}}.Encode()
 
 	t.Run("success", func(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
@@ -2232,7 +2232,7 @@ func TestWaitOpSuccessAndErrorPrefix(t *testing.T) {
 
 func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
 	const opName = "op-global-456"
-	const wantURL = computeBaseURL + "/projects/test-project/global/operations/" + opName
+	wantURL := computeBaseURL + "/projects/test-project/global/operations/" + opName + "?" + url.Values{"fields": {fieldsOperation}}.Encode()
 
 	t.Run("success", func(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
