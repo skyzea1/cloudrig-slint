@@ -84,10 +84,7 @@ fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<Pat
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             if let Some(name) = file_name.to_str() {
-                if name.starts_with("cloudrig-")
-                    && name.ends_with(".exe")
-                    && name != target_name
-                {
+                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -163,8 +160,6 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
         });
     });
 }
-
-
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -173,7 +168,9 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
@@ -220,11 +217,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
-pub fn copy_text_to_clipboard_async(
-    tx: Sender<BackendEvent>,
-    text: String,
-    line_count: usize,
-) {
+pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
     thread::spawn(move || match copy_text_to_clipboard(&text) {
         Ok(()) => {
             let _ = tx.send(BackendEvent::ClipboardCopied {
@@ -256,7 +249,10 @@ pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
     if url.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
-            || matches!(c, '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '`' | ';')
+            || matches!(
+                c,
+                '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '`' | ';'
+            )
     }) {
         return None;
     }
@@ -378,9 +374,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
             let l_unit = l_parts[l_parts.len() - 1];
             let r_val = r_parts[0];
             let r_unit = r_parts[1];
-            if let (Some(done), Some(total)) =
-                (parse_size_bytes(l_val, l_unit), parse_size_bytes(r_val, r_unit))
-            {
+            if let (Some(done), Some(total)) = (
+                parse_size_bytes(l_val, l_unit),
+                parse_size_bytes(r_val, r_unit),
+            ) {
                 if total > 0.0 {
                     let dl_pct = ((done / total) * 100.0).clamp(0.0, 100.0) as u32;
                     let mapped = 15u8.saturating_add(((dl_pct * 65) / 100) as u8);
@@ -395,7 +392,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
 
     // 3. Stage transitions
     if lower.contains("successfully installed") {
-        return Some((98u8.max(current_pct), format!("Verifying {tool_name} installation...")));
+        return Some((
+            98u8.max(current_pct),
+            format!("Verifying {tool_name} installation..."),
+        ));
     }
     if lower.contains("starting package install") || lower.contains("installing") {
         return Some((
@@ -404,13 +404,19 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
         ));
     }
     if lower.contains("successfully verified installer hash") || lower.contains("verifying") {
-        return Some((82u8.max(current_pct), format!("Verified {tool_name} installer hash...")));
+        return Some((
+            82u8.max(current_pct),
+            format!("Verified {tool_name} installer hash..."),
+        ));
     }
     if lower.contains("downloading ") {
         return Some((15u8.max(current_pct), format!("Downloading {tool_name}...")));
     }
     if lower.contains("found ") {
-        return Some((10u8.max(current_pct), format!("Found {tool_name}, preparing download...")));
+        return Some((
+            10u8.max(current_pct),
+            format!("Found {tool_name}, preparing download..."),
+        ));
     }
 
     None
@@ -496,7 +502,9 @@ pub fn run_winget_install(
                             let raw_line: String = pending.drain(..=pos).collect();
                             let clean = strip_ansi_codes(&raw_line).trim().to_string();
                             if clean.is_empty()
-                                || clean.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░'))
+                                || clean.chars().all(|c| {
+                                    matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░')
+                                })
                             {
                                 continue;
                             }
@@ -598,12 +606,18 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
         #[cfg(windows)]
         {
             let aws_cmd = [
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
-                std::env::var("ProgramFiles(x86)")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
+                std::env::var("ProgramFiles").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
+                std::env::var("ProgramFiles(x86)").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
             ]
             .into_iter()
             .flatten()
@@ -671,7 +685,12 @@ pub fn clean_log_message(raw: &str) -> String {
     }
     if let Some(idx) = raw.find("Traceback (most recent call last):") {
         let prefix = raw[..idx].trim().trim_end_matches(':');
-        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let last = raw
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
         if !prefix.is_empty() && !last.is_empty() {
             return format!("{prefix}: {last}");
         }
@@ -1187,7 +1206,9 @@ fn encode_config_set_stdin(entries: &[(String, String)]) -> Result<String, Strin
             return Err(format!("invalid config key: {k}"));
         }
         if v.contains(['\r', '\n']) {
-            return Err(format!("invalid config value for {k}: must not contain newlines"));
+            return Err(format!(
+                "invalid config value for {k}: must not contain newlines"
+            ));
         }
         payload.push_str(k);
         payload.push('=');
@@ -1248,7 +1269,11 @@ pub fn save_config_batch(
                 let clean = extract_clean_stderr(&stderr);
                 if out.status.success() {
                     let detail = if clean.is_empty() {
-                        format!("Saved {} key(s) [{}]", entries.len(), key_summary.join(", "))
+                        format!(
+                            "Saved {} key(s) [{}]",
+                            entries.len(),
+                            key_summary.join(", ")
+                        )
                     } else {
                         format!("{clean} [{}]", key_summary.join(", "))
                     };
@@ -1269,7 +1294,10 @@ pub fn save_config_batch(
                         section,
                         ok: false,
                         message: format!("Failed to save {section_label}: {reason}"),
-                        detail: format!("Save failed ({reason}) for keys: {}", key_summary.join(", ")),
+                        detail: format!(
+                            "Save failed ({reason}) for keys: {}",
+                            key_summary.join(", ")
+                        ),
                         refresh_cloud: false,
                     });
                 }
@@ -1524,7 +1552,10 @@ mod tests {
         );
         match rx.try_recv().expect("expected config load error log") {
             BackendEvent::LogLine(line) => {
-                assert_eq!(line, "[ERROR] [BACKEND] Failed to load config: file missing");
+                assert_eq!(
+                    line,
+                    "[ERROR] [BACKEND] Failed to load config: file missing"
+                );
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -1816,7 +1847,8 @@ mod tests {
             } => Some((ok, message, error_hint)),
             _ => None,
         });
-        let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted on timeout");
+        let (ok, message, error_hint) =
+            finished.expect("ActionFinished must be emitted on timeout");
         assert!(!ok, "timed-out action must report ok=false");
         assert!(
             message.contains("timed out"),

@@ -52,6 +52,11 @@ func (o *Out) OK(id, text string) {
 	o.emit(event{Type: "step", ID: id, State: "ok", Text: text})
 }
 
+// Info logs an informational line.
+func (o *Out) Info(text string) {
+	o.emit(event{Type: "info", Text: text})
+}
+
 // Warn logs a warning.
 func (o *Out) Warn(text string) {
 	o.emit(event{Type: "warn", Text: text})
