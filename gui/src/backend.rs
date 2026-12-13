@@ -1,6 +1,6 @@
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
+    GcpDiscovery, LatencyReport, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -205,30 +205,37 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
-fn is_valid_http_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
-    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        &url[8..]
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        &url[7..]
-    } else {
-        return false;
-    };
-    !rest.is_empty() && !rest.starts_with('/')
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '`' | ';')
+    }) {
+        return None;
+    }
+    Some(url)
 }
 
 #[cfg(windows)]
-fn open_url_windows(url: &str) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+mod win_shell {
+    use std::ffi::c_void;
     use std::ptr;
+
+    const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
-            hwnd: *mut std::ffi::c_void,
+            hwnd: *mut c_void,
             lp_operation: *const u16,
             lp_file: *const u16,
             lp_parameters: *const u16,
@@ -237,40 +244,40 @@ fn open_url_windows(url: &str) {
         ) -> isize;
     }
 
-    const SW_SHOWNORMAL: i32 = 1;
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
 
-    let operation: Vec<u16> = OsStr::new("open")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let file: Vec<u16> = OsStr::new(url)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            operation.as_ptr(),
-            file.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            SW_SHOWNORMAL,
-        );
+    pub fn open_https_url(url: &str) -> bool {
+        let operation = to_wide_null("open");
+        let target = to_wide_null(url);
+        // SAFETY: `operation` and `target` are valid NUL-terminated UTF-16 buffers
+        // that remain alive for the duration of the `ShellExecuteW` call.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
     }
 }
 
 pub fn open_url(url: &str) {
-    if !is_valid_http_url(url) {
+    let Some(valid_url) = validate_https_url(url) else {
         return;
-    }
+    };
     #[cfg(windows)]
     {
-        open_url_windows(url);
+        let _ = win_shell::open_https_url(valid_url);
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(valid_url).spawn();
     }
 }
 
@@ -1015,6 +1022,42 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
     });
 }
 
+pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    thread::spawn(move || {
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Measuring TCP latency across {} regions...",
+            provider.short_label()
+        )));
+
+        let mut owned_args: Vec<String> = vec![
+            "latency".to_string(),
+            "--provider".to_string(),
+            provider.as_str().to_string(),
+            "--json".to_string(),
+        ];
+        if !regions.is_empty() {
+            owned_args.push("--regions".to_string());
+            owned_args.push(regions.join(","));
+        }
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+
+        match run_json_cmd(&arg_refs) {
+            Ok(raw) => match serde_json::from_str::<LatencyReport>(&raw) {
+                Ok(rep) => {
+                    let _ = tx.send(BackendEvent::LatencyLoaded(rep));
+                }
+                Err(e) => {
+                    let msg = format!("Could not parse latency JSON: {e}");
+                    let _ = tx.send(BackendEvent::LatencyError(msg));
+                }
+            },
+            Err(err) => {
+                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&err)));
+            }
+        }
+    });
+}
+
 pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         if let Ok(raw) = run_json_cmd(&["gcp", "snapshot", "list", "--json"]) {
@@ -1164,33 +1207,56 @@ mod tests {
     }
 
     #[test]
-    fn url_validation_accepts_http_and_https() {
-        assert!(is_valid_http_url("https://github.com/skyzea1/cloudrig-slint/releases"));
-        assert!(is_valid_http_url("http://localhost:8080/status"));
-        assert!(is_valid_http_url("HTTPS://EXAMPLE.COM/path?a=1&b=2#frag"));
-        // Shell metacharacters that are valid URL characters must be allowed
-        assert!(is_valid_http_url(
-            "https://console.cloud.google.com/iam-admin/quotas?project=demo&metric=gpus%20limit#top"
-        ));
-        assert!(is_valid_http_url("https://console.aws.amazon.com/billing/home#/"));
+    fn validate_https_url_accepts_legitimate_urls() {
+        for ok in [
+            "https://github.com/skyzea1/cloudrig-slint/releases",
+            "https://console.cloud.google.com/iam-admin/quotas?project=my-proj-123",
+            "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+            "https://console.aws.amazon.com/billing/home#/",
+            "https://login.tailscale.com/admin/settings/keys",
+            "https://example.com:8443/path?a=1#frag",
+        ] {
+            assert_eq!(
+                validate_https_url(ok),
+                Some(ok),
+                "expected valid URL: {ok:?}"
+            );
+        }
     }
 
     #[test]
-    fn url_validation_rejects_non_http_schemes_and_control_chars() {
-        assert!(!is_valid_http_url(""));
-        assert!(!is_valid_http_url("http://"));
-        assert!(!is_valid_http_url("https://"));
-        assert!(!is_valid_http_url("https:///only-path"));
-        assert!(!is_valid_http_url("file:///C:/Windows/System32/calc.exe"));
-        assert!(!is_valid_http_url("javascript:alert(1)"));
-        assert!(!is_valid_http_url("ftp://example.com/file"));
-        assert!(!is_valid_http_url("ms-msdt:/id"));
-        assert!(!is_valid_http_url("cmd.exe /c calc"));
-        assert!(!is_valid_http_url("https://example.com\n&calc.exe"));
-        assert!(!is_valid_http_url("https://example.com\r\n"));
-        assert!(!is_valid_http_url("https://example.com\0extra"));
-        assert!(!is_valid_http_url("https://example.com\tfoo"));
-        assert!(!is_valid_http_url("https://example.com calc.exe"));
+    fn validate_https_url_rejects_schemes_hosts_and_metacharacters() {
+        for bad in [
+            "",
+            "http://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https:///no-host",
+            "https://:443/path",
+            "https://user@example.com/path",
+            "https://example.com/has space",
+            " https://example.com",
+            "https://example.com\t",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+            "https://example.com/a\"b",
+            "https://example.com/a'b",
+            "https://example.com/a&calc",
+            "https://example.com/a|calc",
+            "https://example.com/a^calc",
+            "https://example.com/a%PATH%",
+            "https://example.com/a<b",
+            "https://example.com/a>b",
+            "https://example.com/a`calc`",
+            "https://example.com/a;calc",
+        ] {
+            assert_eq!(
+                validate_https_url(bad),
+                None,
+                "expected invalid URL to be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1204,8 +1270,8 @@ mod tests {
         std::fs::write(&unrelated, b"keep").unwrap();
 
         let payload = b"fake-cloudrig-binary-v0.5.0-payload";
-        let extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
-            .expect("extraction should succeed");
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.5.0", payload).expect("extraction should succeed");
         assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
         assert_eq!(std::fs::read(&extracted).unwrap(), payload);
 
@@ -1281,7 +1347,12 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
-        run_action_with_command(tx, cmd, "Large output test".to_string(), Duration::from_secs(10));
+        run_action_with_command(
+            tx,
+            cmd,
+            "Large output test".to_string(),
+            Duration::from_secs(10),
+        );
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "should finish quickly without pipe deadlock"
