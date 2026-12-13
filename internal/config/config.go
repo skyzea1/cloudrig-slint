@@ -6,8 +6,10 @@ import (
 	"bufio"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -95,8 +97,9 @@ var Registry = []Setting{
 
 // Env holds resolved key/value configuration.
 type Env struct {
-	Path   string
-	Values map[string]string
+	Path       string
+	Values     map[string]string
+	LoadErrors map[string]string
 }
 
 // DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
@@ -152,7 +155,37 @@ func Load(path string) *Env {
 			vals[s.Key] = ov
 		}
 	}
-	return &Env{Path: path, Values: vals}
+	loadErrors := make(map[string]string)
+	for _, k := range slices.Sorted(maps.Keys(vals)) {
+		if msg := Validate(k, vals[k]); msg != "" {
+			loadErrors[k] = msg
+		}
+	}
+	return &Env{Path: path, Values: vals, LoadErrors: loadErrors}
+}
+
+// LoadValidated loads configuration and returns an error if any setting is invalid.
+func LoadValidated(path string) (*Env, error) {
+	env := Load(path)
+	if err := env.Validate(); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// Validate checks all settings in Env and returns an actionable error without
+// leaking secret values.
+func (e *Env) Validate() error {
+	var errs []string
+	for _, k := range slices.Sorted(maps.Keys(e.Values)) {
+		if msg := Validate(k, e.Values[k]); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", k, msg))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // Get returns a setting value or its default.
@@ -205,8 +238,8 @@ func (e *Env) Save() error {
 			return fmt.Errorf("invalid config key %q", k)
 		}
 		v := e.Values[k]
-		if strings.ContainsAny(v, "\r\n") {
-			return fmt.Errorf("invalid config value for %s: must not contain newlines", k)
+		if hasControlChar(v) {
+			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
 		fmt.Fprintf(&b, "%s=%s\n", k, v)
 	}
@@ -312,14 +345,49 @@ func SanitizeFPS(raw string, fallback int) int {
 	return n
 }
 
-// Validate checks a value against Registry rules and rejects newline injection
-// as well as path-traversal/URL-control characters in GCP identifiers.
+var (
+	reAWSRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	reAWSInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
+	reAWSAMI          = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
+	reHostname        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+)
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidHostOrIP(host string) bool {
+	if host == "" || strings.HasPrefix(host, "-") || hasControlChar(host) {
+		return false
+	}
+	// Support bracketed IPv6 literals such as [::1] or [fd7a:115c:a1e0::1].
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		addr, err := netip.ParseAddr(inner)
+		return err == nil && addr.Is6()
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return len(host) <= 253 && reHostname.MatchString(host)
+}
+
+// Validate checks a value against Registry rules and rejects newline/control-character
+// injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
+// and malformed identifiers/hostnames without echoing secret values.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
 	}
-	switch key {
-	case "GAME_RES":
+	if hasControlChar(value) {
+		return "must not contain control characters"
+	}
+	if key == "GAME_RES" {
 		if strings.EqualFold(value, "auto") {
 			return ""
 		}
@@ -327,13 +395,6 @@ func Validate(key, value string) string {
 			return fmt.Sprintf("must be 'auto' or <width>x<height> between %dx%d and %dx%d", MinResWidth, MinResHeight, MaxResWidth, MaxResHeight)
 		}
 		return ""
-	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
-		if value == "" || (key == "GCP_ZONE" && strings.EqualFold(value, "any")) {
-			return ""
-		}
-		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
-			return "must not contain '/', '\\', '..', '?', or '#'"
-		}
 	}
 	for _, s := range Registry {
 		if s.Key != key {
@@ -363,7 +424,56 @@ func Validate(key, value string) string {
 			}
 			return fmt.Sprintf("must be one of: %s", s.Rule)
 		}
+		return validateKeySpecific(key, value)
+	}
+	return ""
+}
+
+func validateKeySpecific(key, value string) string {
+	if value == "" {
 		return ""
+	}
+	switch key {
+	case "AWS_REGION":
+		if strings.HasPrefix(value, "-") || !reAWSRegion.MatchString(value) {
+			return "must be a valid AWS region (e.g. ap-southeast-1)"
+		}
+	case "AWS_INSTANCE_TYPE":
+		if strings.HasPrefix(value, "-") || !reAWSInstanceType.MatchString(value) {
+			return "must be a valid EC2 instance type (e.g. g4dn.xlarge)"
+		}
+	case "AWS_CUSTOM_AMI":
+		if strings.HasPrefix(value, "-") || !reAWSAMI.MatchString(value) {
+			return "must be a valid AWS AMI ID (e.g. ami-0123456789abcdef0)"
+		}
+	case "AWS_KEY_NAME", "AWS_INSTANCE_NAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if len(value) > 255 {
+			return "must be at most 255 characters"
+		}
+	case "OWN_HOST", "TAILSCALE_HOSTNAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if !isValidHostOrIP(value) {
+			return "must be a valid hostname or IP address"
+		}
+	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
+		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
+			return ""
+		}
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
+			return "must not contain '/', '\\', '..', '?', or '#'"
+		}
+	case "GCP_MACHINE_TYPE", "GCP_GPU_TYPE", "GCP_CUSTOM_IMAGE":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
 	}
 	return ""
 }
