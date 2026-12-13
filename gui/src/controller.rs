@@ -484,7 +484,6 @@ impl AppController {
                 backend::fetch_deps(ctrl.tx.clone());
                 backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
                 backend::fetch_gcp_discover(ctrl.tx.clone());
-                backend::fetch_snapshots(ctrl.tx.clone());
             }
 
             updater::check_for_updates(
@@ -1322,7 +1321,6 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.save_all_settings(&ui);
-                    c.refresh_all(&ui);
                 }
             });
         }
@@ -1699,19 +1697,12 @@ impl AppController {
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
-            BackendEvent::SnapshotsLoaded(snaps) => {
-                self.snapshots = snaps;
-                self.sync_storage_models(ui);
-                self.sync_multi_vm_and_inventory(ui);
-            }
             BackendEvent::GcpDiscovered(disc) => {
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
                 }
-                if !disc.snapshots.is_empty() {
-                    self.snapshots = disc.snapshots.clone();
-                }
+                self.snapshots = disc.snapshots.clone();
                 self.gcp_disc = Some(disc);
                 self.sync_region_model(ui);
                 self.sync_gpu_presets(ui);
@@ -2016,7 +2007,6 @@ impl AppController {
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone());
-                backend::fetch_snapshots(self.tx.clone());
             }
             Provider::Aws => {
                 backend::fetch_aws_discover(self.tx.clone());
@@ -4982,9 +4972,11 @@ mod tests {
     use std::fs;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TestPlatform;
 
@@ -5031,6 +5023,403 @@ mod tests {
         let mut ctrl = AppController::new();
         ctrl.backend_ok = true;
         ctrl
+    }
+
+    struct FakeBackend {
+        dir: PathBuf,
+        slots_dir: PathBuf,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "cloudrig-gui-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            let slots_dir = dir.join("slots");
+            std::fs::create_dir_all(&slots_dir).expect("create temp slots dir");
+
+            #[cfg(unix)]
+            let script_path = {
+                use std::os::unix::fs::PermissionsExt;
+                let p = dir.join("cloudrig");
+                let script = format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "cloudrig test"
+    exit 0
+fi
+if [ ! -d "{slots}" ]; then
+    exit 0
+fi
+n=0
+while [ "$n" -lt 500 ]; do
+    n=$((n + 1))
+    slot="{slots}/s$n"
+    if mkdir "$slot" 2>/dev/null; then
+        printf '%s\n' "$*" > "$slot/cmd.tmp"
+        mv "$slot/cmd.tmp" "$slot/cmd.txt"
+        break
+    fi
+done
+if [ "$1" = "gcp" ] && [ "$2" = "status" ]; then
+    echo '{{"state":"STOPPED"}}'
+    exit 0
+fi
+if [ "$1" = "gcp" ] && [ "$2" = "discover" ]; then
+    echo '{{"zones":[],"presets":[],"instances":[],"disks":[],"snapshots":[]}}'
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "set" ]; then
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "path" ]; then
+    echo ".env"
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "list" ]; then
+    echo '{{}}'
+    exit 0
+fi
+if [ "$1" = "deps" ]; then
+    echo '[]'
+    exit 0
+fi
+exit 0
+"#,
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend script");
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).expect("chmod fake backend");
+                p
+            };
+
+            #[cfg(windows)]
+            let script_path = {
+                let p = dir.join("cloudrig.cmd");
+                let script = format!(
+                    "@echo off\r\n\
+if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
+if not exist \"{slots}\" exit /b 0\r\n\
+set /a _n=0\r\n\
+:pick_slot\r\n\
+set /a _n+=1\r\n\
+mkdir \"{slots}\\s%_n%\" 2>nul\r\n\
+if not errorlevel 1 goto got_slot\r\n\
+if %_n% LSS 500 goto pick_slot\r\n\
+exit /b 0\r\n\
+:got_slot\r\n\
+>\"{slots}\\s%_n%\\cmd.tmp\" echo %*\r\n\
+move /y \"{slots}\\s%_n%\\cmd.tmp\" \"{slots}\\s%_n%\\cmd.txt\" >nul\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"status\" (echo {{\"state\":\"STOPPED\"}} & exit /b 0)\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"discover\" (echo {{\"zones\":[],\"presets\":[],\"instances\":[],\"disks\":[],\"snapshots\":[]}} & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"set\" (exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"path\" (echo .env & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"list\" (echo {{}} & exit /b 0)\r\n\
+if \"%1\"==\"deps\" (echo [] & exit /b 0)\r\n\
+exit /b 0\r\n",
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend cmd");
+                p
+            };
+
+            backend::set_test_backend_override(Some(script_path));
+            Self { dir, slots_dir }
+        }
+
+        fn clear_log(&self) {
+            if let Ok(entries) = std::fs::read_dir(&self.slots_dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        fn invocations(&self) -> Vec<String> {
+            let mut entries: Vec<(u64, PathBuf)> = std::fs::read_dir(&self.slots_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    let idx = s.strip_prefix('s')?.parse::<u64>().ok()?;
+                    Some((idx, entry.path().join("cmd.txt")))
+                })
+                .collect();
+            entries.sort_by_key(|(idx, _)| *idx);
+            entries
+                .into_iter()
+                .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+
+        fn wait_for_invocations(&self, expected: usize, timeout: Duration) -> Vec<String> {
+            let start = Instant::now();
+            loop {
+                let list = self.invocations();
+                if list.len() >= expected || start.elapsed() >= timeout {
+                    return list;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            backend::set_test_backend_override(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn gcp_discovered_replaces_snapshots_unconditionally_on_empty_list() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+
+            let initial_disc = GcpDiscovery {
+                snapshots: vec![SnapshotInfo {
+                    name: "snap-old".into(),
+                    disk_size_gb: "100".into(),
+                    status: "READY".into(),
+                    created_at: "2026-01-01".into(),
+                }],
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(initial_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(ctrl.snapshots.len(), 1);
+            assert_eq!(state.get_snapshot_rows().row_count(), 1);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                1
+            );
+
+            let empty_disc = GcpDiscovery {
+                snapshots: Vec::new(),
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(empty_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                ctrl.snapshots.is_empty(),
+                "empty GcpDiscovery.snapshots should clear stale snapshots"
+            );
+            assert_eq!(state.get_snapshot_rows().row_count(), 0);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn gcp_refresh_all_spawns_two_subprocesses_and_no_snapshot_list() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok, "fake backend should be detected");
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            ctrl.refresh_all(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            // Brief settle window to ensure no redundant 3rd subprocess is spawned
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "GCP refresh_all should spawn exactly 2 subprocesses (status + discover), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(
+                !cmds.iter().any(|c| c.contains("snapshot")),
+                "GCP refresh_all must not spawn gcp snapshot list, got: {cmds:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn settings_saved_gates_single_refresh_wave() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok);
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            // Failed save must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: false,
+                    message: "Failed to save".into(),
+                    detail: "exit status 1".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "failed SettingsSaved must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=false must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "windows".into(),
+                    ok: true,
+                    message: "Saved".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "SettingsSaved with refresh_cloud=false must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=true triggers exactly one refresh wave (2 subprocesses)
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: true,
+                    message: "All settings saved to .env".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: true,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "SettingsSaved(ok=true, refresh_cloud=true) should trigger 1 refresh wave (2 subprocesses), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(!cmds.iter().any(|c| c.contains("snapshot")));
+        });
+    }
+
+    #[test]
+    fn save_and_sync_cloud_runs_single_sync_wave_after_save() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let ctrl = Rc::new(RefCell::new(AppController::new()));
+            assert!(ctrl.borrow().backend_ok);
+            ctrl.borrow_mut().provider = Provider::Gcp;
+            AppController::bind_callbacks(&ui, &ctrl);
+            fake.clear_log();
+
+            // Trigger the wizard's Save & Sync Cloud callback
+            ui.global::<AppLogic>().invoke_save_and_sync_cloud();
+
+            // Wait for the async `config set --json ...` subprocess to run
+            let pre_poll_cmds = fake.wait_for_invocations(1, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let pre_poll_cmds = if fake.invocations().len() > pre_poll_cmds.len() {
+                fake.invocations()
+            } else {
+                pre_poll_cmds
+            };
+
+            assert_eq!(
+                pre_poll_cmds.len(),
+                1,
+                "on_save_and_sync_cloud must not start a pre-save sync wave before SettingsSaved, got: {pre_poll_cmds:?}"
+            );
+            assert!(
+                pre_poll_cmds[0].starts_with("config set --json"),
+                "expected config set command, got: {:?}",
+                pre_poll_cmds[0]
+            );
+
+            // Now poll events so SettingsSaved triggers the single post-save refresh_all wave
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if fake.invocations().len() >= 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_cmds = fake.invocations();
+            assert_eq!(
+                all_cmds.len(),
+                3,
+                "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover), got: {all_cmds:?}"
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| c.starts_with("config set --json"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp status --json")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp discover --json")
+                    .count(),
+                1
+            );
+            assert!(
+                !all_cmds.iter().any(|c| c.contains("snapshot")),
+                "Save & Sync Cloud must not spawn gcp snapshot list, got: {all_cmds:?}"
+            );
+        });
     }
 
     fn fixed_ts() -> String {
