@@ -50,6 +50,8 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+var runAWSFunc = runAWS
+
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
