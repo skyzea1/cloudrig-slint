@@ -371,22 +371,30 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
+	idleMin := env.GetInt("GAME_IDLE_MIN", 15)
+	if idleMin < 0 {
+		idleMin = 15
+	}
+	maxSessionHours := env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+	if maxSessionHours < 0 {
+		maxSessionHours = 6
+	}
 	header := fmt.Sprintf(`#!/usr/bin/env bash
-export CLOUDRIG_TS_AUTH_KEY=%q
-export CLOUDRIG_TS_HOSTNAME=%q
-export CLOUDRIG_IDLE_MIN=%q
-export CLOUDRIG_MAX_SESSION_HOURS=%q
-export CLOUDRIG_SUNSHINE_USER=%q
-export CLOUDRIG_SUNSHINE_PASS=%q
-export CLOUDRIG_GAME_RES=%q
+export CLOUDRIG_TS_AUTH_KEY=%s
+export CLOUDRIG_TS_HOSTNAME=%s
+export CLOUDRIG_IDLE_MIN=%s
+export CLOUDRIG_MAX_SESSION_HOURS=%s
+export CLOUDRIG_SUNSHINE_USER=%s
+export CLOUDRIG_SUNSHINE_PASS=%s
+export CLOUDRIG_GAME_RES=%s
 `,
-		env.Get("TAILSCALE_AUTH_KEY"),
-		env.Get("TAILSCALE_HOSTNAME"),
-		env.Get("GAME_IDLE_MIN"),
-		env.Get("GAME_MAX_SESSION_HOURS"),
-		env.Get("SUNSHINE_USER"),
-		env.Get("SUNSHINE_PASS"),
-		env.Get("GAME_RES"),
+		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
+		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
+		shellSingleQuote(strconv.Itoa(idleMin)),
+		shellSingleQuote(strconv.Itoa(maxSessionHours)),
+		shellSingleQuote(env.Get("SUNSHINE_USER")),
+		shellSingleQuote(env.Get("SUNSHINE_PASS")),
+		shellSingleQuote(env.Get("GAME_RES")),
 	)
 	return header + "\n" + string(raw), nil
 }

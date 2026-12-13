@@ -181,7 +181,7 @@ csrf_allowed_origins = *
 SUNCONF_EOF
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  su - gamer -c "sunshine --creds '${SUNSHINE_USER}' '${SUNSHINE_PASS}'" || true
+  su - gamer -s /bin/bash -c 'sunshine --creds "$1" "$2"' -- _ "$SUNSHINE_USER" "$SUNSHINE_PASS" || true
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
@@ -218,10 +218,18 @@ fi
 
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
+if [[ ! "$IDLE_MIN" =~ ^[0-9]+$ ]]; then
+  echo "[cloudrig] [WARN] Invalid CLOUDRIG_IDLE_MIN value; falling back to 15"
+  IDLE_MIN=15
+fi
+if [[ ! "$MAX_SESSION_HOURS" =~ ^[0-9]+$ ]]; then
+  echo "[cloudrig] [WARN] Invalid CLOUDRIG_MAX_SESSION_HOURS value; falling back to 6"
+  MAX_SESSION_HOURS=6
+fi
 cat << CONF_EOF > /etc/cloudrig-watchdog.conf
-IDLE_LIMIT=${IDLE_MIN}
-MAX_SESSION_HOURS=${MAX_SESSION_HOURS}
-BOOT_GRACE=20
+IDLE_LIMIT='${IDLE_MIN}'
+MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'
+BOOT_GRACE='20'
 CONF_EOF
 
 cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh
@@ -234,7 +242,37 @@ cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh
 set -euo pipefail
 
 if [[ -r /etc/cloudrig-watchdog.conf ]]; then
-  . /etc/cloudrig-watchdog.conf
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
+    [[ -z "$key" || "$key" == \#* ]] && continue
+    val="${val%$'\r'}"
+    val="${val#\'}"
+    val="${val%\'}"
+    val="${val#\"}"
+    val="${val%\"}"
+    case "$key" in
+      IFACE)
+        if [[ "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then IFACE="$val"; fi
+        ;;
+      IDLE_LIMIT)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then IDLE_LIMIT="$val"; fi
+        ;;
+      MAX_SESSION_HOURS)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then MAX_SESSION_HOURS="$val"; fi
+        ;;
+      THRESHOLD)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then THRESHOLD="$val"; fi
+        ;;
+      RX_THRESHOLD)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then RX_THRESHOLD="$val"; fi
+        ;;
+      BOOT_GRACE)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then BOOT_GRACE="$val"; fi
+        ;;
+      STEAM_QUIET)
+        if [[ "$val" =~ ^[0-9]+$ ]]; then STEAM_QUIET="$val"; fi
+        ;;
+    esac
+  done < /etc/cloudrig-watchdog.conf
 fi
 
 IFACE="${IFACE:-tailscale0}"
