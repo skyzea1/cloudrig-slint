@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +13,74 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 )
+
+func TestExtractSerialBootstrapLines(t *testing.T) {
+	t.Run("installing", func(t *testing.T) {
+		raw := "[cloudrig] Downloading nvidia-driver...\n[cloudrig] Installing nvidia-driver...\n"
+		ready, lines := extractSerialBootstrapLines(raw)
+		if ready {
+			t.Fatalf("expected ready=false while installing")
+		}
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 relevant lines, got %d: %v", len(lines), lines)
+		}
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		raw := "[cloudrig] Installing steam...\n[cloudrig] Bootstrap complete\n"
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if !ready || failed {
+			t.Fatalf("expected ready=true failed=false, got ready=%v failed=%v", ready, failed)
+		}
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 relevant lines, got %d", len(lines))
+		}
+	})
+
+	t.Run("failed_marker_prevents_ready", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"[cloudrig] Downloading virtual-display-driver...",
+			"Remove-Item -Path 'C:\\cloudrig-ready' -Force",
+			"[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=404 error=Download failed",
+		}, "\n")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready {
+			t.Fatalf("expected ready=false on bootstrap failure")
+		}
+		if !failed {
+			t.Fatalf("expected failed=true on bootstrap failure")
+		}
+		gotReady, _ := extractSerialBootstrapLines(raw)
+		if gotReady {
+			t.Fatalf("extractSerialBootstrapLines must return ready=false when bootstrap failed")
+		}
+		foundFailure := false
+		for _, l := range lines {
+			if strings.Contains(l, "Bootstrap failed") {
+				foundFailure = true
+			}
+		}
+		if !foundFailure {
+			t.Fatalf("expected failure line to be included in extracted lines: %v", lines)
+		}
+	})
+
+	t.Run("cloudrig_failed_file_prevents_ready", func(t *testing.T) {
+		raw := "[cloudrig] Bootstrap complete\nWrote C:\\cloudrig-failed due to installer exit code 1603\n"
+		ready, failed, _ := parseSerialBootstrapStatus(raw)
+		if ready || !failed {
+			t.Fatalf("expected ready=false failed=true when C:\\cloudrig-failed appears after ready, got ready=%v failed=%v", ready, failed)
+		}
+	})
+
+	t.Run("cleanup_line_does_not_trigger_ready", func(t *testing.T) {
+		raw := "if not exist \"C:\\cloudrig-ready\" (\n  powershell.exe -File bootstrap.ps1\n)\n"
+		ready, failed, _ := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("expected ready=false failed=false for SetupComplete.cmd check, got ready=%v failed=%v", ready, failed)
+		}
+	})
+}
 
 func setupTestEnvFile(t *testing.T, initial map[string]string) string {
 	t.Helper()
@@ -216,5 +285,32 @@ func TestHandleConfig(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `"t":"error"`) {
 		t.Fatalf("expected error NDJSON events in stderr, got: %s", stderr.String())
+	}
+}
+
+func TestRunLatencyBypassesUnrelatedEnvValidation(t *testing.T) {
+	envPath := setupTestEnvFile(t, nil)
+	if err := os.WriteFile(envPath, []byte("AWS_DISK_TYPE=invalid-disk\n"), 0o600); err != nil {
+		t.Fatalf("write invalid .env: %v", err)
+	}
+
+	// Operational commands must still fail fast on invalid .env.
+	if rc := run(context.Background(), []string{"status"}); rc != 1 {
+		t.Fatalf("expected status to fail on invalid .env, got rc=%d", rc)
+	}
+
+	// Latency command should bypass unrelated .env errors and reach handleLatency
+	// flag validation (e.g., rejecting an unknown flag rather than failing on AWS_DISK_TYPE).
+	var stdout, stderr bytes.Buffer
+	env := config.Load(envPath)
+	out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+	if rc := handleLatency(context.Background(), env, []string{"--provider", "invalid"}, out); rc != 1 {
+		t.Fatalf("expected handleLatency to reject unsupported provider, got rc=%d", rc)
+	}
+	if !strings.Contains(stderr.String(), "unsupported provider") {
+		t.Fatalf("expected unsupported provider error, got: %s", stderr.String())
+	}
+	if rc := run(context.Background(), []string{"latency", "--provider", "invalid"}); rc != 1 {
+		t.Fatalf("expected latency with invalid provider to return rc=1, got %d", rc)
 	}
 }
