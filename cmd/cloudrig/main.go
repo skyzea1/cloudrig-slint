@@ -79,6 +79,13 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	env := config.Load("")
 	cmd, rest := args[0], args[1:]
 
+	if cmd != "config" && cmd != "deps" && cmd != "latency" {
+		if err := env.Validate(); err != nil {
+			out.Fail(err)
+			return 1
+		}
+	}
+
 	switch cmd {
 	case "gcp":
 		return gcpHandler(ctx, env, rest, out)
@@ -255,6 +262,10 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	rawHost := strings.TrimSpace(env.Get("OWN_HOST"))
 	if rawHost == "" {
 		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+		return 1
+	}
+	if err := stream.ValidateHost(rawHost); err != nil {
+		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
 		return 1
 	}
 	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
@@ -1005,15 +1016,30 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	case "stop":
 		instID := ""
+		hasInstIDFlag := false
 		for i := 1; i < len(args); i++ {
-			if args[i] == "--instance-id" && i+1 < len(args) {
+			if args[i] == "--instance-id" {
+				hasInstIDFlag = true
+				if i+1 >= len(args) {
+					out.Die("--instance-id requires a valid EC2 instance ID (e.g. i-0123456789abcdef0)")
+					return 1
+				}
 				instID = args[i+1]
 				i++
+			} else if strings.HasPrefix(args[i], "--instance-id=") {
+				hasInstIDFlag = true
+				instID = strings.TrimPrefix(args[i], "--instance-id=")
+			}
+		}
+		if hasInstIDFlag {
+			if err := aws.ValidateInstanceID(strings.TrimSpace(instID)); err != nil {
+				out.Fail(err)
+				return 1
 			}
 		}
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
 		var stopErr error
-		if instID != "" {
+		if hasInstIDFlag {
 			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), instID)
 		} else {
 			stopErr = aws.StopInstance(ctx, env)
