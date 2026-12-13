@@ -51,7 +51,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	regionalOK := false
 
 	// 1. Global project quota: GPUS_ALL_REGIONS
-	projURL, err := c.computeURL("projects", c.Project)
+	projURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsQuotas}}, "projects", c.Project)
 	if err != nil {
 		return nil, fmt.Errorf("fetch global project quotas: %w", err)
 	}
@@ -95,7 +95,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	}
 
 	// 2. Regional GPU quotas
-	regURL, regURLErr := c.computeURL("projects", c.Project, "regions", region)
+	regURL, regURLErr := c.computeURLWithQuery(url.Values{"fields": {fieldsQuotas}}, "projects", c.Project, "regions", region)
 	var regResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}

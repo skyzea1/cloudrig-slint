@@ -2,6 +2,24 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.5) — 2026-12-13
+- **Shared Stdlib-Only CLI Binary Resolver (`internal/toolpath`, `#36`):**
+  - Added the zero-dependency `internal/toolpath` package (`Resolve`, `Command`) resolving `aws`, `gcloud`, `tailscale`, `ssh`, and `Moonlight` consistently across `PATH` and standard Windows install locations while preferring native AWS CLI v2 over broken Python pip shims.
+  - Routed `internal/aws` (`FindAWSCLI`), `internal/gcp` (`tokenFromGcloud`, `fetchProjectsGcloud`), and `internal/stream` (`FindMoonlight`, `ResolveTailscaleIP`, `CheckDeps`, `FetchBootstrapLog`, `OpenSSH`) through `internal/toolpath`, eliminating duplicated binary lookup logic and bare `exec.Command` calls.
+  - Updated `README.md` architecture documentation for `internal/toolpath`.
+
+## [v0.8.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.4) — 2026-12-13
+- **VM Script Hardening & End-to-End Log Secret Redaction (`#33`):**
+  - Added `umask 077` before creating `/var/log/cloudrig-reinstall.log` in `BuildWindowsReinstallScript`, paused/resumed PowerShell `Start-Transcript` around Tailscale auth-key and Sunshine credential invocations in `BuildWindowsBootstrapScript`, and restricted `/var/log/cloudrig-bootstrap.log` permissions (`umask 077`, `0600` pre-user / `0640 root:gamer` post-user) in `lib/bootstrap.sh`.
+  - Added zero-dependency `stream.RedactSecrets` (`internal/stream/redact.go`) and applied it across `parseSerialBootstrapStatus` (preserving `[cloudrig] Bootstrap complete` / `cloudrig-ready` detection) and `stream.FetchBootstrapLog` (including error output, without requiring `sudo`).
+  - Added `AppController::redact_secrets` in `gui/src/controller.rs` scrubbing active `.env` secrets (longest-first), CLI credential flags (`--password`, `--authkey`, `--creds`, `--user-data`), secret env assignments, and raw token prefixes (`tskey-`, `ghp_`, `github_pat_`) across live logs (`append_log`) and exported diagnostics bundles (`format_diagnostics_bundle`).
+- **GCP Compute Engine Field/Filter Projections & Streaming JSON Decode (`#24`):**
+  - Added explicit partial-response `fields` projections (and server-side `filter=status=UP` on zone listings) across Compute Engine `GET` endpoints (`GetStatus`, `waitOp`, `waitGlobalOp`, `TestConnection`, `GetSerialPortOutput`, `listZones`, `listAllInstances`, `listInstances`, `listAllDisks`, `listDisks`, `listFirewalls`, `listZonalPages`, `EnsureGamesDisk`, `ResizeDisk`, `ListSnapshots`, `CheckGPUQuotas`, `EnsureDailyStopSchedule`, `ListResourcePolicies`), retaining `lastStartTimestamp` and `guestAccelerators.acceleratorCount` for `#72` and `resourceFamily` for `#9`/`#15`.
+  - Updated `gcp.Client.doJSON` to stream 2xx JSON payloads directly via `json.NewDecoder(io.LimitReader(...))`, eliminating intermediate response buffering.
+- **Event-Driven GUI Wakeups & On-Demand 1 Hz Session Timer (`#39`):**
+  - Removed the 100ms (10 Hz) UI-thread polling timer in `gui/src/main.rs` and introduced `CoalescingEventQueue` with a blocking `backend-event-relay` thread waking the Slint UI via `slint::invoke_from_event_loop` (0 wakeups/sec while idle).
+  - Replaced polling-based toast and session timers with a `TimerMode::SingleShot` toast timer and an on-demand 1 Hz `session_timer` guarded by elapsed-second deduplication (`last_rendered_session_sec`) across both `running_started_unix` and `running_since`.
+
 ## [v0.8.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.3) — 2026-12-13
 - **Deterministic Rust Lockfile & `--locked` CI Enforcement (`#11`):**
   - Committed `gui/Cargo.lock` for the `cloudrig-gui` binary crate (including `sha2` and `ed25519-dalek` from `#50`) for deterministic dependency resolution and stable `Swatinem/rust-cache@v2` cache keys.

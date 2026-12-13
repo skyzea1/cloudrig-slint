@@ -430,6 +430,9 @@ func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []st
 	} else {
 		slices.Reverse(chosen)
 	}
+	for i, line := range chosen {
+		chosen[i] = stream.RedactSecrets(line)
+	}
 	if failed {
 		ready = false
 	}
