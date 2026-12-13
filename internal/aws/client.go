@@ -10,12 +10,125 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+var (
+	reRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	reInstanceID   = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
+	reInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
+	reAMIID        = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
+	reVolumeID     = regexp.MustCompile(`^vol-[0-9a-f]{8,17}$`)
+)
+
+type ec2Filter struct {
+	Name   string   `json:"Name"`
+	Values []string `json:"Values"`
+}
+
+type ebsBlockDevice struct {
+	VolumeSize          int    `json:"VolumeSize"`
+	VolumeType          string `json:"VolumeType"`
+	DeleteOnTermination bool   `json:"DeleteOnTermination"`
+}
+
+type blockDeviceMapping struct {
+	DeviceName string         `json:"DeviceName"`
+	Ebs        ebsBlockDevice `json:"Ebs"`
+}
+
+type ec2Tag struct {
+	Key   string `json:"Key"`
+	Value string `json:"Value"`
+}
+
+type tagSpecification struct {
+	ResourceType string   `json:"ResourceType"`
+	Tags         []ec2Tag `json:"Tags"`
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateRegion checks that region is a valid AWS region identifier.
+func ValidateRegion(region string) error {
+	if region == "" || strings.HasPrefix(region, "-") || !reRegion.MatchString(region) {
+		return fmt.Errorf("invalid AWS_REGION: must be a valid AWS region (e.g. ap-southeast-1)")
+	}
+	return nil
+}
+
+// ValidateInstanceID checks that id is a valid EC2 instance ID (i-...).
+func ValidateInstanceID(id string) error {
+	if id == "" || strings.HasPrefix(id, "-") || !reInstanceID.MatchString(id) {
+		return fmt.Errorf("invalid EC2 instance ID: must match i-[0-9a-f]{8,17}")
+	}
+	return nil
+}
+
+// ValidateInstanceType checks that instType is a valid EC2 instance type.
+func ValidateInstanceType(instType string) error {
+	if instType == "" || strings.HasPrefix(instType, "-") || !reInstanceType.MatchString(instType) {
+		return fmt.Errorf("invalid AWS_INSTANCE_TYPE: must be a valid EC2 instance type (e.g. g4dn.xlarge)")
+	}
+	return nil
+}
+
+// ValidateAMIID checks that ami is a valid EC2 AMI ID (ami-...).
+func ValidateAMIID(ami string) error {
+	if ami == "" || strings.HasPrefix(ami, "-") || !reAMIID.MatchString(ami) {
+		return fmt.Errorf("invalid AWS AMI ID: must match ami-[0-9a-f]{8,17}")
+	}
+	return nil
+}
+
+// ValidateDiskType checks that diskType is one of the allowed EBS volume types.
+func ValidateDiskType(diskType string) error {
+	switch diskType {
+	case "gp3", "gp2", "io2":
+		return nil
+	default:
+		return fmt.Errorf("invalid AWS_DISK_TYPE: must be one of gp3, gp2, io2")
+	}
+}
+
+// ValidateKeyName checks that an optional EC2 key pair name does not start with '-' or contain control characters.
+func ValidateKeyName(keyName string) error {
+	if keyName == "" {
+		return nil
+	}
+	if strings.HasPrefix(keyName, "-") || hasControlChar(keyName) || len(keyName) > 255 {
+		return fmt.Errorf("invalid AWS_KEY_NAME: must not start with '-' or contain control characters")
+	}
+	return nil
+}
+
+// ValidateInstanceName checks that an EC2 Name tag is non-empty, does not start with '-', and contains no control characters.
+func ValidateInstanceName(name string) error {
+	if name == "" || strings.HasPrefix(name, "-") || hasControlChar(name) || len(name) > 255 {
+		return fmt.Errorf("invalid AWS_INSTANCE_NAME: must be non-empty and must not start with '-' or contain control characters")
+	}
+	return nil
+}
+
+// ValidateVolumeID checks that volID is a valid EBS volume ID (vol-...).
+func ValidateVolumeID(volID string) error {
+	if volID == "" || strings.HasPrefix(volID, "-") || !reVolumeID.MatchString(volID) {
+		return fmt.Errorf("invalid EBS volume ID: must match vol-[0-9a-f]{8,17}")
+	}
+	return nil
+}
 
 // InstanceStatus mirrors the normalized status JSON used by the Rust GUI.
 type InstanceStatus struct {
@@ -49,6 +162,9 @@ func FindAWSCLI() string {
 }
 
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -60,12 +176,23 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
 func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
-	region := env.Get("AWS_REGION")
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
+	if err := ValidateInstanceName(name); err != nil {
+		return nil, err
+	}
+	filtersJSON, err := json.Marshal([]ec2Filter{
+		{Name: "tag:Name", Values: []string{name}},
+		{Name: "instance-state-name", Values: []string{"pending", "running", "stopping", "stopped"}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode EC2 filters: %w", err)
+	}
 	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
-		"--filters",
-		"Name=tag:Name,Values="+name,
-		"Name=instance-state-name,Values=pending,running,stopping,stopped",
+		"--filters", string(filtersJSON),
 	)
 	if err != nil {
 		return nil, err
@@ -117,13 +244,37 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
-	region := env.Get("AWS_REGION")
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
-	instType := env.Get("AWS_INSTANCE_TYPE")
+	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	useSpot := env.Get("AWS_SPOT") != "0"
-	keyName := env.Get("AWS_KEY_NAME")
+	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+
+	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
+	if diskType == "" {
+		diskType = "gp3"
+	}
+
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	if err := ValidateInstanceName(name); err != nil {
+		return err
+	}
+	if err := ValidateInstanceType(instType); err != nil {
+		return err
+	}
+	if err := ValidateDiskType(diskType); err != nil {
+		return err
+	}
+	if diskGB < 40 {
+		return fmt.Errorf("invalid AWS_DISK_GB: must be at least 40")
+	}
+	if err := ValidateKeyName(keyName); err != nil {
+		return err
+	}
 
 	var amiID string
 	var userDataB64 string
@@ -142,6 +293,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			script := gcp.BuildWindowsReinstallScript(env, false)
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 		} else {
+			if err := ValidateAMIID(amiID); err != nil {
+				return err
+			}
 			ps := "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			userDataB64 = base64.StdEncoding.EncodeToString([]byte(ps))
 		}
@@ -161,20 +315,43 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		userDataB64 = base64.StdEncoding.EncodeToString([]byte(script))
 	}
 
-	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
-	if diskType == "" {
-		diskType = "gp3"
+	if err := ValidateAMIID(amiID); err != nil {
+		return err
 	}
-	blockDev := fmt.Sprintf(`[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":%d,"VolumeType":"%s","DeleteOnTermination":true}}]`, diskGB, diskType)
-	tags := fmt.Sprintf(`ResourceType=instance,Tags=[{Key=Name,Value=%s},{Key=ManagedBy,Value=cloudrig-slint}]`, name)
+
+	blockDevJSON, err := json.Marshal([]blockDeviceMapping{
+		{
+			DeviceName: "/dev/sda1",
+			Ebs: ebsBlockDevice{
+				VolumeSize:          diskGB,
+				VolumeType:          diskType,
+				DeleteOnTermination: true,
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode EC2 block device mappings: %w", err)
+	}
+	tagsJSON, err := json.Marshal([]tagSpecification{
+		{
+			ResourceType: "instance",
+			Tags: []ec2Tag{
+				{Key: "Name", Value: name},
+				{Key: "ManagedBy", Value: "cloudrig-slint"},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode EC2 tag specifications: %w", err)
+	}
 
 	args := []string{
 		"ec2", "run-instances",
 		"--image-id", amiID,
 		"--instance-type", instType,
-		"--block-device-mappings", blockDev,
+		"--block-device-mappings", string(blockDevJSON),
 		"--user-data", userDataB64,
-		"--tag-specifications", tags,
+		"--tag-specifications", string(tagsJSON),
 	}
 	if keyName != "" {
 		args = append(args, "--key-name", keyName)
@@ -183,7 +360,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err := runAWS(ctx, region, args...)
+	_, err = runAWS(ctx, region, args...)
 	return err
 }
 
@@ -204,7 +381,10 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "start-instances", "--instance-ids", st.InstanceID)
+	if err := ValidateInstanceID(st.InstanceID); err != nil {
+		return err
+	}
+	_, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID)
 	return err
 }
 
@@ -214,11 +394,19 @@ func StopInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	return StopInstanceByID(ctx, env.Get("AWS_REGION"), st.InstanceID)
+	return StopInstanceByID(ctx, strings.TrimSpace(env.Get("AWS_REGION")), st.InstanceID)
 }
 
 // StopInstanceByID stops a specific EC2 instance by ID.
 func StopInstanceByID(ctx context.Context, region, instanceID string) error {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
+	}
 	_, err := runAWS(ctx, region, "ec2", "stop-instances", "--instance-ids", instanceID)
 	return err
 }
@@ -229,15 +417,28 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, env.Get("AWS_REGION"), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
+	if err := ValidateInstanceID(st.InstanceID); err != nil {
+		return err
+	}
+	_, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "terminate-instances", "--instance-ids", st.InstanceID)
 	return err
 }
 
 // DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes in the region.
 func DeleteRelatedVolumes(ctx context.Context, env *config.Env) (int, error) {
-	region := env.Get("AWS_REGION")
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	if err := ValidateRegion(region); err != nil {
+		return 0, err
+	}
+	filtersJSON, err := json.Marshal([]ec2Filter{
+		{Name: "status", Values: []string{"available"}},
+		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("encode volume filters: %w", err)
+	}
 	raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
-		"--filters", "Name=status,Values=available", "Name=tag:ManagedBy,Values=cloudrig-slint")
+		"--filters", string(filtersJSON))
 	if err != nil {
 		return 0, err
 	}
@@ -251,7 +452,7 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env) (int, error) {
 	}
 	deleted := 0
 	for _, v := range resp.Volumes {
-		if v.VolumeId == "" {
+		if err := ValidateVolumeID(v.VolumeId); err != nil {
 			continue
 		}
 		if _, err := runAWS(ctx, region, "ec2", "delete-volume", "--volume-id", v.VolumeId); err == nil {

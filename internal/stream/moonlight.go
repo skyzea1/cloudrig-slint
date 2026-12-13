@@ -5,15 +5,49 @@ package stream
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+var reValidHostname = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
+// ValidateHost ensures host is a non-empty valid hostname or IPv4/IPv6 address
+// and does not start with '-' or contain control characters.
+func ValidateHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("host must not be empty")
+	}
+	if strings.HasPrefix(host, "-") {
+		return fmt.Errorf("invalid host: must not start with '-'")
+	}
+	for _, r := range host {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid host: must not contain control characters")
+		}
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		if err == nil && addr.Is6() {
+			return nil
+		}
+		return fmt.Errorf("invalid host: must be a valid hostname or IP address")
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if len(host) <= 253 && reValidHostname.MatchString(host) {
+		return nil
+	}
+	return fmt.Errorf("invalid host: must be a valid hostname or IP address")
+}
 
 // DepStatus reports whether a local tool is installed, found, and healthy.
 type DepStatus struct {
@@ -61,10 +95,11 @@ func FindMoonlight() string {
 
 // ResolveTailscaleIP asks the local Tailscale client for a peer's IPv4 address.
 func ResolveTailscaleIP(ctx context.Context, hostname string) string {
-	if hostname == "" {
+	hostname = strings.TrimSpace(hostname)
+	if err := ValidateHost(hostname); err != nil {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, "tailscale", "ip", "-4", hostname)
+	cmd := exec.CommandContext(ctx, "tailscale", "ip", "-4", "--", hostname)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -97,50 +132,51 @@ func LaunchMoonlightWithOptions(opts LaunchOptions) error {
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
 // when opts.WaitForExit is true.
 func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
+	host := strings.TrimSpace(opts.Host)
+	if err := ValidateHost(host); err != nil {
+		return fmt.Errorf("invalid Moonlight target host: %w", err)
+	}
 	bin := FindMoonlight()
 	if bin == "" {
 		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
 	}
-	args := []string{}
-	if opts.Host != "" {
-		args = append(args, "stream", opts.Host, "Desktop")
-		// Forward Alt+Tab and Windows key directly to the cloud gaming PC
-		args = append(args, "--capture-system-keys", "always")
-		if opts.FPS > 0 {
-			args = append(args, "--fps", strconv.Itoa(opts.FPS))
+	args := []string{"stream", host, "Desktop"}
+	// Forward Alt+Tab and Windows key directly to the cloud gaming PC
+	args = append(args, "--capture-system-keys", "always")
+	if opts.FPS > 0 {
+		args = append(args, "--fps", strconv.Itoa(opts.FPS))
+	}
+	if opts.BitrateKbps > 0 {
+		args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
+	}
+	if opts.Resolution != "" {
+		switch opts.Resolution {
+		case "1280x720":
+			args = append(args, "--720")
+		case "1920x1080":
+			args = append(args, "--1080")
+		case "2560x1440":
+			args = append(args, "--1440")
+		case "3840x2160":
+			args = append(args, "--4k")
 		}
-		if opts.BitrateKbps > 0 {
-			args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
-		}
-		if opts.Resolution != "" {
-			switch opts.Resolution {
-			case "1280x720":
-				args = append(args, "--720")
-			case "1920x1080":
-				args = append(args, "--1080")
-			case "2560x1440":
-				args = append(args, "--1440")
-			case "3840x2160":
-				args = append(args, "--4k")
-			}
-		}
-		switch strings.ToLower(opts.DisplayMode) {
-		case "fullscreen", "borderless", "windowed":
-			args = append(args, "--display-mode", strings.ToLower(opts.DisplayMode))
-		}
-		switch strings.ToUpper(opts.VideoCodec) {
-		case "AUTO":
-			args = append(args, "--video-codec", "auto")
-		case "H.264", "H264":
-			args = append(args, "--video-codec", "H.264")
-		case "HEVC", "H.265", "H265":
-			args = append(args, "--video-codec", "HEVC")
-		case "AV1":
-			args = append(args, "--video-codec", "AV1")
-		}
-		if opts.PerfOverlay {
-			args = append(args, "--performance-overlay")
-		}
+	}
+	switch strings.ToLower(opts.DisplayMode) {
+	case "fullscreen", "borderless", "windowed":
+		args = append(args, "--display-mode", strings.ToLower(opts.DisplayMode))
+	}
+	switch strings.ToUpper(opts.VideoCodec) {
+	case "AUTO":
+		args = append(args, "--video-codec", "auto")
+	case "H.264", "H264":
+		args = append(args, "--video-codec", "H.264")
+	case "HEVC", "H.265", "H265":
+		args = append(args, "--video-codec", "HEVC")
+	case "AV1":
+		args = append(args, "--video-codec", "AV1")
+	}
+	if opts.PerfOverlay {
+		args = append(args, "--performance-overlay")
 	}
 	if opts.WaitForExit {
 		cmd := exec.CommandContext(ctx, bin, args...)
