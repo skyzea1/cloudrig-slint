@@ -429,7 +429,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
-	b.WriteString("set -euxo pipefail\n")
+	b.WriteString("set -euo pipefail\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
@@ -472,6 +472,22 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool) string {
 	return b.String()
 }
 
+// writePowerShellTailscaleUp writes PowerShell statements that store the
+// Tailscale auth key in a restricted temporary file under %SystemRoot%\Temp,
+// invoke `tailscale.exe up --authkey=file:<path>`, and delete the file in a
+// finally block so the raw key never appears on the tailscale.exe command line.
+func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string) {
+	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
+	b.WriteString("try {\n")
+	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
+	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
+	fmt.Fprintf(b, "  [System.IO.File]::WriteAllText($tsKeyFile, '%s', (New-Object System.Text.UTF8Encoding($false)))\n", tsKey)
+	fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended 2>$null\n", tsHost)
+	b.WriteString("} finally {\n")
+	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
+	b.WriteString("}\n")
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
 // pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
 func BuildWindowsBootScript(env *config.Env) string {
@@ -480,7 +496,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		writePowerShellTailscaleUp(&b, tsKey, tsHost)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	return b.String()
@@ -561,7 +577,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n")
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		fmt.Fprintf(&b, "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up --authkey='%s' --hostname='%s' --unattended 2>$null\n", tsKey, tsHost)
+		writePowerShellTailscaleUp(&b, tsKey, tsHost)
 	}
 
 	b.WriteString("# 8. Install Sunshine game streaming server\n")

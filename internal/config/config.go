@@ -247,6 +247,17 @@ func (e *Env) Save() error {
 	return nil
 }
 
+// IsSecretKey reports whether key is registered as a secret setting in Registry.
+func IsSecretKey(key string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(key))
+	for _, s := range Registry {
+		if s.Key == norm {
+			return s.Kind == "secret"
+		}
+	}
+	return false
+}
+
 // Validate checks a value against Registry rules and rejects newline injection.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {

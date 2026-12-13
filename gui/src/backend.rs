@@ -831,6 +831,48 @@ fn is_secret_key(k: &str) -> bool {
     up.contains("KEY") || up.contains("TOKEN") || up.contains("PASS") || up.contains("SECRET")
 }
 
+fn config_set_stdin_args() -> &'static [&'static str] {
+    &["config", "set", "--json", "--stdin"]
+}
+
+fn encode_config_set_stdin(entries: &[(String, String)]) -> Result<String, String> {
+    let mut payload = String::new();
+    for (k, v) in entries {
+        if k.contains(['\r', '\n', '=']) {
+            return Err(format!("invalid config key: {k}"));
+        }
+        if v.contains(['\r', '\n']) {
+            return Err(format!("invalid config value for {k}: must not contain newlines"));
+        }
+        payload.push_str(k);
+        payload.push('=');
+        payload.push_str(v);
+        payload.push('\n');
+    }
+    Ok(payload)
+}
+
+fn run_config_set_stdin(
+    bin: &Path,
+    entries: &[(String, String)],
+) -> Result<std::process::Output, String> {
+    let payload = encode_config_set_stdin(entries)?;
+    let mut child = hidden_command(bin)
+        .args(config_set_stdin_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+        // Dropping `stdin` closes the pipe so the backend observes EOF.
+    }
+
+    child.wait_with_output().map_err(|e| format!("{e}"))
+}
+
 pub fn save_config_batch(
     tx: Sender<BackendEvent>,
     section: String,
@@ -855,15 +897,7 @@ pub fn save_config_batch(
             })
             .collect();
 
-        let mut args: Vec<String> = Vec::with_capacity(entries.len() + 3);
-        args.push("config".into());
-        args.push("set".into());
-        args.push("--json".into());
-        for (k, v) in &entries {
-            args.push(format!("{k}={v}"));
-        }
-
-        match hidden_command(&bin).args(&args).output() {
+        match run_config_set_stdin(&bin, &entries) {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let clean = extract_clean_stderr(&stderr);
@@ -906,4 +940,33 @@ pub fn save_config_batch(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_set_args_never_contain_secrets() {
+        let args = config_set_stdin_args();
+        assert_eq!(args, &["config", "set", "--json", "--stdin"]);
+    }
+
+    #[test]
+    fn encode_config_set_stdin_formats_kv_and_rejects_newlines() {
+        let entries = vec![
+            ("GITHUB_TOKEN".to_string(), "ghp_secret_123".to_string()),
+            ("SUNSHINE_PASS".to_string(), "pass=with=equals".to_string()),
+            ("GCP_PROJECT".to_string(), "my-proj".to_string()),
+        ];
+        let payload = encode_config_set_stdin(&entries).expect("valid entries should encode");
+        assert_eq!(
+            payload,
+            "GITHUB_TOKEN=ghp_secret_123\nSUNSHINE_PASS=pass=with=equals\nGCP_PROJECT=my-proj\n"
+        );
+
+        let bad_val = vec![("GITHUB_TOKEN".to_string(), "line1\nEVIL=1".to_string())];
+        let err = encode_config_set_stdin(&bad_val).expect_err("newline in value must fail");
+        assert!(!err.contains("line1"), "error must not leak secret value");
+    }
 }

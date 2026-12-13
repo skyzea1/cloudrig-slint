@@ -105,3 +105,16 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
 	}
 }
+
+func TestIsSecretKey(t *testing.T) {
+	for _, k := range []string{"WIN_PASSWORD", "GITHUB_TOKEN", "TAILSCALE_AUTH_KEY", "SUNSHINE_PASS", "github_token", " sunshine_pass "} {
+		if !IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = true", k)
+		}
+	}
+	for _, k := range []string{"GCP_PROJECT", "SUNSHINE_USER", "TAILSCALE_HOSTNAME", "UNKNOWN_KEY", ""} {
+		if IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = false", k)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 use crate::state::{BackendEvent, UpdateInfo};
 use serde::Deserialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -190,6 +190,72 @@ fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+/// Formats a `curl -K -` stdin config line carrying the GitHub Bearer token,
+/// stripping CR/LF/NUL and escaping backslashes and double quotes.
+pub fn format_curl_auth_config(raw_token: &str) -> Option<String> {
+    let clean = sanitize_token(raw_token).replace(['\r', '\n', '\0'], "");
+    if clean.is_empty() {
+        return None;
+    }
+    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("header = \"Authorization: Bearer {escaped}\"\n"))
+}
+
+fn build_check_update_args(url: &str, has_token: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-sS",
+        "-L",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "User-Agent: CloudRig-Updater",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if has_token {
+        args.push("-K".into());
+        args.push("-".into());
+    }
+    args.push(url.into());
+    args
+}
+
+fn build_apply_update_args(out_path: &str, asset_api_url: &str, has_token: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-fsSL",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
+        "-H",
+        "Accept: application/octet-stream",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "User-Agent: CloudRig-Updater",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if has_token {
+        args.push("-K".into());
+        args.push("-".into());
+    }
+    args.push("-o".into());
+    args.push(out_path.into());
+    args.push(asset_api_url.into());
+    args
+}
+
 pub fn check_for_updates(
     tx: Sender<BackendEvent>,
     current_version: String,
@@ -202,35 +268,34 @@ pub fn check_for_updates(
         } else {
             read_github_token()
         };
+        let auth_cfg = format_curl_auth_config(&token);
         let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+        let args = build_check_update_args(&url, auth_cfg.is_some());
         let mut cmd = hidden_cmd(curl_bin());
-        cmd.args([
-            "-sS",
-            "-L",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "-w",
-            "\n%{http_code}",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            "-H",
-            "User-Agent: CloudRig-Updater",
-        ]);
-        if !token.is_empty() {
-            cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
+        cmd.args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if auth_cfg.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
         }
-        cmd.arg(&url);
 
         let mut info = UpdateInfo {
             release_url: RELEASES_PAGE_URL.to_string(),
             ..Default::default()
         };
 
-        match cmd.output() {
+        let output_res = cmd.spawn().and_then(|mut child| {
+            if let Some(cfg) = &auth_cfg {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(cfg.as_bytes());
+                }
+            }
+            child.wait_with_output()
+        });
+
+        match output_res {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut lines: Vec<&str> = text.lines().collect();
@@ -338,24 +403,16 @@ pub fn apply_update(
             stage: format!("Downloading CloudRig {new_version}..."),
         });
 
+        let auth_cfg = format_curl_auth_config(&token);
+        let out_path_str = new_path.display().to_string();
+        let args = build_apply_update_args(&out_path_str, &asset_api_url, auth_cfg.is_some());
         let mut cmd = hidden_cmd(curl_bin());
-        cmd.args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "300",
-            "-H",
-            "Accept: application/octet-stream",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            "-H",
-            "User-Agent: CloudRig-Updater",
-        ]);
-        if !token.is_empty() {
-            cmd.args(["-H", &format!("Authorization: Bearer {token}")]);
+        cmd.args(&args);
+        if auth_cfg.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
         }
-        cmd.args(["-o", &new_path.display().to_string(), &asset_api_url]);
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::piped());
 
@@ -371,6 +428,13 @@ pub fn apply_update(
                 return;
             }
         };
+
+        if let Some(cfg) = &auth_cfg {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(cfg.as_bytes());
+                // Drop stdin immediately so curl reads the config and starts downloading.
+            }
+        }
 
         let mut last_reported_bytes: u64 = 0;
         let status = loop {
@@ -469,4 +533,42 @@ pub fn apply_update(
             restart_exe: Some(exe_path.display().to_string()),
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_curl_auth_config_escapes_and_sanitizes() {
+        assert_eq!(format_curl_auth_config("   \r\n "), None);
+        assert_eq!(
+            format_curl_auth_config("Bearer ghp_abc123\r\n"),
+            Some("header = \"Authorization: Bearer ghp_abc123\"\n".to_string())
+        );
+        // Embedded quotes, backslashes, CR/LF must be escaped or stripped
+        let tricky = "ghp_a\"b\\c\r\nd";
+        let cfg = format_curl_auth_config(tricky).expect("non-empty token");
+        assert_eq!(
+            cfg,
+            "header = \"Authorization: Bearer ghp_a\\\"b\\\\cd\"\n"
+        );
+        assert!(!cfg.trim_end_matches('\n').contains('\n'));
+        assert!(!cfg.contains('\r'));
+    }
+
+    #[test]
+    fn curl_args_never_contain_token_and_use_stdin_config() {
+        let token = "ghp_super_secret_token_999";
+        let check_args = build_check_update_args("https://api.github.com/repos/a/b/releases/latest", true);
+        assert!(check_args.windows(2).any(|w| w == ["-K", "-"]));
+        assert!(!check_args.iter().any(|a| a.contains(token) || a.contains("Authorization:")));
+
+        let apply_args = build_apply_update_args("/tmp/app.new", "https://api.github.com/repos/a/b/releases/assets/1", true);
+        assert!(apply_args.windows(2).any(|w| w == ["-K", "-"]));
+        assert!(!apply_args.iter().any(|a| a.contains(token) || a.contains("Authorization:")));
+
+        let no_tok_args = build_check_update_args("https://api.github.com/repos/a/b/releases/latest", false);
+        assert!(!no_tok_args.iter().any(|a| a == "-K"));
+    }
 }

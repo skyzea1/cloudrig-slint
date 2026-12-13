@@ -21,6 +21,17 @@ SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-cloudrig-pass}"
 
 export DEBIAN_FRONTEND=noninteractive
 
+run_tailscale_up() {
+  (
+    umask 077
+    key_file=$(mktemp /tmp/cloudrig-ts-authkey.XXXXXX)
+    trap 'rm -f "$key_file"' EXIT INT TERM
+    chmod 600 "$key_file"
+    printf '%s' "$TS_AUTH_KEY" > "$key_file"
+    tailscale up --authkey="file:${key_file}" --hostname="$TS_HOSTNAME" --ssh --force-reauth
+  )
+}
+
 # 1. Install Tailscale FIRST so private VPN & SSH come online within ~1 minute
 echo "[cloudrig] [1/8] Installing Tailscale VPN..."
 apt-get update -y
@@ -29,7 +40,7 @@ if ! command -v tailscale >/dev/null 2>&1; then
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
 if [ -n "$TS_AUTH_KEY" ]; then
-  if ! tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --ssh --force-reauth; then
+  if ! run_tailscale_up; then
     echo "[cloudrig] [WARN] tailscale up failed — verify TAILSCALE_AUTH_KEY is reusable and not expired"
   fi
 else
@@ -155,7 +166,7 @@ systemctl enable lightdm || true
 # 5. Re-verify Tailscale connection before installing Sunshine
 echo "[cloudrig] [5/8] Verifying Tailscale VPN connection..."
 if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
-  tailscale up --authkey="$TS_AUTH_KEY" --hostname="$TS_HOSTNAME" --ssh --force-reauth || echo "[cloudrig] [WARN] Tailscale still offline"
+  run_tailscale_up || echo "[cloudrig] [WARN] Tailscale still offline"
 fi
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service
@@ -181,7 +192,10 @@ csrf_allowed_origins = *
 SUNCONF_EOF
   chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  su - gamer -c "sunshine --creds '${SUNSHINE_USER}' '${SUNSHINE_PASS}'" || true
+  # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode).
+  # Pass credentials via environment to su to avoid shell quoting issues and ensure tracing is off.
+  CLOUDRIG_SUNSHINE_USER="$SUNSHINE_USER" CLOUDRIG_SUNSHINE_PASS="$SUNSHINE_PASS" \
+    su -w CLOUDRIG_SUNSHINE_USER,CLOUDRIG_SUNSHINE_PASS - gamer -c 'set +x; sunshine --creds "$CLOUDRIG_SUNSHINE_USER" "$CLOUDRIG_SUNSHINE_PASS"' || true
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
