@@ -65,9 +65,9 @@ jobs:
         run: |
           cargo fmt --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test
+          cargo test --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-windows:
@@ -185,8 +185,8 @@ jobs:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
           CLOUDRIG_RELEASE_PUBKEY: ${{ steps.signing_key.outputs.pubkey }}
         run: |
-          cargo test
-          cargo build --release
+          cargo test --locked
+          cargo build --release --locked
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets
