@@ -49,11 +49,7 @@ func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName st
 		return "", false, err
 	}
 	var existing gceDiskResp
-	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
-	if err != nil {
-		return "", false, err
-	}
-	if code == http.StatusOK {
+	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err == nil {
 		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 		if sizeGB > curGB && curGB > 0 {
 			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
@@ -61,6 +57,8 @@ func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName st
 			}
 		}
 		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), false, nil
+	} else if !IsNotFound(err) {
+		return "", false, err
 	}
 
 	if strings.TrimSpace(diskType) == "" {
@@ -95,22 +93,23 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	if err := validateGCPName("disk", diskName); err != nil {
 		return err
 	}
-	if c.Zone == "" {
-		if _, err := c.ResolveDiskZone(ctx, diskName); err != nil {
-			return err
-		}
+	_, found, err := c.resolveDiskZone(ctx, diskName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
 	}
 	getURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return err
 	}
 	var existing gceDiskResp
-	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
-	if err != nil {
+	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err != nil {
+		if IsNotFound(err) {
+			return fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
+		}
 		return err
-	}
-	if code == http.StatusNotFound {
-		return fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
 	}
 	curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 	if curGB > 0 && newSizeGB <= curGB {
@@ -142,6 +141,11 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 	if err := validateGCPName("snapshot", snapName); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(c.Zone) == "" {
+		if _, err := c.ResolveZoneForMachine(ctx, "", ""); err != nil {
+			return "", err
+		}
+	}
 	if strings.TrimSpace(diskType) == "" {
 		diskType = "pd-balanced"
 	}
@@ -170,16 +174,28 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 // DeleteDisk permanently removes a persistent disk in the client's zone.
 // Missing disks (404) are treated as already deleted.
 func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
+	if err := validateGCPName("disk", diskName); err != nil {
+		return err
+	}
+	_, found, err := c.resolveDiskZone(ctx, diskName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
 	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return err
 	}
 	var op gceOperation
-	code, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op)
-	if err != nil {
+	if _, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
-	if code == http.StatusNotFound || op.Name == "" {
+	if strings.TrimSpace(op.Name) == "" {
 		return nil
 	}
 	return c.waitOp(ctx, op.Name)
@@ -189,12 +205,15 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 // disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
 	diskName := GamesDiskName(instanceName)
-	if c.Zone == "" {
-		if _, err := c.ResolveInstanceZone(ctx, instanceName); err != nil {
-			if _, diskErr := c.ResolveDiskZone(ctx, diskName); diskErr != nil {
-				return "", err
-			}
-		}
+	if err := validateGCPName("disk", diskName); err != nil {
+		return "", err
+	}
+	_, found, err := c.resolveDiskZone(ctx, diskName)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
 	}
 	snapName := fmt.Sprintf("%s-%s", diskName, time.Now().UTC().Format("20060102-150405"))
 	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "createSnapshot")
@@ -258,12 +277,11 @@ func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
 		return err
 	}
 	var op gceOperation
-	code, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op)
-	if err != nil {
+	if _, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
 		return err
-	}
-	if code == http.StatusNotFound {
-		return nil
 	}
 	// Global operation polling is optional; return nil once accepted.
 	return nil
