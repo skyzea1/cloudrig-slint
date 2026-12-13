@@ -247,10 +247,20 @@ func (e *Env) Save() error {
 	return nil
 }
 
-// Validate checks a value against Registry rules and rejects newline injection.
+// Validate checks a value against Registry rules and rejects newline injection
+// as well as path-traversal/URL-control characters in GCP identifiers.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
+	}
+	switch key {
+	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
+		if value == "" || (key == "GCP_ZONE" && strings.EqualFold(value, "any")) {
+			return ""
+		}
+		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
+			return "must not contain '/', '\\', '..', '?', or '#'"
+		}
 	}
 	for _, s := range Registry {
 		if s.Key != key {

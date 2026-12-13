@@ -217,6 +217,20 @@ func FindAWSCLI() string {
 	return "aws"
 }
 
+func redactAWSArgs(args []string) []string {
+	redacted := make([]string, len(args))
+	copy(redacted, args)
+	for i := 0; i < len(redacted); i++ {
+		if redacted[i] == "--user-data" && i+1 < len(redacted) {
+			redacted[i+1] = "<redacted>"
+			i++
+		} else if strings.HasPrefix(redacted[i], "--user-data=") {
+			redacted[i] = "--user-data=<redacted>"
+		}
+	}
+	return redacted
+}
+
 func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	if err := ValidateRegion(region); err != nil {
 		return nil, err
@@ -229,7 +243,7 @@ func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, err
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return nil, fmt.Errorf("aws %s failed: %s: %w", strings.Join(redactAWSArgs(args), " "), strings.TrimSpace(string(out)), err)
 	}
 	return out, nil
 }
@@ -500,6 +514,14 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	}
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
+
+	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(0o600); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod user-data temp file: %w", err)
+		}
+	}
 
 	if _, err := tmpFile.WriteString(userData); err != nil {
 		_ = tmpFile.Close()
