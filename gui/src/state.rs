@@ -109,7 +109,11 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
-    #[serde(default, alias = "lines", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        default,
+        alias = "lines",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub last_lines: Vec<String>,
 }
 
@@ -556,7 +560,8 @@ mod tests {
 
     #[test]
     fn deserializes_null_slices_as_empty_vecs() {
-        let raw = r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
+        let raw =
+            r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
         let disc: AwsDiscovery =
             serde_json::from_str(raw).expect("null slices should default to empty vecs");
         assert!(disc.regions.is_empty());
@@ -618,7 +623,8 @@ mod tests {
             ]
         }"#;
 
-        let report: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        let report: QuotaReport =
+            serde_json::from_str(raw).expect("QuotaReport should deserialize");
         assert!(report.all_ok);
         assert_eq!(
             report.console_url,
