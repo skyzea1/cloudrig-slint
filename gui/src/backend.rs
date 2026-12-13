@@ -1252,6 +1252,7 @@ pub fn save_config_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::mpsc;
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
