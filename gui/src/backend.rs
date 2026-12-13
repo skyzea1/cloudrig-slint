@@ -1,6 +1,6 @@
 use crate::state::{
     AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
+    GcpDiscovery, NdjsonEvent, Provider, QuotaReport,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -47,7 +47,19 @@ fn extract_embedded_backend() -> Option<PathBuf> {
     Some(target)
 }
 
+#[cfg(test)]
+static TEST_BACKEND_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_test_backend_override(path: Option<PathBuf>) {
+    *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
+}
+
 pub fn find_backend() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+        return override_path;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(if cfg!(windows) {
@@ -773,16 +785,6 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
             },
             Err(err) => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
-            }
-        }
-    });
-}
-
-pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
-    thread::spawn(move || {
-        if let Ok(raw) = run_json_cmd(&["gcp", "snapshot", "list", "--json"]) {
-            if let Ok(snaps) = serde_json::from_str::<Vec<SnapshotInfo>>(&raw) {
-                let _ = tx.send(BackendEvent::SnapshotsLoaded(snaps));
             }
         }
     });
