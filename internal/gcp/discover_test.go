@@ -2,12 +2,284 @@ package gcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestClassifyBillingSKU(t *testing.T) {
+	tests := []struct {
+		name     string
+		desc     string
+		resGroup string
+		want     string
+	}{
+		// GPU SKUs
+		{name: "rtx pro 6000 space", desc: "nvidia rtx pro 6000 gpu running in americas", resGroup: "GPU", want: "nvidia-rtx-pro-6000"},
+		{name: "rtx pro 6000 dash", desc: "preemptible rtx-pro-6000 running in europe", resGroup: "gpu", want: "nvidia-rtx-pro-6000"},
+		{name: "nvidia l4", desc: "nvidia l4 gpu running in asia", resGroup: "GPU", want: "nvidia-l4"},
+		{name: "tesla t4 via mixed case resGroup", desc: "tesla t4 running in us-central1", resGroup: "Gpu", want: "nvidia-tesla-t4"},
+		{name: "tesla p4", desc: "nvidia tesla p4 gpu running in us", resGroup: "", want: "nvidia-tesla-p4"},
+		{name: "tesla p100", desc: "nvidia tesla p100 gpu", resGroup: "GPU", want: "nvidia-tesla-p100"},
+		{name: "tesla v100", desc: "nvidia tesla v100 gpu", resGroup: "GPU", want: "nvidia-tesla-v100"},
+		{name: "tesla k80", desc: "nvidia tesla k80 gpu", resGroup: "GPU", want: "nvidia-tesla-k80"},
+		{name: "a100 80gb", desc: "nvidia a100 80gb gpu running in us", resGroup: "GPU", want: "nvidia-a100-80gb"},
+		{name: "a100 40gb", desc: "nvidia tesla a100 gpu running in us", resGroup: "GPU", want: "nvidia-tesla-a100"},
+		{name: "h100 mega", desc: "nvidia h100 mega 80gb gpu", resGroup: "GPU", want: "nvidia-h100-mega-80gb"},
+		{name: "h100 80gb", desc: "nvidia h100 80gb gpu", resGroup: "GPU", want: "nvidia-h100-80gb"},
+		{name: "h200", desc: "nvidia h200 141gb gpu", resGroup: "GPU", want: "nvidia-h200-141gb"},
+		{name: "b200", desc: "nvidia b200 gpu", resGroup: "GPU", want: "nvidia-b200"},
+
+		// All six machine families (g4, g2, a4, a3, a2, n1) — CPU (core/vcpu) and RAM, space and dash patterns
+		{name: "g4 cpu prefix space", desc: "g4 instance core running in americas", resGroup: "CPU", want: "g4_cpu"},
+		{name: "g4 ram dash", desc: "spot preemptible g4-standard ram running in americas", resGroup: "RAM", want: "g4_ram"},
+		{name: "g2 cpu space", desc: "spot preemptible g2 instance core running in asia", resGroup: "CPU", want: "g2_cpu"},
+		{name: "g2 ram space", desc: "g2 instance ram running in asia", resGroup: "RAM", want: "g2_ram"},
+		{name: "a4 cpu vcpu dash", desc: "a4-highgpu vcpu running in us", resGroup: "CPU", want: "a4_cpu"},
+		{name: "a4 ram space", desc: "a4 instance ram running in us", resGroup: "RAM", want: "a4_ram"},
+		{name: "a3 cpu space", desc: "preemptible a3 instance core running in us", resGroup: "CPU", want: "a3_cpu"},
+		{name: "a3 ram dash", desc: "a3-highgpu ram running in us", resGroup: "RAM", want: "a3_ram"},
+		{name: "a2 cpu space", desc: "a2 instance core running in us", resGroup: "CPU", want: "a2_cpu"},
+		{name: "a2 ram space", desc: "a2 instance ram running in us", resGroup: "RAM", want: "a2_ram"},
+		{name: "n1 cpu prefix space", desc: "n1 predefined instance core running in americas", resGroup: "N1Standard", want: "n1_cpu"},
+		{name: "n1 ram dash", desc: "preemptible n1-standard ram running in americas", resGroup: "N1Standard", want: "n1_ram"},
+
+		// Precedence: isCore takes precedence over isRam
+		{name: "core precedence over ram", desc: "g2 instance core and ram bundle", resGroup: "Compute", want: "g2_cpu"},
+		{name: "vcpu precedence over ram", desc: "n1 vcpu ram bundle", resGroup: "Compute", want: "n1_cpu"},
+
+		// Precedence: family order g4 > g2 > a4 > a3 > a2 > n1
+		{name: "family order g4 before g2", desc: "g2 and g4 instance core", resGroup: "CPU", want: "g4_cpu"},
+		{name: "family order g2 before a4", desc: "a4 and g2 instance ram", resGroup: "RAM", want: "g2_ram"},
+		{name: "family order a4 before a3", desc: "a3 and a4 instance core", resGroup: "CPU", want: "a4_cpu"},
+		{name: "family order a3 before a2", desc: "a2 and a3 instance ram", resGroup: "RAM", want: "a3_ram"},
+		{name: "family order a2 before n1", desc: "n1 and a2 instance core", resGroup: "CPU", want: "a2_cpu"},
+
+		// Non-matching SKUs
+		{name: "unrelated family", desc: "e2 instance core running in americas", resGroup: "CPU", want: ""},
+		{name: "no core or ram", desc: "g2 instance storage running in americas", resGroup: "Storage", want: ""},
+		{name: "unknown gpu model", desc: "nvidia unknown gpu running in americas", resGroup: "GPU", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyBillingSKU(tc.desc, tc.resGroup); got != tc.want {
+				t.Fatalf("classifyBillingSKU(%q, %q) = %q, want %q", tc.desc, tc.resGroup, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyBillingSKUZeroAllocs(t *testing.T) {
+	inputs := [][2]string{
+		{"nvidia l4 gpu running in asia", "GPU"},
+		{"spot preemptible g2 instance core running in asia", "CPU"},
+		{"n1 predefined instance ram running in americas", "N1Standard"},
+		{"e2 instance core running in americas", "CPU"},
+		{"storage pd capacity", "Storage"},
+	}
+
+	allocs := testing.AllocsPerRun(1000, func() {
+		for _, in := range inputs {
+			_ = classifyBillingSKU(in[0], in[1])
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("classifyBillingSKU allocated %.2f allocs/run, want 0", allocs)
+	}
+}
+
+func TestFetchRegionBillingRatesResourceFamilyFiltering(t *testing.T) {
+	origDir := billingCacheDir
+	billingCacheDir = t.TempDir()
+	t.Cleanup(func() { billingCacheDir = origDir })
+
+	region := "us-test-billing-filter"
+
+	payload := map[string]any{
+		"skus": []map[string]any{
+			// Non-Compute ResourceFamily SKUs must be skipped even if description looks like a GPU/CPU SKU.
+			{
+				"description":    "NVIDIA L4 GPU attached to Storage",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Storage",
+					"resourceGroup":  "GPU",
+					"usageType":      "Preemptible",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 10000000}},
+					}}},
+				},
+			},
+			{
+				"description":    "G2 Instance Core Network Egress",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Network",
+					"resourceGroup":  "CPU",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 5000000}},
+					}}},
+				},
+			},
+			{
+				"description":    "N1 Instance RAM License",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "License",
+					"resourceGroup":  "RAM",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 1000000}},
+					}}},
+				},
+			},
+			// Compute ResourceFamily (mixed case) must be included.
+			{
+				"description":    "Spot Preemptible NVIDIA L4 GPU running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "compute",
+					"resourceGroup":  "GPU",
+					"usageType":      "Preemptible",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 0}},
+						{"unitPrice": map[string]any{"units": "0", "nanos": 250000000}},
+					}}},
+				},
+			},
+			// Standard Compute ResourceFamily OnDemand CPU SKU.
+			{
+				"description":    "G2 Instance Core running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "CPU",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 40000000}},
+					}}},
+				},
+			},
+			// Empty ResourceFamily must still fall through and classify normally.
+			{
+				"description":    "N1 Predefined Instance Ram running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "",
+					"resourceGroup":  "N1Standard",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 4500000}},
+					}}},
+				},
+			},
+			// Excluded modifier (workstation) must be skipped even for Compute.
+			{
+				"description":    "NVIDIA L4 Virtual Workstation GPU",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "GPU",
+					"usageType":      "Preemptible",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 50000000}},
+					}}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	hc := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(string(raw))),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	spot, ondemand, err := fetchRegionBillingRates(context.Background(), hc, "test-token", "test-project", region)
+	if err != nil {
+		t.Fatalf("fetchRegionBillingRates returned error: %v", err)
+	}
+
+	if got := spot["nvidia-l4"]; got != 0.25 {
+		t.Fatalf("spot[nvidia-l4] = %v, want 0.25 (Storage and Workstation SKUs should be skipped)", got)
+	}
+	if got := ondemand["g2_cpu"]; got != 0.04 {
+		t.Fatalf("ondemand[g2_cpu] = %v, want 0.04 (Network SKU should be skipped)", got)
+	}
+	if got := ondemand["n1_ram"]; got != 0.0045 {
+		t.Fatalf("ondemand[n1_ram] = %v, want 0.0045 (empty ResourceFamily should pass, License SKU should be skipped)", got)
+	}
+}
+
+func BenchmarkClassifyBillingSKU20k(b *testing.B) {
+	type skuSample struct {
+		desc     string
+		resGroup string
+	}
+	templates := []skuSample{
+		{desc: "spot preemptible nvidia l4 gpu running in americas", resGroup: "GPU"},
+		{desc: "nvidia tesla t4 gpu running in asia", resGroup: "GPU"},
+		{desc: "g4 instance core running in americas", resGroup: "CPU"},
+		{desc: "g2 instance ram running in asia", resGroup: "RAM"},
+		{desc: "a4-highgpu vcpu running in us", resGroup: "CPU"},
+		{desc: "a3 instance core running in us", resGroup: "CPU"},
+		{desc: "a2 instance ram running in europe", resGroup: "RAM"},
+		{desc: "n1 predefined instance core running in americas", resGroup: "N1Standard"},
+		{desc: "e2 instance core running in americas", resGroup: "CPU"},
+		{desc: "c3d instance ram running in europe", resGroup: "RAM"},
+		{desc: "n2d predefined instance core running in asia", resGroup: "CPU"},
+		{desc: "storage pd capacity in us", resGroup: "Storage"},
+	}
+
+	skus := make([]skuSample, 20000)
+	for i := range skus {
+		skus[i] = templates[i%len(templates)]
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink string
+	for i := 0; i < b.N; i++ {
+		for _, s := range skus {
+			sink = classifyBillingSKU(s.desc, s.resGroup)
+		}
+	}
+	_ = sink
+}
 
 func newDiscoverTestClient(zone string, rt roundTripFunc) *Client {
 	c := &Client{
@@ -439,4 +711,604 @@ func TestBuildLiveZonePresetsPricingAndAssembly(t *testing.T) {
 	if v100.LivePrice || v100.EstSpotHour != 0 || v100.EstOnDemandHour != 2.84 || v100.RAMGB != 30 {
 		t.Fatalf("unexpected N1 V100 preset: %+v", v100)
 	}
+}
+
+func setupBillingTestEnv(t *testing.T, serverURL string) string {
+	t.Helper()
+	origURL := billingCatalogBaseURL
+	origDir := billingCacheDir
+	dir := t.TempDir()
+	billingCatalogBaseURL = serverURL
+	billingCacheDir = dir
+	t.Cleanup(func() {
+		billingCatalogBaseURL = origURL
+		billingCacheDir = origDir
+	})
+	return dir
+}
+
+func assertRate(t *testing.T, rates map[string]float64, key string, want float64) {
+	t.Helper()
+	got, ok := rates[key]
+	if !ok {
+		t.Fatalf("missing rate for %q in %v", key, rates)
+	}
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("rate[%q] = %v, want %v", key, got, want)
+	}
+}
+
+func TestFetchRegionBillingRatesFieldsAndPagination(t *testing.T) {
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		q := r.URL.Query()
+		if got := q.Get("currencyCode"); got != "USD" {
+			t.Errorf("currencyCode = %q, want USD", got)
+		}
+		if got := q.Get("pageSize"); got != "5000" {
+			t.Errorf("pageSize = %q, want 5000", got)
+		}
+		if got := q.Get("fields"); got != billingCatalogFields {
+			t.Errorf("fields = %q, want %q", got, billingCatalogFields)
+		} else if !strings.Contains(got, "category(resourceFamily,resourceGroup,usageType)") {
+			t.Errorf("fields = %q, must include category(resourceFamily,resourceGroup,usageType)", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+			t.Errorf("Authorization = %q, want Bearer test-token", got)
+		}
+		if got := r.Header.Get("X-Goog-User-Project"); got != "my-proj" {
+			t.Errorf("X-Goog-User-Project = %q, want my-proj", got)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("pageToken") {
+		case "":
+			_, _ = w.Write([]byte(`{
+				"nextPageToken": "page-2",
+				"skus": [
+					{
+						"description": "Spot Preemptible Nvidia L4 GPU running in Americas",
+						"serviceRegions": ["us-central1", "us-east1"],
+						"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 0}},
+							{"unitPrice": {"units": "0", "nanos": 250000000}}
+						]}}]
+					},
+					{
+						"description": "Spot Preemptible Nvidia L4 GPU running in Americas (higher duplicate)",
+						"serviceRegions": ["us-central1"],
+						"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 350000000}}
+						]}}]
+					},
+					{
+						"description": "Nvidia L4 Virtual Workstation GPU",
+						"serviceRegions": ["us-central1"],
+						"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 100000000}}
+						]}}]
+					},
+					{
+						"description": "Commitment v1: G2 Core",
+						"serviceRegions": ["us-central1"],
+						"category": {"resourceGroup": "CPU", "usageType": "Commit1Yr"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 10000000}}
+						]}}]
+					}
+				]
+			}`))
+		case "page-2":
+			_, _ = w.Write([]byte(`{
+				"skus": [
+					{
+						"description": "Nvidia L4 GPU running in Americas",
+						"serviceRegions": ["us-central1"],
+						"category": {"resourceGroup": "GPU", "usageType": "OnDemand"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 700000000}}
+						]}}]
+					},
+					{
+						"description": "Spot Preemptible G2 Instance Core running in Americas",
+						"serviceRegions": ["us-central1", "asia-southeast1"],
+						"category": {"resourceGroup": "CPU", "usageType": "Preemptible"},
+						"pricingInfo": [{"pricingExpression": {"tieredRates": [
+							{"unitPrice": {"units": "0", "nanos": 20000000}}
+						]}}]
+					}
+				]
+			}`))
+		default:
+			t.Errorf("unexpected pageToken %q", q.Get("pageToken"))
+			http.Error(w, "bad token", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	setupBillingTestEnv(t, srv.URL)
+
+	spot, od, err := fetchRegionBillingRates(context.Background(), srv.Client(), "test-token", "my-proj", "us-central1")
+	if err != nil {
+		t.Fatalf("fetchRegionBillingRates returned error: %v", err)
+	}
+	if reqCount.Load() != 2 {
+		t.Fatalf("expected 2 paginated requests, got %d", reqCount.Load())
+	}
+	assertRate(t, spot, "nvidia-l4", 0.25)
+	assertRate(t, spot, "g2_cpu", 0.02)
+	assertRate(t, od, "nvidia-l4", 0.70)
+}
+
+func TestFetchRegionBillingRatesGlobalCacheAndRegionSwitch(t *testing.T) {
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"skus": [
+				{
+					"description": "Spot Preemptible Nvidia L4 GPU",
+					"serviceRegions": ["us-central1", "asia-southeast1"],
+					"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+					"pricingInfo": [{"pricingExpression": {"tieredRates": [
+						{"unitPrice": {"units": "0", "nanos": 220000000}}
+					]}}]
+				},
+				{
+					"description": "Nvidia Tesla T4 GPU",
+					"serviceRegions": ["europe-west4"],
+					"category": {"resourceGroup": "GPU", "usageType": "OnDemand"},
+					"pricingInfo": [{"pricingExpression": {"tieredRates": [
+						{"unitPrice": {"units": "0", "nanos": 350000000}}
+					]}}]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	cacheDir := setupBillingTestEnv(t, srv.URL)
+
+	// Legacy per-region cache file should be ignored.
+	legacyPath := filepath.Join(cacheDir, "cloudrig-gcp-billing-us-central1.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"updated_at":"2099-01-01T00:00:00Z","region":"us-central1","spot":{"nvidia-l4":9.99}}`), 0o600); err != nil {
+		t.Fatalf("write legacy cache: %v", err)
+	}
+
+	// 1. Initial fetch for us-central1 populates the global cache for all regions.
+	spotUS, odUS, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+	if err != nil {
+		t.Fatalf("first fetch failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 1 HTTP request, got %d", reqCount.Load())
+	}
+	assertRate(t, spotUS, "nvidia-l4", 0.22)
+	if len(odUS) != 0 {
+		t.Fatalf("expected empty ondemand for us-central1, got %v", odUS)
+	}
+
+	// 2. Switching to asia-southeast1 uses global cache with 0 additional HTTP calls.
+	spotSG, odSG, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "asia-southeast1")
+	if err != nil {
+		t.Fatalf("asia-southeast1 fetch failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 0 additional HTTP requests on region switch, total=%d", reqCount.Load())
+	}
+	assertRate(t, spotSG, "nvidia-l4", 0.22)
+	if len(odSG) != 0 {
+		t.Fatalf("expected empty ondemand for asia-southeast1, got %v", odSG)
+	}
+
+	// 3. Switching to europe-west4 uses global cache with 0 additional HTTP calls.
+	spotEU, odEU, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "europe-west4")
+	if err != nil {
+		t.Fatalf("europe-west4 fetch failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 0 additional HTTP requests for europe-west4, total=%d", reqCount.Load())
+	}
+	if len(spotEU) != 0 {
+		t.Fatalf("expected empty spot for europe-west4, got %v", spotEU)
+	}
+	assertRate(t, odEU, "nvidia-tesla-t4", 0.35)
+
+	// 4. Switching to a region absent from the valid global cache returns empty maps with 0 HTTP calls.
+	spotMissing, odMissing, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "antarctica-south1")
+	if err != nil {
+		t.Fatalf("missing-region fetch failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 0 additional HTTP requests for missing region, total=%d", reqCount.Load())
+	}
+	if len(spotMissing) != 0 || len(odMissing) != 0 {
+		t.Fatalf("expected empty maps for missing region, got spot=%v od=%v", spotMissing, odMissing)
+	}
+}
+
+func TestFetchRegionBillingRatesCacheTTLExpiry(t *testing.T) {
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"skus": [
+				{
+					"description": "Spot Preemptible Nvidia L4 GPU",
+					"serviceRegions": ["us-central1"],
+					"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+					"pricingInfo": [{"pricingExpression": {"tieredRates": [
+						{"unitPrice": {"units": "0", "nanos": 310000000}}
+					]}}]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	setupBillingTestEnv(t, srv.URL)
+
+	// Seed an expired global cache (> 6h old).
+	expired := billingCacheEntry{
+		UpdatedAt: time.Now().UTC().Add(-(billingCacheTTL + time.Minute)),
+		Regions: map[string]regionBillingRates{
+			"us-central1": {
+				Spot:     map[string]float64{"nvidia-l4": 0.99},
+				OnDemand: map[string]float64{},
+			},
+		},
+	}
+	raw, err := json.Marshal(expired)
+	if err != nil {
+		t.Fatalf("marshal expired cache: %v", err)
+	}
+	if err := os.WriteFile(billingCachePath(), raw, 0o600); err != nil {
+		t.Fatalf("write expired cache: %v", err)
+	}
+
+	spot, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+	if err != nil {
+		t.Fatalf("fetch after TTL expiry failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected 1 HTTP request after TTL expiry, got %d", reqCount.Load())
+	}
+	assertRate(t, spot, "nvidia-l4", 0.31)
+
+	// Verify refreshed cache is now served without another HTTP request.
+	spot2, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+	if err != nil {
+		t.Fatalf("second fetch failed: %v", err)
+	}
+	if reqCount.Load() != 1 {
+		t.Fatalf("expected refreshed cache hit, got %d requests", reqCount.Load())
+	}
+	assertRate(t, spot2, "nvidia-l4", 0.31)
+}
+
+func TestFetchRegionBillingRatesErrorHandling(t *testing.T) {
+	t.Run("403 with JSON error message", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"billing API disabled"}}`))
+		}))
+		defer srv.Close()
+		setupBillingTestEnv(t, srv.URL)
+
+		_, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+		if err == nil || err.Error() != "Cloud Billing API returned 403: billing API disabled" {
+			t.Fatalf("unexpected 403 error: %v", err)
+		}
+	})
+
+	t.Run("403 with empty body fallback", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+		setupBillingTestEnv(t, srv.URL)
+
+		_, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+		want := "Cloud Billing API returned 403: enable cloudbilling.googleapis.com on your GCP project for live pricing"
+		if err == nil || err.Error() != want {
+			t.Fatalf("got err %v, want %q", err, want)
+		}
+	})
+
+	t.Run("500 HTTP error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("internal failure"))
+		}))
+		defer srv.Close()
+		setupBillingTestEnv(t, srv.URL)
+
+		_, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+		want := "Cloud Billing API HTTP 500: internal failure"
+		if err == nil || err.Error() != want {
+			t.Fatalf("got err %v, want %q", err, want)
+		}
+	})
+
+	t.Run("partial pagination error returns collected region rates without overwriting cache", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pageToken") == "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"nextPageToken": "page-2",
+					"skus": [
+						{
+							"description": "Spot Preemptible Nvidia L4 GPU",
+							"serviceRegions": ["us-central1"],
+							"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+							"pricingInfo": [{"pricingExpression": {"tieredRates": [
+								{"unitPrice": {"units": "0", "nanos": 240000000}}
+							]}}]
+						}
+					]
+				}`))
+				return
+			}
+			// Simulate truncated/invalid JSON on page 2.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"skus": [`))
+		}))
+		defer srv.Close()
+		setupBillingTestEnv(t, srv.URL)
+
+		// Write a sentinel expired cache to verify it is NOT overwritten when completed == false.
+		sentinel := []byte(`{"updated_at":"2020-01-01T00:00:00Z","regions":{"sentinel":{"spot":{"nvidia-l4":1.23},"ondemand":{}}}}`)
+		if err := os.WriteFile(billingCachePath(), sentinel, 0o600); err != nil {
+			t.Fatalf("write sentinel cache: %v", err)
+		}
+
+		spot, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+		if err != nil {
+			t.Fatalf("expected partial rates with nil error, got: %v", err)
+		}
+		assertRate(t, spot, "nvidia-l4", 0.24)
+
+		gotCache, err := os.ReadFile(billingCachePath())
+		if err != nil {
+			t.Fatalf("read cache file: %v", err)
+		}
+		if string(gotCache) != string(sentinel) {
+			t.Fatalf("global cache was overwritten on incomplete pagination: got %s", string(gotCache))
+		}
+	})
+
+	t.Run("partial pagination error returns error when requested region has no rates", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("pageToken") == "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"nextPageToken": "page-2",
+					"skus": [
+						{
+							"description": "Spot Preemptible Nvidia L4 GPU",
+							"serviceRegions": ["europe-west4"],
+							"category": {"resourceGroup": "GPU", "usageType": "Preemptible"},
+							"pricingInfo": [{"pricingExpression": {"tieredRates": [
+								{"unitPrice": {"units": "0", "nanos": 240000000}}
+							]}}]
+						}
+					]
+				}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("upstream down"))
+		}))
+		defer srv.Close()
+		setupBillingTestEnv(t, srv.URL)
+
+		_, _, err := fetchRegionBillingRates(context.Background(), srv.Client(), "tok", "proj", "us-central1")
+		if err == nil || !strings.Contains(err.Error(), "Cloud Billing API HTTP 502") {
+			t.Fatalf("expected 502 error for region without partial rates, got: %v", err)
+		}
+		if _, statErr := os.Stat(billingCachePath()); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no cache file to be written on error, statErr=%v", statErr)
+		}
+	})
+}
+
+func buildSyntheticCatalogPage(pageIdx, totalPages, skusPerPage int, filtered bool) []byte {
+	regions := []string{"us-central1", "us-east1", "asia-southeast1", "europe-west4"}
+	type unitPrice struct {
+		CurrencyCode string `json:"currencyCode,omitempty"`
+		Units        string `json:"units"`
+		Nanos        int64  `json:"nanos"`
+	}
+	type tieredRate struct {
+		StartUsageAmount float64   `json:"startUsageAmount,omitempty"`
+		UnitPrice        unitPrice `json:"unitPrice"`
+	}
+	type pricingExpr struct {
+		UsageUnit                string       `json:"usageUnit,omitempty"`
+		UsageUnitDescription     string       `json:"usageUnitDescription,omitempty"`
+		BaseUnit                 string       `json:"baseUnit,omitempty"`
+		BaseUnitDescription      string       `json:"baseUnitDescription,omitempty"`
+		BaseUnitConversionFactor float64      `json:"baseUnitConversionFactor,omitempty"`
+		DisplayQuantity          float64      `json:"displayQuantity,omitempty"`
+		TieredRates              []tieredRate `json:"tieredRates"`
+	}
+	type pricingInfo struct {
+		Summary                string      `json:"summary,omitempty"`
+		PricingExpression      pricingExpr `json:"pricingExpression"`
+		CurrencyConversionRate float64     `json:"currencyConversionRate,omitempty"`
+		EffectiveTime          string      `json:"effectiveTime,omitempty"`
+	}
+	type category struct {
+		ServiceDisplayName string `json:"serviceDisplayName,omitempty"`
+		ResourceFamily     string `json:"resourceFamily,omitempty"`
+		ResourceGroup      string `json:"resourceGroup"`
+		UsageType          string `json:"usageType"`
+	}
+	type sku struct {
+		Name                string         `json:"name,omitempty"`
+		SkuID               string         `json:"skuId,omitempty"`
+		Description         string         `json:"description"`
+		Category            category       `json:"category"`
+		ServiceRegions      []string       `json:"serviceRegions"`
+		PricingInfo         []pricingInfo  `json:"pricingInfo"`
+		ServiceProviderName string         `json:"serviceProviderName,omitempty"`
+		GeoTaxonomy         map[string]any `json:"geoTaxonomy,omitempty"`
+	}
+	type page struct {
+		Skus          []sku  `json:"skus"`
+		NextPageToken string `json:"nextPageToken,omitempty"`
+	}
+
+	p := page{Skus: make([]sku, 0, skusPerPage)}
+	if pageIdx+1 < totalPages {
+		p.NextPageToken = fmt.Sprintf("page-%d", pageIdx+1)
+	}
+	for i := 0; i < skusPerPage; i++ {
+		reg := regions[(pageIdx*skusPerPage+i)%len(regions)]
+		s := sku{
+			Description:    "Spot Preemptible Nvidia L4 GPU running in region",
+			ServiceRegions: []string{reg},
+			Category: category{
+				ResourceFamily: "Compute",
+				ResourceGroup:  "GPU",
+				UsageType:      "Preemptible",
+			},
+			PricingInfo: []pricingInfo{{
+				PricingExpression: pricingExpr{
+					TieredRates: []tieredRate{{
+						UnitPrice: unitPrice{Units: "0", Nanos: 220000000},
+					}},
+				},
+			}},
+		}
+		if !filtered {
+			s.Name = fmt.Sprintf("services/6F81-5844-456A/skus/SKU-%04d-%04d", pageIdx, i)
+			s.SkuID = fmt.Sprintf("SKU-%04d-%04d", pageIdx, i)
+			s.Category.ServiceDisplayName = "Compute Engine"
+			s.ServiceProviderName = "Google"
+			s.GeoTaxonomy = map[string]any{"type": "REGIONAL", "regions": []string{reg}}
+			s.PricingInfo[0].Summary = "Standard Compute Engine regional GPU pricing metadata summary"
+			s.PricingInfo[0].CurrencyConversionRate = 1
+			s.PricingInfo[0].EffectiveTime = "2026-01-01T00:00:00Z"
+			s.PricingInfo[0].PricingExpression.UsageUnit = "h"
+			s.PricingInfo[0].PricingExpression.UsageUnitDescription = "hour"
+			s.PricingInfo[0].PricingExpression.BaseUnit = "s"
+			s.PricingInfo[0].PricingExpression.BaseUnitDescription = "second"
+			s.PricingInfo[0].PricingExpression.BaseUnitConversionFactor = 3600
+			s.PricingInfo[0].PricingExpression.DisplayQuantity = 1
+			s.PricingInfo[0].PricingExpression.TieredRates[0].UnitPrice.CurrencyCode = "USD"
+		}
+		p.Skus = append(p.Skus, s)
+	}
+	b, _ := json.Marshal(p)
+	return b
+}
+
+func BenchmarkFetchRegionBillingRates(b *testing.B) {
+	const (
+		totalPages  = 4
+		skusPerPage = 200
+	)
+	regions := []string{"us-central1", "us-east1", "asia-southeast1", "europe-west4"}
+
+	unfilteredPages := make([][]byte, totalPages)
+	filteredPages := make([][]byte, totalPages)
+	for i := 0; i < totalPages; i++ {
+		unfilteredPages[i] = buildSyntheticCatalogPage(i, totalPages, skusPerPage, false)
+		filteredPages[i] = buildSyntheticCatalogPage(i, totalPages, skusPerPage, true)
+	}
+
+	b.Run("FilteredGlobalCache_4RegionSwitches", func(b *testing.B) {
+		var reqCount atomic.Int64
+		var payloadBytes atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			pageIdx := 0
+			if tok := r.URL.Query().Get("pageToken"); tok != "" {
+				_, _ = fmt.Sscanf(tok, "page-%d", &pageIdx)
+			}
+			var body []byte
+			if r.URL.Query().Get("fields") == billingCatalogFields {
+				body = filteredPages[pageIdx]
+			} else {
+				body = unfilteredPages[pageIdx]
+			}
+			payloadBytes.Add(int64(len(body)))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}))
+		defer srv.Close()
+
+		origURL := billingCatalogBaseURL
+		origDir := billingCacheDir
+		billingCatalogBaseURL = srv.URL
+		defer func() {
+			billingCatalogBaseURL = origURL
+			billingCacheDir = origDir
+		}()
+
+		hc := srv.Client()
+		ctx := context.Background()
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			billingCacheDir = b.TempDir()
+			for _, reg := range regions {
+				if _, _, err := fetchRegionBillingRates(ctx, hc, "tok", "proj", reg); err != nil {
+					b.Fatalf("fetchRegionBillingRates(%s): %v", reg, err)
+				}
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
+		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
+	})
+
+	b.Run("UnfilteredPerRegionBaseline_4RegionSwitches", func(b *testing.B) {
+		var reqCount atomic.Int64
+		var payloadBytes atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			pageIdx := 0
+			if tok := r.URL.Query().Get("pageToken"); tok != "" {
+				_, _ = fmt.Sscanf(tok, "page-%d", &pageIdx)
+			}
+			body := unfilteredPages[pageIdx]
+			payloadBytes.Add(int64(len(body)))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}))
+		defer srv.Close()
+
+		origURL := billingCatalogBaseURL
+		origDir := billingCacheDir
+		billingCatalogBaseURL = srv.URL
+		defer func() {
+			billingCatalogBaseURL = origURL
+			billingCacheDir = origDir
+		}()
+
+		hc := srv.Client()
+		ctx := context.Background()
+
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			// Simulate old per-region cache misses: every region switch re-downloads all unfiltered pages.
+			for _, reg := range regions {
+				billingCacheDir = b.TempDir()
+				if _, _, err := fetchRegionBillingRates(ctx, hc, "tok", "proj", reg); err != nil {
+					b.Fatalf("fetchRegionBillingRates(%s): %v", reg, err)
+				}
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
+		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
+	})
 }
