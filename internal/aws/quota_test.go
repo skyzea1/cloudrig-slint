@@ -14,6 +14,11 @@ func TestQuotaConsoleURL(t *testing.T) {
 			want:   "https://us-east-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
 		},
 		{
+			name:   "valid govcloud region",
+			region: "us-gov-west-1",
+			want:   "https://us-gov-west-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+		},
+		{
 			name:   "valid region with surrounding whitespace",
 			region: " eu-west-2 ",
 			want:   "https://eu-west-2.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
@@ -21,6 +26,16 @@ func TestQuotaConsoleURL(t *testing.T) {
 		{
 			name:   "empty falls back to default",
 			region: "",
+			want:   "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+		},
+		{
+			name:   "leading hyphen falls back to default",
+			region: "-us-east-1",
+			want:   "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+		},
+		{
+			name:   "non-region token falls back to default",
+			region: "not-a-region",
 			want:   "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
 		},
 		{

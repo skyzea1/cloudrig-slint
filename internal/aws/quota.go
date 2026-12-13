@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -33,19 +34,10 @@ type QuotaReport struct {
 
 const defaultAWSRegion = "ap-southeast-1"
 
+var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+
 func isValidAWSRegion(region string) bool {
-	if region == "" {
-		return false
-	}
-	for i := 0; i < len(region); i++ {
-		c := region[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '-' {
-			return false
-		}
-	}
-	return true
+	return awsRegionPattern.MatchString(region)
 }
 
 func quotaConsoleURL(region string) string {

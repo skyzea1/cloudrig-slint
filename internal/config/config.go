@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -215,12 +214,9 @@ func (e *Env) Save() error {
 		}
 	}()
 
-	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
-	if runtime.GOOS != "windows" {
-		if err := tmp.Chmod(0o600); err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("chmod temp config file: %w", err)
-		}
+	if err := restrictTempFile(tmp); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("restrict temp config file permissions: %w", err)
 	}
 	if _, err := tmp.WriteString(b.String()); err != nil {
 		_ = tmp.Close()
@@ -241,31 +237,19 @@ func (e *Env) Save() error {
 		if writeErr := os.WriteFile(e.Path, []byte(b.String()), 0o600); writeErr != nil {
 			return fmt.Errorf("replace config file %q: %w (direct write: %v)", e.Path, renameErr, writeErr)
 		}
+		if err := restrictFilePath(e.Path); err != nil {
+			return fmt.Errorf("restrict config file permissions %q: %w", e.Path, err)
+		}
 		_ = os.Remove(tmpPath)
 	}
 	cleanup = false
 	return nil
 }
 
-func isAlnumHyphen(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if !isAlpha && !isDigit && c != '-' {
-			return false
-		}
-	}
-	return true
-}
-
 // Validate checks a value against Registry rules and rejects newline injection.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
-	}
-	if (key == "AWS_REGION" || key == "GCP_PROJECT") && value != "" && !isAlnumHyphen(value) {
-		return "must contain only letters, digits, and hyphens"
 	}
 	for _, s := range Registry {
 		if s.Key != key {
