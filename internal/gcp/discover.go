@@ -386,6 +386,143 @@ type machineInfo struct {
 	}
 }
 
+func escapeFilterValue(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	return v
+}
+
+func (c *Client) getAcceleratorTypeInZone(ctx context.Context, zone, gpuType string) (accelInfo, bool) {
+	z := strings.TrimSpace(zone)
+	gpu := strings.ToLower(strings.TrimSpace(gpuType))
+	if z == "" || gpu == "" {
+		return accelInfo{}, false
+	}
+	endpoint := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorTypes/%s",
+		computeBaseURL, c.Project, url.PathEscape(z), url.PathEscape(gpu))
+	var resp struct {
+		Name                    string `json:"name"`
+		Description             string `json:"description"`
+		MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+	}
+	code, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp)
+	if err != nil || code == http.StatusNotFound {
+		return accelInfo{}, false
+	}
+	name := strings.ToLower(strings.TrimSpace(resp.Name))
+	if name == "" {
+		name = gpu
+	}
+	return accelInfo{
+		Name:        name,
+		Description: resp.Description,
+		MaxCards:    resp.MaximumCardsPerInstance,
+	}, true
+}
+
+func (c *Client) listZonesWithMachineType(ctx context.Context, machineType string) map[string]bool {
+	mtLower := strings.ToLower(strings.TrimSpace(machineType))
+	if mtLower == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(mtLower))
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		q := url.Values{}
+		q.Set("filter", filter)
+		q.Set("returnPartialSuccess", "true")
+		q.Set("maxResults", "500")
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint := fmt.Sprintf("%s/projects/%s/aggregated/machineTypes?%s", computeBaseURL, c.Project, q.Encode())
+		var resp struct {
+			Items map[string]struct {
+				MachineTypes []struct {
+					Name string `json:"name"`
+				} `json:"machineTypes"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			break
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.MachineTypes {
+				if strings.EqualFold(strings.TrimSpace(it.Name), mtLower) {
+					out[zone] = true
+					break
+				}
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return out
+}
+
+func (c *Client) listZonesWithAcceleratorType(ctx context.Context, gpuType string) map[string]accelInfo {
+	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
+	if gpuLower == "" {
+		return nil
+	}
+	out := make(map[string]accelInfo)
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(gpuLower))
+	pageToken := ""
+	for page := 0; page < 10; page++ {
+		q := url.Values{}
+		q.Set("filter", filter)
+		q.Set("returnPartialSuccess", "true")
+		q.Set("maxResults", "500")
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint := fmt.Sprintf("%s/projects/%s/aggregated/acceleratorTypes?%s", computeBaseURL, c.Project, q.Encode())
+		var resp struct {
+			Items map[string]struct {
+				AcceleratorTypes []struct {
+					Name                    string `json:"name"`
+					Description             string `json:"description"`
+					MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
+				} `json:"acceleratorTypes"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			break
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.AcceleratorTypes {
+				name := strings.ToLower(strings.TrimSpace(it.Name))
+				if name == "" || strings.HasSuffix(name, "-vws") || name != gpuLower {
+					continue
+				}
+				out[zone] = accelInfo{
+					Name:        name,
+					Description: it.Description,
+					MaxCards:    it.MaximumCardsPerInstance,
+				}
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+	return out
+}
+
 func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
 	return c.listAcceleratorTypesInZone(ctx, c.Zone)
 }
