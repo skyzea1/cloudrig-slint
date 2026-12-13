@@ -311,6 +311,20 @@ func TestListZonalPagesPaginationAndEscaping(t *testing.T) {
 			t.Fatalf("unexpected items: %+v", got)
 		}
 	})
+
+	t.Run("rejects unsafe zone via computeURLWithQuery", func(t *testing.T) {
+		called := false
+		c := newDiscoverTestClient("us-central1-a", func(req *http.Request) (*http.Response, error) {
+			called = true
+			return nil, nil
+		})
+		if got := c.listMachineTypesInZone(context.Background(), "../evil"); len(got) != 0 {
+			t.Fatalf("expected empty result for invalid zone, got %+v", got)
+		}
+		if called {
+			t.Fatalf("expected no HTTP calls for invalid zone")
+		}
+	})
 }
 
 func TestBuildLiveZonePresetsPricingAndAssembly(t *testing.T) {
