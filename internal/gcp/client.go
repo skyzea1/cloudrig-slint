@@ -33,9 +33,9 @@ type Client struct {
 	Region   string
 	CredFile string
 	HTTP     *http.Client
+	BaseURL  string
 
-	// baseURL and pollInterval are optional overrides used by unit tests.
-	baseURL      string
+	// pollInterval is an optional override used by unit tests.
 	pollInterval time.Duration
 
 	tokenMu     sync.Mutex
@@ -61,8 +61,8 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
-func (c *Client) apiBaseURL() string {
-	if u := strings.TrimRight(strings.TrimSpace(c.baseURL), "/"); u != "" {
+func (c *Client) baseURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"); u != "" {
 		return u
 	}
 	return computeBaseURL
@@ -75,9 +75,9 @@ func (c *Client) zonalURLFor(zone, pathFmt string, args ...any) (string, error) 
 	}
 	suffix := strings.TrimPrefix(fmt.Sprintf(pathFmt, args...), "/")
 	if suffix == "" {
-		return fmt.Sprintf("%s/projects/%s/zones/%s", c.apiBaseURL(), c.Project, zone), nil
+		return fmt.Sprintf("%s/projects/%s/zones/%s", c.baseURL(), c.Project, zone), nil
 	}
-	return fmt.Sprintf("%s/projects/%s/zones/%s/%s", c.apiBaseURL(), c.Project, zone, suffix), nil
+	return fmt.Sprintf("%s/projects/%s/zones/%s/%s", c.baseURL(), c.Project, zone, suffix), nil
 }
 
 func (c *Client) zonalURL(pathFmt string, args ...any) (string, error) {
@@ -297,36 +297,28 @@ type gceOperation struct {
 	} `json:"error"`
 }
 
-func (c *Client) waitOp(ctx context.Context, opName string) error {
+func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time.Duration, errPrefix string) error {
 	opName = strings.TrimSpace(opName)
 	if opName == "" {
-		return fmt.Errorf("gcp zonal operation name is empty")
-	}
-	url, err := c.zonalURL("operations/%s", opName)
-	if err != nil {
-		return err
+		return fmt.Errorf("%s name is empty", errPrefix)
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
+		if _, err := c.doJSON(ctx, http.MethodGet, opURL, nil, &op); err != nil {
 			return err
 		}
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp operation %s failed (%s): %s", opName, e.Code, e.Message)
+				return fmt.Errorf("%s %s failed (%s): %s", errPrefix, opName, e.Code, e.Message)
 			}
 			return nil
 		}
@@ -336,6 +328,26 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (c *Client) postAndWait(ctx context.Context, url string, payload any, wait func(context.Context, string) error) error {
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
+		return err
+	}
+	return wait(ctx, op.Name)
+}
+
+func (c *Client) waitOp(ctx context.Context, opName string) error {
+	opName = strings.TrimSpace(opName)
+	if opName == "" {
+		return fmt.Errorf("gcp zonal operation name is empty")
+	}
+	url, err := c.zonalURL("operations/%s", opName)
+	if err != nil {
+		return err
+	}
+	return c.pollOp(ctx, url, opName, cmp.Or(c.pollInterval, 3*time.Second), "gcp operation")
 }
 
 type gceInstanceResp struct {
@@ -379,9 +391,9 @@ func (c *Client) TestConnection(ctx context.Context) error {
 			return err
 		}
 	case strings.TrimSpace(c.Region) != "":
-		url = fmt.Sprintf("%s/projects/%s/regions/%s", c.apiBaseURL(), c.Project, c.Region)
+		url = fmt.Sprintf("%s/projects/%s/regions/%s", c.baseURL(), c.Project, c.Region)
 	default:
-		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", c.apiBaseURL(), c.Project)
+		url = fmt.Sprintf("%s/projects/%s/zones?maxResults=1", c.baseURL(), c.Project)
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, nil); err != nil {
 		if IsNotFound(err) {
@@ -410,7 +422,7 @@ func (c *Client) ResolveZoneForMachine(ctx context.Context, machineType, gpuType
 	}
 	mtLower := strings.ToLower(strings.TrimSpace(machineType))
 	gpuLower := strings.ToLower(strings.TrimSpace(gpuType))
-	needAccelCheck := !UsesBuiltInGPU(mtLower) && gpuLower != ""
+	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	for _, z := range candidates {
 		if mtLower != "" {
 			machines := c.listMachineTypesInZone(ctx, z)
@@ -885,7 +897,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		},
 	}
 
-	if !UsesBuiltInGPU(mt) && gpuType != "" {
+	if !BuiltInGPUMachine(mt) && gpuType != "" {
 		accel := gpuType
 		if env.Get("GCP_VWS_GPU") == "1" && !strings.HasSuffix(accel, "-vws") {
 			accel = accel + "-vws"
@@ -918,11 +930,7 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 	if err != nil {
 		return err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, payload, c.waitOp)
 }
 
 // StartInstance boots a stopped GCP VM.
@@ -938,11 +946,7 @@ func (c *Client) StartInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // StopInstance stops a running GCP VM (halts GPU billing while keeping disk).
@@ -958,11 +962,7 @@ func (c *Client) StopInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, nil, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, url, nil, c.waitOp)
 }
 
 // DeleteInstance permanently removes the GCP VM (boot disk auto-deletes;
@@ -997,37 +997,8 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 	if opName == "" {
 		return fmt.Errorf("gcp global operation name is empty")
 	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
-		defer cancel()
-	}
-	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", c.apiBaseURL(), c.Project, opName)
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = 4 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		var op gceOperation
-		if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &op); err != nil {
-			return err
-		}
-		if op.Status == "DONE" {
-			if op.Error != nil && len(op.Error.Errors) > 0 {
-				e := op.Error.Errors[0]
-				return fmt.Errorf("gcp global operation %s failed (%s): %s", opName, e.Code, e.Message)
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	url := fmt.Sprintf("%s/projects/%s/global/operations/%s", c.baseURL(), c.Project, opName)
+	return c.pollOp(ctx, url, opName, cmp.Or(c.pollInterval, 4*time.Second), "gcp global operation")
 }
 
 // GetSerialPortOutput fetches live Serial Port 1 console output directly from
@@ -1084,12 +1055,8 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 			"managed-by": managedByLabelValue,
 		},
 	}
-	url := fmt.Sprintf("%s/projects/%s/global/images", c.apiBaseURL(), c.Project)
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitGlobalOp(ctx, op.Name); err != nil {
+	url := fmt.Sprintf("%s/projects/%s/global/images", c.baseURL(), c.Project)
+	if err := c.postAndWait(ctx, url, payload, c.waitGlobalOp); err != nil {
 		return "", err
 	}
 	return imageName, nil

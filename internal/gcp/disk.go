@@ -70,11 +70,7 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 	if err != nil {
 		return "", err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -117,11 +113,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	payload := map[string]any{
 		"sizeGb": strconv.Itoa(newSizeGB),
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, resizeURL, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, resizeURL, payload, c.waitOp)
 }
 
 // RestoreGamesDiskFromSnapshot creates the persistent games disk in the client's
@@ -157,11 +149,7 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 	if err != nil {
 		return "", err
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
@@ -217,11 +205,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 			"managed-by": managedByLabelValue,
 		},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return "", err
-	}
-	if err := c.waitOp(ctx, op.Name); err != nil {
+	if err := c.postAndWait(ctx, url, payload, c.waitOp); err != nil {
 		return "", err
 	}
 	return snapName, nil
@@ -229,7 +213,7 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 
 // ListSnapshots returns all CloudRig-managed disk snapshots in the project.
 func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
-	url := fmt.Sprintf("%s/projects/%s/global/snapshots?filter=labels.managed-by=%s", c.apiBaseURL(), c.Project, managedByLabelValue)
+	url := fmt.Sprintf("%s/projects/%s/global/snapshots?filter=labels.managed-by=%s", c.baseURL(), c.Project, managedByLabelValue)
 	var resp struct {
 		Items []struct {
 			Name              string `json:"name"`
@@ -260,7 +244,7 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 
 // DeleteSnapshot deletes a GCP snapshot by name.
 func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
-	url := fmt.Sprintf("%s/projects/%s/global/snapshots/%s", c.apiBaseURL(), c.Project, snapName)
+	url := fmt.Sprintf("%s/projects/%s/global/snapshots/%s", c.baseURL(), c.Project, snapName)
 	var op gceOperation
 	if _, err := c.doJSON(ctx, http.MethodDelete, url, nil, &op); err != nil {
 		if IsNotFound(err) {

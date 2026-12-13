@@ -50,7 +50,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	regionalOK := false
 
 	// 1. Global project quota: GPUS_ALL_REGIONS
-	projURL := fmt.Sprintf("%s/projects/%s", c.apiBaseURL(), c.Project)
+	projURL := fmt.Sprintf("%s/projects/%s", c.baseURL(), c.Project)
 	var projResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}
@@ -62,13 +62,17 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 		if q.Metric == "GPUS_ALL_REGIONS" {
 			foundGlobal = true
 			avail := max(q.Limit-q.Usage, 0)
-			ok := q.Limit >= 1
+			ok := avail >= 1
 			if ok {
 				globalOK = true
 			}
 			note := "Required >= 1 for any GPU VM in any region"
 			if !ok {
-				note = "Limit is 0 — request GPUS_ALL_REGIONS >= 1 in Cloud Console"
+				if q.Limit < 1 {
+					note = "Limit is 0 — request GPUS_ALL_REGIONS >= 1 in Cloud Console"
+				} else {
+					note = fmt.Sprintf("No available GPU quota (limit=%.0f, usage=%.0f) — stop a running GPU VM or request a higher GPUS_ALL_REGIONS limit", q.Limit, q.Usage)
+				}
 			}
 			rep.Quotas = append(rep.Quotas, QuotaItem{
 				Metric:    q.Metric,
@@ -87,7 +91,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	}
 
 	// 2. Regional GPU quotas
-	regURL := fmt.Sprintf("%s/projects/%s/regions/%s", c.apiBaseURL(), c.Project, region)
+	regURL := fmt.Sprintf("%s/projects/%s/regions/%s", c.baseURL(), c.Project, region)
 	var regResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}
@@ -110,7 +114,7 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 				}
 			}
 			avail := max(q.Limit-q.Usage, 0)
-			ok := q.Limit >= 1
+			ok := avail >= 1
 			if ok {
 				regionalOK = true
 			}
