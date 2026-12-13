@@ -7,12 +7,299 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
+
+func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-$(id)`whoami`$HOME'quote'\ninjected",
+			"TAILSCALE_HOSTNAME":     "rig-$USER'01\r\n",
+			"GAME_IDLE_MIN":          "15$(touch /tmp/pwn)",
+			"GAME_MAX_SESSION_HOURS": "6`id`",
+			"SUNSHINE_USER":          "admin'$(whoami)",
+			"SUNSHINE_PASS":          `p@ss'word"$HOME$(id)` + "`uname`",
+			"GAME_RES":               "2560x1440",
+		},
+	}
+
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript returned error: %v", err)
+	}
+
+	// Verify all 7 exports use single quotes, not double quotes, and strip newlines.
+	wantLines := []string{
+		`export CLOUDRIG_TS_AUTH_KEY='tskey-auth-$(id)` + "`whoami`" + `$HOME'\''quote'\''injected'`,
+		`export CLOUDRIG_TS_HOSTNAME='rig-$USER'\''01'`,
+		`export CLOUDRIG_IDLE_MIN='15$(touch /tmp/pwn)'`,
+		`export CLOUDRIG_MAX_SESSION_HOURS='6` + "`id`" + `'`,
+		`export CLOUDRIG_SUNSHINE_USER='admin'\''$(whoami)'`,
+		`export CLOUDRIG_SUNSHINE_PASS='p@ss'\''word"$HOME$(id)` + "`uname`" + `'`,
+		`export CLOUDRIG_GAME_RES='2560x1440'`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(script, want) {
+			t.Errorf("expected script to contain %q\nheader:\n%s", want, script[:min(len(script), 500)])
+		}
+	}
+	if strings.Contains(script, "\ninjected") {
+		t.Fatalf("newline injection was not stripped from startup script header")
+	}
+
+	// Verify embedded bootstrap.sh hardening.
+	requiredSnippets := []string{
+		`READY_FILE="/var/lib/cloudrig/cloudrig-ready"`,
+		`if [ -f "$READY_FILE" ]; then`,
+		`if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then`,
+		`runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"`,
+		`IDLE_LIMIT='${IDLE_MIN}'`,
+		`MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'`,
+		`Virtual     ${GAME_RES_W} ${GAME_RES_H}`,
+		`Modes      "${GAME_RES}"`,
+		`touch "$READY_FILE"`,
+	}
+	for _, snippet := range requiredSnippets {
+		if !strings.Contains(script, snippet) {
+			t.Errorf("expected bootstrap script to contain %q", snippet)
+		}
+	}
+	if strings.Contains(script, "su - gamer -c") {
+		t.Errorf("expected legacy su - gamer -c invocation to be removed")
+	}
+	if strings.Contains(script, ". /etc/cloudrig-watchdog.conf") {
+		t.Errorf("expected unsafe sourcing of /etc/cloudrig-watchdog.conf to be removed")
+	}
+	if !strings.Contains(script, `while IFS='=' read -r key val || [[ -n "$key" ]]; do`) {
+		t.Errorf("expected safe KEY=VALUE watchdog config parser to be present")
+	}
+
+	readyIdx := strings.Index(script, `touch "$READY_FILE"`)
+	rebootIdx := strings.Index(script, `/sbin/reboot`)
+	if readyIdx == -1 || rebootIdx == -1 || readyIdx >= rebootIdx {
+		t.Errorf("expected touch \"$READY_FILE\" (idx %d) before /sbin/reboot (idx %d)", readyIdx, rebootIdx)
+	}
+
+	// On Unix with bash available, execute the generated header to prove no shell expansion occurs.
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath("bash"); err == nil {
+			headerEnd := strings.Index(script, "\n#!/usr/bin/env bash")
+			if headerEnd == -1 {
+				t.Fatalf("could not locate end of generated export header")
+			}
+			header := script[:headerEnd]
+			probe := header + "\n" + `printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' "$CLOUDRIG_TS_AUTH_KEY" "$CLOUDRIG_TS_HOSTNAME" "$CLOUDRIG_IDLE_MIN" "$CLOUDRIG_MAX_SESSION_HOURS" "$CLOUDRIG_SUNSHINE_USER" "$CLOUDRIG_SUNSHINE_PASS" "$CLOUDRIG_GAME_RES"`
+			out, err := exec.Command("bash", "-c", probe).CombinedOutput()
+			if err != nil {
+				t.Fatalf("bash evaluation of startup header failed: %v\noutput: %s", err, out)
+			}
+			parts := strings.Split(string(out), "\x00")
+			wantVals := []string{
+				"tskey-auth-$(id)`whoami`$HOME'quote'injected",
+				"rig-$USER'01",
+				"15$(touch /tmp/pwn)",
+				"6`id`",
+				"admin'$(whoami)",
+				`p@ss'word"$HOME$(id)` + "`uname`",
+				"2560x1440",
+			}
+			if len(parts) != len(wantVals) {
+				t.Fatalf("got %d exported values, want %d", len(parts), len(wantVals))
+			}
+			for i, want := range wantVals {
+				if parts[i] != want {
+					t.Errorf("export[%d] = %q, want %q", i, parts[i], want)
+				}
+			}
+		}
+	}
+}
+
+func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash behavioral test runs on Unix")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	script, err := BuildStartupScript(&config.Env{})
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	startIdx := strings.Index(script, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`)
+	endIdx := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	if startIdx == -1 || endIdx == -1 || startIdx >= endIdx {
+		t.Fatalf("failed to extract bootstrap guard & validation section")
+	}
+	section := script[startIdx:endIdx]
+
+	t.Run("reboot guard exits cleanly when ready file exists", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		custom := strings.Replace(section, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom+"\necho SHOULD_NOT_RUN\n")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected clean exit 0, got %v\noutput: %s", err, out)
+		}
+		if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+			t.Fatalf("expected script to exit before continuing, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "cloudrig-ready") {
+			t.Errorf("expected skip message mentioning cloudrig-ready, got:\n%s", out)
+		}
+	})
+
+	t.Run("validates resolution and watchdog integers with fallbacks", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		readyFile := filepath.Join(tmpDir, "missing-ready")
+		custom := strings.Replace(section, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+
+		cases := []struct {
+			name     string
+			res      string
+			idle     string
+			maxH     string
+			wantRes  string
+			wantW    string
+			wantH    string
+			wantIdle string
+			wantMaxH string
+		}{
+			{
+				name:     "valid custom values",
+				res:      "2560x1440",
+				idle:     "30",
+				maxH:     "12",
+				wantRes:  "2560x1440",
+				wantW:    "2560",
+				wantH:    "1440",
+				wantIdle: "30",
+				wantMaxH: "12",
+			},
+			{
+				name:     "zero watchdog limits and leading zeros",
+				res:      "3840x2160",
+				idle:     "0",
+				maxH:     "08",
+				wantRes:  "3840x2160",
+				wantW:    "3840",
+				wantH:    "2160",
+				wantIdle: "0",
+				wantMaxH: "8",
+			},
+			{
+				name:     "empty values fall back to defaults",
+				res:      "",
+				idle:     "",
+				maxH:     "",
+				wantRes:  "1920x1080",
+				wantW:    "1920",
+				wantH:    "1080",
+				wantIdle: "15",
+				wantMaxH: "6",
+			},
+			{
+				name:     "malformed injection values fall back to defaults",
+				res:      "1920x1080; whoami",
+				idle:     "15$(id)",
+				maxH:     "-4",
+				wantRes:  "1920x1080",
+				wantW:    "1920",
+				wantH:    "1080",
+				wantIdle: "15",
+				wantMaxH: "6",
+			},
+			{
+				name:     "zero width resolution falls back",
+				res:      "0x1080",
+				idle:     "abc",
+				maxH:     "6`id`",
+				wantRes:  "1920x1080",
+				wantW:    "1920",
+				wantH:    "1080",
+				wantIdle: "15",
+				wantMaxH: "6",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				probe := custom + "\n" + `printf 'RESULT=%s|%s|%s|%s|%s\n' "$GAME_RES" "$GAME_RES_W" "$GAME_RES_H" "$IDLE_MIN" "$MAX_SESSION_HOURS"`
+				cmd := exec.Command("bash", "-euo", "pipefail", "-c", probe)
+				cmd.Env = append(os.Environ(),
+					"CLOUDRIG_GAME_RES="+tc.res,
+					"CLOUDRIG_IDLE_MIN="+tc.idle,
+					"CLOUDRIG_MAX_SESSION_HOURS="+tc.maxH,
+				)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("bash validation failed: %v\noutput: %s", err, out)
+				}
+				want := "RESULT=" + strings.Join([]string{tc.wantRes, tc.wantW, tc.wantH, tc.wantIdle, tc.wantMaxH}, "|")
+				if !strings.Contains(string(out), want) {
+					t.Fatalf("expected output to contain %q, got:\n%s", want, out)
+				}
+			})
+		}
+	})
+
+	t.Run("watchdog config parser safely validates allowed keys without sourcing", func(t *testing.T) {
+		parserStart := strings.Index(script, "if [[ -r /etc/cloudrig-watchdog.conf ]]; then")
+		parserEnd := strings.Index(script, `STATE="/var/lib/cloudrig-watchdog"`)
+		if parserStart == -1 || parserEnd == -1 || parserStart >= parserEnd {
+			t.Fatalf("failed to extract watchdog config parser section")
+		}
+		parserSection := script[parserStart:parserEnd]
+
+		tmpDir := t.TempDir()
+		confPath := filepath.Join(tmpDir, "cloudrig-watchdog.conf")
+		pwnPath := filepath.Join(tmpDir, "pwned")
+		confContent := strings.Join([]string{
+			"# comment line",
+			"IFACE='wg0'",
+			"IDLE_LIMIT='08'",
+			`MAX_SESSION_HOURS="12"`,
+			"THRESHOLD=512000\r",
+			"RX_THRESHOLD='invalid$(touch " + pwnPath + ")'",
+			"BOOT_GRACE='25'",
+			"STEAM_QUIET='$(touch " + pwnPath + ")'",
+			"UNKNOWN_KEY='$(touch " + pwnPath + ")'",
+			"$(touch " + pwnPath + ")=1",
+		}, "\n") + "\n"
+		if err := os.WriteFile(confPath, []byte(confContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		custom := strings.ReplaceAll(parserSection, "/etc/cloudrig-watchdog.conf", confPath)
+		probe := custom + "\n" + `printf 'PARSED=%s|%s|%s|%s|%s|%s|%s\n' "$IFACE" "$IDLE_LIMIT" "$MAX_SESSION_HOURS" "$THRESHOLD" "$RX_THRESHOLD" "$BOOT_GRACE" "$STEAM_QUIET"`
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", probe)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("watchdog parser failed: %v\noutput: %s", err, out)
+		}
+		if _, statErr := os.Stat(pwnPath); statErr == nil {
+			t.Fatalf("watchdog config parser executed injected command (created %s)", pwnPath)
+		}
+		want := "PARSED=wg0|8|12|512000|10485760|25|10"
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("expected output to contain %q, got:\n%s", want, out)
+		}
+	})
+}
 
 type captureTransport struct {
 	reqs []*http.Request
@@ -112,6 +399,451 @@ func TestHelpers(t *testing.T) {
 	}
 	if got := SchedulePolicyName("cloudrig-box"); got != "cloudrig-box-daily-stop" {
 		t.Fatalf("SchedulePolicyName got %q", got)
+	}
+}
+
+func newMockGCPClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	c := &Client{
+		Project:      "test-proj",
+		HTTP:         srv.Client(),
+		BaseURL:      srv.URL,
+		pollInterval: 5 * time.Millisecond,
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+	return c, srv
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func TestDoJSONReturnsTyped404Error(t *testing.T) {
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":404,"message":"not found"}}`, http.StatusNotFound)
+	})
+	code, err := c.doJSON(context.Background(), http.MethodGet, c.baseURL()+"/projects/test-proj/zones/us-central1-a/instances/missing", nil, nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("status code = %d, want 404", code)
+	}
+	if err == nil {
+		t.Fatalf("expected non-nil error on HTTP 404")
+	}
+	if !IsNotFound(err) {
+		t.Fatalf("expected IsNotFound(err) == true, got false (err=%v)", err)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected *APIError with StatusCode 404, got %T %v", err, err)
+	}
+}
+
+func TestZonalURLRejectsEmptyZone(t *testing.T) {
+	var hits int
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	})
+	c.Zone = ""
+	if _, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", "cloudrig-box"); err == nil {
+		t.Fatalf("expected error from computeURL with empty zone")
+	}
+	if _, err := c.EnsureGamesDisk(context.Background(), "cloudrig-box", 100, "pd-balanced"); err == nil {
+		t.Fatalf("expected EnsureGamesDisk to reject empty zone")
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP requests when zone is empty, got %d", hits)
+	}
+}
+
+func TestWaitOpAndWaitGlobalOpRejectEmptyNameAndFailFastOn404(t *testing.T) {
+	var hits int
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.Error(w, "operation not found", http.StatusNotFound)
+	})
+	c.Zone = "asia-southeast1-b"
+
+	if err := c.waitOp(context.Background(), ""); err == nil {
+		t.Fatalf("waitOp should reject empty operation name")
+	}
+	if err := c.waitGlobalOp(context.Background(), "   "); err == nil {
+		t.Fatalf("waitGlobalOp should reject empty operation name")
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP hits for empty operation names, got %d", hits)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := c.waitOp(ctx, "op-missing")
+	if !IsNotFound(err) {
+		t.Fatalf("waitOp on 404: expected typed 404 error, got %v", err)
+	}
+	err = c.waitGlobalOp(ctx, "global-op-missing")
+	if !IsNotFound(err) {
+		t.Fatalf("waitGlobalOp on 404: expected typed 404 error, got %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("expected exactly 2 HTTP hits (no retry/polling on 404), got %d", hits)
+	}
+}
+
+func TestMutatorsFailImmediatelyOn404(t *testing.T) {
+	var hits int
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		switch r.URL.Path {
+		case "/projects/test-proj/zones/us-central1-a/instances/box":
+			if r.Method == http.MethodGet {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "box",
+					"status": "TERMINATED",
+				})
+				return
+			}
+		case "/projects/test-proj/zones/us-central1-a/disks/box-games":
+			if r.Method == http.MethodGet {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "box-games",
+					"sizeGb": "100",
+				})
+				return
+			}
+		}
+		http.Error(w, "not found", http.StatusNotFound)
+	})
+	c.Zone = "us-central1-a"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := c.StartInstance(ctx, "box"); !IsNotFound(err) {
+		t.Fatalf("StartInstance on 404: got %v, want typed 404", err)
+	}
+	if err := c.StopInstance(ctx, "box"); !IsNotFound(err) {
+		t.Fatalf("StopInstance on 404: got %v, want typed 404", err)
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_INSTANCE_NAME": "box",
+		"GCP_MACHINE_TYPE":  "g2-standard-4",
+		"GCP_DISK_GB":       "60",
+		"GCP_GAMES_DISK_GB": "100",
+		"GCP_DISK_TYPE":     "pd-balanced",
+		"GCP_NETWORK_TIER":  "STANDARD",
+		"GCP_SPOT":          "1",
+		"VM_OS_MODE":        "linux",
+	}}
+	if err := c.CreateInstance(ctx, env); !IsNotFound(err) {
+		t.Fatalf("CreateInstance on 404: got %v, want typed 404", err)
+	}
+	if _, err := c.CreateImageFromBootDisk(ctx, "box", "img-test"); !IsNotFound(err) {
+		t.Fatalf("CreateImageFromBootDisk on 404: got %v, want typed 404", err)
+	}
+}
+
+func TestDeleteInstanceAndDiskWithEmptyZone(t *testing.T) {
+	t.Run("resolves zone from aggregated inventory and deletes", func(t *testing.T) {
+		var mu sync.Mutex
+		var paths []string
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			if strings.Contains(r.URL.Path, "/zones//") {
+				t.Errorf("malformed empty-zone URL sent: %s", r.URL.Path)
+			}
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/instances":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-b": map[string]any{
+							"instances": []map[string]any{{"name": "cloudrig-box", "status": "RUNNING"}},
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/operations/op-del-vm":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/disks":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-c": map[string]any{
+							"disks": []map[string]any{{"name": "cloudrig-box-games", "sizeGb": "100"}},
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/operations/op-del-disk":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-disk", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+
+		c.Zone = ""
+		if err := c.DeleteInstance(context.Background(), "cloudrig-box"); err != nil {
+			t.Fatalf("DeleteInstance failed: %v", err)
+		}
+		if c.Zone != "asia-southeast1-b" {
+			t.Fatalf("expected resolved VM zone asia-southeast1-b, got %q", c.Zone)
+		}
+
+		// Reset zone to test independent disk resolution
+		c.Zone = ""
+		if err := c.DeleteDisk(context.Background(), "cloudrig-box-games"); err != nil {
+			t.Fatalf("DeleteDisk failed: %v", err)
+		}
+		if c.Zone != "asia-southeast1-c" {
+			t.Fatalf("expected resolved disk zone asia-southeast1-c, got %q", c.Zone)
+		}
+	})
+
+	t.Run("missing resource in any zone succeeds without malformed URL", func(t *testing.T) {
+		var sawDelete bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/zones//") {
+				t.Errorf("malformed empty-zone URL sent: %s", r.URL.Path)
+			}
+			if r.Method == http.MethodDelete {
+				sawDelete = true
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": map[string]any{}})
+		})
+
+		c.Zone = ""
+		if err := c.DeleteInstance(context.Background(), "nonexistent"); err != nil {
+			t.Fatalf("DeleteInstance missing resource returned error: %v", err)
+		}
+		if err := c.DeleteDisk(context.Background(), "nonexistent-games"); err != nil {
+			t.Fatalf("DeleteDisk missing resource returned error: %v", err)
+		}
+		if sawDelete {
+			t.Fatalf("expected no DELETE request when resource does not exist in inventory")
+		}
+	})
+}
+
+func TestEmptyZoneResolutionAcrossLifecycleMethods(t *testing.T) {
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/zones//") {
+			t.Errorf("malformed empty-zone URL sent: %s", r.URL.Path)
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/instances":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": map[string]any{
+					"zones/asia-southeast1-b": map[string]any{
+						"instances": []map[string]any{{"name": "cloudrig-box", "status": "TERMINATED"}},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/disks":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": map[string]any{
+					"zones/asia-southeast1-b": map[string]any{
+						"disks": []map[string]any{{"name": "cloudrig-box-games", "sizeGb": "100"}},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": []map[string]any{
+					{"name": "us-central1-a", "status": "UP"},
+					{"name": "asia-southeast1-a", "status": "UP"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/start":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-start"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/stop":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-stop"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/serialPort":
+			writeJSON(w, http.StatusOK, map[string]any{"contents": "boot log line"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "sizeGb": "100"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games/resize":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games/createSnapshot":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-a/disks":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-restore"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/regions/asia-southeast1/resourcePolicies":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-policy"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/addResourcePolicies":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-attach"})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	})
+	ctx := context.Background()
+
+	c.Zone = ""
+	if err := c.StartInstance(ctx, "cloudrig-box"); err != nil || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("StartInstance: err=%v zone=%q", err, c.Zone)
+	}
+
+	c.Zone = ""
+	if err := c.StopInstance(ctx, "cloudrig-box"); err != nil || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("StopInstance: err=%v zone=%q", err, c.Zone)
+	}
+
+	c.Zone = ""
+	out, err := c.GetSerialPortOutput(ctx, "cloudrig-box")
+	if err != nil || out != "boot log line" || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("GetSerialPortOutput: err=%v out=%q zone=%q", err, out, c.Zone)
+	}
+
+	c.Zone = ""
+	if err := c.ResizeDisk(ctx, "cloudrig-box-games", 200); err != nil || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("ResizeDisk: err=%v zone=%q", err, c.Zone)
+	}
+
+	c.Zone = ""
+	snap, err := c.CreateGamesSnapshot(ctx, "cloudrig-box")
+	if err != nil || snap == "" || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("CreateGamesSnapshot: err=%v snap=%q zone=%q", err, snap, c.Zone)
+	}
+
+	c.Zone = ""
+	c.Region = "asia-southeast1"
+	ref, err := c.RestoreGamesDiskFromSnapshot(ctx, "cloudrig-box", "snap-1", 150, "pd-balanced")
+	if err != nil || ref != "zones/asia-southeast1-a/disks/cloudrig-box-games" || c.Zone != "asia-southeast1-a" {
+		t.Fatalf("RestoreGamesDiskFromSnapshot: err=%v ref=%q zone=%q", err, ref, c.Zone)
+	}
+
+	c.Zone = ""
+	c.Region = ""
+	if err := c.AttachDailyStopSchedule(ctx, "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur"); err != nil || c.Zone != "asia-southeast1-b" {
+		t.Fatalf("AttachDailyStopSchedule: err=%v zone=%q", err, c.Zone)
+	}
+}
+
+func TestRegionPreferenceAndMultiZoneAmbiguity(t *testing.T) {
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/projects/test-proj/aggregated/instances":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": map[string]any{
+					"zones/us-central1-a": map[string]any{
+						"instances": []map[string]any{{"name": "dup-vm", "status": "RUNNING"}},
+					},
+					"zones/asia-southeast1-b": map[string]any{
+						"instances": []map[string]any{{"name": "dup-vm", "status": "RUNNING"}},
+					},
+				},
+			})
+		case "/projects/test-proj/aggregated/disks":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": map[string]any{
+					"zones/asia-southeast1-a": map[string]any{
+						"disks": []map[string]any{{"name": "dup-disk", "sizeGb": "100"}},
+					},
+					"zones/asia-southeast1-b": map[string]any{
+						"disks": []map[string]any{{"name": "dup-disk", "sizeGb": "100"}},
+					},
+				},
+			})
+		default:
+			http.Error(w, "unexpected: "+r.URL.Path, http.StatusNotFound)
+		}
+	})
+
+	// Region prefers matching zone across regions
+	c.Zone = ""
+	c.Region = "asia-southeast1"
+	zone, found, err := c.resolveInstanceZone(context.Background(), "dup-vm")
+	if err != nil || !found || zone != "asia-southeast1-b" {
+		t.Fatalf("expected regional preference asia-southeast1-b, got zone=%q found=%v err=%v", zone, found, err)
+	}
+
+	// Without region disambiguation, duplicate instance across zones returns ambiguity error listing both zones
+	c.Zone = ""
+	c.Region = ""
+	err = c.StopInstance(context.Background(), "dup-vm")
+	if err == nil {
+		t.Fatalf("expected ambiguity error for duplicate instance across zones")
+	}
+	if !strings.Contains(err.Error(), "asia-southeast1-b") || !strings.Contains(err.Error(), "us-central1-a") {
+		t.Fatalf("ambiguity error should list matching zones, got: %v", err)
+	}
+
+	// Duplicate disk within the same region returns ambiguity error listing both zones
+	c.Zone = ""
+	c.Region = "asia-southeast1"
+	err = c.DeleteDisk(context.Background(), "dup-disk")
+	if err == nil {
+		t.Fatalf("expected ambiguity error for duplicate disk in same region")
+	}
+	if !strings.Contains(err.Error(), "asia-southeast1-a") || !strings.Contains(err.Error(), "asia-southeast1-b") {
+		t.Fatalf("ambiguity error should list matching zones, got: %v", err)
+	}
+}
+
+func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
+	var createdDisk, createdPolicy bool
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/missing":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/box-games":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks":
+			createdDisk = true
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-disk"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-create-disk":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-disk", "status": "DONE"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/box-daily-stop":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies":
+			createdPolicy = true
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/missing":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/missing":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/missing":
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/missing-daily-stop":
+			http.Error(w, "not found", http.StatusNotFound)
+		default:
+			http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+		}
+	})
+	c.Zone = "us-central1-a"
+	c.Region = "us-central1"
+	ctx := context.Background()
+
+	st, err := c.GetStatus(ctx, "missing")
+	if err != nil || st.Exists || st.Status != "NOT_FOUND" {
+		t.Fatalf("GetStatus on 404: st=%+v err=%v", st, err)
+	}
+	if _, err := c.EnsureGamesDisk(ctx, "box", 100, "pd-balanced"); err != nil || !createdDisk {
+		t.Fatalf("EnsureGamesDisk on 404: err=%v createdDisk=%v", err, createdDisk)
+	}
+	if _, err := c.EnsureDailyStopSchedule(ctx, "box", "0 4 * * *", "UTC"); err != nil || !createdPolicy {
+		t.Fatalf("EnsureDailyStopSchedule on 404: err=%v createdPolicy=%v", err, createdPolicy)
+	}
+	if err := c.DeleteInstance(ctx, "missing"); err != nil {
+		t.Fatalf("DeleteInstance on 404: err=%v", err)
+	}
+	if err := c.DeleteDisk(ctx, "missing"); err != nil {
+		t.Fatalf("DeleteDisk on 404: err=%v", err)
+	}
+	if err := c.DeleteSnapshot(ctx, "missing"); err != nil {
+		t.Fatalf("DeleteSnapshot on 404: err=%v", err)
+	}
+	if err := c.DeleteDailyStopSchedule(ctx, "missing"); err != nil {
+		t.Fatalf("DeleteDailyStopSchedule on 404: err=%v", err)
 	}
 }
 
