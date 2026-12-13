@@ -3,9 +3,12 @@
 package aws
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,6 +140,22 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 //   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
+func gzipUserData(script string) ([]byte, error) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, fmt.Errorf("init gzip writer: %w", err)
+	}
+	if _, err := io.WriteString(gw, script); err != nil {
+		_ = gw.Close()
+		return nil, fmt.Errorf("compress user-data: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize compressed user-data: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 func CreateInstance(ctx context.Context, env *config.Env) error {
 	region := env.Get("AWS_REGION")
 	name := env.Get("AWS_INSTANCE_NAME")
@@ -147,7 +166,8 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 
 	var amiID string
-	var userData string
+	var userDataBytes []byte
+	userDataScheme := "file://"
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
@@ -160,9 +180,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			userData = gcp.BuildWindowsReinstallScript(env, false)
+			userDataBytes = []byte(gcp.BuildWindowsReinstallScript(env, false))
 		} else {
-			userData = "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+			userDataBytes = []byte("<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n")
 		}
 	} else {
 		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
@@ -177,11 +197,18 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		if err != nil {
 			return err
 		}
-		userData = script
+		// Gzip Linux user-data and pass via fileb:// so EC2 cloud-init decompresses
+		// it natively with ample headroom under EC2's 16,384-byte limit.
+		compressed, err := gzipUserData(script)
+		if err != nil {
+			return err
+		}
+		userDataBytes = compressed
+		userDataScheme = "fileb://"
 	}
 
-	if len(userData) > maxUserDataBytes {
-		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	if len(userDataBytes) > maxUserDataBytes {
+		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userDataBytes), maxUserDataBytes)
 	}
 
 	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*")
@@ -199,7 +226,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	if _, err := tmpFile.WriteString(userData); err != nil {
+	if _, err := tmpFile.Write(userDataBytes); err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write user-data temp file: %w", err)
 	}
@@ -219,7 +246,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", blockDev,
-		"--user-data", "file://" + tmpPath,
+		"--user-data", userDataScheme + tmpPath,
 		"--tag-specifications", tags,
 	}
 	if keyName != "" {
