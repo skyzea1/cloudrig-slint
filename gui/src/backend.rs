@@ -6,8 +6,42 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 20 * 60;
+
+#[derive(Debug, Clone, Default)]
+pub struct ActionCancelHandle {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ActionCancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+fn default_action_timeout() -> Duration {
+    std::env::var("CLOUDRIG_ACTION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_ACTION_TIMEOUT_SECS))
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -496,7 +530,90 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
     None
 }
 
-/// Simplifies noisy Python/CLI tracebacks into a single concise diagnostic line.
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_json_error_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let brace_idx = trimmed.find('{')?;
+    let prefix = trimmed[..brace_idx].trim().trim_end_matches(':').trim();
+    let json_part = trimmed[brace_idx..].trim();
+    let val: serde_json::Value = serde_json::from_str(json_part).ok()?;
+    let obj = val.as_object()?;
+
+    // Do not hijack valid NDJSON events that have a non-empty "t" field.
+    if obj
+        .get("t")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+
+    let summary = if let Some(err_obj) = obj.get("error").and_then(|v| v.as_object()) {
+        let code = err_obj.get("code").and_then(|v| v.as_i64());
+        let status = err_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let first_err = err_obj
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_object());
+        let reason = first_err
+            .and_then(|e| e.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| first_err.and_then(|e| e.get("message")).and_then(|v| v.as_str()))
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+
+        let mut tags = Vec::new();
+        if let Some(c) = code {
+            tags.push(c.to_string());
+        }
+        if let Some(st) = status {
+            tags.push(st.to_string());
+        }
+        if let Some(r) = reason {
+            if status.is_none_or(|st| !st.eq_ignore_ascii_case(r)) {
+                tags.push(r.to_string());
+            }
+        }
+
+        match (tags.is_empty(), message) {
+            (false, Some(msg)) => format!("({}) {}", tags.join(" "), msg),
+            (false, None) => format!("({})", tags.join(" ")),
+            (true, Some(msg)) => msg,
+            (true, None) => collapse_whitespace(json_part),
+        }
+    } else if let Some(msg) = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("error").and_then(|v| v.as_str()))
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+    {
+        msg
+    } else {
+        collapse_whitespace(json_part)
+    };
+
+    if prefix.is_empty() {
+        Some(summary)
+    } else {
+        Some(format!("{prefix}: {summary}"))
+    }
+}
+
+/// Simplifies noisy Python/CLI tracebacks and multi-line JSON errors into a single concise diagnostic line.
 pub fn clean_log_message(raw: &str) -> String {
     if raw.contains("ModuleNotFoundError: No module named 'awscli'") {
         return "AWS CLI is broken (missing Python awscli module). Install AWS CLI v2 in Config -> Tools & Updates."
@@ -512,11 +629,25 @@ pub fn clean_log_message(raw: &str) -> String {
             return last.to_string();
         }
     }
-    raw.lines().next().unwrap_or(raw).trim().to_string()
+    if let Some(json_summary) = extract_json_error_summary(raw) {
+        return json_summary;
+    }
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(raw.trim());
+    if first == "{" || first == "[" {
+        return collapse_whitespace(raw);
+    }
+    first.to_string()
 }
 
 /// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
 fn extract_clean_stderr(raw_stderr: &str) -> String {
+    if let Some(json_summary) = extract_json_error_summary(raw_stderr) {
+        return json_summary;
+    }
     let mut messages = Vec::new();
     for line in raw_stderr.lines() {
         let trimmed = line.trim();
@@ -524,10 +655,16 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
             continue;
         }
         if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
-            if !ev.text.is_empty() {
-                messages.push(clean_log_message(&ev.text));
+            if !ev.t.is_empty() {
+                if !ev.text.is_empty() {
+                    messages.push(clean_log_message(&ev.text));
+                }
+                continue;
             }
-        } else if !trimmed.starts_with('{') {
+        }
+        if let Some(json_summary) = extract_json_error_summary(trimmed) {
+            messages.push(json_summary);
+        } else {
             messages.push(clean_log_message(trimmed));
         }
     }
@@ -538,14 +675,32 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
     }
 }
 
-pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
+pub fn run_action(
+    tx: Sender<BackendEvent>,
+    args: Vec<String>,
+    label: impl Into<String>,
+    cancel: ActionCancelHandle,
+) {
     let label = label.into();
     let bin = find_backend();
-    thread::spawn(move || {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("--json".to_string());
+    full_args.extend(args);
+    run_action_with_options(tx, bin, full_args, label, default_action_timeout(), cancel);
+}
 
+pub fn run_action_with_options(
+    tx: Sender<BackendEvent>,
+    bin: PathBuf,
+    args: Vec<String>,
+    label: impl Into<String>,
+    timeout: Duration,
+    cancel: ActionCancelHandle,
+) {
+    let label = label.into();
+    thread::spawn(move || {
         let mut cmd = hidden_command(&bin);
-        cmd.arg("--json")
-            .args(&args)
+        cmd.args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -561,61 +716,122 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
             }
         };
 
-        let mut last_error_text = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
-                    if !ev.text.is_empty() {
-                        if ev.t == "error" {
-                            last_error_text = ev.text.clone();
-                        }
-                        let prefix = if ev.t == "error" {
-                            "[ERROR]"
-                        } else if ev.t == "warn" {
-                            "[WARN]"
-                        } else if ev.state == "ok" {
-                            "[OK]"
-                        } else {
-                            "[INFO]"
-                        };
-                        let _ = tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+        // Drain stdout concurrently on a helper thread so child never deadlocks on pipe buffers.
+        let stdout_tx = tx.clone();
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
                     }
-                } else {
-                    last_error_text = trimmed.to_string();
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
                 }
-            }
-        }
+            })
+        });
 
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+        // Drain stderr concurrently on a helper thread.
+        let stderr_tx = tx.clone();
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            thread::spawn(move || {
+                let mut last_error_text = String::new();
+                let mut raw_non_ndjson = Vec::new();
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
+                        if !ev.t.is_empty() {
+                            if !ev.text.is_empty() {
+                                let clean = clean_log_message(&ev.text);
+                                if ev.t == "error" {
+                                    last_error_text = clean.clone();
+                                }
+                                let prefix = if ev.t == "error" {
+                                    "[ERROR]"
+                                } else if ev.t == "warn" {
+                                    "[WARN]"
+                                } else if ev.state == "ok" {
+                                    "[OK]"
+                                } else {
+                                    "[INFO]"
+                                };
+                                let _ = stderr_tx.send(BackendEvent::LogLine(format!(
+                                    "{prefix} {clean}"
+                                )));
+                            }
+                            continue;
+                        }
+                    }
+                    let clean = clean_log_message(trimmed);
+                    raw_non_ndjson.push(line);
+                    last_error_text = clean.clone();
+                    let _ = stderr_tx.send(BackendEvent::LogLine(clean));
                 }
+                if !raw_non_ndjson.is_empty() {
+                    let joined = raw_non_ndjson.join("\n");
+                    if let Some(json_summary) = extract_json_error_summary(&joined) {
+                        last_error_text = json_summary;
+                    }
+                }
+                last_error_text
+            })
+        });
+
+        let started = Instant::now();
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        let _ = child.kill();
+                        break child.wait();
+                    }
+                    if started.elapsed() >= timeout {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait();
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => break Err(e),
             }
-        }
-
-        let status = child.wait();
-        let ok = status.map(|s| s.success()).unwrap_or(false);
-
-        let hint = if ok {
-            None
-        } else {
-            translate_error_hint(&last_error_text)
         };
-        let message = if ok {
-            format!("{label} completed.")
-        } else if !last_error_text.is_empty() {
-            format!("{label} failed: {last_error_text}")
+
+        let (ok, message, hint) = if cancelled {
+            (false, format!("{label} cancelled."), None)
+        } else if timed_out {
+            (
+                false,
+                format!("{label} timed out after {}s.", timeout.as_secs()),
+                Some("The operation exceeded its timeout and was terminated. Check Logs or retry.".to_string()),
+            )
         } else {
-            format!("{label} failed.")
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let ok = exit_status.map(|s| s.success()).unwrap_or(false);
+            let hint = if ok {
+                None
+            } else {
+                translate_error_hint(&last_error_text)
+            };
+            let message = if ok {
+                format!("{label} completed.")
+            } else if !last_error_text.is_empty() {
+                format!("{label} failed: {last_error_text}")
+            } else {
+                format!("{label} failed.")
+            };
+            (ok, message, hint)
         };
 
         let _ = tx.send(BackendEvent::ActionFinished {
@@ -645,90 +861,136 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
-    thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
+fn status_result_to_event(
+    provider: Provider,
+    generation: u64,
+    res: Result<String, String>,
+) -> BackendEvent {
+    match res {
         Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
-            Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse status JSON: {e}"
-                )));
-            }
+            Ok(status) => BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                status,
+            },
+            Err(e) => BackendEvent::StatusError {
+                provider,
+                generation,
+                error: format!("Could not parse status JSON: {e}"),
+            },
         },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
+        Err(e) => BackendEvent::StatusError {
+            provider,
+            generation,
+            error: clean_log_message(&e),
+        },
+    }
 }
 
-pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
-    thread::spawn(move || match run_json_cmd(&["gcp", "discover", "--json"]) {
+fn gcp_discover_result_to_event(generation: u64, res: Result<String, String>) -> BackendEvent {
+    match res {
         Ok(raw) => match serde_json::from_str::<GcpDiscovery>(&raw) {
-            Ok(disc) => {
-                let _ = tx.send(BackendEvent::GcpDiscovered(disc));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse GCP discovery JSON: {e}"
-                )));
-            }
+            Ok(discovery) => BackendEvent::GcpDiscovered {
+                generation,
+                discovery,
+            },
+            Err(e) => BackendEvent::GcpDiscoverError {
+                generation,
+                error: format!("Could not parse GCP discovery JSON: {e}"),
+            },
         },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
+        Err(e) => BackendEvent::GcpDiscoverError {
+            generation,
+            error: clean_log_message(&e),
+        },
+    }
 }
 
-pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
-    thread::spawn(move || match run_json_cmd(&["aws", "discover", "--json"]) {
+fn aws_discover_result_to_event(generation: u64, res: Result<String, String>) -> BackendEvent {
+    match res {
         Ok(raw) => match serde_json::from_str::<AwsDiscovery>(&raw) {
-            Ok(disc) => {
-                let _ = tx.send(BackendEvent::AwsDiscovered(disc));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse AWS discovery JSON: {e}"
-                )));
-            }
+            Ok(discovery) => BackendEvent::AwsDiscovered {
+                generation,
+                discovery,
+            },
+            Err(e) => BackendEvent::AwsDiscoverError {
+                generation,
+                error: format!("Could not parse AWS discovery JSON: {e}"),
+            },
         },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
+        Err(e) => BackendEvent::AwsDiscoverError {
+            generation,
+            error: clean_log_message(&e),
+        },
+    }
+}
+
+fn quota_result_to_event(
+    provider: Provider,
+    generation: u64,
+    res: Result<String, String>,
+) -> BackendEvent {
+    match res {
+        Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
+            Ok(report) => BackendEvent::QuotaLoaded {
+                provider,
+                generation,
+                report,
+            },
+            Err(e) => BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: format!("Could not parse quota JSON: {e}"),
+            },
+        },
+        Err(e) => BackendEvent::QuotaError {
+            provider,
+            generation,
+            error: clean_log_message(&e),
+        },
+    }
+}
+
+fn aws_spend_result_to_event(res: Result<String, String>) -> BackendEvent {
+    match res {
+        Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
+            Ok(rep) => BackendEvent::AwsSpendLoaded(rep),
+            Err(e) => BackendEvent::AwsSpendError(format!("Could not parse AWS spend JSON: {e}")),
+        },
+        Err(e) => BackendEvent::AwsSpendError(clean_log_message(&e)),
+    }
+}
+
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+    thread::spawn(move || {
+        let res = run_json_cmd(&[provider.as_str(), "status", "--json"]);
+        let _ = tx.send(status_result_to_event(provider, generation, res));
     });
 }
 
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
+pub fn fetch_gcp_discover(tx: Sender<BackendEvent>, generation: u64) {
+    thread::spawn(move || {
+        let res = run_json_cmd(&["gcp", "discover", "--json"]);
+        let _ = tx.send(gcp_discover_result_to_event(generation, res));
+    });
+}
+
+pub fn fetch_aws_discover(tx: Sender<BackendEvent>, generation: u64) {
+    thread::spawn(move || {
+        let res = run_json_cmd(&["aws", "discover", "--json"]);
+        let _ = tx.send(aws_discover_result_to_event(generation, res));
+    });
+}
+
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Checking live {} GPU quotas...",
             provider.short_label()
         )));
 
-        match run_json_cmd(&[provider.as_str(), "quota", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::QuotaLoaded(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse quota JSON: {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] Quota check: {e}"
-                )));
-            }
-        }
+        let res = run_json_cmd(&[provider.as_str(), "quota", "--json"]);
+        let _ = tx.send(quota_result_to_event(provider, generation, res));
     });
 }
 
@@ -738,23 +1000,8 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
             "[INFO] Fetching live AWS month-to-date spend...".to_string(),
         ));
 
-        match run_json_cmd(&["aws", "spend", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::AwsSpendLoaded(rep));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] AWS spend check: {e}"
-                )));
-            }
-        }
+        let res = run_json_cmd(&["aws", "spend", "--json"]);
+        let _ = tx.send(aws_spend_result_to_event(res));
     });
 }
 
@@ -906,4 +1153,244 @@ pub fn save_config_batch(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn clean_log_message_parses_multiline_gce_error() {
+        let raw = r#"{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+    "errors": [
+      {
+        "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+        "domain": "global",
+        "reason": "forbidden"
+      }
+    ],
+    "status": "PERMISSION_DENIED"
+  }
+}"#;
+        let cleaned = clean_log_message(raw);
+        assert_ne!(cleaned, "{");
+        assert!(!cleaned.contains('\n'), "expected single line, got: {cleaned}");
+        assert!(cleaned.contains("403"), "missing code: {cleaned}");
+        assert!(cleaned.contains("PERMISSION_DENIED"), "missing status: {cleaned}");
+        assert!(cleaned.contains("forbidden"), "missing reason: {cleaned}");
+        assert!(
+            cleaned.contains("compute.instances.start"),
+            "missing message: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn extract_clean_stderr_handles_multiline_gce_json() {
+        let raw = r#"gcp API POST https://compute.googleapis.com/x failed (503): {
+  "error": {
+    "code": 503,
+    "message": "The zone 'asia-southeast1-b' does not have enough resources available.",
+    "errors": [
+      {
+        "reason": "ZONE_RESOURCE_POOL_EXHAUSTED",
+        "message": "The zone 'asia-southeast1-b' does not have enough resources available."
+      }
+    ]
+  }
+}"#;
+        let cleaned = extract_clean_stderr(raw);
+        assert_ne!(cleaned, "{");
+        assert!(!cleaned.contains('\n'));
+        assert!(cleaned.contains("503"));
+        assert!(cleaned.contains("ZONE_RESOURCE_POOL_EXHAUSTED"));
+        assert!(cleaned.contains("does not have enough resources available"));
+        assert!(translate_error_hint(&cleaned).is_some());
+    }
+
+    #[test]
+    fn fallback_gcp_quota_json_deserializes_cleanly() {
+        let raw = r#"{
+  "provider": "gcp",
+  "project": "demo-project",
+  "region": "asia-southeast1",
+  "all_ok": false,
+  "quotas": [
+    {
+      "metric": "GPUS_ALL_REGIONS",
+      "scope": "global",
+      "limit": 0,
+      "usage": 0,
+      "available": 0,
+      "ok": false,
+      "note": "Required >= 1 for any GPU VM in any region (live check unavailable)"
+    }
+  ],
+  "console_url": "https://console.cloud.google.com/iam-admin/quotas?project=demo-project",
+  "warnings": ["GCP_PROJECT is not set"]
+}"#;
+        let rep: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        assert_eq!(rep.provider, "gcp");
+        assert!(!rep.all_ok);
+        assert_eq!(rep.quotas.len(), 1);
+        assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
+        assert_eq!(rep.warnings, vec!["GCP_PROJECT is not set"]);
+    }
+
+    #[test]
+    fn fetch_helpers_emit_paired_error_events() {
+        assert!(matches!(
+            status_result_to_event(Provider::Gcp, 3, Err("offline".into())),
+            BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            status_result_to_event(Provider::Aws, 4, Ok("not-json".into())),
+            BackendEvent::StatusError {
+                provider: Provider::Aws,
+                generation: 4,
+                ..
+            }
+        ));
+        assert!(matches!(
+            gcp_discover_result_to_event(5, Err("rate limited".into())),
+            BackendEvent::GcpDiscoverError { generation: 5, .. }
+        ));
+        assert!(matches!(
+            aws_discover_result_to_event(6, Ok("{bad".into())),
+            BackendEvent::AwsDiscoverError { generation: 6, .. }
+        ));
+        assert!(matches!(
+            quota_result_to_event(Provider::Gcp, 7, Err("no creds".into())),
+            BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: 7,
+                ..
+            }
+        ));
+        assert!(matches!(
+            aws_spend_result_to_event(Err("access denied".into())),
+            BackendEvent::AwsSpendError(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_over_128kib_stdout_while_stderr_open() {
+        let (tx, rx) = mpsc::channel();
+        let cancel = ActionCancelHandle::new();
+        // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
+        let script = r#"
+i=0
+chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+while [ "$i" -lt 2600 ]; do
+  printf '%s\n' "$chunk"
+  i=$((i + 1))
+done
+printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
+"#;
+        run_action_with_options(
+            tx,
+            PathBuf::from("/bin/sh"),
+            vec!["-c".into(), script.into()],
+            "Large Output Test",
+            Duration::from_secs(10),
+            cancel,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("action should finish without deadlocking");
+        assert!(ok, "expected ok=true, got message: {message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_timeout_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let cancel = ActionCancelHandle::new();
+        run_action_with_options(
+            tx,
+            PathBuf::from("/bin/sh"),
+            vec!["-c".into(), "sleep 5".into()],
+            "Timeout Test",
+            Duration::from_millis(150),
+            cancel,
+        );
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("timed out action should emit ActionFinished");
+        assert!(!ok);
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_cancel_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let cancel = ActionCancelHandle::new();
+        run_action_with_options(
+            tx,
+            PathBuf::from("/bin/sh"),
+            vec!["-c".into(), "sleep 5".into()],
+            "Cancel Test",
+            Duration::from_secs(10),
+            cancel.clone(),
+        );
+
+        thread::sleep(Duration::from_millis(80));
+        cancel.cancel();
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("cancelled action should emit ActionFinished");
+        assert!(!ok);
+        assert!(
+            message.contains("cancelled"),
+            "expected cancelled message, got: {message}"
+        );
+    }
 }

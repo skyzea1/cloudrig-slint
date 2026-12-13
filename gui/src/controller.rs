@@ -24,12 +24,16 @@ const DEFAULT_FX_RATE: f64 = 4.45;
 
 pub struct AppController {
     provider: Provider,
+    provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
     busy: bool,
+    saving_settings: bool,
+    saving_settings_in_flight: usize,
     updating: bool,
     checking_quota: bool,
     checking_spend: bool,
+    active_action_cancel: Option<backend::ActionCancelHandle>,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
@@ -71,12 +75,16 @@ impl AppController {
         let backend_ok = backend::backend_is_available();
         Self {
             provider: Provider::Gcp,
+            provider_generation: 0,
             currency: Currency::Myr,
             backend_ok,
             busy: false,
+            saving_settings: false,
+            saving_settings_in_flight: 0,
             updating: false,
             checking_quota: false,
             checking_spend: false,
+            active_action_cancel: None,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
@@ -133,8 +141,8 @@ impl AppController {
                 state.set_banner_text("Syncing cloud status & configuration...".into());
                 backend::fetch_config(ctrl.tx.clone());
                 backend::fetch_deps(ctrl.tx.clone());
-                backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
-                backend::fetch_gcp_discover(ctrl.tx.clone());
+                backend::fetch_status(ctrl.tx.clone(), ctrl.provider, ctrl.provider_generation);
+                backend::fetch_gcp_discover(ctrl.tx.clone(), ctrl.provider_generation);
                 backend::fetch_snapshots(ctrl.tx.clone());
             }
 
@@ -692,7 +700,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.checking_quota = true;
                     ui.global::<AppState>().set_checking_quota(true);
-                    backend::fetch_quota(c.tx.clone(), c.provider);
+                    backend::fetch_quota(c.tx.clone(), c.provider, c.provider_generation);
                 }
             });
         }
@@ -1077,11 +1085,13 @@ impl AppController {
                     detail,
                     refresh_cloud,
                 } => {
-                    self.busy = false;
+                    self.finish_save_settings();
+                    self.sync_busy_state(ui);
                     let state = ui.global::<AppState>();
-                    state.set_busy(false);
-                    state.set_banner_ok(ok);
-                    state.set_banner_text(message.clone().into());
+                    if !self.busy {
+                        state.set_banner_ok(ok);
+                        state.set_banner_text(message.clone().into());
+                    }
                     if ok {
                         match section.as_str() {
                             "gcp" => state.set_gcp_dirty(false),
@@ -1114,7 +1124,14 @@ impl AppController {
                         self.refresh_all(ui);
                     }
                 }
-                BackendEvent::StatusLoaded(st) => {
+                BackendEvent::StatusLoaded {
+                    provider,
+                    generation,
+                    status: st,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
+                        continue;
+                    }
                     let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                     if is_running {
                         if self.running_since.is_none() {
@@ -1125,6 +1142,24 @@ impl AppController {
                     }
                     self.status = st;
                     self.sync_hero_metrics(ui);
+                }
+                BackendEvent::StatusError {
+                    provider,
+                    generation,
+                    error,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
+                        continue;
+                    }
+                    let msg = format!("{} status sync failed: {error}", provider.short_label());
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    if let Some(hint) = backend::translate_error_hint(&error) {
+                        state.set_error_hint(hint.into());
+                    }
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::DepsLoaded(deps) => {
                     self.deps = deps;
@@ -1169,7 +1204,13 @@ impl AppController {
                     self.sync_storage_models(ui);
                     self.sync_multi_vm_and_inventory(ui);
                 }
-                BackendEvent::GcpDiscovered(disc) => {
+                BackendEvent::GcpDiscovered {
+                    generation,
+                    discovery: disc,
+                } => {
+                    if !self.is_current_provider_event(Provider::Gcp, generation) {
+                        continue;
+                    }
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
                         self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
@@ -1199,7 +1240,27 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
                 }
-                BackendEvent::AwsDiscovered(disc) => {
+                BackendEvent::GcpDiscoverError { generation, error } => {
+                    if !self.is_current_provider_event(Provider::Gcp, generation) {
+                        continue;
+                    }
+                    let msg = format!("GCP sync failed: {error}");
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    if let Some(hint) = backend::translate_error_hint(&error) {
+                        state.set_error_hint(hint.into());
+                    }
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
+                }
+                BackendEvent::AwsDiscovered {
+                    generation,
+                    discovery: disc,
+                } => {
+                    if !self.is_current_provider_event(Provider::Aws, generation) {
+                        continue;
+                    }
                     for w in &disc.warnings {
                         let clean = backend::clean_log_message(w);
                         self.push_log(ui, format!("[WARN] [BACKEND] {clean}"));
@@ -1225,17 +1286,71 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
                 }
-                BackendEvent::QuotaLoaded(rep) => {
+                BackendEvent::AwsDiscoverError { generation, error } => {
+                    if !self.is_current_provider_event(Provider::Aws, generation) {
+                        continue;
+                    }
+                    let msg = format!("AWS sync failed: {error}");
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    if let Some(hint) = backend::translate_error_hint(&error) {
+                        state.set_error_hint(hint.into());
+                    }
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
+                }
+                BackendEvent::QuotaLoaded {
+                    provider,
+                    generation,
+                    report: rep,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
+                        continue;
+                    }
                     self.checking_quota = false;
                     ui.global::<AppState>().set_checking_quota(false);
                     self.quota_report = Some(rep);
                     self.sync_quota_model(ui);
+                }
+                BackendEvent::QuotaError {
+                    provider,
+                    generation,
+                    error,
+                } => {
+                    if !self.is_current_provider_event(provider, generation) {
+                        continue;
+                    }
+                    self.checking_quota = false;
+                    let state = ui.global::<AppState>();
+                    state.set_checking_quota(false);
+                    let msg = format!("{} quota check failed: {error}", provider.short_label());
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    if let Some(hint) = backend::translate_error_hint(&error) {
+                        state.set_error_hint(hint.into());
+                    }
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::AwsSpendLoaded(rep) => {
                     self.checking_spend = false;
                     ui.global::<AppState>().set_checking_spend(false);
                     self.aws_spend = Some(rep);
                     self.sync_aws_spend(ui);
+                }
+                BackendEvent::AwsSpendError(error) => {
+                    self.checking_spend = false;
+                    let state = ui.global::<AppState>();
+                    state.set_checking_spend(false);
+                    let msg = format!("AWS spend check failed: {error}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    if let Some(hint) = backend::translate_error_hint(&error) {
+                        state.set_error_hint(hint.into());
+                    }
+                    self.show_toast(ui, false, msg.clone());
+                    self.push_ui_log(ui, "warn", msg);
                 }
                 BackendEvent::UpdateChecked(info) => {
                     self.update_info = Some(info);
@@ -1314,10 +1429,10 @@ impl AppController {
                     message,
                     error_hint,
                 } => {
-                    self.busy = false;
+                    self.finish_action();
+                    self.sync_busy_state(ui);
                     let state = ui.global::<AppState>();
                     let was_dep_install = state.get_dep_installing();
-                    state.set_busy(false);
                     state.set_dep_installing(false);
                     state.set_dep_installing_name(SharedString::default());
                     state.set_dep_install_progress(0.0);
@@ -1333,7 +1448,7 @@ impl AppController {
                         ui,
                         format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
                     );
-                    backend::fetch_status(self.tx.clone(), self.provider);
+                    backend::fetch_status(self.tx.clone(), self.provider, self.provider_generation);
                     backend::fetch_deps(self.tx.clone());
                     if ok && message.contains("Custom") {
                         backend::fetch_config(self.tx.clone());
@@ -1356,21 +1471,65 @@ impl AppController {
         }
     }
 
-    fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+    fn effective_busy(&self) -> bool {
+        self.busy || self.saving_settings
+    }
+
+    fn sync_busy_state(&self, ui: &AppWindow) {
+        ui.global::<AppState>().set_busy(self.effective_busy());
+    }
+
+    fn is_current_provider_event(&self, provider: Provider, generation: u64) -> bool {
+        self.provider == provider && self.provider_generation == generation
+    }
+
+    fn begin_action(&mut self) -> backend::ActionCancelHandle {
+        self.busy = true;
+        let handle = backend::ActionCancelHandle::new();
+        self.active_action_cancel = Some(handle.clone());
+        handle
+    }
+
+    fn finish_action(&mut self) {
+        self.busy = false;
+        self.active_action_cancel = None;
+    }
+
+    fn begin_save_settings(&mut self) {
+        self.saving_settings_in_flight = self.saving_settings_in_flight.saturating_add(1);
+        self.saving_settings = true;
+    }
+
+    fn finish_save_settings(&mut self) {
+        self.saving_settings_in_flight = self.saving_settings_in_flight.saturating_sub(1);
+        self.saving_settings = self.saving_settings_in_flight > 0;
+    }
+
+    fn switch_provider_state(&mut self, provider: Provider) -> bool {
         if self.provider == provider {
-            return;
+            return false;
         }
         self.provider = provider;
+        self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
-        self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         self.status = BoxStatus::default();
         self.running_since = None;
         self.quota_report = None;
+        self.checking_quota = false;
+        true
+    }
+
+    fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+        if !self.switch_provider_state(provider) {
+            return;
+        }
+        self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
+        state.set_checking_quota(false);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -1397,14 +1556,15 @@ impl AppController {
             format!("Syncing {} cloud status & live Spot pricing...", self.provider.short_label())
                 .into(),
         );
-        backend::fetch_status(self.tx.clone(), self.provider);
+        let gen = self.provider_generation;
+        backend::fetch_status(self.tx.clone(), self.provider, gen);
         match self.provider {
             Provider::Gcp => {
-                backend::fetch_gcp_discover(self.tx.clone());
+                backend::fetch_gcp_discover(self.tx.clone(), gen);
                 backend::fetch_snapshots(self.tx.clone());
             }
             Provider::Aws => {
-                backend::fetch_aws_discover(self.tx.clone());
+                backend::fetch_aws_discover(self.tx.clone(), gen);
             }
         }
     }
@@ -1413,14 +1573,14 @@ impl AppController {
         if !self.backend_ok || self.busy {
             return;
         }
-        self.busy = true;
+        let cancel = self.begin_action();
+        self.sync_busy_state(ui);
         self.push_ui_log(ui, "ui", format!("Action started: {label} (cloudrig {})", args.join(" ")));
         let state = ui.global::<AppState>();
-        state.set_busy(true);
         state.set_banner_ok(true);
         state.set_banner_text(format!("Running {label}...").into());
         state.set_error_hint(SharedString::default());
-        backend::run_action(self.tx.clone(), args, label);
+        backend::run_action(self.tx.clone(), args, label, cancel);
     }
 
     fn start_update(&mut self, ui: &AppWindow) {
@@ -1808,11 +1968,13 @@ impl AppController {
         if !self.backend_ok || entries.is_empty() {
             return;
         }
-        self.busy = true;
-        let state = ui.global::<AppState>();
-        state.set_busy(true);
-        state.set_banner_ok(true);
-        state.set_banner_text(format!("Saving {section_label} to .env...").into());
+        self.begin_save_settings();
+        self.sync_busy_state(ui);
+        if !self.busy {
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(true);
+            state.set_banner_text(format!("Saving {section_label} to .env...").into());
+        }
         backend::save_config_batch(
             self.tx.clone(),
             section.to_string(),
@@ -3626,5 +3788,57 @@ impl AppController {
         state.set_log_error_count(error_count);
         state.set_all_logs(ModelRc::new(VecModel::from(filtered)));
         state.set_recent_logs(ModelRc::new(VecModel::from(recent)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_saved_keeps_busy_true_while_action_active() {
+        let mut ctrl = AppController::new();
+        assert!(!ctrl.effective_busy());
+
+        let _cancel = ctrl.begin_action();
+        assert!(ctrl.busy);
+        assert!(ctrl.effective_busy());
+
+        ctrl.begin_save_settings();
+        assert!(ctrl.saving_settings);
+        assert!(ctrl.effective_busy());
+
+        ctrl.finish_save_settings();
+        assert!(!ctrl.saving_settings);
+        assert!(ctrl.busy, "SettingsSaved must not clear active action lock");
+        assert!(ctrl.effective_busy());
+
+        ctrl.finish_action();
+        assert!(!ctrl.busy);
+        assert!(!ctrl.effective_busy());
+    }
+
+    #[test]
+    fn provider_switch_increments_generation_and_rejects_stale_events() {
+        let mut ctrl = AppController::new();
+        assert_eq!(ctrl.provider, Provider::Gcp);
+        let gcp_gen = ctrl.provider_generation;
+        ctrl.checking_quota = true;
+
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(ctrl.switch_provider_state(Provider::Aws));
+        assert_eq!(ctrl.provider, Provider::Aws);
+        assert_eq!(ctrl.provider_generation, gcp_gen + 1);
+        assert!(!ctrl.checking_quota, "switching provider should reset checking_quota");
+
+        // Late responses from the previous provider/generation must be discarded.
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(!ctrl.is_current_provider_event(Provider::Aws, gcp_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Aws, ctrl.provider_generation));
+
+        // Switching back to GCP must still reject the original GCP generation.
+        assert!(ctrl.switch_provider_state(Provider::Gcp));
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, ctrl.provider_generation));
     }
 }
