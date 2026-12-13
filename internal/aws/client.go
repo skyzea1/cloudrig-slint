@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 // CreateOptions customizes AWS EC2 instance creation (e.g. one-shot On-Demand override).
@@ -217,18 +217,7 @@ func consumeTerminatedVolumes(region, name string) []string {
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
 // Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
 func FindAWSCLI() string {
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return "aws"
+	return toolpath.Command("aws")
 }
 
 const maxUserDataBytes = 16384
@@ -272,6 +261,16 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 		return nil, err
 	}
 	return runAWSFunc(ctx, region, args...)
+}
+
+func wrapEC2PowerShellUserData(script string) (string, error) {
+	if strings.Contains(strings.ToLower(script), "</powershell>") {
+		return "", fmt.Errorf("windows boot script must not contain closing </powershell> tag")
+	}
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
+	return "<powershell>\n" + script + "</powershell>\n", nil
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
@@ -408,12 +407,12 @@ func normalizeRFC3339(raw string) string {
 	return s
 }
 
-func buildWindowsUserData(env *config.Env, customAMI string) string {
+func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	if strings.TrimSpace(customAMI) == "" {
 		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
-		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript)
+		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript), nil
 	}
-	return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
 // CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
@@ -469,12 +468,20 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			userData = buildWindowsUserData(env, "")
+			var err error
+			userData, err = buildWindowsUserData(env, "")
+			if err != nil {
+				return err
+			}
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			userData = buildWindowsUserData(env, amiID)
+			var err error
+			userData, err = buildWindowsUserData(env, amiID)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
 		script, err := gcp.BuildStartupScript(env)
