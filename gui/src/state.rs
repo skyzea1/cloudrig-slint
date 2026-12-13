@@ -136,8 +136,6 @@ pub struct GcpPreset {
     #[serde(default)]
     pub gpu_count: f64,
     #[serde(default)]
-    pub gpu_count_label: String,
-    #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
     pub gpu_spot_usd_per_hour: f64,
@@ -147,8 +145,6 @@ pub struct GcpPreset {
     pub est_ondemand_usd_per_hour: f64,
     #[serde(default)]
     pub live_price: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub zones: Vec<String>,
 }
 
 impl GcpPreset {
@@ -177,22 +173,6 @@ impl GcpPreset {
             return self.effective_gpu_count().ceil().max(1.0) as i32;
         }
         self.max_gpu_count.max(1)
-    }
-
-    pub fn effective_gpu_count_label(&self) -> String {
-        if !self.gpu_count_label.trim().is_empty() {
-            return self.gpu_count_label.trim().to_string();
-        }
-        let c = self.effective_gpu_count();
-        if (c - 0.125).abs() < 0.001 {
-            "1/8".into()
-        } else if (c - 0.25).abs() < 0.001 {
-            "1/4".into()
-        } else if (c - 0.5).abs() < 0.001 {
-            "1/2".into()
-        } else {
-            (c.round().max(1.0) as i32).to_string()
-        }
     }
 }
 
@@ -343,8 +323,6 @@ pub struct QuotaItem {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuotaReport {
     #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
     pub all_ok: bool,
     #[serde(default)]
     pub console_url: String,
@@ -441,4 +419,73 @@ pub enum BackendEvent {
         message: String,
         error_hint: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcp_preset_ignores_backend_gpu_count_label_and_zones() {
+        let raw = r#"{
+            "machine_type": "g2-standard-4",
+            "gpu_type": "nvidia-l4",
+            "gpu_label": "NVIDIA L4",
+            "built_in_gpu": true,
+            "gpu_count": 1.0,
+            "gpu_count_label": "1",
+            "max_gpu_count": 1,
+            "gpu_spot_usd_per_hour": 0.25,
+            "est_spot_usd_per_hour": 0.35,
+            "est_ondemand_usd_per_hour": 0.85,
+            "live_price": true,
+            "zones": ["asia-southeast1-a", "asia-southeast1-b"]
+        }"#;
+
+        let preset: GcpPreset = serde_json::from_str(raw).expect("GcpPreset should deserialize");
+        assert_eq!(preset.machine_type, "g2-standard-4");
+        assert_eq!(preset.gpu_type, "nvidia-l4");
+        assert_eq!(preset.gpu_label, "NVIDIA L4");
+        assert!(preset.built_in_gpu);
+        assert_eq!(preset.gpu_count, 1.0);
+        assert_eq!(preset.max_gpu_count, 1);
+        assert!(preset.live_price);
+        assert!(preset.effective_built_in());
+        assert_eq!(preset.effective_gpu_count(), 1.0);
+        assert_eq!(preset.effective_max_gpu_count(), 1);
+    }
+
+    #[test]
+    fn quota_report_ignores_backend_provider_field() {
+        let raw = r#"{
+            "provider": "gcp",
+            "all_ok": true,
+            "console_url": "https://console.cloud.google.com/iam-admin/quotas",
+            "warnings": ["Heads up"],
+            "quotas": [
+                {
+                    "metric": "NVIDIA_L4_GPUS",
+                    "code": "L4",
+                    "name": "NVIDIA L4 GPUs",
+                    "scope": "asia-southeast1",
+                    "unit": "GPUs",
+                    "limit": 4.0,
+                    "usage": 1.0,
+                    "ok": true,
+                    "note": ""
+                }
+            ]
+        }"#;
+
+        let report: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        assert!(report.all_ok);
+        assert_eq!(
+            report.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas"
+        );
+        assert_eq!(report.warnings, vec!["Heads up"]);
+        assert_eq!(report.quotas.len(), 1);
+        assert_eq!(report.quotas[0].metric, "NVIDIA_L4_GPUS");
+        assert!(report.quotas[0].ok);
+    }
 }
