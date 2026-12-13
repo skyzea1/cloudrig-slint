@@ -1,6 +1,6 @@
 # CloudRig (Slint Edition) for Windows
 
-Native Windows x64 cloud gaming controller built in **Go 1.23** (CLI backend) + **Rust `Slint 1.19`** (single-file declarative native GUI)—no WSL, no Docker, and no Electron.
+Native Windows x64 cloud gaming controller built in **Go 1.27** (CLI backend) + **Rust `Slint 1.19`** (single-file declarative native GUI)—no WSL, no Docker, and no Electron.
 
 Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (AWS)**, or stream from your **Own PC / Home Server (`$0.00/hr`)** over **Tailscale + Sunshine + Moonlight**, with automatic 3-layer billing protection.
 
@@ -141,7 +141,7 @@ The **Logs** tab captures both **frontend UI actions/state changes (`[UI]`)** an
 
 ## Building from Source (Windows)
 
-GitHub Actions automatically builds, tests, and publishes Windows x64 releases via `.github/workflows/windows-build.yml` (with automatic semantic version rollover capping `patch` and `minor` at `9`: `v0.6.9` → `v0.7.0`, `v0.9.9` → `v1.0.0`). To build locally on Windows (requires **Go 1.23+** and **Rust stable**):
+GitHub Actions automatically builds, tests, and publishes Windows x64 releases via `.github/workflows/windows-build.yml` (with automatic semantic version rollover capping `patch` and `minor` at `9`: `v0.6.9` → `v0.7.0`, `v0.9.9` → `v1.0.0`). To build locally on Windows (requires **Go 1.27+** and **Rust stable**):
 
 ```powershell
 # 1. Vet, test, and build the Go backend
