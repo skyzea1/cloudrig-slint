@@ -66,6 +66,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 	var calls []string
 	var capturedPolicyDoc string
 	var capturedTarget string
+	instanceCreated := false
 
 	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
@@ -73,7 +74,10 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		switch {
 		case strings.HasPrefix(joined, "ssm get-parameter"):
 			return []byte("ami-12345678"), nil
+		case strings.HasPrefix(joined, "ec2 describe-instance-type-offerings"):
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
 		case strings.HasPrefix(joined, "ec2 run-instances"):
+			instanceCreated = true
 			return []byte(`{"Instances":[{"InstanceId":"i-0abcdef1234567890"}]}`), nil
 		case strings.HasPrefix(joined, "sts get-caller-identity"):
 			return []byte(`{"Account":"123456789012"}`), nil
@@ -98,6 +102,9 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 			}
 			return []byte(`{"ScheduleArn":"arn:aws:scheduler:ap-southeast-1:123456789012:schedule/default/cloudrig-box-daily-stop"}`), nil
 		case strings.HasPrefix(joined, "ec2 describe-instances"):
+			if !instanceCreated {
+				return []byte(`{"Reservations":[]}`), nil
+			}
 			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0abcdef1234567890","InstanceType":"g4dn.xlarge","State":{"Name":"running"}}]}]}`), nil
 		case strings.HasPrefix(joined, "ec2 terminate-instances"):
 			return []byte(`{}`), nil

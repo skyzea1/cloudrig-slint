@@ -2,6 +2,14 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.9) — 2026-12-14
+- **Automatic Multi-Zone Spot Fallback & Inline GUI Stockout Recovery (`#67` — Completes Wave 3B 100%):**
+  - Added intra-region GCP multi-zone Spot fallback (`ResolveCandidateZones`, `CreateInstanceWithOptions`, `IsStockoutError` in `internal/gcp/client.go` and `internal/gcp/disk.go`), prioritizing any zone with an existing persistent games disk, then the configured preferred zone, then remaining live eligible zones; cleans up newly created empty games disks in failed zones while warning before falling back away from an existing disk, persists the winning concrete zone to `GCP_ZONE` in `.env`, and never silently switches from Spot to Standard.
+  - Added `ResolveInstanceZone` and `ResolveDiskZone` across GCP `stop`, `destroy`, `disk`, `snapshot create`, and `watchdog` so `GCP_ZONE=Any` works cleanly across lifecycle commands.
+  - Added AWS pre-launch duplicate EC2 protection (`GetStatus` guard) and automatic multi-AZ Spot fallback (`listEligibleAvailabilityZones`, `IsCapacityError`, `CreateInstanceWithOptions` in `internal/aws/client.go`) while preserving existing persistent games EBS volume AZ placement from `#71`.
+  - Added one-shot `--on-demand` override flags to `cloudrig gcp init|create` and `cloudrig aws init|create` (`cmd/cloudrig/main.go`) without mutating `GCP_SPOT` / `AWS_SPOT` in `.env`.
+  - Extended `gui/src/backend.rs` (`classify_error_hint`, `ErrorRecovery::SpotStockout`), `gui/src/controller.rs`, `gui/ui/components.slint` (`CalloutBanner`), and `gui/ui/tabs/home_tab.slint` with an inline stockout recovery banner listing exhausted zones alongside one-click **Retry Spot**, **Launch On-Demand (\<rate\>)** (backed by live GCP & AWS On-Demand pricing), and **Dismiss** actions.
+
 ## [v0.8.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.8) — 2026-12-14
 - **AWS Windows, Persistent Storage, Console/SSH Logs & Live On-Demand Pricing Parity (`#71` — Wave 3B):**
   - Updated `BuildWindowsBootstrapScript` (`internal/gcp/client.go`) to bring offline/read-only secondary disks online for AWS NVMe EBS volumes, alongside verified AWS Windows 11 Pro first-boot handoff (`SetupComplete.cmd` + `CLOUDRIG_BOOTSTRAP_B64`) and IMDSv2/IMDSv1 user-data retrieval.

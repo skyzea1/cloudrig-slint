@@ -38,22 +38,27 @@ type gceDiskResp struct {
 // If the disk already exists and sizeGB is larger than its current size, it is
 // automatically resized upward before being attached.
 func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, error) {
+	ref, _, err := c.ensureGamesDiskWithCreated(ctx, instanceName, sizeGB, diskType)
+	return ref, err
+}
+
+func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, bool, error) {
 	diskName := GamesDiskName(instanceName)
 	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	var existing gceDiskResp
 	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err == nil {
 		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 		if sizeGB > curGB && curGB > 0 {
 			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
-				return "", fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)
+				return "", false, fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)
 			}
 		}
-		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+		return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), false, nil
 	} else if !IsNotFound(err) {
-		return "", err
+		return "", false, err
 	}
 
 	if strings.TrimSpace(diskType) == "" {
@@ -70,12 +75,12 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 	}
 	createURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), true, nil
 }
 
 // ResizeDisk increases the size of a GCP persistent disk in the client's zone.
