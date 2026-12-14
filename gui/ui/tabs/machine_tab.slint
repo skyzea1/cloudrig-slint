@@ -200,7 +200,7 @@ export component MachineTab inherits VerticalLayout {
                         clicked => { AppLogic.select-vm-os-mode(0); }
                     }
                     SegmentedOption {
-                        text: "Windows 11 Pro (reinstall.sh DD/ISO)";
+                        text: "Windows 11 Pro (Automated Setup)";
                         active: AppState.vm-os-mode-index == 1;
                         enabled: !AppState.busy && AppState.backend-ok;
                         clicked => { AppLogic.select-vm-os-mode(1); }
@@ -209,7 +209,7 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // Windows 11 Pro (bin456789/reinstall) DD Raw Image URL & Driver Info
+        // Windows 11 Pro optional custom image URL & driver summary
         if AppState.vm-os-mode-index == 1 : VerticalLayout {
             spacing: 6px;
 
@@ -218,38 +218,38 @@ export component MachineTab inherits VerticalLayout {
                 alignment: start;
 
                 Text {
-                    text: "DD Image URL:";
+                    text: "Custom Image URL:";
                     color: Theme.text-secondary;
                     font-size: Theme.font-sm;
                     font-weight: 600;
                     vertical-alignment: center;
-                    width: 110px;
+                    width: 146px;
                 }
 
                 LineEdit {
                     horizontal-stretch: 1;
                     height: 34px;
-                    placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro ISO)";
+                    placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
                     text <=> AppState.win-dd-image-url;
                     edited => { AppState.windows-dirty = true; }
                 }
             }
 
             Text {
-                text: "Boots free Ubuntu 22.04 (zero cloud Windows Server license fee) and runs bin456789/reinstall (Feature 2 DD or official Windows 11 Pro ISO) with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                text: "Starts on free Ubuntu 22.04 (no cloud Windows license fee) and automatically installs Windows 11 Pro with NVIDIA GRID drivers, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
         }
 
-        // Disk Type Selector (GCP: pd-balanced / pd-ssd / pd-standard; AWS: gp3 / gp2 / io2)
+        // Storage Tier Selector (maps to provider disk SKUs in .env)
         HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
             Text {
-                text: "Disk Type:";
+                text: "Storage Tier:";
                 color: Theme.text-secondary;
                 font-size: Theme.font-sm;
                 font-weight: 600;
@@ -262,9 +262,9 @@ export component MachineTab inherits VerticalLayout {
                 height: 34px;
                 enabled: !AppState.busy && AppState.backend-ok;
                 model: [
-                    "Balanced Persistent Disk (pd-balanced · $0.10/GB)",
-                    "SSD Persistent Disk (pd-ssd · $0.17/GB)",
-                    "Standard Persistent Disk (pd-standard · $0.04/GB)"
+                    "Balanced SSD ($0.10/GB/mo)",
+                    "Fast Performance SSD ($0.17/GB/mo)",
+                    "Budget HDD ($0.04/GB/mo)"
                 ];
                 current-index <=> AppState.gcp-disk-type-index;
                 selected => { AppLogic.select-disk-type(self.current-index); }
@@ -275,9 +275,9 @@ export component MachineTab inherits VerticalLayout {
                 height: 34px;
                 enabled: !AppState.busy && AppState.backend-ok;
                 model: [
-                    "General Purpose SSD (gp3 · $0.08/GB)",
-                    "General Purpose SSD (gp2 · $0.10/GB)",
-                    "Provisioned IOPS SSD (io2 · $0.125/GB)"
+                    "General Purpose SSD ($0.08/GB/mo)",
+                    "Standard SSD ($0.10/GB/mo)",
+                    "High-Speed IOPS SSD ($0.125/GB/mo)"
                 ];
                 current-index <=> AppState.aws-disk-type-index;
                 selected => { AppLogic.select-disk-type(self.current-index); }

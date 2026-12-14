@@ -604,55 +604,95 @@ export component HomeTab inherits VerticalLayout {
 
         Divider { }
 
-        // Bottom Row: Moonlight Pairing & Bootstrap
+        // Bottom Section: Moonlight Pairing & Bootstrap
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: start;
-
-                Text {
-                    text: "Moonlight Pairing";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-body;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                if AppState.bootstrap-ready : StatusPill {
-                    text: "Bootstrap Ready";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
-                }
+            Text {
+                text: "Moonlight Pairing";
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
             }
 
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: end;
+            if AppState.bootstrap-ready : StatusPill {
+                text: "Bootstrap Ready";
+                accent: Theme.accent-green;
+                bg: Theme.accent-green-soft;
+            }
+        }
 
-                LineEdit {
-                    width: 96px;
-                    height: 32px;
-                    placeholder-text: "1234";
-                    text <=> AppState.pair-pin;
-                }
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
 
-                ActionButton {
-                    text: "Pair Sunshine";
-                    variant: "secondary";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
-                    clicked => { AppLogic.pair-sunshine(AppState.pair-pin); }
-                }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
 
-                ActionButton {
-                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
-                    compact: true;
-                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
-                    clicked => { AppLogic.check-bootstrap(); }
+                Text {
+                    text: "How to pair Moonlight:";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
                 }
+                Text {
+                    text: "1. Start your cloud VM and wait until Bootstrap Ready appears above.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "2. Open Moonlight on your PC and click your CloudRig host to view its 4-digit PIN.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "3. Type the 4-digit PIN below and click Pair Moonlight.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: start;
+
+            Text {
+                text: "4-Digit PIN:";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+            }
+
+            LineEdit {
+                width: 110px;
+                height: 32px;
+                placeholder-text: "1234";
+                text <=> AppState.pair-pin;
+            }
+
+            ActionButton {
+                text: "Pair Moonlight";
+                variant: "primary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
+                clicked => { AppLogic.pair-sunshine(AppState.pair-pin); }
+            }
+
+            ActionButton {
+                text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                compact: true;
+                enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                clicked => { AppLogic.check-bootstrap(); }
             }
         }
 
