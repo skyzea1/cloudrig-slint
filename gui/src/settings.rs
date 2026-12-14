@@ -287,6 +287,7 @@ pub struct AllSettings {
     pub streaming: StreamingSettings,
     pub safety: SafetySettings,
     pub github_token: String,
+    pub ui_toast_timeout_sec: String,
 }
 
 pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
@@ -420,6 +421,10 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     entries.extend(serialize_streaming_settings(&s.streaming));
     entries.extend(serialize_safety_settings(&s.safety, true, true));
     entries.push(("GITHUB_TOKEN".into(), s.github_token.clone()));
+    entries.push((
+        "UI_TOAST_TIMEOUT_SEC".into(),
+        s.ui_toast_timeout_sec.clone(),
+    ));
     entries
 }
 
@@ -738,6 +743,7 @@ mod tests {
                 aws_timezone: " UTC ".into(),
             },
             github_token: "ghp_clean".into(),
+            ui_toast_timeout_sec: "10".into(),
         };
 
         let entries = serialize_all_settings(&all);
@@ -780,6 +786,7 @@ mod tests {
                 ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),
                 ("AWS_TIMEZONE".into(), "UTC".into()),
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
+                ("UI_TOAST_TIMEOUT_SEC".into(), "10".into()),
             ]
         );
 

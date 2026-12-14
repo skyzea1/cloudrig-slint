@@ -82,6 +82,7 @@ export component ActionButton inherits Rectangle {
     in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    out property <bool> has-hover: ta.has-hover;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
@@ -494,6 +495,94 @@ export component CalloutBanner inherits Rectangle {
                 variant: root.action-ghost ? "ghost" : "secondary";
                 compact: true;
                 clicked => { root.action-clicked(); }
+            }
+        }
+    }
+}
+
+export component ProgressBar inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <int> percent: Math.round(clamp(root.progress, 0.0, 1.0) * 100);
+    in property <string> label: "Progress";
+    in property <color> fill-color: Theme.accent-sky;
+
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.bg-input;
+    clip: true;
+
+    accessible-role: progress-indicator;
+    accessible-label: root.label;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value: clamp(root.percent, 0, 100);
+
+    Rectangle {
+        accessible-role: none;
+        x: 0px;
+        y: 0px;
+        height: 100%;
+        width: parent.width * clamp(root.progress, 0.0, 1.0);
+        border-radius: root.border-radius;
+        background: root.fill-color;
+    }
+}
+
+export component AccessibleToast inherits Rectangle {
+    in property <string> message;
+    in property <bool> ok: true;
+    callback dismiss();
+    callback paused-changed(bool);
+
+    property <bool> is-paused: toast-ta.has-hover || dismiss-btn.has-hover || dismiss-btn.has-focus;
+    changed is-paused => {
+        root.paused-changed(root.is-paused);
+    }
+
+    width: 380px;
+    height: max(48px, toast-content.preferred-height);
+    background: root.ok ? Theme.accent-green-soft : Theme.accent-red-soft;
+    border-color: root.ok ? Theme.accent-green : Theme.accent-red;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000088;
+
+    accessible-role: region;
+    accessible-label: (root.ok ? "Success: " : "Error: ") + root.message;
+    accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+
+    toast-ta := TouchArea { }
+
+    toast-content := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        alignment: space-between;
+
+        Text {
+            text: (root.ok ? "✓ " : "✕ ") + root.message;
+            color: root.ok ? Theme.accent-green : Theme.accent-red;
+            font-size: Theme.font-sm;
+            font-weight: 700;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-label: root.message;
+            accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            dismiss-btn := ActionButton {
+                text: "×";
+                accessible-name: "Dismiss notification";
+                variant: "ghost";
+                height: 28px;
+                compact: true;
+                clicked => { root.dismiss(); }
             }
         }
     }
