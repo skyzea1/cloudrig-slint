@@ -1575,14 +1575,19 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     );
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
-    spawn_json_fetch(
-        tx,
-        None,
-        ["bootstrap-log", "--json"],
-        BackendEvent::BootstrapLoaded,
-        JsonFetchErrorPolicy::Bootstrap,
-    );
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec!["bootstrap-log".into(), "--json".into()];
+        owned_args.extend(target_args);
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+        let result = run_json_cmd(&arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            BackendEvent::BootstrapLoaded,
+            JsonFetchErrorPolicy::Bootstrap,
+        );
+    });
 }
 
 pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
