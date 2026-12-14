@@ -760,6 +760,8 @@ func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
 				t.Fatalf("expected i-0123456789abcdef1 in terminate args, got %v", args)
 			}
 			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
 		default:
 			t.Fatalf("unexpected AWS command: %v", args)
 			return nil, nil
@@ -773,6 +775,7 @@ func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
 		"ec2 describe-instances",
 		"ec2 cancel-spot-instance-requests",
 		"ec2 terminate-instances",
+		"scheduler delete-schedule",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
@@ -835,6 +838,8 @@ func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
 			}`), nil
 		case len(args) >= 2 && args[1] == "terminate-instances":
 			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
 		default:
 			t.Fatalf("unexpected AWS command: %v", args)
 			return nil, nil
@@ -847,6 +852,7 @@ func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
 	wantOrder := []string{
 		"ec2 describe-instances",
 		"ec2 terminate-instances",
+		"scheduler delete-schedule",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
@@ -885,6 +891,8 @@ func TestDeleteRelatedVolumesLegacyAndTagged(t *testing.T) {
 		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
 			return []byte(`{}`), nil
 		case len(args) >= 2 && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
 			return []byte(`{}`), nil
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
 			volID := args[slices.Index(args, "--volume-ids")+1]

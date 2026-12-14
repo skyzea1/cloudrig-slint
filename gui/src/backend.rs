@@ -103,6 +103,14 @@ fn extract_embedded_backend() -> Option<PathBuf> {
     extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
 }
 
+#[cfg(test)]
+static TEST_BACKEND_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_test_backend_override(path: Option<PathBuf>) {
+    *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
+}
+
 fn resolve_backend_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -128,6 +136,10 @@ fn resolve_backend_path() -> PathBuf {
 }
 
 pub fn find_backend() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+        return override_path;
+    }
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
@@ -966,9 +978,8 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     }
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    let mut cmd = hidden_command(&bin);
+fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command(bin);
     cmd.args(args);
     let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -982,6 +993,11 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
+}
+
+fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+    let bin = find_backend();
+    run_json_cmd_with_bin(&bin, args)
 }
 
 enum JsonFetchErrorPolicy {
@@ -1071,11 +1087,12 @@ fn spawn_json_fetch<T, F, A>(
     F: FnOnce(T) -> BackendEvent + Send + 'static,
     A: AsRef<[&'static str]> + Send + 'static,
 {
+    let bin = find_backend();
     thread::spawn(move || {
         if let Some(msg) = pre_log {
             let _ = tx.send(BackendEvent::LogLine(msg));
         }
-        let result = run_json_cmd(args.as_ref());
+        let result = run_json_cmd_with_bin(&bin, args.as_ref());
         dispatch_json_result(&tx, result, on_ok, error_policy);
     });
 }
@@ -1185,16 +1202,6 @@ pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<
             JsonFetchErrorPolicy::Latency,
         );
     });
-}
-
-pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
-    spawn_json_fetch(
-        tx,
-        None,
-        ["gcp", "snapshot", "list", "--json"],
-        BackendEvent::SnapshotsLoaded,
-        JsonFetchErrorPolicy::Silent,
-    );
 }
 
 pub fn fetch_deps(tx: Sender<BackendEvent>) {
@@ -1468,7 +1475,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Err("command failed".to_string()),
-            BackendEvent::SnapshotsLoaded,
+            BackendEvent::DepsLoaded,
             JsonFetchErrorPolicy::Silent,
         );
         assert!(rx.try_recv().is_err());

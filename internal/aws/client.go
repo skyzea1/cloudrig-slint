@@ -427,6 +427,26 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if val := strings.TrimSpace(env.Get(key)); val != "" {
+			if msg := config.Validate(key, val); msg != "" {
+				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+			}
+		}
+	}
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		if _, err := ToAWSSchedulerCron(cron); err != nil {
+			return fmt.Errorf("invalid AWS_DAILY_STOP_CRON: %w", err)
+		}
+		tz := strings.TrimSpace(env.Get("AWS_TIMEZONE"))
+		if tz == "" {
+			tz = "UTC"
+		}
+		if msg := config.ValidateTimezone(tz); msg != "" {
+			return fmt.Errorf("invalid AWS_TIMEZONE: %s", msg)
+		}
+	}
+
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
 		return err
@@ -593,41 +613,65 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		baseArgs = append(baseArgs, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
+	var raw []byte
 	azs, azErr := listEligibleAvailabilityZones(ctx, region, instType)
 	if azErr != nil || len(azs) == 0 {
 		// Fall back to a single unplaced launch if AZ offerings couldn't be enumerated.
-		_, err := runAWS(ctx, region, baseArgs...)
-		return err
-	}
-
-	var exhaustedAZs []string
-	var lastCapErr error
-
-	for idx, az := range azs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if idx > 0 && opts.OnProgress != nil {
-			opts.OnProgress(fmt.Sprintf("Availability Zone %s out of capacity — retrying in %s (%d/%d)...", azs[idx-1], az, idx+1, len(azs)))
-		}
-		args := append(slices.Clone(baseArgs), "--placement", "AvailabilityZone="+az)
-		if _, err := runAWS(ctx, region, args...); err != nil {
-			if IsCapacityError(err) {
-				exhaustedAZs = append(exhaustedAZs, az)
-				lastCapErr = err
-				continue
-			}
+		raw, err = runAWS(ctx, region, baseArgs...)
+		if err != nil {
 			return err
 		}
-		return nil
+	} else {
+		var exhaustedAZs []string
+		var lastCapErr error
+		launched := false
+
+		for idx, az := range azs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if idx > 0 && opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf("Availability Zone %s out of capacity — retrying in %s (%d/%d)...", azs[idx-1], az, idx+1, len(azs)))
+			}
+			args := append(slices.Clone(baseArgs), "--placement", "AvailabilityZone="+az)
+			var runErr error
+			raw, runErr = runAWS(ctx, region, args...)
+			if runErr != nil {
+				if IsCapacityError(runErr) {
+					exhaustedAZs = append(exhaustedAZs, az)
+					lastCapErr = runErr
+					continue
+				}
+				return runErr
+			}
+			launched = true
+			break
+		}
+
+		if !launched {
+			mode := "Spot"
+			if !useSpot {
+				mode = "On-Demand"
+			}
+			return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
+				mode, formatAZList(exhaustedAZs), instType, lastCapErr)
+		}
 	}
 
-	mode := "Spot"
-	if !useSpot {
-		mode = "On-Demand"
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		var runResp struct {
+			Instances []struct {
+				InstanceId string `json:"InstanceId"`
+			} `json:"Instances"`
+		}
+		if err := json.Unmarshal(raw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
+		}
+		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
+			return fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", runResp.Instances[0].InstanceId, err)
+		}
 	}
-	return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
-		mode, formatAZList(exhaustedAZs), instType, lastCapErr)
+	return nil
 }
 
 func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
@@ -719,7 +763,8 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance cancels any persistent Spot request before terminating the EC2 instance.
+// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
+// and removes its EventBridge daily stop schedule.
 func DeleteInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -738,7 +783,7 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 		return err
 	}
 	recordTerminatedVolumes(region, env.Get("AWS_INSTANCE_NAME"), st.VolumeIDs)
-	return nil
+	return DeleteDailyStopSchedule(ctx, env)
 }
 
 func isVolumeNotFoundErr(err error) bool {
