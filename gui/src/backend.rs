@@ -839,7 +839,94 @@ pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
 
-/// Simplifies noisy Python/CLI tracebacks into a single concise diagnostic line.
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_json_error_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let brace_idx = trimmed.find('{')?;
+    let prefix = trimmed[..brace_idx].trim().trim_end_matches(':').trim();
+    let json_part = trimmed[brace_idx..].trim();
+    let val: serde_json::Value = serde_json::from_str(json_part).ok()?;
+    let obj = val.as_object()?;
+
+    // Do not hijack valid NDJSON events that have a non-empty "t" field.
+    if obj
+        .get("t")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+
+    let summary = if let Some(err_obj) = obj.get("error").and_then(|v| v.as_object()) {
+        let code = err_obj.get("code").and_then(|v| v.as_i64());
+        let status = err_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let first_err = err_obj
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_object());
+        let reason = first_err
+            .and_then(|e| e.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                first_err
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+
+        let mut tags = Vec::new();
+        if let Some(c) = code {
+            tags.push(c.to_string());
+        }
+        if let Some(st) = status {
+            tags.push(st.to_string());
+        }
+        if let Some(r) = reason {
+            if status.is_none_or(|st| !st.eq_ignore_ascii_case(r)) {
+                tags.push(r.to_string());
+            }
+        }
+
+        match (tags.is_empty(), message) {
+            (false, Some(msg)) => format!("({}) {}", tags.join(" "), msg),
+            (false, None) => format!("({})", tags.join(" ")),
+            (true, Some(msg)) => msg,
+            (true, None) => collapse_whitespace(json_part),
+        }
+    } else if let Some(msg) = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("error").and_then(|v| v.as_str()))
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+    {
+        msg
+    } else {
+        collapse_whitespace(json_part)
+    };
+
+    if prefix.is_empty() {
+        Some(summary)
+    } else {
+        Some(format!("{prefix}: {summary}"))
+    }
+}
+
+/// Simplifies noisy Python/CLI tracebacks and multi-line JSON errors into a single concise diagnostic line.
 pub fn clean_log_message(raw: &str) -> String {
     if raw.contains("ModuleNotFoundError: No module named 'awscli'") {
         return "AWS CLI is broken (missing Python awscli module). Install AWS CLI v2 in Config -> Tools & Updates."
@@ -860,11 +947,25 @@ pub fn clean_log_message(raw: &str) -> String {
             return last.to_string();
         }
     }
-    raw.lines().next().unwrap_or(raw).trim().to_string()
+    if let Some(json_summary) = extract_json_error_summary(raw) {
+        return json_summary;
+    }
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(raw.trim());
+    if first == "{" || first == "[" {
+        return collapse_whitespace(raw);
+    }
+    first.to_string()
 }
 
 /// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
 fn extract_clean_stderr(raw_stderr: &str) -> String {
+    if let Some(json_summary) = extract_json_error_summary(raw_stderr) {
+        return json_summary;
+    }
     let mut messages = Vec::new();
     for line in raw_stderr.lines() {
         let trimmed = line.trim();
@@ -872,10 +973,16 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
             continue;
         }
         if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
-            if !ev.text.is_empty() {
-                messages.push(clean_log_message(&ev.text));
+            if !ev.t.is_empty() {
+                if !ev.text.is_empty() {
+                    messages.push(clean_log_message(&ev.text));
+                }
+                continue;
             }
-        } else if !trimmed.starts_with('{') {
+        }
+        if let Some(json_summary) = extract_json_error_summary(trimmed) {
+            messages.push(json_summary);
+        } else {
             messages.push(clean_log_message(trimmed));
         }
     }
@@ -891,7 +998,9 @@ pub fn parse_ndjson_line(line: &str) -> Option<NdjsonEvent> {
     if trimmed.is_empty() {
         return None;
     }
-    serde_json::from_str::<NdjsonEvent>(trimmed).ok()
+    serde_json::from_str::<NdjsonEvent>(trimmed)
+        .ok()
+        .filter(|ev| !ev.t.is_empty())
 }
 
 enum WaitOutcome {
@@ -1033,6 +1142,7 @@ fn run_action_command_blocking(
     let stderr_handle = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
             let mut last_error_text = String::new();
+            let mut raw_non_ndjson = Vec::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
@@ -1049,8 +1159,9 @@ fn run_action_command_blocking(
                         });
                     }
                     if !ev.text.is_empty() {
+                        let clean = clean_log_message(&ev.text);
                         if ev.t == "error" {
-                            last_error_text = ev.text.clone();
+                            last_error_text = clean.clone();
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -1061,28 +1172,26 @@ fn run_action_command_blocking(
                         } else {
                             "[INFO]"
                         };
-                        let _ =
-                            stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                        let _ = stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {clean}")));
                     }
                 } else {
-                    last_error_text = trimmed.to_string();
-                    let _ = stderr_tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                    let clean = clean_log_message(trimmed);
+                    raw_non_ndjson.push(line);
+                    last_error_text = clean.clone();
+                    let _ = stderr_tx.send(BackendEvent::LogLine(clean));
+                }
+            }
+            if !raw_non_ndjson.is_empty() {
+                let joined = raw_non_ndjson.join("\n");
+                if let Some(json_summary) = extract_json_error_summary(&joined) {
+                    last_error_text = json_summary;
                 }
             }
             last_error_text
         })
     });
 
-    let outcome = wait_child_with_timeout(&mut child, timeout, Some(&worker_handle));
-
-    if let Some(h) = stdout_handle {
-        let _ = h.join();
-    }
-    let last_error_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    match outcome {
+    match wait_child_with_timeout(&mut child, timeout, Some(&worker_handle)) {
         WaitOutcome::Cancelled => {
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
@@ -1118,15 +1227,30 @@ fn run_action_command_blocking(
         }
         WaitOutcome::Exited(status) => {
             let cancelled = worker_handle.is_cancelled();
-            let ok = !cancelled && status.success();
-            let (hint, recovery) = if ok || cancelled {
+            if cancelled {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: true,
+                    message: format!("{label} cancelled."),
+                    error_hint: None,
+                    error_recovery: None,
+                });
+                return;
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let ok = status.success();
+            let (hint, recovery) = if ok {
                 (None, None)
             } else {
                 classify_error_hint(&last_error_text)
             };
-            let message = if cancelled {
-                format!("{label} cancelled.")
-            } else if ok {
+            let message = if ok {
                 format!("{label} completed.")
             } else if !last_error_text.is_empty() {
                 format!("{label} failed: {last_error_text}")
@@ -1137,7 +1261,7 @@ fn run_action_command_blocking(
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok,
-                cancelled,
+                cancelled: false,
                 message,
                 error_hint: hint,
                 error_recovery: recovery,
@@ -1211,10 +1335,6 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
 }
 
 enum JsonFetchErrorPolicy {
-    Warn {
-        parse_label: &'static str,
-        cmd_prefix: Option<&'static str>,
-    },
     Error {
         parse_prefix: &'static str,
         cmd_prefix: &'static str,
@@ -1223,6 +1343,17 @@ enum JsonFetchErrorPolicy {
         provider: Provider,
         generation: u64,
     },
+    GcpDiscover {
+        generation: u64,
+    },
+    AwsDiscover {
+        generation: u64,
+    },
+    Quota {
+        provider: Provider,
+        generation: u64,
+    },
+    AwsSpend,
     Bootstrap,
     Latency,
     Silent,
@@ -1243,11 +1374,6 @@ fn dispatch_json_result<T, F>(
                 let _ = tx.send(on_ok(parsed));
             }
             Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Warn { parse_label, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse {parse_label} JSON: {e}"
-                    )));
-                }
                 JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
                     let _ = tx.send(BackendEvent::LogLine(format!(
                         "[ERROR] [BACKEND] {parse_prefix}: {e}"
@@ -1257,11 +1383,38 @@ fn dispatch_json_result<T, F>(
                     provider,
                     generation,
                 } => {
-                    let _ = tx.send(BackendEvent::StatusFailed {
+                    let _ = tx.send(BackendEvent::StatusError {
                         provider,
                         generation,
                         error: format!("Could not parse status JSON: {e}"),
                     });
+                }
+                JsonFetchErrorPolicy::GcpDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::GcpDiscoverError {
+                        generation,
+                        error: format!("Could not parse GCP discovery JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::AwsDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::AwsDiscoverError {
+                        generation,
+                        error: format!("Could not parse AWS discovery JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::Quota {
+                    provider,
+                    generation,
+                } => {
+                    let _ = tx.send(BackendEvent::QuotaError {
+                        provider,
+                        generation,
+                        error: format!("Could not parse quota JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::AwsSpend => {
+                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
+                        "Could not parse AWS spend JSON: {e}"
+                    )));
                 }
                 JsonFetchErrorPolicy::Bootstrap => {
                     let _ = tx.send(BackendEvent::BootstrapError(format!(
@@ -1277,13 +1430,6 @@ fn dispatch_json_result<T, F>(
             },
         },
         Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Warn { cmd_prefix, .. } => {
-                let msg = match cmd_prefix {
-                    Some(prefix) => format!("[WARN] [BACKEND] {prefix}: {e}"),
-                    None => format!("[WARN] [BACKEND] {e}"),
-                };
-                let _ = tx.send(BackendEvent::LogLine(msg));
-            }
             JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
                 let _ = tx.send(BackendEvent::LogLine(format!(
                     "[ERROR] [BACKEND] {cmd_prefix}: {e}"
@@ -1293,11 +1439,36 @@ fn dispatch_json_result<T, F>(
                 provider,
                 generation,
             } => {
-                let _ = tx.send(BackendEvent::StatusFailed {
+                let _ = tx.send(BackendEvent::StatusError {
                     provider,
                     generation,
-                    error: e,
+                    error: clean_log_message(&e),
                 });
+            }
+            JsonFetchErrorPolicy::GcpDiscover { generation } => {
+                let _ = tx.send(BackendEvent::GcpDiscoverError {
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::AwsDiscover { generation } => {
+                let _ = tx.send(BackendEvent::AwsDiscoverError {
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::Quota {
+                provider,
+                generation,
+            } => {
+                let _ = tx.send(BackendEvent::QuotaError {
+                    provider,
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::AwsSpend => {
+                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
             }
             JsonFetchErrorPolicy::Bootstrap => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
@@ -1348,33 +1519,33 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u6
     );
 }
 
-pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
+pub fn fetch_gcp_discover(tx: Sender<BackendEvent>, generation: u64) {
     spawn_json_fetch(
         tx,
         None,
         ["gcp", "discover", "--json"],
-        BackendEvent::GcpDiscovered,
-        JsonFetchErrorPolicy::Warn {
-            parse_label: "GCP discovery",
-            cmd_prefix: None,
+        move |discovery| BackendEvent::GcpDiscovered {
+            generation,
+            discovery,
         },
+        JsonFetchErrorPolicy::GcpDiscover { generation },
     );
 }
 
-pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
+pub fn fetch_aws_discover(tx: Sender<BackendEvent>, generation: u64) {
     spawn_json_fetch(
         tx,
         None,
         ["aws", "discover", "--json"],
-        BackendEvent::AwsDiscovered,
-        JsonFetchErrorPolicy::Warn {
-            parse_label: "AWS discovery",
-            cmd_prefix: None,
+        move |discovery| BackendEvent::AwsDiscovered {
+            generation,
+            discovery,
         },
+        JsonFetchErrorPolicy::AwsDiscover { generation },
     );
 }
 
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
     spawn_json_fetch(
         tx,
         Some(format!(
@@ -1382,10 +1553,14 @@ pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
             provider.short_label()
         )),
         [provider.as_str(), "quota", "--json"],
-        BackendEvent::QuotaLoaded,
-        JsonFetchErrorPolicy::Warn {
-            parse_label: "quota",
-            cmd_prefix: Some("Quota check"),
+        move |report| BackendEvent::QuotaLoaded {
+            provider,
+            generation,
+            report,
+        },
+        JsonFetchErrorPolicy::Quota {
+            provider,
+            generation,
         },
     );
 }
@@ -1396,10 +1571,7 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
         Some("[INFO] Fetching live AWS month-to-date spend...".to_string()),
         ["aws", "spend", "--json"],
         BackendEvent::AwsSpendLoaded,
-        JsonFetchErrorPolicy::Warn {
-            parse_label: "AWS spend",
-            cmd_prefix: Some("AWS spend check"),
-        },
+        JsonFetchErrorPolicy::AwsSpend,
     );
 }
 
@@ -1601,6 +1773,7 @@ pub fn save_config_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{AwsDiscovery, BoxStatus, GcpDiscovery, QuotaReport};
     use std::sync::mpsc;
     #[test]
     fn check_backend_async_returns_non_blocking_and_emits_event() {
@@ -1658,6 +1831,310 @@ mod tests {
     }
 
     #[test]
+    fn clean_log_message_parses_multiline_gce_error() {
+        let raw = r#"{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+    "errors": [
+      {
+        "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+        "domain": "global",
+        "reason": "forbidden"
+      }
+    ],
+    "status": "PERMISSION_DENIED"
+  }
+}"#;
+        let cleaned = clean_log_message(raw);
+        assert_ne!(cleaned, "{");
+        assert!(
+            !cleaned.contains('\n'),
+            "expected single line, got: {cleaned}"
+        );
+        assert!(cleaned.contains("403"), "missing code: {cleaned}");
+        assert!(
+            cleaned.contains("PERMISSION_DENIED"),
+            "missing status: {cleaned}"
+        );
+        assert!(cleaned.contains("forbidden"), "missing reason: {cleaned}");
+        assert!(
+            cleaned.contains("compute.instances.start"),
+            "missing message: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn extract_clean_stderr_handles_multiline_gce_json() {
+        let raw = r#"gcp API POST https://compute.googleapis.com/x failed (503): {
+  "error": {
+    "code": 503,
+    "message": "The zone 'asia-southeast1-b' does not have enough resources available.",
+    "errors": [
+      {
+        "reason": "ZONE_RESOURCE_POOL_EXHAUSTED",
+        "message": "The zone 'asia-southeast1-b' does not have enough resources available."
+      }
+    ]
+  }
+}"#;
+        let cleaned = extract_clean_stderr(raw);
+        assert_ne!(cleaned, "{");
+        assert!(!cleaned.contains('\n'));
+        assert!(cleaned.contains("503"));
+        assert!(cleaned.contains("ZONE_RESOURCE_POOL_EXHAUSTED"));
+        assert!(cleaned.contains("does not have enough resources available"));
+        assert!(translate_error_hint(&cleaned).is_some());
+    }
+
+    #[test]
+    fn fallback_gcp_quota_json_deserializes_cleanly() {
+        let raw = r#"{
+  "provider": "gcp",
+  "project": "demo-project",
+  "region": "asia-southeast1",
+  "all_ok": false,
+  "quotas": [
+    {
+      "metric": "GPUS_ALL_REGIONS",
+      "scope": "global",
+      "limit": 0,
+      "usage": 0,
+      "available": 0,
+      "ok": false,
+      "note": "Required >= 1 for any GPU VM in any region (live check unavailable)"
+    }
+  ],
+  "console_url": "https://console.cloud.google.com/iam-admin/quotas?project=demo-project",
+  "warnings": ["GCP_PROJECT is not set"]
+}"#;
+        let rep: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        assert!(!rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas?project=demo-project"
+        );
+        assert_eq!(rep.quotas.len(), 1);
+        assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
+        assert_eq!(rep.warnings, vec!["GCP_PROJECT is not set"]);
+    }
+
+    #[test]
+    fn fetch_helpers_emit_paired_error_events() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Err("offline".into()),
+            |status: BoxStatus| BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: 3,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Gcp,
+                generation: 3,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected StatusError"),
+            BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: 3,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Ok("not-json".into()),
+            |status: BoxStatus| BackendEvent::StatusLoaded {
+                provider: Provider::Aws,
+                generation: 4,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Aws,
+                generation: 4,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected StatusError on parse"),
+            BackendEvent::StatusError {
+                provider: Provider::Aws,
+                generation: 4,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("rate limited".into()),
+            |discovery: GcpDiscovery| BackendEvent::GcpDiscovered {
+                generation: 5,
+                discovery,
+            },
+            JsonFetchErrorPolicy::GcpDiscover { generation: 5 },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected GcpDiscoverError"),
+            BackendEvent::GcpDiscoverError { generation: 5, .. }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Ok("{bad".into()),
+            |discovery: AwsDiscovery| BackendEvent::AwsDiscovered {
+                generation: 6,
+                discovery,
+            },
+            JsonFetchErrorPolicy::AwsDiscover { generation: 6 },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected AwsDiscoverError"),
+            BackendEvent::AwsDiscoverError { generation: 6, .. }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("no creds".into()),
+            |report: QuotaReport| BackendEvent::QuotaLoaded {
+                provider: Provider::Gcp,
+                generation: 7,
+                report,
+            },
+            JsonFetchErrorPolicy::Quota {
+                provider: Provider::Gcp,
+                generation: 7,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected QuotaError"),
+            BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: 7,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("access denied".into()),
+            BackendEvent::AwsSpendLoaded,
+            JsonFetchErrorPolicy::AwsSpend,
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected AwsSpendError"),
+            BackendEvent::AwsSpendError(_)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_over_128kib_stdout_while_stderr_open() {
+        let (tx, rx) = mpsc::channel();
+        // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
+        let script = r#"
+i=0
+chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+while [ "$i" -lt 2600 ]; do
+  printf '%s\n' "$chunk"
+  i=$((i + 1))
+done
+printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
+"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let _proc =
+            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("action should finish without deadlocking");
+        assert!(ok, "expected ok=true, got message: {message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_timeout_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("timed out action should emit ActionFinished");
+        assert!(!ok);
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_cancel_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let proc_handle =
+            run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
+
+        thread::sleep(Duration::from_millis(80));
+        proc_handle.cancel();
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished {
+                    ok,
+                    cancelled,
+                    message,
+                    ..
+                }) => {
+                    finished = Some((ok, cancelled, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, cancelled, message) =
+            finished.expect("cancelled action should emit ActionFinished");
+        assert!(!ok);
+        assert!(cancelled);
+        assert!(
+            message.contains("cancelled"),
+            "expected cancelled message, got: {message}"
+        );
+    }
+
+    #[test]
     fn dispatch_json_result_sends_parsed_event_on_valid_json() {
         let (tx, rx) = mpsc::channel();
         dispatch_json_result(
@@ -1692,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_json_result_status_policy_emits_status_failed() {
+    fn dispatch_json_result_status_policy_emits_status_error() {
         let (tx, rx) = mpsc::channel();
         dispatch_json_result(
             &tx,
@@ -1707,8 +2184,8 @@ mod tests {
                 generation: 3,
             },
         );
-        match rx.try_recv().expect("expected parse StatusFailed event") {
-            BackendEvent::StatusFailed {
+        match rx.try_recv().expect("expected parse StatusError event") {
+            BackendEvent::StatusError {
                 provider,
                 generation,
                 error,
@@ -1733,8 +2210,8 @@ mod tests {
                 generation: 3,
             },
         );
-        match rx.try_recv().expect("expected cmd StatusFailed event") {
-            BackendEvent::StatusFailed {
+        match rx.try_recv().expect("expected cmd StatusError event") {
+            BackendEvent::StatusError {
                 provider,
                 generation,
                 error,
@@ -1742,88 +2219,6 @@ mod tests {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
                 assert_eq!(error, "auth expired");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn dispatch_json_result_warn_policy_without_cmd_prefix() {
-        let (tx, rx) = mpsc::channel();
-        dispatch_json_result(
-            &tx,
-            Ok("not-json".to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 1,
-                status,
-            },
-            JsonFetchErrorPolicy::Warn {
-                parse_label: "status",
-                cmd_prefix: None,
-            },
-        );
-        match rx.try_recv().expect("expected parse warn log") {
-            BackendEvent::LogLine(line) => {
-                assert!(line.starts_with("[WARN] Could not parse status JSON: "));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        dispatch_json_result(
-            &tx,
-            Err("auth expired".to_string()),
-            |status| BackendEvent::StatusLoaded {
-                provider: Provider::Gcp,
-                generation: 1,
-                status,
-            },
-            JsonFetchErrorPolicy::Warn {
-                parse_label: "status",
-                cmd_prefix: None,
-            },
-        );
-        match rx.try_recv().expect("expected cmd warn log") {
-            BackendEvent::LogLine(line) => {
-                assert_eq!(line, "[WARN] [BACKEND] auth expired");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn dispatch_json_result_warn_policy_with_cmd_prefix() {
-        let (tx, rx) = mpsc::channel();
-        dispatch_json_result(
-            &tx,
-            Ok("{bad".to_string()),
-            BackendEvent::QuotaLoaded,
-            JsonFetchErrorPolicy::Warn {
-                parse_label: "quota",
-                cmd_prefix: Some("Quota check"),
-            },
-        );
-        match rx.try_recv().expect("expected parse warn log") {
-            BackendEvent::LogLine(line) => {
-                assert!(line.starts_with("[WARN] Could not parse quota JSON: "));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        dispatch_json_result(
-            &tx,
-            Err("permission denied".to_string()),
-            BackendEvent::QuotaLoaded,
-            JsonFetchErrorPolicy::Warn {
-                parse_label: "quota",
-                cmd_prefix: Some("Quota check"),
-            },
-        );
-        match rx.try_recv().expect("expected prefixed cmd warn log") {
-            BackendEvent::LogLine(line) => {
-                assert_eq!(line, "[WARN] [BACKEND] Quota check: permission denied");
             }
             other => panic!("unexpected event: {other:?}"),
         }

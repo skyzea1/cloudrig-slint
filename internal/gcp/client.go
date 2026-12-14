@@ -113,9 +113,13 @@ type APIError struct {
 	URL        string
 	StatusCode int
 	Body       string
+	formatted  string
 }
 
 func (e *APIError) Error() string {
+	if e.formatted != "" {
+		return e.formatted
+	}
 	return fmt.Sprintf("gcp API %s %s failed (%d): %s", e.Method, e.URL, e.StatusCode, e.Body)
 }
 
@@ -338,12 +342,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 		if err != nil {
 			return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
 		}
-		return resp.StatusCode, &APIError{
-			Method:     method,
-			URL:        rawURL,
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(raw)),
-		}
+		return resp.StatusCode, formatGCEAPIError(method, rawURL, resp.StatusCode, raw)
 	}
 	if out != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
@@ -353,6 +352,73 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGCPResponseBytes))
 	}
 	return resp.StatusCode, nil
+}
+
+type gceAPIErrorResp struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+		Errors  []struct {
+			Message string `json:"message"`
+			Domain  string `json:"domain"`
+			Reason  string `json:"reason"`
+		} `json:"errors"`
+	} `json:"error"`
+}
+
+func formatGCEAPIError(method, url string, statusCode int, raw []byte) error {
+	apiErr := &APIError{
+		Method:     method,
+		URL:        url,
+		StatusCode: statusCode,
+		Body:       strings.TrimSpace(string(raw)),
+	}
+	var parsed gceAPIErrorResp
+	if len(raw) > 0 && json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil {
+		code := parsed.Error.Code
+		if code == 0 {
+			code = statusCode
+		}
+		var tags []string
+		if s := strings.TrimSpace(parsed.Error.Status); s != "" {
+			tags = append(tags, s)
+		}
+		if len(parsed.Error.Errors) > 0 {
+			if r := strings.TrimSpace(parsed.Error.Errors[0].Reason); r != "" && !strings.EqualFold(r, parsed.Error.Status) {
+				tags = append(tags, r)
+			}
+		}
+		msg := strings.TrimSpace(parsed.Error.Message)
+		if msg == "" && len(parsed.Error.Errors) > 0 {
+			msg = strings.TrimSpace(parsed.Error.Errors[0].Message)
+		}
+		msg = strings.Join(strings.Fields(msg), " ")
+		if len(tags) > 0 && msg != "" {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s): %s", method, url, code, strings.Join(tags, "/"), msg)
+			return apiErr
+		}
+		if len(tags) > 0 {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s)", method, url, code, strings.Join(tags, "/"))
+			return apiErr
+		}
+		if msg != "" {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, code, msg)
+			return apiErr
+		}
+	}
+
+	condensed := strings.Join(strings.Fields(string(raw)), " ")
+	const maxLen = 400
+	if len(condensed) > maxLen {
+		condensed = condensed[:maxLen] + "..."
+	}
+	if condensed == "" {
+		apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d)", method, url, statusCode)
+		return apiErr
+	}
+	apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, statusCode, condensed)
+	return apiErr
 }
 
 type gceOperation struct {
