@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,37 @@ import (
 )
 
 const maxUserDataBytes = 16384
+
+// CreateOptions customizes AWS EC2 instance creation (e.g. one-shot On-Demand override).
+type CreateOptions struct {
+	ForceOnDemand bool
+	OnProgress    func(string)
+}
+
+// IsCapacityError returns true when an AWS EC2 error indicates Availability Zone capacity exhaustion.
+func IsCapacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "insufficientinstancecapacity") ||
+		strings.Contains(lower, "insufficient instance capacity") ||
+		strings.Contains(lower, "insufficientcapacity") ||
+		strings.Contains(lower, "spotmaxpricetoolow")
+}
+
+func formatAZList(zones []string) string {
+	switch len(zones) {
+	case 0:
+		return ""
+	case 1:
+		return zones[0]
+	case 2:
+		return zones[0] + " and " + zones[1]
+	default:
+		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
+	}
+}
 
 var (
 	reRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
@@ -342,6 +374,41 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}, nil
 }
 
+func listEligibleAvailabilityZones(ctx context.Context, region, instType string) ([]string, error) {
+	filtersJSON, err := json.Marshal([]ec2Filter{
+		{Name: "instance-type", Values: []string{instType}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode instance-type offering filters: %w", err)
+	}
+	raw, err := runAWS(ctx, region, "ec2", "describe-instance-type-offerings",
+		"--location-type", "availability-zone",
+		"--filters", string(filtersJSON),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		InstanceTypeOfferings []struct {
+			Location string `json:"Location"`
+		} `json:"InstanceTypeOfferings"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(resp.InstanceTypeOfferings))
+	out := make([]string, 0, len(resp.InstanceTypeOfferings))
+	for _, o := range resp.InstanceTypeOfferings {
+		loc := strings.TrimSpace(o.Location)
+		if loc != "" && !seen[loc] {
+			seen[loc] = true
+			out = append(out, loc)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 func normalizeRFC3339(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -428,13 +495,19 @@ func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
-// CreateInstance launches either:
-//   - Linux mode: automated Ubuntu 22.04 GPU Spot VM
+// CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
+// Spot capacity fallback.
+func CreateInstance(ctx context.Context, env *config.Env) error {
+	return CreateInstanceWithOptions(ctx, env, CreateOptions{})
+}
+
+// CreateInstanceWithOptions launches either:
+//   - Linux mode: automated Ubuntu 22.04 GPU Spot/On-Demand VM
 //   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //     with BuildWindowsBootstrapScript staged for Windows first boot
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
-func CreateInstance(ctx context.Context, env *config.Env) error {
+func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
 	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
 		if val := strings.TrimSpace(env.Get(key)); val != "" {
 			if msg := config.Validate(key, val); msg != "" {
@@ -464,7 +537,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
 	gamesDiskGB := env.GetInt("AWS_GAMES_DISK_GB", 100)
-	useSpot := env.Get("AWS_SPOT") != "0"
+	useSpot := !opts.ForceOnDemand && env.Get("AWS_SPOT") != "0"
 	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
@@ -500,15 +573,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			// Boot free Ubuntu 22.04, convert to Windows 11 Pro via bin456789/reinstall,
-			// and stage BuildWindowsBootstrapScript into SetupComplete.cmd before reboot.
-			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
-				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
-				"--query", "Parameter.Value", "--output", "text")
-			if err != nil {
-				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
-			}
-			amiID = strings.TrimSpace(string(amiRaw))
+			var err error
 			userData, err = buildWindowsUserData(env, "")
 			if err != nil {
 				return err
@@ -524,14 +589,6 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			}
 		}
 	} else {
-		amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
-			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
-			"--query", "Parameter.Value", "--output", "text")
-		if err != nil {
-			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
-		}
-		amiID = strings.TrimSpace(string(amiRaw))
-
 		script, err := gcp.BuildStartupScript(env)
 		if err != nil {
 			return err
@@ -539,12 +596,36 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		userData = script
 	}
 
-	if err := ValidateAMIID(amiID); err != nil {
-		return err
-	}
-
 	if len(userData) > maxUserDataBytes {
 		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	}
+
+	// Guard against creating duplicate EC2 instances with the same Name tag.
+	st, err := GetStatus(ctx, env)
+	if err != nil {
+		return fmt.Errorf("check existing AWS instance before launch: %w", err)
+	}
+	if st.Exists {
+		return fmt.Errorf("AWS instance %q already exists (%s, status=%s) in %s; start or delete it before creating a new one",
+			st.Name, st.InstanceID, st.Status, st.Region)
+	}
+
+	if amiID == "" {
+		// Boot free Ubuntu 22.04 (used for both Linux mode and Windows 11 Pro reinstall)
+		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
+			"--query", "Parameter.Value", "--output", "text")
+		if err != nil {
+			if isWindows {
+				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
+			}
+			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
+		}
+		amiID = strings.TrimSpace(string(amiRaw))
+	}
+
+	if err := ValidateAMIID(amiID); err != nil {
+		return err
 	}
 
 	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*")
@@ -611,7 +692,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		return fmt.Errorf("encode EC2 tag specifications: %w", err)
 	}
 
-	args := []string{
+	baseArgs := []string{
 		"ec2", "run-instances",
 		"--image-id", amiID,
 		"--instance-type", instType,
@@ -619,6 +700,14 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--user-data", "file://" + tmpPath,
 		"--tag-specifications", string(tagsJSON),
 	}
+	if keyName != "" {
+		baseArgs = append(baseArgs, "--key-name", keyName)
+	}
+	if useSpot {
+		baseArgs = append(baseArgs, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
+	}
+
+	var runRaw []byte
 	if existingGamesVol != nil && existingGamesVol.AvailabilityZone != "" {
 		if err := ValidateAvailabilityZone(existingGamesVol.AvailabilityZone); err != nil {
 			return err
@@ -627,18 +716,62 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		if err != nil {
 			return fmt.Errorf("encode EC2 placement: %w", err)
 		}
-		args = append(args, "--placement", string(placementJSON))
-	}
-	if keyName != "" {
-		args = append(args, "--key-name", keyName)
-	}
-	if useSpot {
-		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
-	}
+		args := append(slices.Clone(baseArgs), "--placement", string(placementJSON))
+		runRaw, err = runAWS(ctx, region, args...)
+		if err != nil {
+			return err
+		}
+	} else {
+		azs, azErr := listEligibleAvailabilityZones(ctx, region, instType)
+		if azErr != nil || len(azs) == 0 {
+			// Fall back to a single unplaced launch if AZ offerings couldn't be enumerated.
+			runRaw, err = runAWS(ctx, region, baseArgs...)
+			if err != nil {
+				return err
+			}
+		} else {
+			var exhaustedAZs []string
+			var lastCapErr error
+			launched := false
 
-	runRaw, err := runAWS(ctx, region, args...)
-	if err != nil {
-		return err
+			for idx, az := range azs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := ValidateAvailabilityZone(az); err != nil {
+					return err
+				}
+				if idx > 0 && opts.OnProgress != nil {
+					opts.OnProgress(fmt.Sprintf("Availability Zone %s out of capacity — retrying in %s (%d/%d)...", azs[idx-1], az, idx+1, len(azs)))
+				}
+				placementJSON, err := json.Marshal(ec2Placement{AvailabilityZone: az})
+				if err != nil {
+					return fmt.Errorf("encode EC2 placement: %w", err)
+				}
+				args := append(slices.Clone(baseArgs), "--placement", string(placementJSON))
+				var runErr error
+				runRaw, runErr = runAWS(ctx, region, args...)
+				if runErr != nil {
+					if IsCapacityError(runErr) {
+						exhaustedAZs = append(exhaustedAZs, az)
+						lastCapErr = runErr
+						continue
+					}
+					return runErr
+				}
+				launched = true
+				break
+			}
+
+			if !launched {
+				mode := "Spot"
+				if !useSpot {
+					mode = "On-Demand"
+				}
+				return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
+					mode, formatAZList(exhaustedAZs), instType, lastCapErr)
+			}
+		}
 	}
 
 	if gamesDiskGB > 0 {
