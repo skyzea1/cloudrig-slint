@@ -2,6 +2,12 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.2) — 2026-12-14
+- **Split GUI Busy Lanes, Post-Save Sequencing & Quick-Toggle Action Guards (`#62` — Completes Wave 4A 100%):**
+  - Replaced shared `AppController.busy` / `saving_settings` flags with independent operation lanes (`action_in_flight`, `saving_config_count`, `dep_installing`, `post_save_action`) and exposed `AppState.saving-config` alongside `AppState.busy` in `gui/src/controller.rs`, `gui/ui/types.slint`, and `gui/ui/app.slint`, updating the top status indicator and `Working...` badge while preventing `SettingsSaved` or latency results from clearing an active action lock or overwriting its status banner.
+  - Added `PostSaveAction` (`None`, `RefreshCloud`, `CreateOrStartBox`) and `AppLogic.save-and-create-box()`, wiring the Machine wizard's **Create Cloud VM** button (`!AppState.busy && !AppState.saving-config && AppState.backend-ok`) to persist `.env` first and invoke `create`/`start` only after `SettingsSaved { ok: true }`.
+  - Added `SegmentedOption.enabled` in `gui/ui/components.slint` and bound OS mode, disk type, Spot pricing, GCP network tier, and Layer 1 auto-stop quick toggles in `MachineTab` and `SafetyTab` to `!AppState.busy && AppState.backend-ok`, while logging `[WARN]` diagnostics when `start_action`, `save_and_create_box`, or `on_install_dep` reject overlapping operations.
+
 ## [v0.9.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.1) — 2026-12-14
 - **Paired Fetch Error Events, Quota JSON Contract Alignment & Multi-Line GCE Error Parsing (`#68` — Wave 4A):**
   - Added paired error events (`StatusError`, `GcpDiscoverError`, `AwsDiscoverError`, `QuotaError`, `AwsSpendError`) to `BackendEvent` and `JsonFetchErrorPolicy` (`gui/src/state.rs`, `gui/src/backend.rs`) and handled them in `AppController` (`gui/src/controller.rs`) to clear `checking_quota`, `checking_spend`, and stale syncing indicators while surfacing an actionable red error banner, error hint, and toast (preserving `#74`'s `status_in_flight_gen` cleanup and adaptive polling timer).
