@@ -114,6 +114,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 			"AWS_INSTANCE_NAME":      "cloudrig-box",
 			"AWS_INSTANCE_TYPE":      "g4dn.xlarge",
 			"AWS_DISK_GB":            "80",
+			"AWS_GAMES_DISK_GB":      "0",
 			"AWS_DISK_TYPE":          "gp3",
 			"AWS_SPOT":               "1",
 			"VM_OS_MODE":             "linux",
@@ -140,7 +141,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		t.Fatalf("expected EventBridge ec2:stopInstances target with InstanceId, got: %s", capturedTarget)
 	}
 
-	if err := DeleteInstance(context.Background(), env); err != nil {
+	if err := DeleteInstance(context.Background(), env, false); err != nil {
 		t.Fatalf("DeleteInstance failed: %v", err)
 	}
 	foundDelete := false

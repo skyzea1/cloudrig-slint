@@ -143,6 +143,7 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
+#[allow(dead_code)]
 pub fn backend_is_available() -> bool {
     let bin = find_backend();
     hidden_command(&bin)
@@ -154,6 +155,23 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn check_backend_async(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        let bin = find_backend();
+        let bin_path = bin.display().to_string();
+        let available = hidden_command(&bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(BackendEvent::BackendChecked {
+            available,
+            bin_path,
+        });
+    });
+}
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -209,6 +227,25 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         }
         Err("no clipboard utility found (wl-copy, xclip, or pbcopy)".into())
     }
+}
+
+pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: true,
+                line_count,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: false,
+                line_count,
+                error: Some(err),
+            });
+        }
+    });
 }
 
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
@@ -854,8 +891,8 @@ fn run_action_with_command(
 
 pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
     let label = label.into();
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_action_with_command(tx, cmd, label, ACTION_TIMEOUT);
@@ -1274,8 +1311,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -1347,6 +1384,60 @@ pub fn save_config_batch(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn check_backend_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        check_backend_async(tx);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "check_backend_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected BackendChecked event");
+        match ev {
+            BackendEvent::BackendChecked { bin_path, .. } => {
+                assert!(!bin_path.is_empty(), "bin_path should be populated");
+            }
+            other => panic!("expected BackendChecked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        copy_text_to_clipboard_async(tx, "line1\nline2\n".to_string(), 2);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "copy_text_to_clipboard_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ClipboardCopied event");
+        match ev {
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                assert_eq!(line_count, 2);
+                if ok {
+                    assert!(error.is_none());
+                } else {
+                    assert!(error.is_some());
+                }
+            }
+            other => panic!("expected ClipboardCopied, got {:?}", other),
+        }
+    }
 
     #[test]
     fn dispatch_json_result_sends_parsed_event_on_valid_json() {

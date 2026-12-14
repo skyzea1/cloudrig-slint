@@ -415,7 +415,9 @@ func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []st
 					containsASCIIFold(t, "tailscale") ||
 					containsASCIIFold(t, "sunshine") ||
 					containsASCIIFold(t, "nvidia") ||
-					containsASCIIFold(t, "gcemetadatascripts") {
+					containsASCIIFold(t, "gcemetadatascripts") ||
+					containsASCIIFold(t, "cloud-init") ||
+					containsASCIIFold(t, "ec2launch") {
 					if relevant == nil {
 						relevant = make([]string, 0, maxLines)
 					}
@@ -502,18 +504,21 @@ func parseTargetFlags(args []string) targetFlags {
 
 func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
 	flags := parseTargetFlags(args)
+	osMode := env.Get("VM_OS_MODE")
 	explicitGCP := flags.Name != "" || flags.Zone != ""
 	explicitAWS := flags.InstanceID != ""
 
 	if !explicitGCP && !explicitAWS {
 		tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
 		if tsIP != "" {
-			if bs, err := stream.FetchBootstrapLog(ctx, tsIP); err == nil {
+			if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
 				if out.JSON {
 					return printJSONOrFail(out, bs)
 				}
 				state := "INSTALLING"
-				if bs.Ready {
+				if bs.Failed {
+					state = "FAILED"
+				} else if bs.Ready {
 					state = "READY"
 				}
 				fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -536,12 +541,39 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
 			return 1
 		}
+		if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
+			host := st.ExternalIP
+			if host == "" {
+				host = st.InstanceID
+			}
+			bs := &stream.BootstrapStatus{
+				Host:   host,
+				Ready:  ready && !failed,
+				Failed: failed,
+				Lines:  lines,
+			}
+			if out.JSON {
+				return printJSONOrFail(out, bs)
+			}
+			state := "INSTALLING (AWS EC2 Console)"
+			if bs.Failed {
+				state = "FAILED (AWS EC2 Console)"
+			} else if bs.Ready {
+				state = "READY"
+			}
+			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+			for _, l := range bs.Lines {
+				fmt.Println(l)
+			}
+			return 0
+		}
 		host := st.ExternalIP
 		if host == "" {
 			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", flags.InstanceID))
 			return 1
 		}
-		bs, err := stream.FetchBootstrapLog(ctx, host)
+		bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -550,7 +582,9 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			return printJSONOrFail(out, bs)
 		}
 		state := "INSTALLING"
-		if bs.Ready {
+		if bs.Failed {
+			state = "FAILED"
+		} else if bs.Ready {
 			state = "READY"
 		}
 		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
@@ -611,8 +645,46 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		return 0
 	}
 
+	// Fallback to AWS EC2 console output when SSH is unavailable.
+	st, err := aws.GetStatus(ctx, env)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if !st.Exists {
+		out.Die(fmt.Sprintf("AWS VM %q does not exist yet — create a VM first", env.Get("AWS_INSTANCE_NAME")))
+		return 1
+	}
+	if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+		ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
+		host := st.ExternalIP
+		if host == "" {
+			host = st.InstanceID
+		}
+		bs := &stream.BootstrapStatus{
+			Host:   host,
+			Ready:  ready && !failed,
+			Failed: failed,
+			Lines:  lines,
+		}
+		if out.JSON {
+			return printJSONOrFail(out, bs)
+		}
+		state := "INSTALLING (AWS EC2 Console)"
+		if bs.Failed {
+			state = "FAILED (AWS EC2 Console)"
+		} else if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+		return 0
+	}
+
 	host := resolveActiveHost(ctx, env)
-	bs, err := stream.FetchBootstrapLog(ctx, host)
+	bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -1231,12 +1303,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	case "destroy", "delete":
 		flags := parseTargetFlags(args[1:])
-		out.Step("aws-destroy", "Terminating AWS EC2 VM...")
+		if flags.IncludeAll {
+			out.Step("aws-destroy", "Terminating AWS EC2 VM and waiting for volumes to detach...")
+		} else {
+			out.Step("aws-destroy", "Terminating AWS EC2 VM...")
+		}
 		var delErr error
 		if flags.InstanceID != "" {
-			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
 		} else {
-			delErr = aws.DeleteInstance(ctx, env)
+			delErr = aws.DeleteInstance(ctx, env, flags.IncludeAll)
 		}
 		if delErr != nil {
 			out.Fail(delErr)
