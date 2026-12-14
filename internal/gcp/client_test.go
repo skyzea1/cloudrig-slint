@@ -1375,6 +1375,54 @@ func TestCreateInstancePreSetZoneUsesTargetedAcceleratorLookup(t *testing.T) {
 	}
 }
 
+func TestDoJSONParsesMultilineGCEError(t *testing.T) {
+	prettyErr := `{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.start' permission for 'projects/demo/zones/asia-southeast1-b/instances/box'",
+    "errors": [
+      {
+        "message": "Required 'compute.instances.start' permission for 'projects/demo/zones/asia-southeast1-b/instances/box'",
+        "domain": "global",
+        "reason": "forbidden"
+      }
+    ],
+    "status": "PERMISSION_DENIED"
+  }
+}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(prettyErr))
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		Project: "demo",
+		Zone:    "asia-southeast1-b",
+		HTTP:    srv.Client(),
+		BaseURL: srv.URL,
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+
+	code, err := c.doJSON(context.Background(), http.MethodPost, srv.URL+"/start", nil, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("status code = %d, want 403", code)
+	}
+	if err == nil {
+		t.Fatalf("expected error for 403 response")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "\n") {
+		t.Fatalf("expected single-line error, got:\n%s", msg)
+	}
+	for _, want := range []string{"403", "PERMISSION_DENIED", "forbidden", "compute.instances.start"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected error %q to contain %q", msg, want)
+		}
+	}
+}
+
 type fakeGCPOpts struct {
 	zones            []string
 	supportedZones   map[string]bool
@@ -1958,6 +2006,17 @@ func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected call %q in sequence:\n%s", want, joined)
 		}
+	}
+}
+
+func TestFormatGCEAPIErrorNonJSON(t *testing.T) {
+	err := formatGCEAPIError(http.MethodGet, "https://compute.googleapis.com/x", 503, []byte("service\n  temporarily\n\tunavailable"))
+	msg := err.Error()
+	if strings.Contains(msg, "\n") {
+		t.Fatalf("expected single-line error, got %q", msg)
+	}
+	if !strings.Contains(msg, "503") || !strings.Contains(msg, "service temporarily unavailable") {
+		t.Fatalf("unexpected formatted error: %q", msg)
 	}
 }
 

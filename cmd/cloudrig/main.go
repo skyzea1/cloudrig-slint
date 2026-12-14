@@ -640,6 +640,64 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 	return 0
 }
 
+func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.QuotaReport {
+	var project, region string
+	if env != nil {
+		project = strings.TrimSpace(env.Get("GCP_PROJECT"))
+		region = strings.TrimSpace(env.Get("GCP_REGION"))
+		if region == "" {
+			if zone := strings.TrimSpace(env.Get("GCP_ZONE")); zone != "" && !strings.EqualFold(zone, "any") {
+				region = gcp.RegionFromZone(zone)
+			}
+		}
+	}
+	regionScope := region
+	if regionScope == "" {
+		regionScope = "region"
+	}
+	consoleURL := "https://console.cloud.google.com/iam-admin/quotas"
+	if project != "" {
+		consoleURL = fmt.Sprintf("%s?project=%s", consoleURL, project)
+	}
+	rep := gcp.QuotaReport{
+		Provider:   "gcp",
+		Project:    project,
+		Region:     region,
+		AllOK:      false,
+		ConsoleURL: consoleURL,
+		Quotas: []gcp.QuotaItem{
+			{
+				Metric: "GPUS_ALL_REGIONS",
+				Scope:  "global",
+				Limit:  0,
+				Usage:  0,
+				OK:     false,
+				Note:   "Required >= 1 for any GPU VM in any region (live check unavailable)",
+			},
+			{
+				Metric: "PREEMPTIBLE_NVIDIA_T4_GPUS",
+				Scope:  regionScope,
+				Limit:  0,
+				Usage:  0,
+				OK:     false,
+				Note:   "Spot T4 (n1-standard-*) — verify limit >= 1 in Cloud Console",
+			},
+			{
+				Metric: "PREEMPTIBLE_NVIDIA_L4_GPUS",
+				Scope:  regionScope,
+				Limit:  0,
+				Usage:  0,
+				OK:     false,
+				Note:   "Spot L4 (g2-standard-*) — verify limit >= 1 in Cloud Console",
+			},
+		},
+	}
+	if strings.TrimSpace(fallbackWarning) != "" {
+		rep.Warnings = []string{strings.TrimSpace(fallbackWarning)}
+	}
+	return rep
+}
+
 func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
 	sub := "status"
 	if len(args) > 0 {
@@ -696,23 +754,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		} else {
 			fallbackWarning = err.Error()
 		}
-		info := map[string]any{
-			"provider": "gcp",
-			"quotas": []string{
-				"GPUS_ALL_REGIONS (minimum 1)",
-				"PREEMPTIBLE_NVIDIA_T4_GPUS (for n1-standard-* Spot)",
-				"PREEMPTIBLE_NVIDIA_L4_GPUS (for g2-standard-* Spot)",
-			},
-			"console_url": "https://console.cloud.google.com/iam-admin/quotas",
-		}
-		if fallbackWarning != "" {
-			info["warnings"] = []string{fallbackWarning}
-		}
+		rep := buildFallbackGCPQuotaReport(env, fallbackWarning)
 		if out.JSON {
-			return printJSONOrFail(out, info)
+			return printJSONOrFail(out, rep)
 		}
 		fmt.Println("Request GPU quotas in Google Cloud Console:")
-		fmt.Println("  https://console.cloud.google.com/iam-admin/quotas")
+		fmt.Printf("  %s\n", rep.ConsoleURL)
 		fmt.Println("  - GPUS_ALL_REGIONS (limit >= 1)")
 		fmt.Println("  - PREEMPTIBLE_NVIDIA_T4_GPUS or PREEMPTIBLE_NVIDIA_L4_GPUS")
 		return 0

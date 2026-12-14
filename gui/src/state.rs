@@ -451,7 +451,7 @@ pub enum BackendEvent {
         generation: u64,
         status: BoxStatus,
     },
-    StatusFailed {
+    StatusError {
         provider: Provider,
         generation: u64,
         error: String,
@@ -469,20 +469,30 @@ pub enum BackendEvent {
         generation: u64,
         discovery: GcpDiscovery,
     },
+    GcpDiscoverError {
+        generation: u64,
+        error: String,
+    },
     AwsDiscovered {
         generation: u64,
         discovery: AwsDiscovery,
     },
-    DiscoveryFailed {
-        provider: Provider,
+    AwsDiscoverError {
         generation: u64,
+        error: String,
     },
     QuotaLoaded {
         provider: Provider,
         generation: u64,
         report: QuotaReport,
     },
+    QuotaError {
+        provider: Provider,
+        generation: u64,
+        error: String,
+    },
     AwsSpendLoaded(AwsSpendReport),
+    AwsSpendError(String),
     LatencyLoaded(LatencyReport),
     LatencyError(String),
     UpdateChecked(UpdateInfo),
