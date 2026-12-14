@@ -66,6 +66,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 	var calls []string
 	var capturedPolicyDoc string
 	var capturedTarget string
+	instanceCreated := false
 
 	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
@@ -73,7 +74,10 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		switch {
 		case strings.HasPrefix(joined, "ssm get-parameter"):
 			return []byte("ami-12345678"), nil
+		case strings.HasPrefix(joined, "ec2 describe-instance-type-offerings"):
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
 		case strings.HasPrefix(joined, "ec2 run-instances"):
+			instanceCreated = true
 			return []byte(`{"Instances":[{"InstanceId":"i-0abcdef1234567890"}]}`), nil
 		case strings.HasPrefix(joined, "sts get-caller-identity"):
 			return []byte(`{"Account":"123456789012"}`), nil
@@ -98,6 +102,9 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 			}
 			return []byte(`{"ScheduleArn":"arn:aws:scheduler:ap-southeast-1:123456789012:schedule/default/cloudrig-box-daily-stop"}`), nil
 		case strings.HasPrefix(joined, "ec2 describe-instances"):
+			if !instanceCreated {
+				return []byte(`{"Reservations":[]}`), nil
+			}
 			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0abcdef1234567890","InstanceType":"g4dn.xlarge","State":{"Name":"running"}}]}]}`), nil
 		case strings.HasPrefix(joined, "ec2 terminate-instances"):
 			return []byte(`{}`), nil
@@ -114,6 +121,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 			"AWS_INSTANCE_NAME":      "cloudrig-box",
 			"AWS_INSTANCE_TYPE":      "g4dn.xlarge",
 			"AWS_DISK_GB":            "80",
+			"AWS_GAMES_DISK_GB":      "0",
 			"AWS_DISK_TYPE":          "gp3",
 			"AWS_SPOT":               "1",
 			"VM_OS_MODE":             "linux",
@@ -140,7 +148,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		t.Fatalf("expected EventBridge ec2:stopInstances target with InstanceId, got: %s", capturedTarget)
 	}
 
-	if err := DeleteInstance(context.Background(), env); err != nil {
+	if err := DeleteInstance(context.Background(), env, false); err != nil {
 		t.Fatalf("DeleteInstance failed: %v", err)
 	}
 	foundDelete := false
