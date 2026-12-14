@@ -123,7 +123,7 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "pair":
 		return handlePair(ctx, env, rest, out)
 	case "logs", "bootstrap-log":
-		return handleLogs(ctx, env, out)
+		return handleLogs(ctx, env, rest, out)
 	case "ssh":
 		host := resolveActiveHost(ctx, env)
 		if err := stream.OpenSSH(ctx, host); err != nil {
@@ -166,12 +166,35 @@ func printJSONOrFail(out *output.Out, v any) int {
 	return 0
 }
 
+func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bool)) (res string, fps int) {
+	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
+	fps = config.SanitizeFPS(env.Get("GAME_FPS"), 60)
+	if strings.EqualFold(rawRes, "auto") {
+		if detect != nil {
+			if mode, ok := detect(); ok {
+				if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
+					res = fmt.Sprintf("%dx%d", w, h)
+				}
+				if mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
+					fps = mode.RefreshHz
+				}
+			}
+		}
+		if res == "" {
+			res = "1920x1080"
+		}
+		return res, fps
+	}
+	return config.SanitizeResolution(rawRes, "1920x1080"), fps
+}
+
 func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
 	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
+	res, fps := resolveLaunchDisplay(env, stream.DetectPrimaryDisplay)
 	return stream.LaunchMoonlightWithContext(ctx, stream.LaunchOptions{
 		Host:        target,
-		Resolution:  env.Get("GAME_RES"),
-		FPS:         env.GetInt("GAME_FPS", 60),
+		Resolution:  res,
+		FPS:         fps,
 		BitrateKbps: env.GetInt("GAME_BITRATE_KBPS", 20000),
 		DisplayMode: env.Get("GAME_DISPLAY_MODE"),
 		VideoCodec:  env.Get("GAME_VIDEO_CODEC"),
@@ -180,38 +203,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-type targetFlags struct {
-	Name       string
-	Zone       string
-	InstanceID string
-	IncludeAll bool
-}
-
-func parseTargetFlags(args []string) targetFlags {
-	var f targetFlags
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
-			if i+1 < len(args) {
-				f.Name = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--zone":
-			if i+1 < len(args) {
-				f.Zone = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--instance-id":
-			if i+1 < len(args) {
-				f.InstanceID = strings.TrimSpace(args[i+1])
-				i++
-			}
-		case "--include-disks", "--all", "--purge":
-			f.IncludeAll = true
-		}
-	}
-	return f
-}
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
@@ -432,17 +423,102 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 	return ready && !failed, lines
 }
 
-func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
+type targetFlags struct {
+	Name       string
+	Zone       string
+	InstanceID string
+	ImageName  string
+	IncludeAll bool
+}
+
+func parseTargetFlags(args []string) targetFlags {
+	var f targetFlags
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--name":
+			if i+1 < len(args) {
+				f.Name = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--zone":
+			if i+1 < len(args) {
+				f.Zone = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--instance-id":
+			if i+1 < len(args) {
+				f.InstanceID = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--image-name":
+			if i+1 < len(args) {
+				f.ImageName = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--include-disks", "--all", "--purge":
+			f.IncludeAll = true
+		}
+	}
+	return f
+}
+
+func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	flags := parseTargetFlags(args)
 	osMode := env.Get("VM_OS_MODE")
-	tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
-	if tsIP != "" {
-		if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
+	explicitGCP := flags.Name != "" || flags.Zone != ""
+	explicitAWS := flags.InstanceID != ""
+
+	if !explicitGCP && !explicitAWS {
+		tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		if tsIP != "" {
+			if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
+				if out.JSON {
+					return printJSONOrFail(out, bs)
+				}
+				state := "INSTALLING"
+				if bs.Failed {
+					state = "FAILED"
+				} else if bs.Ready {
+					state = "READY"
+				}
+				fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+				for _, l := range bs.Lines {
+					fmt.Println(l)
+				}
+				return 0
+			}
+		}
+	}
+
+	// AWS explicit instance target
+	if explicitAWS {
+		st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
+			return 1
+		}
+		if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
+			host := st.ExternalIP
+			if host == "" {
+				host = st.InstanceID
+			}
+			bs := &stream.BootstrapStatus{
+				Host:   host,
+				Ready:  ready && !failed,
+				Failed: failed,
+				Lines:  lines,
+			}
 			if out.JSON {
 				return printJSONOrFail(out, bs)
 			}
-			state := "INSTALLING"
+			state := "INSTALLING (AWS EC2 Console)"
 			if bs.Failed {
-				state = "FAILED"
+				state = "FAILED (AWS EC2 Console)"
 			} else if bs.Ready {
 				state = "READY"
 			}
@@ -452,16 +528,46 @@ func handleLogs(ctx context.Context, env *config.Env, out *output.Out) int {
 			}
 			return 0
 		}
+		host := st.ExternalIP
+		if host == "" {
+			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", flags.InstanceID))
+			return 1
+		}
+		bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if out.JSON {
+			return printJSONOrFail(out, bs)
+		}
+		state := "INSTALLING"
+		if bs.Failed {
+			state = "FAILED"
+		} else if bs.Ready {
+			state = "READY"
+		}
+		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		for _, l := range bs.Lines {
+			fmt.Println(l)
+		}
+		return 0
 	}
 
-	// Fallback to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
-	if env.Get("CLOUD_PROVIDER") != "aws" {
+	// Fallback (or explicit GCP target) to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
+	if explicitGCP || env.Get("CLOUD_PROVIDER") != "aws" {
 		c, err := gcp.NewClient(env)
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		name := env.Get("GCP_INSTANCE_NAME")
+		if flags.Name != "" {
+			name = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
 		st, err := c.GetStatus(ctx, name)
 		if err != nil {
 			out.Fail(err)
@@ -941,18 +1047,20 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			action = args[1]
 		}
 		if action != "create" {
-			out.Die("usage: cloudrig gcp image create [--name <image-name>]")
+			out.Die("usage: cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>]")
 			return 1
 		}
-		imgName := ""
-		for i := 2; i < len(args); i++ {
-			if args[i] == "--name" && i+1 < len(args) {
-				imgName = strings.TrimSpace(args[i+1])
-				i++
-			}
+		flags := parseTargetFlags(args[2:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
 		}
-		out.Step("gcp-image", fmt.Sprintf("Stopping %s (if running) and baking reusable GCP Custom Image from boot disk...", name))
-		created, err := c.CreateImageFromBootDisk(ctx, name, imgName)
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		imgName := flags.ImageName
+		out.Step("gcp-image", fmt.Sprintf("Stopping %s in %s (if running) and baking reusable GCP Custom Image from boot disk...", targetName, c.Zone))
+		created, err := c.CreateImageFromBootDisk(ctx, targetName, imgName)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -1358,23 +1466,23 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":
-		includeResources := false
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--include-disks", "--all", "--purge":
-				includeResources = true
-			}
-		}
-		if includeResources {
+		flags := parseTargetFlags(args[1:])
+		if flags.IncludeAll {
 			out.Step("aws-destroy", "Terminating AWS EC2 VM and waiting for volumes to detach...")
 		} else {
 			out.Step("aws-destroy", "Terminating AWS EC2 VM...")
 		}
-		if err := aws.DeleteInstance(ctx, env, includeResources); err != nil {
-			out.Fail(err)
+		var delErr error
+		if flags.InstanceID != "" {
+			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
+		} else {
+			delErr = aws.DeleteInstance(ctx, env, flags.IncludeAll)
+		}
+		if delErr != nil {
+			out.Fail(delErr)
 			return 1
 		}
-		if includeResources {
+		if flags.IncludeAll {
 			n, err := aws.DeleteRelatedVolumes(ctx, env)
 			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))

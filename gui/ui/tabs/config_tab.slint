@@ -16,6 +16,7 @@ component SettingLabel inherits VerticalLayout {
         color: Theme.text-primary;
         font-size: Theme.font-sm;
         font-weight: 600;
+        wrap: word-wrap;
     }
     Text {
         text: root.hint;
@@ -48,17 +49,12 @@ export component ConfigTab inherits VerticalLayout {
                 SegmentedOption {
                     text: "Cloud & Streaming";
                     active: AppState.config-section == 0;
-                    clicked => { AppState.config-section = 0; }
-                }
-                SegmentedOption {
-                    text: "Setup Wizard";
-                    active: AppState.config-section == 1;
-                    clicked => { AppState.config-section = 1; }
+                    clicked => { AppLogic.request-config-section(0); }
                 }
                 SegmentedOption {
                     text: "Tools & Updates";
-                    active: AppState.config-section == 2;
-                    clicked => { AppState.config-section = 2; }
+                    active: AppState.config-section == 1;
+                    clicked => { AppLogic.request-config-section(1); }
                 }
             }
         }
@@ -162,9 +158,9 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
                         title: "Windows Custom Image";
-                        hint: "Optional pre-baked GCP image; leave blank for reinstall.sh.";
+                        hint: "Optional pre-baked GCP image; leave blank for automated setup.";
                     }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for reinstall.sh)"; text <=> AppState.gcp-custom-image; edited => { AppState.gcp-dirty = true; } }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)"; text <=> AppState.gcp-custom-image; edited => { AppState.gcp-dirty = true; } }
                 }
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
@@ -174,17 +170,7 @@ export component ConfigTab inherits VerticalLayout {
                     CheckBox { height: 28px; text: "Enable vWS GPU license"; checked <=> AppState.gcp-vws-gpu; toggled => { AppState.gcp-dirty = true; } }
                 }
             }
-
-            HorizontalLayout {
-                alignment: end;
-                ActionButton {
-                    text: "Save GCP Settings";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-gcp-settings(); }
-                }
-            }
+            Rectangle { height: 2px; }
         }
 
         // AWS Card (shown when AWS Spot GPU is active)
@@ -232,14 +218,14 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : Row {
                     SettingLabel {
                         title: "Windows Custom AMI";
-                        hint: "Optional pre-baked AMI ID (ami-...); blank uses reinstall.sh.";
+                        hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
                     }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for reinstall.sh)"; text <=> AppState.aws-windows-ami; edited => { AppState.aws-dirty = true; } }
+                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)"; text <=> AppState.aws-windows-ami; edited => { AppState.aws-dirty = true; } }
                 }
             }
 
             HorizontalLayout {
-                alignment: space-between;
+                alignment: start;
                 spacing: Theme.space-sm;
 
                 ActionButton {
@@ -247,17 +233,10 @@ export component ConfigTab inherits VerticalLayout {
                     compact: true;
                     clicked => { AppLogic.run-aws-configure(); }
                 }
-                ActionButton {
-                    text: "Save AWS Settings";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-aws-settings(); }
-                }
             }
         }
 
-        // Windows 11 Pro (bin456789/reinstall) Card
+        // Windows 11 Pro (Automated Setup) Card
         if AppState.vm-os-mode-index == 1 : Card {
             HorizontalLayout {
                 alignment: space-between;
@@ -265,9 +244,9 @@ export component ConfigTab inherits VerticalLayout {
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Windows 11 Pro (bin456789/reinstall DD / ISO)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    Text { text: "Windows 11 Pro (Automated Setup)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
                     Text {
-                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, VB-Audio, VC++/DirectX, Tailscale, Sunshine & Steam.";
+                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         wrap: word-wrap;
@@ -294,27 +273,27 @@ export component ConfigTab inherits VerticalLayout {
 
                 Row {
                     SettingLabel {
-                        title: "Win 11 DD Image URL";
-                        hint: "Direct raw/vhd/gz/xz/zst image URL; blank auto-installs official ISO.";
+                        title: "Custom Windows Image URL (optional)";
+                        hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
                     }
                     LineEdit {
                         height: 34px;
-                        placeholder-text: "https://.../win11pro.raw.gz (optional — empty = official Win 11 Pro ISO)";
+                        placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
                         text <=> AppState.win-dd-image-url;
                         edited => { AppState.windows-dirty = true; }
                     }
                 }
                 Row {
                     SettingLabel {
-                        title: "Win 11 Admin Password";
-                        hint: "Windows Administrator & reinstall.sh SSH password (defaults to SUNSHINE_PASS).";
+                        title: "Windows Admin Password";
+                        hint: "Windows Administrator login password (defaults to your Sunshine password).";
                     }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         LineEdit {
                             horizontal-stretch: 1;
                             height: 34px;
-                            placeholder-text: "Defaults to SUNSHINE_PASS if empty";
+                            placeholder-text: "Defaults to your Sunshine password if empty";
                             input-type: AppState.show-win-password ? InputType.text : InputType.password;
                             text <=> AppState.win-password;
                             edited => { AppState.windows-dirty = true; }
@@ -325,17 +304,6 @@ export component ConfigTab inherits VerticalLayout {
                             clicked => { AppState.show-win-password = !AppState.show-win-password; }
                         }
                     }
-                }
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                ActionButton {
-                    text: "Save Windows Settings";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-windows-settings(); }
                 }
             }
         }
@@ -388,17 +356,6 @@ export component ConfigTab inherits VerticalLayout {
                         hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
                     }
                     LineEdit { height: 34px; placeholder-text: "AA:BB:CC:DD:EE:FF (optional)"; text <=> AppState.own-mac; edited => { AppState.own-dirty = true; } }
-                }
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                ActionButton {
-                    text: "Save Own PC Settings";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-own-pc-settings(); }
                 }
             }
         }
@@ -470,7 +427,7 @@ export component ConfigTab inherits VerticalLayout {
                 Row {
                     SettingLabel {
                         title: "Resolution";
-                        hint: "Output stream resolution passed to Moonlight (or choose Custom).";
+                        hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
                     }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
@@ -478,6 +435,7 @@ export component ConfigTab inherits VerticalLayout {
                             horizontal-stretch: 1;
                             height: 34px;
                             model: [
+                                "Auto (Match Client)",
                                 "1280x720 (720p HD)",
                                 "1920x1080 (1080p Full HD)",
                                 "2560x1440 (1440p QHD)",
@@ -489,7 +447,7 @@ export component ConfigTab inherits VerticalLayout {
                             current-index <=> AppState.game-res-index;
                             selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
                         }
-                        if AppState.game-res-index == 6 : LineEdit {
+                        if AppState.game-res-index == 7 : LineEdit {
                             width: 150px;
                             height: 34px;
                             placeholder-text: "e.g. 1920x1200";
@@ -593,17 +551,6 @@ export component ConfigTab inherits VerticalLayout {
                     CheckBox { height: 28px; text: "Show FPS / latency / packet-loss HUD"; checked <=> AppState.game-perf-overlay; toggled => { AppState.streaming-dirty = true; } }
                 }
             }
-
-            HorizontalLayout {
-                alignment: end;
-                ActionButton {
-                    text: "Save Streaming Settings";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-streaming-settings(); }
-                }
-            }
         }
 
         // GitHub Token Card (with live inline verification status)
@@ -620,19 +567,27 @@ export component ConfigTab inherits VerticalLayout {
                     vertical-alignment: center;
                 }
 
-                StatusPill {
-                    text: AppState.update-status-level == "ok" ? "Connected"
-                        : AppState.update-status-level == "error" ? "Auth Error"
-                        : AppState.update-status-level == "warn" ? "Token Needed"
-                        : "Checking...";
-                    accent: AppState.update-status-level == "ok" ? Theme.accent-green
-                        : AppState.update-status-level == "error" ? Theme.accent-red
-                        : AppState.update-status-level == "warn" ? Theme.accent-amber
-                        : Theme.accent-sky;
-                    bg: AppState.update-status-level == "ok" ? Theme.accent-green-soft
-                        : AppState.update-status-level == "error" ? Theme.accent-red-soft
-                        : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
-                        : Theme.accent-sky-soft;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if AppState.github-dirty : StatusPill {
+                        text: "● Unsaved";
+                        accent: Theme.accent-amber;
+                        bg: Theme.accent-amber-soft;
+                    }
+                    StatusPill {
+                        text: AppState.update-status-level == "ok" ? "Connected"
+                            : AppState.update-status-level == "error" ? "Auth Error"
+                            : AppState.update-status-level == "warn" ? "Token Needed"
+                            : "Checking...";
+                        accent: AppState.update-status-level == "ok" ? Theme.accent-green
+                            : AppState.update-status-level == "error" ? Theme.accent-red
+                            : AppState.update-status-level == "warn" ? Theme.accent-amber
+                            : Theme.accent-sky;
+                        bg: AppState.update-status-level == "ok" ? Theme.accent-green-soft
+                            : AppState.update-status-level == "error" ? Theme.accent-red-soft
+                            : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
+                            : Theme.accent-sky-soft;
+                    }
                 }
             }
 
@@ -651,6 +606,7 @@ export component ConfigTab inherits VerticalLayout {
                     placeholder-text: "github_pat_... or ghp_...";
                     input-type: AppState.show-github-token ? InputType.text : InputType.password;
                     text <=> AppState.github-token;
+                    edited => { AppState.github-dirty = true; }
                 }
                 ActionButton {
                     text: AppState.show-github-token ? "Hide" : "Show";
@@ -676,144 +632,10 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
-
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            Text {
-                text: "Each card saves independently, or save everything at once:";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                vertical-alignment: center;
-            }
-
-            ActionButton {
-                text: "Save All Settings";
-                variant: "secondary";
-                enabled: !AppState.busy;
-                clicked => { AppLogic.save-all-settings(); }
-            }
-        }
     }
 
-    // SECTION 1: Setup Wizard
+    // SECTION 1: Tools & Updates
     if AppState.config-section == 1 : VerticalLayout {
-        spacing: Theme.space-md;
-        alignment: start;
-
-        Card {
-            Text { text: "Step 1 — Install Local Tools"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
-            Text {
-                text: "Moonlight and Tailscale are required on your Windows PC. Use 1-click install in Tools & Updates.";
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                alignment: start;
-                ActionButton {
-                    text: "Go to Tools & Updates";
-                    compact: true;
-                    clicked => { AppState.config-section = 2; }
-                }
-            }
-        }
-
-        Card {
-            HorizontalLayout {
-                alignment: space-between;
-                Text { text: "Step 2 — Connect Cloud Account"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; vertical-alignment: center; }
-                StatusPill {
-                    text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
-                    accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
-                    bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
-                }
-            }
-
-            if AppState.provider-index == 0 : VerticalLayout {
-                spacing: Theme.space-sm;
-                Text {
-                    text: "Select your GCP Service Account JSON key (Compute Admin role). Project ID will be detected automatically:";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    alignment: start;
-                    ActionButton {
-                        text: "Browse GCP Service Account JSON...";
-                        variant: "primary";
-                        compact: true;
-                        clicked => { AppLogic.browse-gcp-credentials(); }
-                    }
-                }
-            }
-
-            if AppState.provider-index == 1 : VerticalLayout {
-                spacing: Theme.space-sm;
-                Text {
-                    text: "Configure your AWS IAM access key via AWS CLI:";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                }
-                HorizontalLayout {
-                    alignment: start;
-                    ActionButton {
-                        text: "Run `aws configure`";
-                        variant: "primary";
-                        compact: true;
-                        clicked => { AppLogic.run-aws-configure(); }
-                    }
-                }
-            }
-        }
-
-        Card {
-            HorizontalLayout {
-                alignment: space-between;
-                Text { text: "Step 3 — Paste Tailscale Auth Key"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; vertical-alignment: center; }
-                StatusPill {
-                    text: AppState.tailscale-auth-key != "" ? "✓ Key Present" : "Missing";
-                    accent: AppState.tailscale-auth-key != "" ? Theme.accent-green : Theme.accent-amber;
-                    bg: AppState.tailscale-auth-key != "" ? Theme.accent-green-soft : Theme.accent-amber-soft;
-                }
-            }
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                LineEdit {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    placeholder-text: "tskey-auth-...";
-                    input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
-                    text <=> AppState.tailscale-auth-key;
-                    edited => { AppState.streaming-dirty = true; }
-                }
-                ActionButton {
-                    text: AppState.show-tailscale-key ? "Hide" : "Show";
-                    compact: true;
-                    clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
-                }
-                ActionButton {
-                    text: "Open Tailscale Keys Page";
-                    compact: true;
-                    clicked => { AppLogic.open-tailscale-keys(); }
-                }
-            }
-            HorizontalLayout {
-                alignment: start;
-                ActionButton {
-                    text: "Save & Sync Cloud";
-                    variant: "success";
-                    enabled: !AppState.busy;
-                    clicked => { AppLogic.save-and-sync-cloud(); }
-                }
-            }
-        }
-    }
-
-    // SECTION 2: Tools & Updates
-    if AppState.config-section == 2 : VerticalLayout {
         spacing: Theme.space-md;
         alignment: start;
 
@@ -1040,6 +862,61 @@ export component ConfigTab inherits VerticalLayout {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// Sticky bottom Save / Discard bar for ConfigTab (mounted pinned below ScrollView in AppWindow)
+export component ConfigSaveBar inherits Rectangle {
+    height: 58px;
+    vertical-stretch: 0;
+    background: Theme.bg-sidebar;
+    border-color: Theme.accent-amber;
+    border-width: 1px;
+
+    HorizontalLayout {
+        padding-left: Theme.space-lg;
+        padding-right: Theme.space-lg;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: Theme.space-md;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: start;
+
+            StatusPill {
+                text: "● Unsaved Changes";
+                accent: Theme.accent-amber;
+                bg: Theme.accent-amber-soft;
+            }
+
+            Text {
+                text: "You have unsaved configuration edits in \{AppState.env-path}.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: end;
+
+            ActionButton {
+                text: "Discard";
+                variant: "secondary";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.discard-unsaved-changes(); }
+            }
+            ActionButton {
+                text: "Save Changes";
+                variant: "primary";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.save-all-settings(); }
             }
         }
     }

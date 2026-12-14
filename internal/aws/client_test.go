@@ -1157,11 +1157,13 @@ func TestDiscoverOnDemandPricingCacheAndGracefulDegradation(t *testing.T) {
 
 func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
-	stubExecAWS(t, fn)
-
+	origFn := runAWSFunc
+	origStartPoll := startWaitInterval
 	origTimeout := volumeDetachTimeout
 	origPoll := volumeDetachPollInterval
 
+	runAWSFunc = fn
+	startWaitInterval = 5 * time.Millisecond
 	volumeDetachTimeout = 40 * time.Millisecond
 	volumeDetachPollInterval = 5 * time.Millisecond
 
@@ -1170,6 +1172,8 @@ func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...s
 	terminatedVolumesMu.Unlock()
 
 	t.Cleanup(func() {
+		runAWSFunc = origFn
+		startWaitInterval = origStartPoll
 		volumeDetachTimeout = origTimeout
 		volumeDetachPollInterval = origPoll
 		terminatedVolumesMu.Lock()
@@ -1194,6 +1198,213 @@ func testAWSEnv(overrides map[string]string) *config.Env {
 		vals[k] = v
 	}
 	return &config.Env{Values: vals}
+}
+
+func TestParseDescribeInstancesStatusUsesNameTag(t *testing.T) {
+	raw := []byte(`{
+		"Reservations": [{
+			"Instances": [{
+				"InstanceId": "i-0abc123def456",
+				"InstanceType": "g4dn.xlarge",
+				"PublicIpAddress": "54.169.10.20",
+				"InstanceLifecycle": "spot",
+				"SpotInstanceRequestId": "sir-98765432",
+				"State": {"Name": "running"},
+				"Tags": [
+					{"Key": "ManagedBy", "Value": "cloudrig-slint"},
+					{"Key": "Name", "Value": "cloudrig-secondary"}
+				],
+				"BlockDeviceMappings": [
+					{"Ebs": {"VolumeId": "vol-11111111"}},
+					{"Ebs": {"VolumeId": "vol-22222222"}},
+					{"Ebs": {"VolumeId": "vol-11111111"}}
+				]
+			}]
+		}]
+	}`)
+
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-0abc123def456", "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
+	}
+	if !st.Exists {
+		t.Fatalf("expected Exists=true")
+	}
+	if st.InstanceID != "i-0abc123def456" {
+		t.Fatalf("InstanceID = %q, want i-0abc123def456", st.InstanceID)
+	}
+	if st.SpotInstanceRequestID != "sir-98765432" {
+		t.Fatalf("SpotInstanceRequestID = %q, want sir-98765432", st.SpotInstanceRequestID)
+	}
+	if !slices.Equal(st.VolumeIDs, []string{"vol-11111111", "vol-22222222"}) {
+		t.Fatalf("VolumeIDs = %v, want [vol-11111111 vol-22222222]", st.VolumeIDs)
+	}
+	if st.Name != "cloudrig-secondary" {
+		t.Fatalf("Name = %q, want cloudrig-secondary", st.Name)
+	}
+	if st.Status != "RUNNING" {
+		t.Fatalf("Status = %q, want RUNNING", st.Status)
+	}
+	if !st.Spot {
+		t.Fatalf("expected Spot=true")
+	}
+}
+
+func TestParseDescribeInstancesStatusEmptyReturnsNotFound(t *testing.T) {
+	raw := []byte(`{"Reservations": []}`)
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-missing", "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
+	}
+	if st.Exists {
+		t.Fatalf("expected Exists=false")
+	}
+	if st.Status != "NOT_FOUND" {
+		t.Fatalf("Status = %q, want NOT_FOUND", st.Status)
+	}
+	if st.Name != "i-missing" {
+		t.Fatalf("Name = %q, want i-missing", st.Name)
+	}
+}
+
+func TestStartInstanceByIDWaitsUntilRunning(t *testing.T) {
+	polls := 0
+	var order []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "start-instances":
+			if !slices.Contains(args, "i-0123456789abcdef1") {
+				t.Fatalf("expected i-0123456789abcdef1 in start-instances args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-instances":
+			polls++
+			if polls < 2 {
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef1","State":{"Name":"pending"}}]}]}`), nil
+			}
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef1","PublicIpAddress":"54.169.42.18","State":{"Name":"running"}}]}]}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := StartInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef1"); err != nil {
+		t.Fatalf("StartInstanceByID() error: %v", err)
+	}
+	if polls != 2 {
+		t.Fatalf("expected 2 describe-instances polls, got %d", polls)
+	}
+	wantOrder := []string{
+		"ec2 start-instances",
+		"ec2 describe-instances",
+		"ec2 describe-instances",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order = %v, want %v", order, wantOrder)
+	}
+}
+
+func TestDeleteInstanceByIDSpotCancelsBeforeTerminateAndTracksVolumes(t *testing.T) {
+	var order []string
+	var deletedVols []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef2",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spotbyid",
+						"State": {"Name": "running"},
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-0123456789abcdef2"}}]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			if !slices.Contains(args, "sir-spotbyid") {
+				t.Fatalf("expected sir-spotbyid in cancel args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			if !slices.Contains(args, "i-0123456789abcdef2") {
+				t.Fatalf("expected i-0123456789abcdef2 in terminate args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","State":"available"}]}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			return []byte(`{"Volumes":[]}`), nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			deletedVols = append(deletedVols, args[slices.Index(args, "--volume-id")+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef2", false); err != nil {
+		t.Fatalf("DeleteInstanceByID() error: %v", err)
+	}
+	wantOrder := []string{
+		"ec2 describe-instances",
+		"ec2 cancel-spot-instance-requests",
+		"ec2 terminate-instances",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order = %v, want %v", order, wantOrder)
+	}
+
+	n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(nil))
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 1 || !slices.Equal(deletedVols, []string{"vol-0123456789abcdef2"}) {
+		t.Fatalf("deleted = %d (%v), want 1 ([vol-0123456789abcdef2])", n, deletedVols)
+	}
+}
+
+func TestDeleteInstanceByIDSpotCancelFailureSkipsTerminate(t *testing.T) {
+	calledTerminate := false
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef3",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spotfail",
+						"State": {"Name": "running"}
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			return nil, errors.New("AccessDenied")
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			calledTerminate = true
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef3", false)
+	if err == nil || !strings.Contains(err.Error(), "sir-spotfail") {
+		t.Fatalf("expected cancel error mentioning sir-spotfail, got: %v", err)
+	}
+	if calledTerminate {
+		t.Fatal("terminate-instances must not be called when cancel-spot-instance-requests fails")
+	}
 }
 
 func makeTestEnv(overrides map[string]string) *config.Env {
@@ -1872,7 +2083,7 @@ func TestGetStatusOffline(t *testing.T) {
 	})
 
 	t.Run("not found when reservations empty", func(t *testing.T) {
-		withMockAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		stubAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 			return []byte(`{"Reservations": []}`), nil
 		})
 		st, err := GetStatus(context.Background(), env)
@@ -1885,7 +2096,7 @@ func TestGetStatusOffline(t *testing.T) {
 	})
 
 	t.Run("propagates CLI error", func(t *testing.T) {
-		withMockAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		stubAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 			return nil, errors.New("credentials expired")
 		})
 		if _, err := GetStatus(context.Background(), env); err == nil {
@@ -1910,7 +2121,7 @@ func TestLifecycleHelpersOffline(t *testing.T) {
 
 	var calls []string
 	started := false
-	withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	stubAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, strings.Join(args, " "))
 		if len(args) >= 2 && args[1] == "start-instances" {
 			started = true
@@ -1953,16 +2164,20 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 		overrides      map[string]string
 		wantSSM        bool
 		wantAMI        string
+		wantScheme     string
+		wantGzip       bool
 		wantScriptFunc func(t *testing.T, env *config.Env) string
 		wantPrefix     string
 	}{
 		{
-			name: "linux mode passes raw startup script via file://",
+			name: "linux mode passes gzipped startup script via fileb://",
 			overrides: map[string]string{
 				"VM_OS_MODE": "linux",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "fileb://",
+			wantGzip:   true,
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := gcp.BuildStartupScript(env)
@@ -1979,8 +2194,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "file://",
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := buildWindowsUserData(env, "")
@@ -1997,8 +2213,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "ami-0fedcba9876543210",
 			},
-			wantSSM: false,
-			wantAMI: "ami-0fedcba9876543210",
+			wantSSM:    false,
+			wantAMI:    "ami-0fedcba9876543210",
+			wantScheme: "file://",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
 				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			},
@@ -2015,7 +2232,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				ssmCalls    int
 				runCalls    int
 				tmpFilePath string
-				gotContent  string
+				gotRawBytes []byte
 				gotAMI      string
 			)
 
@@ -2040,8 +2257,8 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if !ok {
 						t.Fatalf("missing --user-data argument in %v", args)
 					}
-					if !strings.HasPrefix(udArg, "file://") {
-						t.Fatalf("--user-data = %q, want file:// prefix", udArg)
+					if !strings.HasPrefix(udArg, tc.wantScheme) {
+						t.Fatalf("--user-data = %q, want %s prefix", udArg, tc.wantScheme)
 					}
 					// Ensure secrets do not appear in CLI arguments.
 					joined := strings.Join(args, " ")
@@ -2049,7 +2266,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 						t.Fatalf("secrets leaked into AWS CLI arguments: %s", joined)
 					}
 
-					tmpFilePath = strings.TrimPrefix(udArg, "file://")
+					tmpFilePath = strings.TrimPrefix(udArg, tc.wantScheme)
 					if runtime.GOOS != "windows" {
 						info, err := os.Stat(tmpFilePath)
 						if err != nil {
@@ -2063,7 +2280,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read temp user-data file %q: %v", tmpFilePath, err)
 					}
-					gotContent = string(raw)
+					gotRawBytes = raw
 					return []byte(`{"Instances":[{"InstanceId":"i-12345"}]}`), nil
 				}
 				t.Fatalf("unexpected runAWS call: %v", args)
@@ -2086,14 +2303,40 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			if gotAMI != tc.wantAMI {
 				t.Fatalf("--image-id = %q, want %q", gotAMI, tc.wantAMI)
 			}
+			if len(gotRawBytes) > maxUserDataBytes {
+				t.Fatalf("user-data payload is %d bytes, exceeds max %d", len(gotRawBytes), maxUserDataBytes)
+			}
+
+			var gotContent string
+			if tc.wantGzip {
+				if len(gotRawBytes) < 2 || gotRawBytes[0] != 0x1f || gotRawBytes[1] != 0x8b {
+					t.Fatalf("expected gzip header (0x1f 0x8b), got %x", gotRawBytes[:min(2, len(gotRawBytes))])
+				}
+				if len(gotRawBytes) >= len(wantScript) {
+					t.Fatalf("expected gzipped user-data (%d bytes) to be smaller than raw script (%d bytes)", len(gotRawBytes), len(wantScript))
+				}
+				gr, err := gzip.NewReader(bytes.NewReader(gotRawBytes))
+				if err != nil {
+					t.Fatalf("gzip.NewReader: %v", err)
+				}
+				unpacked, err := io.ReadAll(gr)
+				if err != nil {
+					_ = gr.Close()
+					t.Fatalf("decompress gzipped user-data: %v", err)
+				}
+				if err := gr.Close(); err != nil {
+					t.Fatalf("close gzip reader: %v", err)
+				}
+				gotContent = string(unpacked)
+			} else {
+				gotContent = string(gotRawBytes)
+			}
+
 			if !strings.HasPrefix(gotContent, tc.wantPrefix) {
 				t.Fatalf("user-data content does not start with raw prefix %q: got %q", tc.wantPrefix, gotContent[:min(40, len(gotContent))])
 			}
 			if gotContent != wantScript {
 				t.Fatalf("user-data content mismatch (got %d bytes, want %d bytes)", len(gotContent), len(wantScript))
-			}
-			if len(gotContent) > maxUserDataBytes {
-				t.Fatalf("user-data content is %d bytes, exceeds max %d", len(gotContent), maxUserDataBytes)
 			}
 
 			if _, err := os.Stat(tmpFilePath); !errors.Is(err, os.ErrNotExist) {

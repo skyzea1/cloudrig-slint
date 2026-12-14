@@ -5,14 +5,16 @@ import { Card, ActionButton, SegmentedOption, StatusPill } from "../components.s
 
 export component LogsTab inherits VerticalLayout {
     spacing: Theme.space-md;
-    alignment: start;
+    vertical-stretch: 1;
 
     HorizontalLayout {
         alignment: space-between;
         spacing: Theme.space-md;
+        vertical-stretch: 0;
 
         VerticalLayout {
             spacing: 2px;
+            horizontal-stretch: 1;
             Text {
                 text: "Live System & Backend Logs";
                 color: Theme.text-primary;
@@ -32,7 +34,7 @@ export component LogsTab inherits VerticalLayout {
             alignment: end;
 
             ActionButton {
-                text: "Copy";
+                text: "Copy All";
                 compact: true;
                 enabled: AppState.log-total-count > 0;
                 clicked => { AppLogic.copy-logs(); }
@@ -44,11 +46,31 @@ export component LogsTab inherits VerticalLayout {
                 enabled: AppState.log-total-count > 0;
                 clicked => { AppLogic.download-logs(); }
             }
+            if AppState.can-undo-clear-logs && !AppState.confirm-clear-logs : ActionButton {
+                text: "Undo Clear";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppLogic.undo-clear-logs(); }
+            }
+            if AppState.confirm-clear-logs : ActionButton {
+                text: "Cancel";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppState.confirm-clear-logs = false; }
+            }
             ActionButton {
-                text: "Clear Logs";
+                text: AppState.confirm-clear-logs ? "Confirm Clear?" : "Clear Logs";
+                variant: AppState.confirm-clear-logs ? "danger" : "secondary";
                 compact: true;
                 enabled: AppState.log-total-count > 0;
-                clicked => { AppLogic.clear-logs(); }
+                clicked => {
+                    if (AppState.confirm-clear-logs) {
+                        AppState.confirm-clear-logs = false;
+                        AppLogic.clear-logs();
+                    } else {
+                        AppState.confirm-clear-logs = true;
+                    }
+                }
             }
         }
     }
@@ -57,6 +79,7 @@ export component LogsTab inherits VerticalLayout {
     HorizontalLayout {
         alignment: space-between;
         spacing: Theme.space-sm;
+        vertical-stretch: 0;
 
         Rectangle {
             height: 36px;
@@ -98,19 +121,19 @@ export component LogsTab inherits VerticalLayout {
             alignment: end;
 
             if AppState.log-error-count > 0 : StatusPill {
-                text: "\{AppState.log-error-count} Error(s)";
+                text: "\{AppState.log-error-count} Err";
                 accent: Theme.accent-red;
                 bg: Theme.accent-red-soft;
             }
 
             ActionButton {
-                text: AppState.log-newest-first ? "Order: Newest First" : "Order: Oldest First";
+                text: AppState.log-newest-first ? "Newest" : "Oldest";
                 compact: true;
                 clicked => { AppLogic.toggle-log-order(); }
             }
 
             Text {
-                text: "Showing \{AppState.log-shown-count} of \{AppState.log-total-count} entries";
+                text: "\{AppState.log-shown-count}/\{AppState.log-total-count}";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 vertical-alignment: center;
@@ -118,55 +141,82 @@ export component LogsTab inherits VerticalLayout {
         }
     }
 
-    Card {
-        Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            height: 520px;
-            vertical-stretch: 0;
-            clip: true;
+    // Flexible full-height log viewport card (owns the single ScrollView on LogsTab)
+    Rectangle {
+        background: Theme.bg-card;
+        border-color: Theme.border-subtle;
+        border-width: 1px;
+        border-radius: Theme.radius-lg;
+        vertical-stretch: 1;
 
-            if AppState.all-logs.length == 0 : VerticalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-top: 12px;
-                padding-bottom: 18px;
-                alignment: start;
+        VerticalLayout {
+            padding: Theme.space-lg;
+            spacing: Theme.space-md;
 
-                Text {
-                    text: AppState.log-total-count == 0
-                        ? "No log entries yet."
-                        : "No log entries match the selected filter.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-family: "Consolas";
-                }
-            }
+            Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 1;
+                min-height: 180px;
+                clip: true;
 
-            if AppState.all-logs.length > 0 : logs-list := ListView {
-                width: 100%;
-                height: 100%;
-
-                for row[idx] in AppState.all-logs : HorizontalLayout {
-                    width: logs-list.visible-width;
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: idx == 0 ? 12px : 3px;
-                    padding-bottom: idx == AppState.all-logs.length - 1 ? 18px : 3px;
+                if AppState.all-logs.length == 0 : VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 10px;
+                    padding-bottom: 14px;
+                    alignment: start;
 
                     Text {
-                        text: row.text;
-                        color: row.level == "error" ? Theme.accent-red
-                            : row.level == "ok" ? Theme.accent-green
-                            : row.level == "warn" ? Theme.accent-amber
-                            : row.level == "ui" ? Theme.accent-sky
-                            : Theme.text-secondary;
+                        text: AppState.log-total-count == 0
+                            ? "No log entries yet."
+                            : "No log entries match the selected filter.";
+                        color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         font-family: "Consolas";
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
+                    }
+                }
+
+                if AppState.all-logs.length > 0 : logs-list := ListView {
+                    width: 100%;
+                    height: 100%;
+
+                    for row[idx] in AppState.all-logs : Rectangle {
+                        width: logs-list.visible-width;
+                        background: Math.mod(idx, 2) == 1 ? #111B30 : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            padding-top: idx == 0 ? 10px : 3px;
+                            padding-bottom: idx == AppState.all-logs.length - 1 ? 14px : 3px;
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            Text {
+                                text: row.text;
+                                color: row.level == "error" ? Theme.accent-red
+                                    : row.level == "ok" ? Theme.accent-green
+                                    : row.level == "warn" ? Theme.accent-amber
+                                    : row.level == "ui" ? Theme.accent-sky
+                                    : Theme.text-secondary;
+                                font-size: Theme.font-xs;
+                                font-family: "Consolas";
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            ActionButton {
+                                text: "Copy";
+                                variant: "ghost";
+                                compact: true;
+                                height: 24px;
+                                clicked => { AppLogic.copy-log-line(row.text); }
+                            }
+                        }
                     }
                 }
             }

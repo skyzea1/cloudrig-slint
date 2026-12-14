@@ -3,10 +3,13 @@
 package aws
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -216,29 +219,36 @@ var (
 	terminatedVolumes   = map[string][]string{}
 )
 
-func terminatedVolumeKey(region, name string) string {
-	return region + "\x00" + name
-}
-
-func recordTerminatedVolumes(region, name string, volumeIDs []string) {
-	terminatedVolumesMu.Lock()
-	defer terminatedVolumesMu.Unlock()
-	key := terminatedVolumeKey(region, name)
+func recordTerminatedVolumes(region string, volumeIDs []string) {
 	if len(volumeIDs) == 0 {
-		delete(terminatedVolumes, key)
 		return
 	}
-	cp := make([]string, len(volumeIDs))
-	copy(cp, volumeIDs)
-	terminatedVolumes[key] = cp
-}
-
-func consumeTerminatedVolumes(region, name string) []string {
 	terminatedVolumesMu.Lock()
 	defer terminatedVolumesMu.Unlock()
-	key := terminatedVolumeKey(region, name)
-	vols := terminatedVolumes[key]
-	delete(terminatedVolumes, key)
+	existing := terminatedVolumes[region]
+	seen := make(map[string]struct{}, len(existing)+len(volumeIDs))
+	for _, id := range existing {
+		seen[id] = struct{}{}
+	}
+	for _, id := range volumeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		existing = append(existing, id)
+	}
+	terminatedVolumes[region] = existing
+}
+
+func consumeTerminatedVolumes(region string) []string {
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	vols := terminatedVolumes[region]
+	delete(terminatedVolumes, region)
 	return vols
 }
 
@@ -537,6 +547,22 @@ func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
+func gzipUserData(script string) ([]byte, error) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, fmt.Errorf("init gzip writer: %w", err)
+	}
+	if _, err := io.WriteString(gw, script); err != nil {
+		_ = gw.Close()
+		return nil, fmt.Errorf("compress user-data: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize compressed user-data: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
 // Spot capacity fallback.
 func CreateInstance(ctx context.Context, env *config.Env) error {
@@ -610,36 +636,44 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	}
 
 	var amiID string
-	var userData string
+	var userDataBytes []byte
+	userDataScheme := "file://"
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			var err error
-			userData, err = buildWindowsUserData(env, "")
+			userData, err := buildWindowsUserData(env, "")
 			if err != nil {
 				return err
 			}
+			userDataBytes = []byte(userData)
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			var err error
-			userData, err = buildWindowsUserData(env, amiID)
+			userData, err := buildWindowsUserData(env, amiID)
 			if err != nil {
 				return err
 			}
+			userDataBytes = []byte(userData)
 		}
 	} else {
 		script, err := gcp.BuildStartupScript(env)
 		if err != nil {
 			return err
 		}
-		userData = script
+		// Gzip Linux user-data and pass via fileb:// so EC2 cloud-init decompresses
+		// it natively with ample headroom under EC2's 16,384-byte limit.
+		compressed, err := gzipUserData(script)
+		if err != nil {
+			return err
+		}
+		userDataBytes = compressed
+		userDataScheme = "fileb://"
 	}
 
-	if len(userData) > maxUserDataBytes {
-		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	if len(userDataBytes) > maxUserDataBytes {
+		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userDataBytes), maxUserDataBytes)
 	}
 
 	// Guard against creating duplicate EC2 instances with the same Name tag.
@@ -685,7 +719,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		}
 	}
 
-	if _, err := tmpFile.WriteString(userData); err != nil {
+	if _, err := tmpFile.Write(userDataBytes); err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write user-data temp file: %w", err)
 	}
@@ -739,7 +773,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", string(blockDevJSON),
-		"--user-data", "file://" + tmpPath,
+		"--user-data", userDataScheme + tmpPath,
 		"--tag-specifications", string(tagsJSON),
 	}
 	if keyName != "" {
@@ -1058,15 +1092,8 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
-// optionally waits for `aws ec2 wait instance-terminated` so attached EBS volumes
-// become available before cleanup, and removes its EventBridge daily stop schedule.
-func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) error {
-	st, err := requireExistingInstance(ctx, env)
-	if err != nil {
-		return err
-	}
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
+func deleteInstanceStatus(ctx context.Context, region string, st *InstanceStatus, waitTerminated bool) error {
+	region = strings.TrimSpace(region)
 	if err := ValidateRegion(region); err != nil {
 		return err
 	}
@@ -1081,15 +1108,49 @@ func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) e
 	if _, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", st.InstanceID); err != nil {
 		return err
 	}
-	recordTerminatedVolumes(region, env.Get("AWS_INSTANCE_NAME"), st.VolumeIDs)
+	recordTerminatedVolumes(region, st.VolumeIDs)
 	if waitTerminated {
 		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-terminated", "--instance-ids", st.InstanceID); err != nil {
 			return fmt.Errorf("wait for instance %s termination: %w", st.InstanceID, err)
 		}
 	}
+	return nil
+}
+
+// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
+// optionally waits for `aws ec2 wait instance-terminated` so attached EBS volumes
+// become available before cleanup, and removes its EventBridge daily stop schedule.
+func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) error {
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
+	}
+	if err := deleteInstanceStatus(ctx, strings.TrimSpace(env.Get("AWS_REGION")), st, waitTerminated); err != nil {
+		return err
+	}
 	return DeleteDailyStopSchedule(ctx, env)
 }
 
+// DeleteInstanceByID cancels any persistent Spot request before terminating a specific EC2 instance by ID,
+// optionally waiting for `aws ec2 wait instance-terminated` before returning.
+func DeleteInstanceByID(ctx context.Context, region, instanceID string, waitTerminated bool) error {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
+	}
+	st, err := GetStatusByID(ctx, region, instanceID)
+	if err != nil {
+		return fmt.Errorf("check AWS instance %s status: %w", instanceID, err)
+	}
+	if !st.Exists {
+		return fmt.Errorf("no AWS instance %q found in %s", instanceID, region)
+	}
+	return deleteInstanceStatus(ctx, region, st, waitTerminated)
+}
 func isVolumeNotFoundErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "InvalidVolume.NotFound")
 }
@@ -1181,15 +1242,14 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 }
 
 // DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes
-// in the region as well as any detached volumes recorded from the terminated instance.
+// in the region as well as any detached volumes recorded from terminated instances.
 func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	if err := ValidateRegion(region); err != nil {
 		return 0, err
 	}
-	name := env.Get("AWS_INSTANCE_NAME")
 
-	recorded := consumeTerminatedVolumes(region, name)
+	recorded := consumeTerminatedVolumes(region)
 	recorded = append(recorded, extraVolumeIDs...)
 
 	var errs []error

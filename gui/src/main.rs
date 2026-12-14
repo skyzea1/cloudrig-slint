@@ -96,6 +96,14 @@ mod a11y_tests {
         let destroyed_with_resources = Rc::new(RefCell::new(None::<bool>));
 
         {
+            let ui_weak = ui.as_weak();
+            logic.on_request_tab_switch(move |idx| {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.global::<AppState>().set_active_tab(idx);
+                }
+            });
+        }
+        {
             let selected_provider = selected_provider.clone();
             let ui_weak = ui.as_weak();
             logic.on_select_provider(move |idx| {
@@ -147,43 +155,44 @@ mod a11y_tests {
         // 1. Sidebar NavItem traversal with Tab, Shift+Tab, Return, and Space
         assert_eq!(state.get_active_tab(), 0);
         send_key(&window, Key::Tab); // Focus NavItem: Home (0)
-        send_key(&window, Key::Tab); // Focus NavItem: Machine (1)
+        send_key(&window, Key::Tab); // Focus NavItem: Setup (1)
+        send_key(&window, Key::Tab); // Focus NavItem: Machine (2)
         maybe_save_ppm(&window, "a11y_focus_nav_item");
         send_key(&window, Key::Return);
         assert_eq!(
             state.get_active_tab(),
-            1,
-            "Return on Machine NavItem should switch to tab 1"
+            2,
+            "Return on Machine NavItem should switch to tab 2"
         );
 
-        send_key(&window, Key::Tab); // Focus NavItem: Safety (2)
+        send_key(&window, Key::Tab); // Focus NavItem: Safety (3)
         send_key(&window, Key::Space);
         assert_eq!(
             state.get_active_tab(),
-            2,
-            "Space on Safety NavItem should switch to tab 2"
+            3,
+            "Space on Safety NavItem should switch to tab 3"
         );
 
-        send_key(&window, Key::Tab); // Spending (3)
-        send_key(&window, Key::Tab); // Config (4)
-        send_key(&window, Key::Tab); // Logs (5)
+        send_key(&window, Key::Tab); // Spending (4)
+        send_key(&window, Key::Tab); // Config (5)
+        send_key(&window, Key::Tab); // Logs (6)
         send_key(&window, Key::Return);
         assert_eq!(
             state.get_active_tab(),
-            5,
-            "Return on Logs NavItem should switch to tab 5"
+            6,
+            "Return on Logs NavItem should switch to tab 6"
         );
 
-        send_key(&window, Key::Backtab); // Shift+Tab back to Config (4)
+        send_key(&window, Key::Backtab); // Shift+Tab back to Config (5)
         send_key(&window, Key::Space);
         assert_eq!(
             state.get_active_tab(),
-            4,
-            "Shift+Tab + Space should switch back to Config tab 4"
+            5,
+            "Shift+Tab + Space should switch back to Config tab 5"
         );
 
-        // Advance back to Logs (5), then into top bar SegmentedOption controls
-        send_key(&window, Key::Tab); // Logs (5)
+        // Advance back to Logs (6), then into top bar SegmentedOption controls
+        send_key(&window, Key::Tab); // Logs (6)
         send_key(&window, Key::Tab); // SegmentedOption: GCP Spot GPU
         send_key(&window, Key::Tab); // SegmentedOption: AWS Spot GPU
         maybe_save_ppm(&window, "a11y_focus_segmented_option");
@@ -236,17 +245,6 @@ mod a11y_tests {
             let mut buf = vec![slint::Rgb8Pixel::default(); 1140 * 760];
             renderer.render(&mut buf, 1140);
         });
-        // Tab until the toast dismiss button is activated (bounded loop)
-        for _ in 0..80 {
-            send_key(&window, Key::Tab);
-            if !toast_dismissed.get() {
-                // Check if pressing Space dismisses the toast once focused on it
-                // We only want to press Space when we're near the toast; instead test directly:
-                // Since toast is at the end of AppWindow, Backtab from NavItem 0 wraps straight to it!
-                break;
-            }
-        }
-        // Reset focus cleanly: open a fresh traversal via Backtab from start or search
         // Tab through until Backtab lands on toast dismiss button:
         let mut found_toast = false;
         for _ in 0..80 {
@@ -266,29 +264,26 @@ mod a11y_tests {
         );
 
         // 4. Destroy VM modal keyboard workflow (Cancel and Yes, Delete VM)
-        // After the toast was dismissed, no element is focused; opening the modal places
-        // "Cancel" and "Yes, Delete VM" at the end of the focus chain.
+        // Opening the modal automatically focuses "Cancel" via init => confirm-destroy-cancel.focus-button().
         state.set_confirm_destroy_open(true);
         window.draw_if_needed(|renderer| {
             let mut buf = vec![slint::Rgb8Pixel::default(); 1140 * 760];
             renderer.render(&mut buf, 1140);
         });
-        send_key(&window, Key::Backtab); // Focus "Yes, Delete VM" (danger ActionButton)
-        maybe_save_ppm(&window, "a11y_focus_modal_danger");
-        send_key(&window, Key::Backtab); // Focus "Cancel" (secondary ActionButton)
         send_key(&window, Key::Return);
         assert!(
             !state.get_confirm_destroy_open() && destroyed_with_resources.borrow().is_none(),
             "Cancel ActionButton in destroy modal should close modal via Return without destroying VM"
         );
 
-        // Reopen modal and activate "Yes, Delete VM" with Space
+        // Reopen modal, Tab from Cancel to "Yes, Delete VM", and activate with Space
         state.set_confirm_destroy_open(true);
         window.draw_if_needed(|renderer| {
             let mut buf = vec![slint::Rgb8Pixel::default(); 1140 * 760];
             renderer.render(&mut buf, 1140);
         });
-        send_key(&window, Key::Backtab); // Focus "Yes, Delete VM"
+        send_key(&window, Key::Tab); // Focus "Yes, Delete VM" (danger ActionButton)
+        maybe_save_ppm(&window, "a11y_focus_modal_danger");
         send_key(&window, Key::Space);
         assert_eq!(
             *destroyed_with_resources.borrow(),

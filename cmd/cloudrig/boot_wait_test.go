@@ -180,10 +180,3 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }
-
-func TestParseTargetFlags(t *testing.T) {
-	f := parseTargetFlags([]string{"--name", "dev-l4", "--zone", "asia-east1-a", "--instance-id", "i-0abc123", "--include-disks"})
-	if f.Name != "dev-l4" || f.Zone != "asia-east1-a" || f.InstanceID != "i-0abc123" || !f.IncludeAll {
-		t.Fatalf("unexpected parsed flags: %+v", f)
-	}
-}

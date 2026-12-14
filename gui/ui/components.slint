@@ -51,17 +51,26 @@ export component StatusPill inherits Rectangle {
 }
 
 component FocusRing inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> radius: Theme.radius-sm;
+
+    visible: root.active;
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    border-radius: root.radius;
     border-width: 2px;
     border-color: Theme.focus-ring;
     background: transparent;
 
     Rectangle {
-        x: parent.border-width;
-        y: parent.border-width;
-        width: max(0px, parent.width - 2 * parent.border-width);
-        height: max(0px, parent.height - 2 * parent.border-width);
+        x: 2px;
+        y: 2px;
+        width: max(0px, parent.width - 4px);
+        height: max(0px, parent.height - 4px);
+        border-radius: max(0px, root.radius - 2px);
         border-width: 1px;
-        border-radius: max(0px, parent.border-radius - 2px);
         border-color: Theme.focus-ring-inner;
         background: transparent;
     }
@@ -75,6 +84,23 @@ export component ActionButton inherits Rectangle {
     in property <bool> compact: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
+
+    forward-focus: fs;
+
+    public function focus-button() {
+        if (root.enabled) {
+            fs.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
@@ -112,30 +138,13 @@ export component ActionButton inherits Rectangle {
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.48;
-    forward-focus: fs;
-
-    accessible-role: AccessibleRole.button;
-    accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if (root.enabled) {
-            root.clicked();
-        }
-    }
 
     animate background { duration: 150ms; easing: ease-out; }
-
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
-    }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
         enabled: root.enabled;
-
         key-pressed(event) => {
             if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
@@ -143,6 +152,17 @@ export component ActionButton inherits Rectangle {
             }
             return reject;
         }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
@@ -153,18 +173,14 @@ export component ActionButton inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: !root.enabled ? Theme.text-muted : root.label-col;
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
             font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "danger") ? 700 : 600;
             vertical-alignment: center;
             horizontal-alignment: center;
-            accessible-role: none;
         }
-    }
-
-    if root.has-focus && root.enabled : FocusRing {
-        border-radius: root.border-radius;
     }
 }
 
@@ -174,17 +190,9 @@ export component SegmentedOption inherits Rectangle {
     in property <bool> enabled: true;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
-
-    height: 30px;
-    vertical-stretch: 0;
-    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
-    border-color: root.active ? Theme.accent-sky : transparent;
-    border-width: 1px;
-    border-radius: Theme.radius-sm;
-    opacity: root.enabled ? 1.0 : 0.48;
     forward-focus: fs;
 
-    accessible-role: AccessibleRole.button;
+    accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
     accessible-checkable: true;
@@ -195,29 +203,41 @@ export component SegmentedOption inherits Rectangle {
         }
     }
 
-    animate background { duration: 150ms; easing: ease-out; }
+    height: 30px;
+    vertical-stretch: 0;
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
+    border-color: root.active ? Theme.accent-sky : transparent;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.48;
 
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => {
-            if root.enabled {
-                root.clicked();
-            }
-        }
-    }
+    animate background { duration: 150ms; easing: ease-out; }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
         enabled: root.enabled;
-
         key-pressed(event) => {
             if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
                 return accept;
             }
             return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
         }
     }
 
@@ -229,17 +249,13 @@ export component SegmentedOption inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: root.active ? Theme.accent-sky : Theme.text-muted;
             font-size: Theme.font-sm;
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
-            accessible-role: none;
         }
-    }
-
-    if root.has-focus && root.enabled : FocusRing {
-        border-radius: root.border-radius;
     }
 }
 
@@ -250,33 +266,30 @@ export component NavItem inherits Rectangle {
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
-    height: 38px;
-    vertical-stretch: 0;
-    border-radius: Theme.radius-sm;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
     forward-focus: fs;
 
-    accessible-role: AccessibleRole.tab;
+    public function focus-nav() {
+        fs.focus();
+    }
+
+    accessible-role: tab;
     accessible-label: root.label;
     accessible-description: root.badge;
     accessible-checked: root.active;
     accessible-item-selectable: true;
     accessible-item-selected: root.active;
-    accessible-action-default => {
-        root.clicked();
-    }
+    accessible-action-default => { root.clicked(); }
+
+    height: 38px;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-sm;
+    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
 
     animate background { duration: 150ms; easing: ease-out; }
-
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
-
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == Key.Space) {
                 root.clicked();
@@ -286,11 +299,20 @@ export component NavItem inherits Rectangle {
         }
     }
 
+    FocusRing {
+        active: fs.has-focus;
+        radius: root.border-radius;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
     HorizontalLayout {
         padding-left: 0px;
         padding-right: 12px;
         spacing: 10px;
-        alignment: start;
 
         // Active accent bar on the left edge
         Rectangle {
@@ -302,27 +324,43 @@ export component NavItem inherits Rectangle {
         }
 
         Text {
+            accessible-role: none;
             text: root.label;
             color: root.active ? Theme.text-primary : Theme.text-muted;
             font-size: Theme.font-body;
             font-weight: root.active ? 700 : 500;
             vertical-alignment: center;
             horizontal-stretch: 1;
-            accessible-role: none;
         }
 
-        if root.badge != "" : Text {
+        if root.badge == "!" : Rectangle {
+            width: 18px;
+            height: 18px;
+            y: 10px;
+            border-radius: 9px;
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+
+            Text {
+                accessible-role: none;
+                text: "!";
+                color: Theme.accent-amber;
+                font-size: Theme.font-xs;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.badge != "" && root.badge != "!" : Text {
+            accessible-role: none;
             text: root.badge;
             color: Theme.accent-sky;
             font-size: Theme.font-xs;
             font-weight: 700;
             vertical-alignment: center;
-            accessible-role: none;
         }
-    }
-
-    if root.has-focus : FocusRing {
-        border-radius: root.border-radius;
     }
 }
 
