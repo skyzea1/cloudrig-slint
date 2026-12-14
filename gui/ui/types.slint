@@ -181,6 +181,13 @@ export global AppState {
     in-out property <string> game-max-session-hours: "6";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> aws-daily-stop-cron: "0 4 * * *";
+    in-out property <string> aws-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> safety-idle-error: "";
+    in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-cron-error: "";
+    in-out property <string> safety-timezone-error: "";
+    in-out property <bool> safety-has-errors: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -293,8 +300,9 @@ export global AppLogic {
 
     // Safety actions
     callback toggle-auto-stop(bool);
+    callback validate-safety-fields();
     callback save-safety-settings();
-    callback arm-gcp-daily-stop();
+    callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();
 

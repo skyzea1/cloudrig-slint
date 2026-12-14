@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestComputeURLWithQueryProjections(t *testing.T) {
@@ -574,22 +575,35 @@ func TestCheckGPUQuotasProjections(t *testing.T) {
 
 func TestWatchdogProjections(t *testing.T) {
 	var (
+		mu         sync.Mutex
 		getFields  string
+		opFields   string
 		listFields string
 		postCalled bool
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies/rig-existing-daily-stop":
 			getFields = r.URL.Query().Get("fields")
-			_, _ = w.Write([]byte(`{"name":"rig-existing-daily-stop"}`))
+			_, _ = w.Write([]byte(`{
+				"name":"rig-existing-daily-stop",
+				"instanceSchedulePolicy":{
+					"timeZone":"UTC",
+					"vmStopSchedule":{"schedule":"0 4 * * *"}
+				}
+			}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies/rig-new-daily-stop":
 			getFields = r.URL.Query().Get("fields")
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies":
 			postCalled = true
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"name":"rig-new-daily-stop"}`))
+			_, _ = w.Write([]byte(`{"name":"op-create-rig-new","status":"RUNNING"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/operations/op-create-rig-new":
+			opFields = r.URL.Query().Get("fields")
+			_, _ = w.Write([]byte(`{"name":"op-create-rig-new","status":"DONE"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies":
 			listFields = r.URL.Query().Get("fields")
 			_, _ = w.Write([]byte(`{
@@ -608,21 +622,33 @@ func TestWatchdogProjections(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestServerClient(srv, "us-central1-a", "us-central1")
+	c.pollInterval = time.Millisecond
 	ctx := context.Background()
 
 	ref, err := c.EnsureDailyStopSchedule(ctx, "rig-existing", "0 4 * * *", "UTC")
-	if err != nil || ref == "" || getFields != fieldsNameOnly {
-		t.Fatalf("EnsureDailyStopSchedule existing: ref=%q err=%v fields=%q", ref, err, getFields)
+	mu.Lock()
+	gotGetFields := getFields
+	mu.Unlock()
+	if err != nil || ref == "" || gotGetFields != fieldsResourcePolicy {
+		t.Fatalf("EnsureDailyStopSchedule existing: ref=%q err=%v fields=%q", ref, err, gotGetFields)
 	}
 
 	ref2, err := c.EnsureDailyStopSchedule(ctx, "rig-new", "0 4 * * *", "UTC")
-	if err != nil || ref2 == "" || !postCalled || getFields != fieldsNameOnly {
-		t.Fatalf("EnsureDailyStopSchedule new: ref=%q err=%v postCalled=%v fields=%q", ref2, err, postCalled, getFields)
+	mu.Lock()
+	gotGetFields2 := getFields
+	gotOpFields := opFields
+	gotPostCalled := postCalled
+	mu.Unlock()
+	if err != nil || ref2 == "" || !gotPostCalled || gotGetFields2 != fieldsResourcePolicy || gotOpFields != fieldsOperation {
+		t.Fatalf("EnsureDailyStopSchedule new: ref=%q err=%v postCalled=%v fields=%q opFields=%q", ref2, err, gotPostCalled, gotGetFields2, gotOpFields)
 	}
 
 	policies, err := c.ListResourcePolicies(ctx)
-	if err != nil || len(policies) != 1 || policies[0].Schedule != "0 4 * * *" || policies[0].TimeZone != "UTC" || listFields != fieldsResourcePoliciesList {
-		t.Fatalf("ListResourcePolicies: err=%v policies=%+v fields=%q", err, policies, listFields)
+	mu.Lock()
+	gotListFields := listFields
+	mu.Unlock()
+	if err != nil || len(policies) != 1 || policies[0].Schedule != "0 4 * * *" || policies[0].TimeZone != "UTC" || gotListFields != fieldsResourcePoliciesList {
+		t.Fatalf("ListResourcePolicies: err=%v policies=%+v fields=%q", err, policies, gotListFields)
 	}
 }
 

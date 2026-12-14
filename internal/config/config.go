@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 // Setting describes one configurable key in .env.
@@ -67,6 +68,8 @@ var Registry = []Setting{
 	{Key: "AWS_DISK_TYPE", Kind: "choice", Default: "gp3", Rule: "gp3,gp2,io2", Label: "AWS Disk Type", Group: "AWS", Note: "gp3 (General Purpose SSD, recommended), gp2 (SSD), or io2 (Provisioned IOPS SSD)."},
 	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
 	{Key: "AWS_KEY_NAME", Kind: "text", Default: "", Label: "AWS EC2 Key Pair", Group: "AWS", Note: "Optional EC2 SSH key pair name."},
+	{Key: "AWS_DAILY_STOP_CRON", Kind: "text", Default: "0 4 * * *", Label: "AWS Cloud-Side Daily Stop", Group: "Guards", Note: "AWS EventBridge Scheduler cron for forced daily shutdown even if VM hangs (e.g. 0 4 * * *)."},
+	{Key: "AWS_TIMEZONE", Kind: "text", Default: "Asia/Kuala_Lumpur", Label: "AWS Schedule Timezone", Group: "Guards", Note: "IANA timezone for AWS daily stop schedule (e.g. Asia/Kuala_Lumpur, UTC)."},
 
 	// Own PC / Home Server (zero cloud cost)
 	{Key: "OWN_HOST", Kind: "text", Default: "", Label: "Own PC Host / Tailscale Name", Group: "Own PC", Note: "Tailscale hostname or LAN IP of your own PC running Sunshine (zero cloud cost)."},
@@ -335,6 +338,12 @@ func Validate(key, value string) string {
 	if hasControlChar(value) {
 		return "must not contain control characters"
 	}
+	switch key {
+	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
+		return ValidateCron(value)
+	case "GCP_TIMEZONE", "AWS_TIMEZONE":
+		return ValidateTimezone(value)
+	}
 	for _, s := range Registry {
 		if s.Key != key {
 			continue
@@ -407,6 +416,94 @@ func validateKeySpecific(key, value string) string {
 		if strings.HasPrefix(value, "-") {
 			return "must not start with '-'"
 		}
+	}
+	return ""
+}
+
+// ValidateCron validates a strict 5-field standard cron expression:
+// minute (0-59) hour (0-23) day-of-month (1-31) month (1-12) day-of-week (0-7).
+func ValidateCron(expr string) string {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return "must be a 5-field cron expression (minute hour day month weekday, e.g. 0 4 * * *)"
+	}
+	type fieldSpec struct {
+		name     string
+		min, max int
+	}
+	specs := [5]fieldSpec{
+		{name: "minute", min: 0, max: 59},
+		{name: "hour", min: 0, max: 23},
+		{name: "day-of-month", min: 1, max: 31},
+		{name: "month", min: 1, max: 12},
+		{name: "day-of-week", min: 0, max: 7},
+	}
+	for i, field := range fields {
+		if msg := validateCronField(field, specs[i].min, specs[i].max); msg != "" {
+			return fmt.Sprintf("invalid %s field %q: %s", specs[i].name, field, msg)
+		}
+	}
+	return ""
+}
+
+func validateCronField(field string, minVal, maxVal int) string {
+	parts := strings.Split(field, ",")
+	for _, part := range parts {
+		if part == "" {
+			return "empty list item"
+		}
+		base := part
+		if idx := strings.IndexByte(part, '/'); idx >= 0 {
+			if strings.Count(part, "/") > 1 {
+				return "multiple step operators"
+			}
+			stepStr := part[idx+1:]
+			step, err := strconv.Atoi(stepStr)
+			if err != nil || step < 1 {
+				return "step must be a positive integer"
+			}
+			base = part[:idx]
+		}
+		if base == "*" {
+			continue
+		}
+		if strings.Contains(base, "-") {
+			if strings.Count(base, "-") > 1 {
+				return "invalid range"
+			}
+			loStr, hiStr, _ := strings.Cut(base, "-")
+			lo, err1 := strconv.Atoi(loStr)
+			hi, err2 := strconv.Atoi(hiStr)
+			if err1 != nil || err2 != nil {
+				return fmt.Sprintf("range bounds must be integers (%d-%d)", minVal, maxVal)
+			}
+			if lo < minVal || hi > maxVal || lo > hi {
+				return fmt.Sprintf("range must be within %d-%d with start <= end", minVal, maxVal)
+			}
+			continue
+		}
+		n, err := strconv.Atoi(base)
+		if err != nil {
+			return fmt.Sprintf("must be *, range, or integer %d-%d", minVal, maxVal)
+		}
+		if n < minVal || n > maxVal {
+			return fmt.Sprintf("must be between %d and %d", minVal, maxVal)
+		}
+	}
+	return ""
+}
+
+// ValidateTimezone validates a non-empty IANA timezone name using time.LoadLocation.
+func ValidateTimezone(tz string) string {
+	trimmed := strings.TrimSpace(tz)
+	if trimmed == "" {
+		return "must be a valid IANA timezone (e.g. UTC, Asia/Kuala_Lumpur)"
+	}
+	if strings.EqualFold(trimmed, "Local") {
+		return "must be an explicit IANA timezone (not Local)"
+	}
+	if _, err := time.LoadLocation(trimmed); err != nil {
+		return fmt.Sprintf("unknown IANA timezone %q (e.g. UTC, Asia/Kuala_Lumpur)", trimmed)
 	}
 	return ""
 }
