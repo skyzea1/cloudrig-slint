@@ -270,6 +270,8 @@ pub struct AwsPreset {
     #[serde(default)]
     pub est_spot_usd_per_hour: f64,
     #[serde(default)]
+    pub est_ondemand_usd_per_hour: f64,
+    #[serde(default)]
     pub live_price: bool,
 }
 
@@ -413,6 +415,15 @@ pub struct NdjsonEvent {
 
 #[derive(Debug)]
 pub enum BackendEvent {
+    BackendChecked {
+        available: bool,
+        bin_path: String,
+    },
+    ClipboardCopied {
+        ok: bool,
+        line_count: usize,
+        error: Option<String>,
+    },
     ConfigLoaded(BTreeMap<String, String>),
     ConfigPathLoaded(String),
     SettingsSaved {
@@ -460,6 +471,23 @@ pub enum BackendEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aws_preset_deserializes_ondemand_and_spot_rates() {
+        let json = r#"{
+            "machine_type": "g4dn.xlarge",
+            "gpu_label": "NVIDIA T4 (16 GB VRAM, 4 vCPU / 16 GB)",
+            "gpu_count": 1,
+            "est_spot_usd_per_hour": 0.22,
+            "est_ondemand_usd_per_hour": 0.74,
+            "live_price": true
+        }"#;
+        let preset: AwsPreset = serde_json::from_str(json).expect("valid AwsPreset JSON");
+        assert_eq!(preset.machine_type, "g4dn.xlarge");
+        assert!((preset.est_spot_usd_per_hour - 0.22).abs() < 1e-6);
+        assert!((preset.est_ondemand_usd_per_hour - 0.74).abs() < 1e-6);
+        assert!(preset.live_price);
+    }
 
     #[test]
     fn deserializes_shared_aws_discovery_fixture() {
