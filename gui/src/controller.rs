@@ -1233,7 +1233,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let c = ctrl.borrow();
                     ui.global::<AppState>().set_checking_quota(true);
-                    backend::fetch_quota(c.tx.clone(), c.provider);
+                    backend::fetch_quota(c.tx.clone(), c.provider, c.provider_generation);
                 }
             });
         }
@@ -1678,14 +1678,15 @@ impl AppController {
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
                     backend::fetch_deps(self.tx.clone());
+                    let gen = self.provider_generation;
                     self.request_status_poll();
                     self.schedule_status_poll_timer();
                     match self.provider {
                         Provider::Gcp => {
-                            backend::fetch_gcp_discover(self.tx.clone());
+                            backend::fetch_gcp_discover(self.tx.clone(), gen);
                         }
                         Provider::Aws => {
-                            backend::fetch_aws_discover(self.tx.clone());
+                            backend::fetch_aws_discover(self.tx.clone(), gen);
                         }
                     }
                 }
@@ -1767,7 +1768,7 @@ impl AppController {
                 detail,
                 refresh_cloud,
             } => {
-                self.saving_config_count = self.saving_config_count.saturating_sub(1);
+                self.finish_save_settings();
                 self.sync_busy_state(ui);
                 let state = ui.global::<AppState>();
                 if !self.is_action_busy() {
@@ -1808,7 +1809,7 @@ impl AppController {
                 } else {
                     PostSaveAction::None
                 };
-                if self.saving_config_count == 0 {
+                if self.pending_action.is_some() && (!ok || self.saving_config_count == 0) {
                     if let Some(pending) = self.pending_action.take() {
                         let boot_wait = std::mem::take(&mut self.pending_action_boot_wait);
                         self.sync_busy_state(ui);
@@ -1828,18 +1829,18 @@ impl AppController {
                             self.show_toast(ui, false, err_msg.clone());
                             logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
                         }
-                    } else if ok {
-                        match post_action {
-                            PostSaveAction::CreateOrStartBox => {
-                                self.create_or_start_box(ui);
-                            }
-                            PostSaveAction::RefreshCloud => {
+                    }
+                } else if self.pending_action.is_none() && self.saving_config_count == 0 && ok {
+                    match post_action {
+                        PostSaveAction::CreateOrStartBox => {
+                            self.create_or_start_box(ui);
+                        }
+                        PostSaveAction::RefreshCloud => {
+                            self.refresh_all(ui);
+                        }
+                        PostSaveAction::None => {
+                            if refresh_cloud {
                                 self.refresh_all(ui);
-                            }
-                            PostSaveAction::None => {
-                                if refresh_cloud {
-                                    self.refresh_all(ui);
-                                }
                             }
                         }
                     }
@@ -1877,7 +1878,7 @@ impl AppController {
                 self.sync_hero_metrics(ui);
                 self.schedule_status_poll_timer();
             }
-            BackendEvent::StatusFailed {
+            BackendEvent::StatusError {
                 provider,
                 generation,
                 error,
@@ -1886,10 +1887,19 @@ impl AppController {
                 if self.status_in_flight_gen[slot] == Some(generation) {
                     self.status_in_flight_gen[slot] = None;
                 }
-                if self.is_current_provider_event(provider, generation) {
-                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {error}"));
-                    self.schedule_status_poll_timer();
+                if !self.is_current_provider_event(provider, generation) {
+                    return logs_dirty;
                 }
+                let msg = format!("{} status sync failed: {error}", provider.short_label());
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                if let Some(hint) = backend::translate_error_hint(&error) {
+                    state.set_error_hint(hint.into());
+                }
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
+                self.schedule_status_poll_timer();
             }
             BackendEvent::StageEvent {
                 action_id,
@@ -1940,7 +1950,13 @@ impl AppController {
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
-            BackendEvent::GcpDiscovered(disc) => {
+            BackendEvent::GcpDiscovered {
+                generation,
+                discovery: disc,
+            } => {
+                if !self.is_current_provider_event(Provider::Gcp, generation) {
+                    return false;
+                }
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
@@ -1968,7 +1984,27 @@ impl AppController {
                 state.set_banner_ok(true);
                 state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
             }
-            BackendEvent::AwsDiscovered(disc) => {
+            BackendEvent::GcpDiscoverError { generation, error } => {
+                if !self.is_current_provider_event(Provider::Gcp, generation) {
+                    return false;
+                }
+                let msg = format!("GCP sync failed: {error}");
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                if let Some(hint) = backend::translate_error_hint(&error) {
+                    state.set_error_hint(hint.into());
+                }
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
+            }
+            BackendEvent::AwsDiscovered {
+                generation,
+                discovery: disc,
+            } => {
+                if !self.is_current_provider_event(Provider::Aws, generation) {
+                    return false;
+                }
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
@@ -1994,15 +2030,67 @@ impl AppController {
                 state.set_banner_ok(true);
                 state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
             }
-            BackendEvent::QuotaLoaded(rep) => {
+            BackendEvent::AwsDiscoverError { generation, error } => {
+                if !self.is_current_provider_event(Provider::Aws, generation) {
+                    return false;
+                }
+                let msg = format!("AWS sync failed: {error}");
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                if let Some(hint) = backend::translate_error_hint(&error) {
+                    state.set_error_hint(hint.into());
+                }
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
+            }
+            BackendEvent::QuotaLoaded {
+                provider,
+                generation,
+                report: rep,
+            } => {
+                if !self.is_current_provider_event(provider, generation) {
+                    return false;
+                }
                 ui.global::<AppState>().set_checking_quota(false);
                 self.quota_report = Some(rep);
                 self.sync_quota_model(ui);
+            }
+            BackendEvent::QuotaError {
+                provider,
+                generation,
+                error,
+            } => {
+                if !self.is_current_provider_event(provider, generation) {
+                    return false;
+                }
+                let state = ui.global::<AppState>();
+                state.set_checking_quota(false);
+                let msg = format!("{} quota check failed: {error}", provider.short_label());
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                if let Some(hint) = backend::translate_error_hint(&error) {
+                    state.set_error_hint(hint.into());
+                }
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
             }
             BackendEvent::AwsSpendLoaded(rep) => {
                 ui.global::<AppState>().set_checking_spend(false);
                 self.aws_spend = Some(rep);
                 self.sync_aws_spend(ui);
+            }
+            BackendEvent::AwsSpendError(error) => {
+                let state = ui.global::<AppState>();
+                state.set_checking_spend(false);
+                let msg = format!("AWS spend check failed: {error}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                if let Some(hint) = backend::translate_error_hint(&error) {
+                    state.set_error_hint(hint.into());
+                }
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
             }
             BackendEvent::LatencyLoaded(rep) => {
                 self.testing_latency = false;
@@ -2154,11 +2242,8 @@ impl AppController {
                 if !self.is_active_action(action_id) {
                     return logs_dirty;
                 }
-                self.active_action_id = None;
                 let was_dep_install = self.dep_installing;
-                self.action_in_flight = false;
-                self.dep_installing = false;
-                self.active_process = None;
+                self.finish_action();
                 if self.boot_wait_active {
                     self.reset_boot_stepper(ui, false);
                 }
@@ -2236,6 +2321,21 @@ impl AppController {
         self.session_timer.stop();
     }
 
+    fn is_action_busy(&self) -> bool {
+        self.action_in_flight || self.dep_installing
+    }
+
+    fn effective_busy(&self) -> bool {
+        self.is_action_busy() || self.saving_config_count > 0
+    }
+
+    fn sync_busy_state(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_busy(self.is_action_busy() || self.pending_action.is_some());
+        state.set_saving_config(self.saving_config_count > 0);
+        state.set_dep_installing(self.dep_installing);
+    }
+
     fn allocate_action_id(&mut self) -> u64 {
         self.next_action_id = self.next_action_id.wrapping_add(1);
         if self.next_action_id == 0 {
@@ -2252,13 +2352,45 @@ impl AppController {
         provider == self.provider && generation == self.provider_generation
     }
 
-    fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+    fn begin_action(&mut self) -> u64 {
+        let action_id = self.allocate_action_id();
+        self.active_action_id = Some(action_id);
+        self.action_in_flight = true;
+        action_id
+    }
+
+    fn finish_action(&mut self) {
+        self.active_action_id = None;
+        self.action_in_flight = false;
+        self.dep_installing = false;
+        self.active_process = None;
+    }
+
+    fn begin_save_settings(&mut self) {
+        self.saving_config_count = self.saving_config_count.saturating_add(1);
+    }
+
+    fn finish_save_settings(&mut self) {
+        self.saving_config_count = self.saving_config_count.saturating_sub(1);
+    }
+
+    fn switch_provider_state(&mut self, provider: Provider) -> bool {
         if self.provider == provider {
-            return;
+            return false;
         }
         self.provider = provider;
         self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
+        self.status = BoxStatus::default();
+        self.stop_session_timer();
+        self.quota_report = None;
+        true
+    }
+
+    fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+        if !self.switch_provider_state(provider) {
+            return;
+        }
         self.push_ui_log(
             ui,
             "ui",
@@ -2267,14 +2399,12 @@ impl AppController {
                 provider.short_label()
             ),
         );
-        self.status = BoxStatus::default();
-        self.stop_session_timer();
-        self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
+        state.set_checking_quota(false);
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -2310,26 +2440,16 @@ impl AppController {
             )
             .into(),
         );
+        let gen = self.provider_generation;
         self.request_status_poll();
         match self.provider {
             Provider::Gcp => {
-                backend::fetch_gcp_discover(self.tx.clone());
+                backend::fetch_gcp_discover(self.tx.clone(), gen);
             }
             Provider::Aws => {
-                backend::fetch_aws_discover(self.tx.clone());
+                backend::fetch_aws_discover(self.tx.clone(), gen);
             }
         }
-    }
-
-    fn is_action_busy(&self) -> bool {
-        self.action_in_flight || self.dep_installing
-    }
-
-    fn sync_busy_state(&self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        state.set_busy(self.is_action_busy() || self.pending_action.is_some());
-        state.set_saving_config(self.saving_config_count > 0);
-        state.set_dep_installing(self.dep_installing);
     }
 
     fn create_or_start_box(&mut self, ui: &AppWindow) {
@@ -2526,7 +2646,7 @@ impl AppController {
     }
 
     fn start_boot_wait_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.is_action_busy() || self.pending_action.is_some() {
+        if !self.backend_ok || self.effective_busy() || self.pending_action.is_some() {
             return;
         }
         if DirtySections::from_state(&ui.global::<AppState>()).any() {
@@ -2610,12 +2730,12 @@ impl AppController {
             );
             return;
         }
-        if self.is_action_busy() || self.pending_action.is_some() {
+        if self.effective_busy() || self.pending_action.is_some() {
             self.push_ui_log(
                 ui,
                 "warn",
                 format!(
-                    "Ignored action '{label}': another cloud action or dependency install is already running."
+                    "Ignored action '{label}': another cloud action, config save, or dependency install is already running."
                 ),
             );
             return;
@@ -2637,9 +2757,7 @@ impl AppController {
             }
             return;
         }
-        let action_id = self.allocate_action_id();
-        self.active_action_id = Some(action_id);
-        self.action_in_flight = true;
+        let action_id = self.begin_action();
         self.push_ui_log(
             ui,
             "ui",
@@ -3260,7 +3378,7 @@ impl AppController {
         if !self.backend_ok || entries.is_empty() {
             return;
         }
-        self.saving_config_count += 1;
+        self.begin_save_settings();
         self.sync_busy_state(ui);
         if !self.is_action_busy() {
             let state = ui.global::<AppState>();
@@ -3464,7 +3582,7 @@ impl AppController {
             self.show_toast(ui, false, msg);
             return;
         }
-        if !self.backend_ok || self.is_action_busy() || self.pending_action.is_some() {
+        if !self.backend_ok || self.effective_busy() || self.pending_action.is_some() {
             return;
         }
         let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
@@ -6088,7 +6206,10 @@ exit /b 0\r\n",
                 ..Default::default()
             };
             ctrl.tx
-                .send(BackendEvent::GcpDiscovered(initial_disc))
+                .send(BackendEvent::GcpDiscovered {
+                    generation: ctrl.provider_generation,
+                    discovery: initial_disc,
+                })
                 .unwrap();
             ctrl.poll_events(&ui);
 
@@ -6109,7 +6230,10 @@ exit /b 0\r\n",
                 ..Default::default()
             };
             ctrl.tx
-                .send(BackendEvent::GcpDiscovered(empty_disc))
+                .send(BackendEvent::GcpDiscovered {
+                    generation: ctrl.provider_generation,
+                    discovery: empty_disc,
+                })
                 .unwrap();
             ctrl.poll_events(&ui);
 
@@ -6349,6 +6473,54 @@ exit /b 0\r\n",
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_saved_keeps_busy_true_while_action_active() {
+        let mut ctrl = AppController::new();
+        assert!(!ctrl.effective_busy());
+
+        let _action_id = ctrl.begin_action();
+        assert!(ctrl.action_in_flight);
+        assert!(ctrl.effective_busy());
+
+        ctrl.begin_save_settings();
+        assert_eq!(ctrl.saving_config_count, 1);
+        assert!(ctrl.effective_busy());
+
+        ctrl.finish_save_settings();
+        assert_eq!(ctrl.saving_config_count, 0);
+        assert!(
+            ctrl.action_in_flight,
+            "SettingsSaved must not clear active action lock"
+        );
+        assert!(ctrl.effective_busy());
+
+        ctrl.finish_action();
+        assert!(!ctrl.action_in_flight);
+        assert!(!ctrl.effective_busy());
+    }
+
+    #[test]
+    fn provider_switch_increments_generation_and_rejects_stale_events() {
+        let mut ctrl = AppController::new();
+        assert_eq!(ctrl.provider, Provider::Gcp);
+        let gcp_gen = ctrl.provider_generation;
+
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(ctrl.switch_provider_state(Provider::Aws));
+        assert_eq!(ctrl.provider, Provider::Aws);
+        assert_eq!(ctrl.provider_generation, gcp_gen + 1);
+
+        // Late responses from the previous provider/generation must be discarded.
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(!ctrl.is_current_provider_event(Provider::Aws, gcp_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Aws, ctrl.provider_generation));
+
+        // Switching back to GCP must still reject the original GCP generation.
+        assert!(ctrl.switch_provider_state(Provider::Gcp));
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gcp_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, ctrl.provider_generation));
     }
 
     #[test]
@@ -7439,7 +7611,11 @@ exit /b 0\r\n",
 
             let (tx, rx) = mpsc::channel();
             ctrl.rx = Some(rx);
-            tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
+            tx.send(BackendEvent::AwsDiscovered {
+                generation: ctrl.provider_generation,
+                discovery: disc,
+            })
+            .unwrap();
             ctrl.poll_events(&ui);
 
             assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
@@ -7530,6 +7706,7 @@ exit /b 0\r\n",
             ctrl.rx = Some(rx);
 
             assert_eq!(ctrl.saving_config_count, 1);
+            assert!(ctrl.effective_busy());
             assert!(state.get_busy());
             assert!(state.get_saving_config());
             assert_eq!(
@@ -7567,6 +7744,22 @@ exit /b 0\r\n",
             assert!(ctrl.action_in_flight);
             assert!(state.get_busy());
             assert_eq!(state.get_banner_text().as_str(), "Running Create Box...");
+        });
+    }
+
+    #[test]
+    fn start_action_rejects_launch_while_settings_save_in_flight() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+
+            ctrl.start_action(&ui, vec!["gcp".into(), "start".into()], "Start Box");
+            assert!(
+                !ctrl.action_in_flight,
+                "start_action must not launch while a save is in flight"
+            );
+            assert!(ctrl.pending_action.is_none());
         });
     }
 
@@ -7634,6 +7827,7 @@ exit /b 0\r\n",
                     c.saving_config_count > 0,
                     "preset selection must trigger save_entries"
                 );
+                assert!(state.get_saving_config());
             }
 
             // SettingsSaved for section "streaming" clears streaming-dirty
@@ -7648,6 +7842,8 @@ exit /b 0\r\n",
             ctrl_rc.borrow_mut().poll_events(&ui);
             assert!(!state.get_streaming_dirty());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy());
 
             // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
             state.set_streaming_dirty(true);
@@ -7669,7 +7865,7 @@ exit /b 0\r\n",
             assert!(ctrl_rc.borrow().saving_config_count > 0);
 
             // FPS preset also triggers save_entries
-            ctrl_rc.borrow_mut().saving_config_count = 0;
+            ctrl_rc.borrow_mut().finish_save_settings();
             state.set_streaming_dirty(true);
             logic.invoke_select_game_fps(3); // 120
             assert_eq!(
@@ -7702,6 +7898,9 @@ exit /b 0\r\n",
             ctrl.arm_daily_stop(&ui);
             ctrl.rx = Some(rx);
 
+            assert_eq!(ctrl.saving_config_count, 1);
+            assert!(ctrl.effective_busy());
+            assert!(state.get_saving_config());
             assert!(state.get_busy());
             assert_eq!(
                 ctrl.pending_action,
