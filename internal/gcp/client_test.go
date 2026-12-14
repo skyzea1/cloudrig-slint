@@ -1460,6 +1460,77 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	}
 }
 
+func TestBuildWindowsReinstallScriptStagesBootstrapForAWS(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "aws-win-box",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "secret123",
+		},
+	}
+
+	bootstrap := BuildWindowsBootstrapScript(env)
+	awsScript := BuildWindowsReinstallScript(env, false, bootstrap)
+	if strings.Contains(awsScript, "set -euxo pipefail") {
+		t.Fatalf("expected set -x to be omitted so secrets are not traced")
+	}
+	if !strings.Contains(awsScript, "SetupComplete.cmd") {
+		t.Fatalf("expected AWS reinstall script to stage SetupComplete.cmd")
+	}
+	if !strings.Contains(awsScript, "CLOUDRIG_BOOTSTRAP_B64") {
+		t.Fatalf("expected AWS reinstall script to embed base64 bootstrap payload")
+	}
+	if !strings.Contains(awsScript, "stage_cloudrig_windows_handoff") {
+		t.Fatalf("expected AWS reinstall script to invoke stage_cloudrig_windows_handoff")
+	}
+	if len(awsScript) >= 16384 {
+		t.Fatalf("AWS EC2 user-data script too large: %d bytes (limit 16384)", len(awsScript))
+	}
+
+	gcpScript := BuildWindowsReinstallScript(env, true, bootstrap)
+	if !strings.Contains(gcpScript, "--force-boot-mode bios") {
+		t.Fatalf("expected GCP reinstall script to include --force-boot-mode bios")
+	}
+	if !strings.Contains(gcpScript, "CLOUDRIG_BOOTSTRAP_B64") {
+		t.Fatalf("expected GCP reinstall script to also stage native first-boot handoff")
+	}
+}
+
+func TestBuildWindowsBootstrapScriptIncludesAWSIMDSv2AndHardening(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "aws-win-box",
+		},
+	}
+	ps := BuildWindowsBootstrapScript(env)
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"Invoke-CloudRigDownload",
+		"Invoke-CloudRigInstaller",
+		"https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe",
+		"@('47984-47990','48010')",
+		"New-Item -ItemType Directory -Force -Path $sunConfDir",
+		"Set-Disk -Number $_.Number -IsOffline $false",
+		"http://169.254.169.254/latest/api/token",
+		"http://169.254.169.254/latest/user-data",
+		"X-aws-ec2-metadata-token",
+		"<powershell>(.*?)</powershell>",
+		"C:\\cloudrig-ready",
+		"C:\\cloudrig-failed",
+		"[cloudrig] Bootstrap complete",
+		"[cloudrig] Bootstrap failed:",
+	} {
+		if !strings.Contains(ps, want) {
+			t.Fatalf("BuildWindowsBootstrapScript missing %q", want)
+		}
+	}
+	if strings.Contains(ps, "releases/latest/download/Virtual.Display.Driver") {
+		t.Fatalf("broken /releases/latest/download/ VDD URL must not be used")
+	}
+}
+
 func newTestWatchdogGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)

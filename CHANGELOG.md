@@ -2,6 +2,16 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.8) — 2026-12-14
+- **AWS Windows, Persistent Storage, Console/SSH Logs & Live On-Demand Pricing Parity (`#71` — Wave 3B):**
+  - Updated `BuildWindowsBootstrapScript` (`internal/gcp/client.go`) to bring offline/read-only secondary disks online for AWS NVMe EBS volumes, alongside verified AWS Windows 11 Pro first-boot handoff (`SetupComplete.cmd` + `CLOUDRIG_BOOTSTRAP_B64`) and IMDSv2/IMDSv1 user-data retrieval.
+  - Added `aws.GetConsoleOutput` (`ec2 get-console-output --latest`) fallback in `handleLogs` (extending `parseSerialBootstrapStatus` with `cloud-init`/`ec2launch` markers) and made `stream.FetchBootstrapLog` OS-aware (`Administrator@<host>` PowerShell checking `C:\cloudrig-failed`, `C:\cloudrig-ready`, and `C:\cloudrig-bootstrap.log` when `VM_OS_MODE=windows`).
+  - Added persistent AWS Games EBS volume support (`AWS_GAMES_DISK_GB`, default `100` GB, `0` = single disk) across `internal/config/config.go`, `.env.example`, `internal/aws/client.go`, `gui/src/settings.rs`, and `MachineTab`: reuses existing available `<AWS_INSTANCE_NAME>-games` volumes in their AZ (auto-growing via `modify-volume`) or creates and attaches a new volume at `/dev/sdf` with `DeleteOnTermination=false`, and waits for `ec2 wait instance-terminated` during `destroy --include-disks`.
+  - Added concurrent AWS Pricing API (`pricing get-products --region us-east-1`) On-Demand pricing discovery with a 6-hour per-region disk cache and graceful degradation when `pricing:GetProducts` is unavailable (`internal/aws/discover.go`, `EstOnDemandHour`), surfacing live AWS On-Demand rates in `aws.GetStatus`, `MachineTab` GPU presets, and GUI cost estimates.
+- **Non-Blocking Startup Backend Check & Async Clipboard Writes (`#34` — Wave 4A):**
+  - Offloaded startup `find_backend()` / `cloudrig --version` checks (`backend::check_backend_async` → `BackendEvent::BackendChecked`) and clipboard writes (`backend::copy_text_to_clipboard_async` → `BackendEvent::ClipboardCopied`) off the Slint UI thread onto background worker threads.
+  - Moved `find_backend()` inside worker spawns for `run_action` and `save_config_batch`, guarded concurrent clipboard copies via `copying_logs`, and cached `backend_bin_path` on `AppController` for diagnostics exports.
+
 ## [v0.8.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.7) — 2026-12-13
 - **Native Windows Watchdog, AWS EventBridge Scheduler & Strict Safety Validation (`#66` — Wave 3B):**
   - Added a native Windows Layer 2 3-signal idle & max-session watchdog (`C:\ProgramData\CloudRig\watchdog.ps1`, `watchdog.json`, and 1-minute `SYSTEM` Scheduled Task `CloudRigWatchdog`) across `BuildWindowsBootstrapScript`, `BuildWindowsBootScript` (refreshing thresholds on every boot), and `lib/windows-bootstrap.ps1`, mirroring the Linux watchdog thresholds (`200 KB/min` Tailscale TX, `10 MB/min` WAN RX, Steam `StateFlags & 1024` + recent writes, 20-minute boot grace, hard session cap).
