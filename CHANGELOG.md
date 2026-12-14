@@ -2,6 +2,16 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.7) — 2026-12-13
+- **Native Windows Watchdog, AWS EventBridge Scheduler & Strict Safety Validation (`#66` — Wave 3B):**
+  - Added a native Windows Layer 2 3-signal idle & max-session watchdog (`C:\ProgramData\CloudRig\watchdog.ps1`, `watchdog.json`, and 1-minute `SYSTEM` Scheduled Task `CloudRigWatchdog`) across `BuildWindowsBootstrapScript`, `BuildWindowsBootScript` (refreshing thresholds on every boot), and `lib/windows-bootstrap.ps1`, mirroring the Linux watchdog thresholds (`200 KB/min` Tailscale TX, `10 MB/min` WAN RX, Steam `StateFlags & 1024` + recent writes, 20-minute boot grace, hard session cap).
+  - Added `gcp.Client.waitRegionalOp`, GCP Instance Schedule policy drift detection/recreation (detach, delete, recreate), expanded `fieldsResourcePolicy` projection, pre-launch safety validation, and surfaced `EnsureDailyStopSchedule` errors during `CreateInstance`.
+  - Added AWS EventBridge Scheduler Layer 3 daily stop (`internal/aws/watchdog.go`, `AWS_DAILY_STOP_CRON`, `AWS_TIMEZONE`) with 5-to-6-field `cron(...)` conversion and a least-privilege IAM role (`CloudRigEventBridgeStopRole`) scoped to `ec2:StopInstances` on the instance ARN with `ec2:ResourceTag/ManagedBy=cloudrig-slint`, wired into `aws.CreateInstance`, `aws.DeleteInstance`, and `cloudrig aws watchdog`.
+  - Enforced strict 5-field cron and IANA timezone validation in Go (`internal/config/config.go` with embedded `time/tzdata`) and Rust (`gui/src/validation.rs`), and exposed GCP + AWS Layer 3 daily stop controls with inline validation errors and save-then-act `arm_daily_stop` in `SafetyTab`.
+- **GUI Redundant Cloud Sync & Snapshot Spawn Removal (`#43` — Wave 4A):**
+  - Removed redundant `backend::fetch_snapshots` spawns from `AppController::init_and_bind` and `refresh_all` (since `gcp discover --json` already returns `GcpDiscovery.snapshots`), updated `GcpDiscovered` to replace `self.snapshots` unconditionally so deleting the last snapshot clears stale rows, and removed dead `fetch_snapshots` / `BackendEvent::SnapshotsLoaded` plumbing.
+  - Removed the duplicate pre-save `refresh_all` call from `on_save_and_sync_cloud` so `SettingsSaved` (`ok && refresh_cloud`) triggers a single post-save cloud sync wave.
+
 ## [v0.8.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.6) — 2026-12-13
 - **PowerShell Base64 Secret Encoding & EC2 User-Data Tag Guard (`#10` — Completes Wave 2B Security):**
   - Updated `BuildWindowsBootScript`, `BuildWindowsBootstrapScript`, and `writePowerShellTailscaleUp` (`internal/gcp/client.go`) to Base64-decode `TAILSCALE_AUTH_KEY`, `TAILSCALE_HOSTNAME`, `SUNSHINE_USER`, and `SUNSHINE_PASS` into PowerShell variables (`$tsKey`, `$tsHost`, `$sunUser`, `$sunPass`) inside `#33`'s `Stop-Transcript` blocks and pass them as separate arguments, preventing Unicode single-quote (`U+2018`–`U+201B`) breakout.
