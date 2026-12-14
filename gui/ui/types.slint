@@ -108,10 +108,17 @@ export global AppState {
     in-out property <string> update-progress-text: "";
 
     // Home — Hero VM Status
+    in-out property <bool> cloud-synced: false;
+    in-out property <bool> cloud-syncing: true;
     in-out property <string> provider-short: "GCP";
-    in-out property <string> vm-state: "NOT CREATED";
+    in-out property <string> active-target-name: "";
+    in-out property <string> active-target-location: "";
+    in-out property <string> active-target-instance-id: "";
+    in-out property <string> active-target-source: "";
+    in-out property <bool> active-target-is-selected: false;
+    in-out property <string> vm-state: "SYNCING";
     in-out property <bool> vm-running: false;
-    in-out property <bool> vm-missing: false;
+    in-out property <bool> vm-missing: true;
     in-out property <string> vm-location: "—";
     in-out property <string> vm-shape: "—";
     in-out property <string> vm-spot-rate: "—";
