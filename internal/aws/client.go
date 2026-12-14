@@ -3,10 +3,13 @@
 package aws
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -537,6 +540,22 @@ func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
+func gzipUserData(script string) ([]byte, error) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, fmt.Errorf("init gzip writer: %w", err)
+	}
+	if _, err := io.WriteString(gw, script); err != nil {
+		_ = gw.Close()
+		return nil, fmt.Errorf("compress user-data: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("finalize compressed user-data: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
 // Spot capacity fallback.
 func CreateInstance(ctx context.Context, env *config.Env) error {
@@ -610,36 +629,44 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	}
 
 	var amiID string
-	var userData string
+	var userDataBytes []byte
+	userDataScheme := "file://"
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			var err error
-			userData, err = buildWindowsUserData(env, "")
+			userData, err := buildWindowsUserData(env, "")
 			if err != nil {
 				return err
 			}
+			userDataBytes = []byte(userData)
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			var err error
-			userData, err = buildWindowsUserData(env, amiID)
+			userData, err := buildWindowsUserData(env, amiID)
 			if err != nil {
 				return err
 			}
+			userDataBytes = []byte(userData)
 		}
 	} else {
 		script, err := gcp.BuildStartupScript(env)
 		if err != nil {
 			return err
 		}
-		userData = script
+		// Gzip Linux user-data and pass via fileb:// so EC2 cloud-init decompresses
+		// it natively with ample headroom under EC2's 16,384-byte limit.
+		compressed, err := gzipUserData(script)
+		if err != nil {
+			return err
+		}
+		userDataBytes = compressed
+		userDataScheme = "fileb://"
 	}
 
-	if len(userData) > maxUserDataBytes {
-		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	if len(userDataBytes) > maxUserDataBytes {
+		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userDataBytes), maxUserDataBytes)
 	}
 
 	// Guard against creating duplicate EC2 instances with the same Name tag.
@@ -685,7 +712,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		}
 	}
 
-	if _, err := tmpFile.WriteString(userData); err != nil {
+	if _, err := tmpFile.Write(userDataBytes); err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write user-data temp file: %w", err)
 	}
@@ -739,7 +766,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		"--image-id", amiID,
 		"--instance-type", instType,
 		"--block-device-mappings", string(blockDevJSON),
-		"--user-data", "file://" + tmpPath,
+		"--user-data", userDataScheme + tmpPath,
 		"--tag-specifications", string(tagsJSON),
 	}
 	if keyName != "" {
