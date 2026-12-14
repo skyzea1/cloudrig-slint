@@ -180,6 +180,8 @@ export global AppState {
     in-out property <int> log-total-count: 0;
     in-out property <int> log-shown-count: 0;
     in-out property <int> log-error-count: 0;
+    in-out property <bool> confirm-clear-logs: false;
+    in-out property <bool> can-undo-clear-logs: false;
 
     // Machine tab — Wizard, OS & Storage, Region/Zone & GPU, Provisioning
     in-out property <int> machine-wizard-step: 0; // 0=OS & Storage, 1=Provisioning, 2=Region & GPU, 3=Review
@@ -205,6 +207,16 @@ export global AppState {
     in-out property <bool> show-win-password: false;
     in-out property <int> gcp-disk-type-index: 0; // 0=pd-balanced, 1=pd-ssd, 2=pd-standard
     in-out property <int> aws-disk-type-index: 0; // 0=gp3, 1=gp2, 2=io2
+    in-out property <[string]> gcp-disk-type-options: [
+        "Balanced SSD (RM 0.45/GB/mo)",
+        "Fast Performance SSD (RM 0.76/GB/mo)",
+        "Budget HDD (RM 0.18/GB/mo)"
+    ];
+    in-out property <[string]> aws-disk-type-options: [
+        "General Purpose SSD (RM 0.36/GB/mo)",
+        "Standard SSD (RM 0.45/GB/mo)",
+        "High-Speed IOPS SSD (RM 0.56/GB/mo)"
+    ];
     in-out property <bool> use-spot: true;
     in-out property <string> gcp-disk-gb: "60";
     in-out property <string> gcp-games-disk-gb: "100";
@@ -383,6 +395,8 @@ export global AppLogic {
     callback select-log-filter(int);
     callback toggle-log-order();
     callback copy-logs();
+    callback copy-log-line(string);
     callback download-logs();
     callback clear-logs();
+    callback undo-clear-logs();
 }

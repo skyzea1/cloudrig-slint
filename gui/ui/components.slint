@@ -158,7 +158,6 @@ export component ActionButton inherits Rectangle {
         active: fs.has-focus && root.enabled;
         radius: root.border-radius;
     }
-
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
@@ -188,7 +187,19 @@ export component SegmentedOption inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     height: 30px;
     vertical-stretch: 0;
@@ -200,11 +211,29 @@ export component SegmentedOption inherits Rectangle {
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
+
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
-            if root.enabled {
+            if (root.enabled) {
                 root.clicked();
             }
         }
@@ -218,6 +247,7 @@ export component SegmentedOption inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: root.active ? Theme.accent-sky : Theme.text-muted;
             font-size: Theme.font-sm;
