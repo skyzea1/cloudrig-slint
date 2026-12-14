@@ -1214,8 +1214,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
 		return 0
+	case "watchdog":
+		out.Step("aws-watchdog", "Arming AWS EventBridge Scheduler daily stop...")
+		if err := aws.AttachDailyStopSchedule(ctx, env); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-watchdog", fmt.Sprintf("AWS cloud-side daily stop armed (%s %s)", env.Get("AWS_DAILY_STOP_CRON"), env.Get("AWS_TIMEZONE")))
+		return 0
 	default:
-		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|quota|spend]")
+		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|watchdog|quota|spend]")
 		return 1
 	}
 }
