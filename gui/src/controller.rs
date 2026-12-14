@@ -145,6 +145,25 @@ where
         .expect("failed to spawn backend-event-relay thread")
 }
 
+const PRESET_TIMEZONES: &[&str] = &[
+    "Asia/Kuala_Lumpur",
+    "Asia/Singapore",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Hong_Kong",
+    "Asia/Bangkok",
+    "Asia/Jakarta",
+    "Asia/Kolkata",
+    "Australia/Sydney",
+    "Europe/London",
+    "Europe/Berlin",
+    "America/New_York",
+    "America/Chicago",
+    "America/Los_Angeles",
+    "UTC",
+];
+const CUSTOM_TIMEZONE_INDEX: i32 = 15;
+
 #[derive(Debug, Clone)]
 struct ActiveVmTarget {
     name: String,
@@ -355,9 +374,24 @@ impl LogBuffer {
         true
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
         self.error_count = 0;
+    }
+
+    fn take_entries(&mut self) -> VecDeque<StoredLog> {
+        self.error_count = 0;
+        std::mem::take(&mut self.entries)
+    }
+
+    fn restore_prefix(&mut self, mut backup: VecDeque<StoredLog>) {
+        backup.append(&mut self.entries);
+        while backup.len() > self.max_lines {
+            backup.pop_front();
+        }
+        self.error_count = backup.iter().filter(|e| e.is_error).count();
+        self.entries = backup;
     }
 
     fn len(&self) -> usize {
@@ -474,6 +508,7 @@ pub struct AppController {
     log_newest_first: bool,
     toast_timer: Timer,
     logs: LogBuffer,
+    cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
@@ -548,6 +583,7 @@ impl AppController {
             log_newest_first: true,
             toast_timer: Timer::default(),
             logs: LogBuffer::new(MAX_LOG_LINES),
+            cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
@@ -593,9 +629,11 @@ impl AppController {
 
             ctrl.update_setup_incomplete(ui);
             ctrl.sync_region_model(ui);
+            ctrl.sync_disk_type_options(ui);
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
+            ctrl.sync_safety_schedule_preview(ui);
         }
 
         Self::bind_callbacks(ui, &controller);
@@ -730,6 +768,7 @@ impl AppController {
                             if idx == 1 { "USD ($)" } else { "MYR (RM)" }
                         ),
                     );
+                    c.sync_disk_type_options(&ui);
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
@@ -996,7 +1035,7 @@ impl AppController {
                             "Moonlight PIN Pairing",
                         );
                     } else {
-                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
+                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
                         let state = ui.global::<AppState>();
                         state.set_banner_ok(false);
                         state.set_banner_text(msg.into());
@@ -1159,9 +1198,14 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let val = settings::vm_os_mode_to_env(idx);
+                    let os_label = if idx == 1 {
+                        "Windows 11 Pro (Automated Setup)"
+                    } else {
+                        "Linux (Ubuntu 22.04 + Steam)"
+                    };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
-                    c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
+                    c.push_ui_log(&ui, "ui", format!("Operating system set to {os_label}"));
                     c.sync_vm_specs(&ui);
                     c.save_entries(
                         &ui,
@@ -1182,18 +1226,19 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let key = settings::disk_type_key(c.provider);
                     let val = settings::disk_type_to_env(c.provider, idx);
+                    let tier_label = settings::disk_display_label(c.provider, idx);
                     match c.provider {
                         Provider::Gcp => ui.global::<AppState>().set_gcp_disk_type_index(idx),
                         Provider::Aws => ui.global::<AppState>().set_aws_disk_type_index(idx),
                     }
                     c.config.insert(key.into(), val.into());
-                    c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
+                    c.push_ui_log(&ui, "ui", format!("Storage tier changed to {tier_label}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
                     c.save_entries(
                         &ui,
                         "machine",
-                        "Disk Type",
+                        "Storage Tier",
                         vec![(key.into(), val.into())],
                         false,
                     );
@@ -1304,6 +1349,98 @@ impl AppController {
         }
 
         // Safety actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_daily_stop_time(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let hour = idx.clamp(0, 23);
+                    let cron = format!("0 {hour} * * *");
+                    let state = ui.global::<AppState>();
+                    state.set_daily_stop_time_index(hour);
+                    let c = ctrl.borrow();
+                    match c.provider {
+                        Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                        Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_daily_stop_timezone(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_daily_stop_timezone_index(idx);
+                    let c = ctrl.borrow();
+                    if let Some(&tz) = PRESET_TIMEZONES.get(idx as usize) {
+                        match c.provider {
+                            Provider::Gcp => state.set_gcp_timezone(tz.into()),
+                            Provider::Aws => state.set_aws_timezone(tz.into()),
+                        }
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_custom_cron(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_use_custom_cron(enabled);
+                    let c = ctrl.borrow();
+                    if !enabled {
+                        let (raw_cron, raw_tz) = match c.provider {
+                            Provider::Gcp => (
+                                state.get_gcp_daily_stop_cron().to_string(),
+                                state.get_gcp_timezone().to_string(),
+                            ),
+                            Provider::Aws => (
+                                state.get_aws_daily_stop_cron().to_string(),
+                                state.get_aws_timezone().to_string(),
+                            ),
+                        };
+                        if let Some(hour) = parse_standard_daily_hour(&raw_cron) {
+                            state.set_daily_stop_time_index(hour);
+                        } else {
+                            let hour = state.get_daily_stop_time_index().clamp(0, 23);
+                            let cron = format!("0 {hour} * * *");
+                            match c.provider {
+                                Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                                Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                            }
+                        }
+                        state.set_daily_stop_timezone_index(timezone_index_from_iana(&raw_tz));
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_update_schedule_preview(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
@@ -1745,6 +1882,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_log_line(move |line| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_log_line(&ui, line.as_str());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_download_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().download_logs(&ui);
@@ -1758,11 +1905,40 @@ impl AppController {
             logic.on_clear_logs(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    c.logs.clear();
+                    if c.logs.is_empty() {
+                        return;
+                    }
+                    c.cleared_logs_backup = c.logs.take_entries();
                     c.sync_log_models(&ui);
                     let state = ui.global::<AppState>();
+                    state.set_confirm_clear_logs(false);
+                    state.set_can_undo_clear_logs(true);
                     state.set_banner_ok(true);
-                    state.set_banner_text("Logs cleared.".into());
+                    state.set_banner_text("Logs cleared. Click Undo Clear to restore.".into());
+                    c.show_toast(&ui, true, "Logs cleared. Use Undo Clear to restore.");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_undo_clear_logs(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    if c.cleared_logs_backup.is_empty() {
+                        ui.global::<AppState>().set_can_undo_clear_logs(false);
+                        return;
+                    }
+                    let backup = std::mem::take(&mut c.cleared_logs_backup);
+                    c.logs.restore_prefix(backup);
+                    c.sync_log_models(&ui);
+                    let state = ui.global::<AppState>();
+                    state.set_confirm_clear_logs(false);
+                    state.set_can_undo_clear_logs(false);
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Restored cleared logs.".into());
+                    c.show_toast(&ui, true, "Restored cleared logs.");
                 }
             });
         }
@@ -2110,6 +2286,7 @@ impl AppController {
                 self.sync_multi_vm_and_inventory(ui);
                 self.update_running_since_for_active_target(ui);
                 self.sync_region_model(ui);
+                self.sync_disk_type_options(ui);
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
@@ -2165,6 +2342,7 @@ impl AppController {
                 self.sync_multi_vm_and_inventory(ui);
                 self.update_running_since_for_active_target(ui);
                 self.sync_region_model(ui);
+                self.sync_disk_type_options(ui);
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
@@ -2235,6 +2413,7 @@ impl AppController {
             BackendEvent::AwsSpendLoaded(rep) => {
                 ui.global::<AppState>().set_checking_spend(false);
                 self.aws_spend = Some(rep);
+                self.sync_disk_type_options(ui);
                 self.sync_aws_spend(ui);
             }
             BackendEvent::AwsSpendError(error) => {
@@ -2531,11 +2710,12 @@ impl AppController {
     }
 
     fn discard_unsaved_changes(&mut self, ui: &AppWindow) {
-        self.push_config_to_ui(ui);
         self.clear_all_dirty_flags(ui);
+        self.push_config_to_ui(ui);
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
+        self.sync_safety_schedule_controls(ui);
         self.show_toast(ui, true, "Unsaved changes discarded.");
         self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
     }
@@ -2685,7 +2865,7 @@ impl AppController {
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
-        self.validate_safety_inputs(ui);
+        self.sync_safety_schedule_controls(ui);
         self.refresh_all(ui);
         self.schedule_status_poll_timer();
     }
@@ -3619,16 +3799,30 @@ impl AppController {
                         .insert("GCP_GPU_COUNT".into(), formatted.clone());
                     entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
-                entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
-                entries.push(("GCP_GPU_TYPE".into(), gpu_type));
+                entries.push(("GCP_MACHINE_TYPE".into(), machine_type.clone()));
+                entries.push(("GCP_GPU_TYPE".into(), gpu_type.clone()));
             }
             Provider::Aws => {
                 self.config
                     .insert("AWS_INSTANCE_TYPE".into(), machine_type.clone());
-                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type));
+                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type.clone()));
             }
         }
-        self.push_ui_log(ui, "ui", format!("Selected machine preset: {entries:?}"));
+        let log_msg = match self.provider {
+            Provider::Gcp => {
+                let gpu_clean = gpu_type.trim();
+                if gpu_clean.is_empty() {
+                    format!("Selected machine: {machine_type}")
+                } else if Self::gpu_count_eq(self.selected_gpu_count, 1.0) {
+                    format!("Selected machine: {machine_type} ({gpu_clean})")
+                } else {
+                    let cnt = Self::format_gpu_count(self.selected_gpu_count);
+                    format!("Selected machine: {machine_type} ({cnt}x {gpu_clean})")
+                }
+            }
+            Provider::Aws => format!("Selected instance: {machine_type}"),
+        };
+        self.push_ui_log(ui, "ui", log_msg);
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
@@ -4047,7 +4241,7 @@ impl AppController {
             state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
             state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
-            self.validate_safety_inputs(ui);
+            self.sync_safety_schedule_controls(ui);
         }
         if !state.get_github_dirty() {
             let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
@@ -4081,10 +4275,19 @@ impl AppController {
     }
 
     fn format_money(&self, usd: f64) -> String {
-        match self.currency {
-            Currency::Myr => format!("RM {:.2}", usd * self.fx_rate()),
-            Currency::Usd => format!("${:.2}", usd),
-        }
+        format_money_value(self.currency, self.fx_rate(), usd)
+    }
+
+    fn format_total_money(&self, usd: f64) -> String {
+        format_total_money_value(self.currency, self.fx_rate(), usd, None)
+    }
+
+    fn format_total_with_myr(&self, usd: f64, myr_override: Option<f64>) -> String {
+        format_total_money_value(self.currency, self.fx_rate(), usd, myr_override)
+    }
+
+    fn format_gb_rate(&self, usd_per_gb: f64) -> String {
+        format_gb_rate_value(self.currency, self.fx_rate(), usd_per_gb)
     }
 
     fn format_rate(&self, usd_per_hr: f64) -> String {
@@ -4095,6 +4298,21 @@ impl AppController {
             Currency::Myr => format!("RM {:.2}/hr", usd_per_hr * self.fx_rate()),
             Currency::Usd => format!("${:.3}/hr", usd_per_hr),
         }
+    }
+
+    fn sync_disk_type_options(&self, ui: &AppWindow) {
+        let fx = self.fx_rate();
+        let gcp_opts: Vec<SharedString> = gcp_disk_type_options_for(self.currency, fx)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let aws_opts: Vec<SharedString> = aws_disk_type_options_for(self.currency, fx)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        let state = ui.global::<AppState>();
+        state.set_gcp_disk_type_options(ModelRc::new(VecModel::from(gcp_opts)));
+        state.set_aws_disk_type_options(ModelRc::new(VecModel::from(aws_opts)));
     }
 
     fn vm_is_missing(&self) -> bool {
@@ -4301,13 +4519,56 @@ impl AppController {
         settings::is_spot_enabled(self.provider, &self.config)
     }
 
+    fn sync_safety_schedule_controls(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (cron_val, tz_val) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+            ),
+        };
+        if let Some(hour) = parse_standard_daily_hour(&cron_val) {
+            state.set_use_custom_cron(false);
+            state.set_daily_stop_time_index(hour);
+        } else {
+            state.set_use_custom_cron(true);
+        }
+        state.set_daily_stop_timezone_index(timezone_index_from_iana(&tz_val));
+        self.sync_safety_schedule_preview(ui);
+        self.validate_safety_inputs(ui);
+    }
+
+    fn sync_safety_schedule_preview(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (cron, tz, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let preview =
+            format_schedule_preview_for_provider(&cron, &tz, self.provider.short_label(), is_aws);
+        state.set_schedule_preview(preview.into());
+    }
+
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
         let state = ui.global::<AppState>();
         let idx = match self.provider {
             Provider::Gcp => state.get_gcp_disk_type_index(),
             Provider::Aws => state.get_aws_disk_type_index(),
         };
-        settings::disk_rate_and_label(self.provider, idx)
+        let (rate, _) = settings::disk_rate_and_label(self.provider, idx);
+        (rate, settings::disk_display_label(self.provider, idx))
     }
 
     fn estimate_vm_hourly_usd(&self, machine_type: &str, gpu_type: &str, spot: bool) -> f64 {
@@ -5083,9 +5344,9 @@ impl AppController {
         let os_text = if is_win {
             let dd_url = state.get_win_dd_image_url().trim().to_string();
             let reinstall_label = if dd_url.is_empty() {
-                "Windows 11 Pro (reinstall.sh ISO + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Automated Setup + Gaming Drivers)".to_string()
             } else {
-                "Windows 11 Pro (reinstall.sh DD + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Custom Image + Gaming Drivers)".to_string()
             };
             match self.provider {
                 Provider::Gcp => {
@@ -5519,8 +5780,10 @@ impl AppController {
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
         state.set_monthly_disk_sub(
             format!(
-                "{:.0} GB {} (${:.2}/GB)",
-                total_disk_gb, disk_type_lbl, disk_rate_usd
+                "{:.0} GB {} · {}",
+                total_disk_gb,
+                disk_type_lbl,
+                self.format_gb_rate(disk_rate_usd)
             )
             .into(),
         );
@@ -5535,18 +5798,30 @@ impl AppController {
             )
             .into(),
         );
-        state
-            .set_monthly_total_text(format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into());
-        state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
+        state.set_monthly_total_text(self.format_total_money(total_usd).into());
+        let fx_sub = match self.currency {
+            Currency::Myr => format!("FX: 1 USD = RM {:.2}", fx),
+            Currency::Usd => "Display currency: USD".to_string(),
+        };
+        state.set_fx_rate_sub(fx_sub.into());
         let tip = match self.provider {
             Provider::Gcp => {
                 if state.get_gcp_network_tier_index() == 1 {
-                    "GCP Premium Network Tier has no free egress allowance (~$0.12/GB). Switch to Standard Tier in Machine Wizard for 200 GiB/month free egress."
+                    format!(
+                        "GCP Premium Network Tier has no free egress allowance (~{}). Switch to Standard Tier in Machine Wizard for 200 GiB/month free egress.",
+                        self.format_gb_rate(0.12)
+                    )
                 } else {
-                    "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier."
+                    format!(
+                        "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~{}). Lower Moonlight bitrate in Config to stay inside the free tier.",
+                        self.format_gb_rate(0.085)
+                    )
                 }
             }
-            Provider::Aws => "AWS charges ~$0.09/GB internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
+            Provider::Aws => format!(
+                "AWS charges ~{} internet egress. Lowering Moonlight bitrate in Config directly reduces monthly AWS egress cost.",
+                self.format_gb_rate(0.09)
+            ),
         };
         state.set_egress_tip(tip.into());
 
@@ -5584,9 +5859,7 @@ impl AppController {
                 format!("{} ({pricing_tag})", self.format_rate(hourly_usd)).into(),
             );
             state.set_selected_vm_usage_note(usage_note.into());
-            state.set_selected_vm_monthly_text(
-                format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
-            );
+            state.set_selected_vm_monthly_text(self.format_total_money(total_usd).into());
         } else {
             state.set_selected_vm_name(SharedString::default());
             state.set_selected_vm_summary(SharedString::default());
@@ -5644,15 +5917,8 @@ impl AppController {
         };
         state.set_has_aws_spend(true);
         state.set_aws_spend_available(rep.available);
-        let total = if rep.total_myr > 0.0 && self.currency == Currency::Myr {
-            format!("RM {:.2} (${:.2})", rep.total_myr, rep.total_usd)
-        } else {
-            format!(
-                "{} (${:.2})",
-                self.format_money(rep.total_usd),
-                rep.total_usd
-            )
-        };
+        let myr_override = (rep.total_myr > 0.0).then_some(rep.total_myr);
+        let total = self.format_total_with_myr(rep.total_usd, myr_override);
         state.set_aws_spend_total(total.into());
         state.set_aws_spend_period(format!("{} -> {}", rep.period_start, rep.period_end).into());
         state.set_aws_spend_note(rep.note.clone().into());
@@ -6089,6 +6355,26 @@ impl AppController {
         out
     }
 
+    fn copy_log_line(&mut self, ui: &AppWindow, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        let clean = Self::redact_secrets(&Self::ascii_safe(line), &self.config);
+        let state = ui.global::<AppState>();
+        match backend::copy_text_to_clipboard(&clean) {
+            Ok(()) => {
+                state.set_banner_ok(true);
+                state.set_banner_text("Copied log entry to clipboard.".into());
+                self.show_toast(ui, true, "Copied log entry to clipboard.");
+            }
+            Err(err) => {
+                state.set_banner_ok(false);
+                state.set_banner_text(format!("Failed to copy log entry: {err}").into());
+                self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn format_diagnostics_bundle_from_fields(
         app_version: &str,
@@ -6227,6 +6513,148 @@ impl AppController {
         state.set_log_shown_count(shown_count);
         state.set_log_error_count(error_count);
     }
+}
+
+fn format_money_value(currency: Currency, fx: f64, usd: f64) -> String {
+    match currency {
+        Currency::Myr => format!("RM {:.2}", usd * fx),
+        Currency::Usd => format!("${:.2}", usd),
+    }
+}
+
+fn format_total_money_value(
+    currency: Currency,
+    fx: f64,
+    usd: f64,
+    myr_override: Option<f64>,
+) -> String {
+    match currency {
+        Currency::Myr => {
+            let myr = myr_override.filter(|&v| v > 0.0).unwrap_or(usd * fx);
+            format!("RM {:.2} (${:.2})", myr, usd)
+        }
+        Currency::Usd => format!("${:.2}", usd),
+    }
+}
+
+fn format_gb_rate_value(currency: Currency, fx: f64, usd_per_gb: f64) -> String {
+    match currency {
+        Currency::Myr => format!("RM {:.2}/GB", usd_per_gb * fx),
+        Currency::Usd => {
+            if (usd_per_gb * 100.0).fract().abs() > 1e-6 {
+                format!("${:.3}/GB", usd_per_gb)
+            } else {
+                format!("${:.2}/GB", usd_per_gb)
+            }
+        }
+    }
+}
+
+fn gcp_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
+    vec![
+        format!(
+            "Balanced SSD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.10)
+        ),
+        format!(
+            "Fast Performance SSD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.17)
+        ),
+        format!(
+            "Budget HDD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.04)
+        ),
+    ]
+}
+
+fn aws_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
+    vec![
+        format!(
+            "General Purpose SSD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.08)
+        ),
+        format!(
+            "Standard SSD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.10)
+        ),
+        format!(
+            "High-Speed IOPS SSD ({}/mo)",
+            format_gb_rate_value(currency, fx, 0.125)
+        ),
+    ]
+}
+
+fn parse_standard_daily_hour(cron: &str) -> Option<i32> {
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let min: u32 = parts[0].parse().ok()?;
+    let hour: i32 = parts[1].parse().ok()?;
+    if min == 0 && (0..=23).contains(&hour) && parts[2] == "*" && parts[3] == "*" && parts[4] == "*"
+    {
+        Some(hour)
+    } else {
+        None
+    }
+}
+
+fn timezone_index_from_iana(tz: &str) -> i32 {
+    let trimmed = tz.trim();
+    PRESET_TIMEZONES
+        .iter()
+        .position(|&p| p.eq_ignore_ascii_case(trimmed))
+        .map(|i| i as i32)
+        .unwrap_or(CUSTOM_TIMEZONE_INDEX)
+}
+
+fn format_12h_time(hour: i32, minute: u32) -> String {
+    let h24 = hour.rem_euclid(24);
+    let (h12, meridiem) = match h24 {
+        0 => (12, "AM"),
+        1..=11 => (h24, "AM"),
+        12 => (12, "PM"),
+        _ => (h24 - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {meridiem}")
+}
+
+fn format_schedule_preview_for_provider(
+    cron: &str,
+    tz: &str,
+    provider_label: &str,
+    is_aws: bool,
+) -> String {
+    let tz_clean = tz.trim();
+    let tz_display = if tz_clean.is_empty() {
+        "timezone not set"
+    } else {
+        tz_clean
+    };
+    let trimmed = cron.trim();
+    if validation::validate_cron(trimmed, is_aws).is_some() {
+        return "Schedule preview: Enter a valid 5-field cron expression (e.g. 0 4 * * *).".into();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if let (Ok(min), Ok(hour)) = (parts[0].parse::<u32>(), parts[1].parse::<i32>()) {
+        if parts[2] == "*"
+            && parts[3] == "*"
+            && parts[4] == "*"
+            && min <= 59
+            && (0..=23).contains(&hour)
+        {
+            let t = format_12h_time(hour, min);
+            return format!(
+                "Schedule preview: Stops your {provider_label} VM every day at {t} ({tz_display})."
+            );
+        }
+    }
+    format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
+}
+
+#[cfg(test)]
+fn format_schedule_preview(cron: &str, tz: &str) -> String {
+    format_schedule_preview_for_provider(cron, tz, "GCP", false)
 }
 
 pub(crate) fn compute_deps_readiness(deps: &[DepStatus]) -> (bool, String) {
@@ -7197,6 +7625,238 @@ exit /b 0\r\n",
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_money_formats_rm_and_usd_without_duplication() {
+        assert_eq!(
+            format_total_money_value(Currency::Myr, 4.45, 22.92, None),
+            "RM 101.99 ($22.92)"
+        );
+        assert_eq!(
+            format_total_money_value(Currency::Usd, 4.45, 22.92, None),
+            "$22.92"
+        );
+        // AWS spend with backend MYR override
+        assert_eq!(
+            format_total_money_value(Currency::Myr, 4.45, 12.34, Some(55.00)),
+            "RM 55.00 ($12.34)"
+        );
+        assert_eq!(
+            format_total_money_value(Currency::Usd, 4.45, 12.34, Some(55.00)),
+            "$12.34"
+        );
+    }
+
+    #[test]
+    fn gb_rate_formats_rm_and_usd_including_three_decimal_io2() {
+        assert_eq!(format_gb_rate_value(Currency::Usd, 4.45, 0.10), "$0.10/GB");
+        assert_eq!(
+            format_gb_rate_value(Currency::Usd, 4.45, 0.125),
+            "$0.125/GB"
+        );
+        assert_eq!(
+            format_gb_rate_value(Currency::Myr, 4.45, 0.10),
+            "RM 0.45/GB"
+        );
+        assert_eq!(
+            format_gb_rate_value(Currency::Myr, 4.45, 0.125),
+            "RM 0.56/GB"
+        );
+    }
+
+    #[test]
+    fn disk_type_options_update_with_currency_and_strip_rm_in_usd() {
+        let gcp_usd = gcp_disk_type_options_for(Currency::Usd, 4.45);
+        assert_eq!(
+            gcp_usd,
+            vec![
+                "Balanced SSD ($0.10/GB/mo)",
+                "Fast Performance SSD ($0.17/GB/mo)",
+                "Budget HDD ($0.04/GB/mo)",
+            ]
+        );
+        assert!(gcp_usd
+            .iter()
+            .all(|s| !s.contains("RM ") && !s.contains("pd-")));
+
+        let aws_usd = aws_disk_type_options_for(Currency::Usd, 4.45);
+        assert_eq!(
+            aws_usd,
+            vec![
+                "General Purpose SSD ($0.08/GB/mo)",
+                "Standard SSD ($0.10/GB/mo)",
+                "High-Speed IOPS SSD ($0.125/GB/mo)",
+            ]
+        );
+        assert!(aws_usd
+            .iter()
+            .all(|s| !s.contains("RM ") && !s.contains("gp3")));
+
+        let gcp_myr = gcp_disk_type_options_for(Currency::Myr, 4.45);
+        assert!(gcp_myr.iter().all(|s| s.contains("RM ")));
+    }
+
+    #[test]
+    fn ui_currency_logs_and_modal_keyboard_flow() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::PhysicalSize;
+
+        run_on_slint_thread(|ui| {
+            ui.window().set_size(PhysicalSize::new(920, 620));
+            let ctrl = AppController::init_and_bind(&ui);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Populate realistic cloud state for functional verification
+            {
+                let mut c = ctrl.borrow_mut();
+                c.backend_ok = true;
+                state.set_backend_ok(true);
+                c.status = BoxStatus {
+                    exists: true,
+                    state: "RUNNING".into(),
+                    zone: "asia-southeast1-a".into(),
+                    machine_type: "n1-standard-4".into(),
+                    external_ip: "34.87.12.45".into(),
+                    tailscale_ip: "100.92.14.8".into(),
+                    est_hourly_usd: 0.161,
+                    ..Default::default()
+                };
+                c.aws_spend = Some(AwsSpendReport {
+                    available: true,
+                    total_usd: 12.34,
+                    total_myr: 54.91,
+                    fx_rate: 4.45,
+                    period_start: "2026-12-01".into(),
+                    period_end: "2026-12-12".into(),
+                    note: String::new(),
+                    console_url: "https://console.aws.amazon.com/billing".into(),
+                });
+                c.sync_hero_metrics(&ui);
+                c.sync_cost_estimator(&ui);
+                c.sync_aws_spend(&ui);
+                for i in 1..=20 {
+                    let tag = match i % 4 {
+                        0 => "[ERROR]",
+                        1 => "[OK]",
+                        2 => "[WARN]",
+                        _ => "[UI]",
+                    };
+                    c.push_log(
+                        &ui,
+                        format!("[18:52:{i:02}] {tag} Sample diagnostic log line #{i} for verifying single ScrollView and per-line copy."),
+                    );
+                }
+            }
+
+            // 1. Switch to USD and verify zero RM prefixes and zero duplicate AWS USD strings
+            logic.invoke_select_currency(1);
+            assert_eq!(state.get_currency_index(), 1);
+            assert!(!state.get_monthly_total_text().contains("RM "));
+            assert!(!state.get_monthly_disk_sub().contains("RM "));
+            assert!(state.get_monthly_disk_sub().contains("$0.10/GB"));
+            assert!(!state.get_fx_rate_sub().contains("RM "));
+            assert_eq!(state.get_aws_spend_total().as_str(), "$12.34");
+            let gcp_opts = state.get_gcp_disk_type_options();
+            assert_eq!(gcp_opts.row_count(), 3);
+            for i in 0..gcp_opts.row_count() {
+                let opt = gcp_opts.row_data(i).unwrap();
+                assert!(
+                    !opt.contains("RM "),
+                    "unexpected RM in GCP disk option: {opt}"
+                );
+                assert!(opt.contains('$'), "expected $ in GCP disk option: {opt}");
+            }
+            let aws_opts = state.get_aws_disk_type_options();
+            assert_eq!(aws_opts.row_count(), 3);
+            assert!(aws_opts.row_data(2).unwrap().contains("$0.125/GB"));
+
+            // 2. Verify LogsTab (tab 6) clear confirmation & undo restore
+            state.set_active_tab(6);
+            let before_count = state.get_log_total_count();
+            assert!(before_count >= 20);
+            state.set_confirm_clear_logs(true);
+
+            logic.invoke_clear_logs();
+            assert_eq!(state.get_log_total_count(), 0);
+            assert!(state.get_can_undo_clear_logs());
+            assert!(!state.get_confirm_clear_logs());
+
+            logic.invoke_undo_clear_logs();
+            assert_eq!(state.get_log_total_count(), before_count);
+            assert!(!state.get_can_undo_clear_logs());
+
+            // 3. Verify Confirm Delete Cloud VM modal focus & Escape close
+            state.set_active_tab(0);
+            state.set_confirm_destroy_open(true);
+            slint::platform::update_timers_and_animations();
+
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Escape.into(),
+            });
+            assert!(
+                !state.get_confirm_destroy_open(),
+                "Pressing Escape must close Confirm Delete Cloud VM modal"
+            );
+        });
+    }
+
+    #[test]
+    fn parses_standard_hourly_daily_cron() {
+        assert_eq!(parse_standard_daily_hour("0 4 * * *"), Some(4));
+        assert_eq!(parse_standard_daily_hour("0 0 * * *"), Some(0));
+        assert_eq!(parse_standard_daily_hour("0 23 * * *"), Some(23));
+        assert_eq!(parse_standard_daily_hour("30 4 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("0 4 * * 1-5"), None);
+        assert_eq!(parse_standard_daily_hour("0 24 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("invalid"), None);
+    }
+
+    #[test]
+    fn maps_preset_and_custom_timezones() {
+        assert_eq!(timezone_index_from_iana("Asia/Kuala_Lumpur"), 0);
+        assert_eq!(timezone_index_from_iana("UTC"), 14);
+        assert_eq!(timezone_index_from_iana("America/New_York"), 11);
+        assert_eq!(
+            timezone_index_from_iana("Europe/Paris"),
+            CUSTOM_TIMEZONE_INDEX
+        );
+    }
+
+    #[test]
+    fn formats_schedule_preview_for_standard_and_custom_cron() {
+        assert_eq!(
+            format_schedule_preview("0 4 * * *", "Asia/Kuala_Lumpur"),
+            "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur)."
+        );
+        assert_eq!(
+            format_schedule_preview("30 22 * * *", "America/Los_Angeles"),
+            "Schedule preview: Stops your GCP VM every day at 10:30 PM (America/Los_Angeles)."
+        );
+        assert_eq!(
+            format_schedule_preview("0 3 * * 1-5", "UTC"),
+            "Schedule preview: Custom schedule (0 3 * * 1-5) in UTC."
+        );
+        assert!(format_schedule_preview("bad", "UTC").contains("valid 5-field cron"));
+    }
+
+    #[test]
+    fn validates_cron_and_timezone_inputs() {
+        assert!(validation::validate_cron("0 4 * * *", false).is_none());
+        assert!(validation::validate_cron("15 2 * * 1-5", false).is_none());
+        assert!(validation::validate_cron("0 4 * * *", true).is_none());
+        assert!(validation::validate_cron("0 4 * *", false).is_some());
+        assert!(validation::validate_cron("60 4 * * *", false).is_some());
+        assert!(validation::validate_cron("0 25 * * *", false).is_some());
+        assert!(validation::validate_cron("0 4 * * MON;rm", false).is_some());
+
+        assert!(validation::validate_timezone("Asia/Kuala_Lumpur").is_none());
+        assert!(validation::validate_timezone("UTC").is_none());
+        assert!(validation::validate_timezone("America/Argentina/Buenos_Aires").is_none());
+        assert!(validation::validate_timezone("").is_some());
+        assert!(validation::validate_timezone("Kuala Lumpur").is_some());
+        assert!(validation::validate_timezone("PST").is_some());
     }
 
     #[test]
