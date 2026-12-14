@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -409,30 +410,227 @@ func newTestClient(fn roundTripFunc) *Client {
 }
 
 func TestBuildWindowsBootScriptEscaping(t *testing.T) {
-	env := &config.Env{
-		Values: map[string]string{
-			"TAILSCALE_AUTH_KEY": "tskey-auth-'evil'\nwhoami",
-			"TAILSCALE_HOSTNAME": "box'01\r\n",
+	cases := []struct {
+		name      string
+		authKey   string
+		hostname  string
+		wantKey   string
+		wantHost  string
+		forbidden []string
+	}{
+		{
+			name:     "ascii_quotes_and_newlines",
+			authKey:  "tskey-auth-'evil'\nwhoami",
+			hostname: "box'01\r\n",
+			wantKey:  "tskey-auth-'evil'\nwhoami",
+			wantHost: "box'01",
+			forbidden: []string{
+				"\nwhoami",
+				"--authkey='",
+				"--hostname='",
+			},
+		},
+		{
+			name:     "unicode_single_quotes_u2018_u2019_u201a_u201b",
+			authKey:  "tskey\u2018; Write-Output key_marker; #",
+			hostname: "box\u2019\u201a\u201b; Write-Output cloudrig_marker; #",
+			wantKey:  "tskey\u2018; Write-Output key_marker; #",
+			wantHost: "box\u2019\u201a\u201b; Write-Output cloudrig_marker; #",
+			forbidden: []string{
+				"Write-Output key_marker",
+				"Write-Output cloudrig_marker",
+				"--authkey='",
+				"--hostname='",
+			},
+		},
+		{
+			name:     "ec2_closing_powershell_tag",
+			authKey:  "tskey-auth-123",
+			hostname: "box</powershell><script>echo cloudrig_marker</script><powershell>",
+			wantKey:  "tskey-auth-123",
+			wantHost: "box</powershell><script>echo cloudrig_marker</script><powershell>",
+			forbidden: []string{
+				"</powershell>",
+				"<script>",
+				"cloudrig_marker",
+			},
+		},
+		{
+			name:     "normal_ascii_values",
+			authKey:  "tskey-auth-abc123",
+			hostname: "my-gaming-rig",
+			wantKey:  "tskey-auth-abc123",
+			wantHost: "my-gaming-rig",
+			forbidden: []string{
+				"--authkey='",
+				"--hostname='",
+			},
 		},
 	}
-	script := BuildWindowsBootScript(env)
-	if strings.Contains(script, "\nwhoami") {
-		t.Fatalf("newline injection was not stripped:\n%s", script)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &config.Env{
+				Values: map[string]string{
+					"TAILSCALE_AUTH_KEY": tc.authKey,
+					"TAILSCALE_HOSTNAME": tc.hostname,
+				},
+			}
+			script := BuildWindowsBootScript(env)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(strings.ToLower(script), strings.ToLower(bad)) {
+					t.Fatalf("script must not contain %q:\n%s", bad, script)
+				}
+			}
+			wantKeyLine := fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+				base64.StdEncoding.EncodeToString([]byte(tc.wantKey)))
+			wantHostLine := fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+				base64.StdEncoding.EncodeToString([]byte(tc.wantHost)))
+			if !strings.Contains(script, wantKeyLine) {
+				t.Fatalf("expected Base64 $tsKey assignment %q, got:\n%s", wantKeyLine, script)
+			}
+			if !strings.Contains(script, wantHostLine) {
+				t.Fatalf("expected Base64 $tsHost assignment %q, got:\n%s", wantHostLine, script)
+			}
+			if !strings.Contains(script, "[System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))") {
+				t.Fatalf("expected $tsKey to be written to restricted temp file, got:\n%s", script)
+			}
+			if !strings.Contains(script, `"--authkey=file:$tsKeyFile" --hostname=$tsHost --unattended`) {
+				t.Fatalf("expected tailscale.exe to receive --authkey=file:$tsKeyFile and $tsHost, got:\n%s", script)
+			}
+			if !strings.Contains(script, "icacls $tsKeyFile /inheritance:r") || !strings.Contains(script, "Remove-Item -LiteralPath $tsKeyFile") {
+				t.Fatalf("expected restricted ACL and finally cleanup of temp authkey file, got:\n%s", script)
+			}
+		})
 	}
-	if strings.Contains(script, "--authkey='tskey-auth-") {
-		t.Fatalf("raw authkey should not be passed directly on argv:\n%s", script)
+
+	t.Run("empty_auth_key_omits_tailscale_up", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY": "   ",
+				"TAILSCALE_HOSTNAME": "box\u2019; Write-Output cloudrig_marker; #",
+			},
+		}
+		script := BuildWindowsBootScript(env)
+		if strings.Contains(script, "tailscale.exe") || strings.Contains(script, "$tsKey") || strings.Contains(script, "$tsHost") {
+			t.Fatalf("expected tailscale.exe up to be omitted when TAILSCALE_AUTH_KEY is empty, got:\n%s", script)
+		}
+	})
+
+	t.Run("writes_updated_watchdog_config", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY":     "tskey-auth-abc123",
+				"TAILSCALE_HOSTNAME":     "my-gaming-rig",
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "8",
+			},
+		}
+		script := BuildWindowsBootScript(env)
+		if !strings.Contains(script, `"IDLE_LIMIT":25,"MAX_SESSION_HOURS":8,"BOOT_GRACE":20`) {
+			t.Fatalf("expected BuildWindowsBootScript to write updated watchdog.json, got:\n%s", script)
+		}
+	})
+}
+
+func TestBuildWindowsBootstrapScriptEscaping(t *testing.T) {
+	authKey := "tskey\u2018\u2019; Write-Output key_marker; #"
+	hostname := "box\u201a\u201b</powershell><script>echo host_marker</script>"
+	sunUser := "admin\u2019; Write-Output user_marker; #"
+	sunPass := "p@ss'\u2018\nWrite-Output pass_marker</PowerShell>"
+
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": authKey,
+			"TAILSCALE_HOSTNAME": hostname,
+			"SUNSHINE_USER":      sunUser,
+			"SUNSHINE_PASS":      sunPass,
+		},
 	}
-	if !strings.Contains(script, `"--authkey=file:$tsKeyFile"`) {
-		t.Fatalf("expected --authkey=file:$tsKeyFile in boot script, got:\n%s", script)
+	script := BuildWindowsBootstrapScript(env)
+
+	for _, bad := range []string{
+		"key_marker",
+		"host_marker",
+		"user_marker",
+		"pass_marker",
+		"</powershell><script>",
+		"pass_marker</powershell>",
+		"--authkey='",
+		"--hostname='",
+		"--creds '",
+	} {
+		if strings.Contains(strings.ToLower(script), strings.ToLower(bad)) {
+			t.Fatalf("bootstrap script must not contain %q:\n%s", bad, script)
+		}
 	}
-	if !strings.Contains(script, "'tskey-auth-''evil''whoami'") {
-		t.Fatalf("expected single quotes escaped in authkey file write, got:\n%s", script)
+
+	wantLines := []string{
+		fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(authKey))),
+		fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(hostname))),
+		"  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))",
+		"  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null",
+		fmt.Sprintf("  $sunUser = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(sunUser))),
+		fmt.Sprintf("  $sunPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+			base64.StdEncoding.EncodeToString([]byte(sunPass))),
+		"  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null",
 	}
-	if !strings.Contains(script, "--hostname='box''01'") {
-		t.Fatalf("expected single quotes escaped in hostname, got:\n%s", script)
+	for _, want := range wantLines {
+		if !strings.Contains(script, want) {
+			t.Fatalf("bootstrap script missing expected line %q", want)
+		}
 	}
-	if !strings.Contains(script, "Remove-Item -LiteralPath $tsKeyFile") {
-		t.Fatalf("expected cleanup of temp authkey file in finally block, got:\n%s", script)
+
+	t.Run("empty_auth_key_omits_tailscale_up", func(t *testing.T) {
+		emptyEnv := &config.Env{Values: map[string]string{}}
+		s := BuildWindowsBootstrapScript(emptyEnv)
+		if strings.Contains(s, "tailscale.exe' up") || strings.Contains(s, "$tsKey") {
+			t.Fatalf("expected tailscale.exe up to be omitted when TAILSCALE_AUTH_KEY is empty")
+		}
+		if !strings.Contains(s, "--creds $sunUser $sunPass") {
+			t.Fatalf("expected sunshine --creds $sunUser $sunPass to still be present")
+		}
+	})
+}
+
+func TestEscapePowerShellSingleQuoted(t *testing.T) {
+	in := "a'b\u2018c\u2019d\u201ae\u201bf\rg\nh\x00i\u0085j\u2028k\u2029l"
+	want := "a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bfghijkl"
+	if got := escapePowerShellSingleQuoted(in); got != want {
+		t.Fatalf("escapePowerShellSingleQuoted(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestBuildWindowsBootstrapScriptInstallsWatchdog(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-win",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "pass",
+			"GAME_IDLE_MIN":          "20",
+			"GAME_MAX_SESSION_HOURS": "4",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	required := []string{
+		`watchdog.json`,
+		`"IDLE_LIMIT":20,"MAX_SESSION_HOURS":4,"BOOT_GRACE":20`,
+		`watchdog.ps1`,
+		`schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F`,
+		`$txThreshold = [int64]204800`,
+		`$rxThreshold = [int64]10485760`,
+		`-band 1024`,
+		`$bootGrace = 20`,
+		`shutdown.exe /s /t 0 /f`,
+	}
+	for _, want := range required {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildWindowsBootstrapScript missing %q", want)
+		}
 	}
 }
 
@@ -758,15 +956,30 @@ func TestBuildWindowsBootstrapScriptHardening(t *testing.T) {
 		}
 	}
 
-	// Secret escaping & no secret printing
+	// Secret encoding & no secret printing
 	if strings.Contains(script, "\nwhoami") || strings.Contains(script, "\nid") {
-		t.Fatalf("newline injection in secrets was not stripped")
+		t.Fatalf("newline injection in secrets was not encoded")
 	}
-	if !strings.Contains(script, "'tskey-auth-''s3cr3t''whoami'") || !strings.Contains(script, `"--authkey=file:$tsKeyFile"`) {
-		t.Fatalf("expected escaped TAILSCALE_AUTH_KEY written to temp file and passed via --authkey=file:")
-	}
-	if !strings.Contains(script, "--creds 'user''1' 'pass''2id'") {
-		t.Fatalf("expected escaped SUNSHINE_USER and SUNSHINE_PASS")
+	wantKeyLine := fmt.Sprintf("$tsKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("tskey-auth-'s3cr3t'\nwhoami")))
+	wantHostLine := fmt.Sprintf("$tsHost = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("rig'01")))
+	wantUserLine := fmt.Sprintf("  $sunUser = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("user'1")))
+	wantPassLine := fmt.Sprintf("  $sunPass = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))",
+		base64.StdEncoding.EncodeToString([]byte("pass'2\r\nid")))
+	for _, want := range []string{
+		wantKeyLine,
+		wantHostLine,
+		"  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))",
+		"  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null",
+		wantUserLine,
+		wantPassLine,
+		"  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected Base64-decoded secret handling containing %q", want)
+		}
 	}
 	// Ensure Write-CloudRigLog never interpolates secret values
 	for _, line := range strings.Split(script, "\n") {
@@ -1159,6 +1372,237 @@ func TestCreateInstancePreSetZoneUsesTargetedAcceleratorLookup(t *testing.T) {
 	accelMap := accels[0].(map[string]any)
 	if got := int(accelMap["acceleratorCount"].(float64)); got != 2 {
 		t.Fatalf("acceleratorCount = %d, want 2 (clamped to MaxCards)", got)
+	}
+}
+
+func newTestWatchdogGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	c := &Client{
+		Project:      "demo-proj",
+		Zone:         "asia-southeast1-b",
+		Region:       "asia-southeast1",
+		HTTP:         srv.Client(),
+		BaseURL:      srv.URL,
+		pollInterval: 5 * time.Millisecond,
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+	return c
+}
+
+func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
+	var mu sync.Mutex
+	opPolls := 0
+	created := false
+
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies":
+			created = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-1", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-create-1":
+			opPolls++
+			status := "RUNNING"
+			if opPolls >= 2 {
+				status = "DONE"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-1", "status": status})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	ref, err := c.EnsureDailyStopSchedule(context.Background(), "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur")
+	if err != nil {
+		t.Fatalf("EnsureDailyStopSchedule failed: %v", err)
+	}
+	mu.Lock()
+	gotCreated := created
+	gotPolls := opPolls
+	mu.Unlock()
+	if !gotCreated {
+		t.Fatalf("expected resourcePolicy POST")
+	}
+	if gotPolls < 2 {
+		t.Fatalf("expected regional operation to be polled until DONE, got %d polls", gotPolls)
+	}
+	wantRef := "projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop"
+	if ref != wantRef {
+		t.Fatalf("got ref %q, want %q", ref, wantRef)
+	}
+}
+
+func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "cloudrig-box-daily-stop",
+				"instanceSchedulePolicy": map[string]any{
+					"timeZone":       "UTC",
+					"vmStopSchedule": map[string]string{"schedule": "0 3 * * *"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/zones/asia-southeast1-b/instances/cloudrig-box/removeResourcePolicies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-detach-1", "status": "DONE"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/asia-southeast1-b/operations/op-detach-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-detach-1", "status": "DONE"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-del-1", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-del-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-del-1", "status": "DONE"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-2", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-create-2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-2", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	if _, err := c.EnsureDailyStopSchedule(context.Background(), "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur"); err != nil {
+		t.Fatalf("EnsureDailyStopSchedule drift recreate failed: %v", err)
+	}
+	mu.Lock()
+	joined := strings.Join(calls, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		"POST /projects/demo-proj/zones/asia-southeast1-b/instances/cloudrig-box/removeResourcePolicies",
+		"DELETE /projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop",
+		"GET /projects/demo-proj/regions/asia-southeast1/operations/op-del-1",
+		"POST /projects/demo-proj/regions/asia-southeast1/resourcePolicies",
+		"GET /projects/demo-proj/regions/asia-southeast1/operations/op-create-2",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q in sequence:\n%s", want, joined)
+		}
+	}
+}
+
+func TestBuildWindowsReinstallScriptHardening(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"WIN_PASSWORD": "MARKER_WIN_PASS_12345",
+		},
+	}
+	script := BuildWindowsReinstallScript(env, true, "")
+
+	if strings.Contains(script, "set -euxo pipefail") || strings.Contains(script, "set -x") {
+		t.Fatalf("BuildWindowsReinstallScript must not enable xtrace:\n%s", script)
+	}
+	if !strings.Contains(script, "set -euo pipefail\n") {
+		t.Fatalf("expected set -euo pipefail in script:\n%s", script)
+	}
+	umaskIdx := strings.Index(script, "umask 077\n")
+	logIdx := strings.Index(script, "/var/log/cloudrig-reinstall.log")
+	if umaskIdx == -1 || logIdx == -1 || umaskIdx > logIdx {
+		t.Fatalf("expected umask 077 before creating /var/log/cloudrig-reinstall.log:\n%s", script)
+	}
+
+	if runtime.GOOS != "windows" {
+		var setLine, reinstallLine string
+		for _, line := range strings.Split(script, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "set -") {
+				setLine = trimmed
+			}
+			if strings.HasPrefix(trimmed, "bash /root/reinstall.sh ") {
+				reinstallLine = strings.Replace(trimmed, "bash /root/reinstall.sh", "stub_reinstall", 1)
+			}
+		}
+		if setLine == "" || reinstallLine == "" {
+			t.Fatalf("failed to extract set or reinstall line from script:\n%s", script)
+		}
+		testCmd := setLine + "\nstub_reinstall() { echo 'stub ran'; }\n" + reinstallLine
+		out, err := exec.Command("bash", "-c", testCmd).CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash execution failed: %v\noutput: %s", err, string(out))
+		}
+		if strings.Contains(string(out), "MARKER_WIN_PASS_12345") {
+			t.Fatalf("reinstall script leaked password to stdout/stderr:\n%s", string(out))
+		}
+	}
+}
+
+func TestBuildWindowsBootstrapScriptTranscriptScoping(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "MARKER_TS_KEY_67890",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "MARKER_SUN_PASS_54321",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	tsKeyB64 := base64.StdEncoding.EncodeToString([]byte("MARKER_TS_KEY_67890"))
+	sunPassB64 := base64.StdEncoding.EncodeToString([]byte("MARKER_SUN_PASS_54321"))
+
+	transcriptActive := false
+	sawTSKey := false
+	sawTSCmd := false
+	sawSunPass := false
+	sawSunCmd := false
+	for _, line := range strings.Split(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Start-Transcript") {
+			transcriptActive = true
+		} else if strings.HasPrefix(trimmed, "Stop-Transcript") {
+			transcriptActive = false
+		}
+		if strings.Contains(trimmed, "$tsKey =") && strings.Contains(trimmed, tsKeyB64) {
+			sawTSKey = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during Base64 $tsKey assignment: %s", trimmed)
+			}
+		}
+		if strings.Contains(trimmed, "tailscale.exe' up") {
+			sawTSCmd = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during tailscale.exe up line: %s", trimmed)
+			}
+		}
+		if strings.Contains(trimmed, "$sunPass =") && strings.Contains(trimmed, sunPassB64) {
+			sawSunPass = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during Base64 $sunPass assignment: %s", trimmed)
+			}
+		}
+		if strings.Contains(trimmed, "sunshine.exe' --creds") {
+			sawSunCmd = true
+			if transcriptActive {
+				t.Fatalf("Start-Transcript was active during sunshine.exe --creds line: %s", trimmed)
+			}
+		}
+	}
+	if !sawTSKey || !sawTSCmd || !sawSunPass || !sawSunCmd {
+		t.Fatalf(
+			"expected Tailscale and Sunshine Base64 assignments and invocations in script (sawTSKey=%v, sawTSCmd=%v, sawSunPass=%v, sawSunCmd=%v)",
+			sawTSKey, sawTSCmd, sawSunPass, sawSunCmd,
+		)
+	}
+}
+
+func TestBuildStartupScriptRestrictsBootstrapLogPermissions(t *testing.T) {
+	env := &config.Env{Values: map[string]string{}}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+	if !strings.Contains(script, `chown root:gamer "$LOG" && chmod 0640 "$LOG"`) {
+		t.Fatalf("expected chown root:gamer and chmod 0640 on bootstrap log in startup script")
+	}
+	if !strings.Contains(script, "umask 077") {
+		t.Fatalf("expected umask 077 when creating bootstrap log in startup script")
 	}
 }
 
@@ -1596,6 +2040,8 @@ func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies":
 			createdPolicy = true
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/us-central1/operations/op-create-policy":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy", "status": "DONE"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/missing":
 			http.Error(w, "not found", http.StatusNotFound)
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/missing":
@@ -1714,6 +2160,45 @@ func TestPathTraversalRejectedBeforeHTTP(t *testing.T) {
 	}
 }
 
+func TestCreateInstanceSurfacesScheduleError(t *testing.T) {
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resourcePolicies/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/resourcePolicies"):
+			http.Error(w, `{"error":{"message":"permission denied"}}`, http.StatusForbidden)
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_INSTANCE_NAME":      "cloudrig-box",
+			"GCP_MACHINE_TYPE":       "g2-standard-4",
+			"GCP_GPU_TYPE":           "nvidia-l4",
+			"GCP_DISK_GB":            "60",
+			"GCP_GAMES_DISK_GB":      "0",
+			"GCP_DISK_TYPE":          "pd-balanced",
+			"GCP_NETWORK_TIER":       "STANDARD",
+			"GCP_SPOT":               "1",
+			"VM_OS_MODE":             "linux",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"GCP_DAILY_STOP_CRON":    "0 4 * * *",
+			"GCP_TIMEZONE":           "Asia/Kuala_Lumpur",
+		},
+	}
+
+	err := c.CreateInstance(context.Background(), env)
+	if err == nil {
+		t.Fatalf("expected CreateInstance to surface schedule creation failure, got nil")
+	}
+	if !strings.Contains(err.Error(), "configure GCP daily stop schedule") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestSecurityHardeningEmptyEnv(t *testing.T) {
 	emptyEnvPath := filepath.Join(t.TempDir(), ".env")
 	if err := os.WriteFile(emptyEnvPath, []byte(""), 0o600); err != nil {
@@ -1812,7 +2297,6 @@ func TestRejectLegacyDefaultCredentials(t *testing.T) {
 	assertNoInsecurePatterns(t, "BuildWindowsReinstallScript(legacy)", BuildWindowsReinstallScript(winEnv, true, ""))
 	assertNoInsecurePatterns(t, "BuildWindowsBootstrapScript(legacy)", BuildWindowsBootstrapScript(env))
 }
-
 func TestValidRequestsSucceedAndBuildExpectedURLs(t *testing.T) {
 	ctx := context.Background()
 	c, tr := newCaptureTestClient("demo-proj", "us-central1-a", "us-central1")
@@ -2029,7 +2513,7 @@ func TestTestConnectionOffline(t *testing.T) {
 
 func TestPollOpImmediateDone(t *testing.T) {
 	calls := 0
-	const wantURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-1"
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-1"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.Method != http.MethodGet {
@@ -2052,7 +2536,7 @@ func TestPollOpImmediateDone(t *testing.T) {
 func TestPollOpMultiPollCompletion(t *testing.T) {
 	statuses := []string{"PENDING", "RUNNING", "DONE"}
 	calls := 0
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-multi"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-multi"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		idx := calls
 		if idx >= len(statuses) {
@@ -2071,7 +2555,7 @@ func TestPollOpMultiPollCompletion(t *testing.T) {
 }
 
 func TestPollOpHTTPErrorPropagation(t *testing.T) {
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-err"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-err"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusInternalServerError, `backend failure`), nil
 	})
@@ -2090,7 +2574,7 @@ func TestPollOpContextCancellation(t *testing.T) {
 	defer cancel()
 
 	calls := 0
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-cancel"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-cancel"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if calls == 2 {
@@ -2107,7 +2591,7 @@ func TestPollOpContextCancellation(t *testing.T) {
 
 func TestWaitOpSuccessAndErrorPrefix(t *testing.T) {
 	const opName = "op-zonal-123"
-	const wantURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/" + opName
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/" + opName + "?" + url.Values{"fields": {fieldsOperation}}.Encode()
 
 	t.Run("success", func(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
@@ -2135,7 +2619,7 @@ func TestWaitOpSuccessAndErrorPrefix(t *testing.T) {
 
 func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
 	const opName = "op-global-456"
-	const wantURL = computeBaseURL + "/projects/test-project/global/operations/" + opName
+	wantURL := computeBaseURL + "/projects/test-project/global/operations/" + opName + "?" + url.Values{"fields": {fieldsOperation}}.Encode()
 
 	t.Run("success", func(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
@@ -2162,7 +2646,7 @@ func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
 }
 
 func TestPostAndWait(t *testing.T) {
-	const targetURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/instances/vm-1/start"
+	targetURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/instances/vm-1/start"
 
 	t.Run("posts payload and waits on operation name", func(t *testing.T) {
 		var gotBody map[string]string

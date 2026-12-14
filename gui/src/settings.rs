@@ -254,6 +254,8 @@ pub struct SafetySettings {
     pub max_session_hours: String,
     pub gcp_daily_stop_cron: String,
     pub gcp_timezone: String,
+    pub aws_daily_stop_cron: String,
+    pub aws_timezone: String,
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +275,10 @@ pub struct AllSettings {
 
 pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
     vec![
-        ("GCP_CREDENTIALS_FILE".into(), s.credentials_file.trim().into()),
+        (
+            "GCP_CREDENTIALS_FILE".into(),
+            s.credentials_file.trim().into(),
+        ),
         ("GCP_PROJECT".into(), s.project.trim().into()),
         ("GCP_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         (
@@ -319,11 +324,20 @@ pub fn serialize_own_pc_settings(s: &OwnPcSettings) -> Vec<(String, String)> {
 
 pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, String)> {
     vec![
-        ("TAILSCALE_AUTH_KEY".into(), s.tailscale_auth_key.trim().into()),
-        ("TAILSCALE_HOSTNAME".into(), s.tailscale_hostname.trim().into()),
+        (
+            "TAILSCALE_AUTH_KEY".into(),
+            s.tailscale_auth_key.trim().into(),
+        ),
+        (
+            "TAILSCALE_HOSTNAME".into(),
+            s.tailscale_hostname.trim().into(),
+        ),
         ("GAME_RES".into(), s.game_res.trim().into()),
         ("GAME_FPS".into(), s.game_fps.trim().into()),
-        ("GAME_BITRATE_KBPS".into(), s.game_bitrate_kbps.trim().into()),
+        (
+            "GAME_BITRATE_KBPS".into(),
+            s.game_bitrate_kbps.trim().into(),
+        ),
         (
             "GAME_DISPLAY_MODE".into(),
             game_display_mode_to_env(s.display_mode_index).into(),
@@ -332,13 +346,17 @@ pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, Strin
             "GAME_VIDEO_CODEC".into(),
             game_video_codec_to_env(s.video_codec_index).into(),
         ),
-        ("GAME_PERF_OVERLAY".into(), bool_to_env(s.perf_overlay).into()),
+        (
+            "GAME_PERF_OVERLAY".into(),
+            bool_to_env(s.perf_overlay).into(),
+        ),
     ]
 }
 
 pub fn serialize_safety_settings(
     s: &SafetySettings,
     include_gcp_schedule: bool,
+    include_aws_schedule: bool,
 ) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = vec![
         (
@@ -352,23 +370,30 @@ pub fn serialize_safety_settings(
         ),
     ];
     if include_gcp_schedule {
-        entries.push(("GCP_DAILY_STOP_CRON".into(), s.gcp_daily_stop_cron.trim().into()));
+        entries.push((
+            "GCP_DAILY_STOP_CRON".into(),
+            s.gcp_daily_stop_cron.trim().into(),
+        ));
         entries.push(("GCP_TIMEZONE".into(), s.gcp_timezone.trim().into()));
+    }
+    if include_aws_schedule {
+        entries.push((
+            "AWS_DAILY_STOP_CRON".into(),
+            s.aws_daily_stop_cron.trim().into(),
+        ));
+        entries.push(("AWS_TIMEZONE".into(), s.aws_timezone.trim().into()));
     }
     entries
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(34);
+    let mut entries = Vec::with_capacity(36);
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
     }
     entries.extend(serialize_aws_settings(&s.aws));
-    entries.push((
-        spot_key(s.provider).into(),
-        bool_to_env(s.use_spot).into(),
-    ));
+    entries.push((spot_key(s.provider).into(), bool_to_env(s.use_spot).into()));
     entries.push((
         "VM_OS_MODE".into(),
         vm_os_mode_to_env(s.vm_os_mode_index).into(),
@@ -376,7 +401,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     entries.extend(serialize_windows_settings(&s.windows));
     entries.extend(serialize_own_pc_settings(&s.own_pc));
     entries.extend(serialize_streaming_settings(&s.streaming));
-    entries.extend(serialize_safety_settings(&s.safety, true));
+    entries.extend(serialize_safety_settings(&s.safety, true, true));
     entries.push(("GITHUB_TOKEN".into(), s.github_token.clone()));
     entries
 }
@@ -417,7 +442,10 @@ mod tests {
         assert_eq!(disk_rate_and_label(Provider::Gcp, 0), (0.10, "pd-balanced"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 1), (0.17, "pd-ssd"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 2), (0.04, "pd-standard"));
-        assert_eq!(disk_rate_and_label(Provider::Gcp, 42), (0.10, "pd-balanced"));
+        assert_eq!(
+            disk_rate_and_label(Provider::Gcp, 42),
+            (0.10, "pd-balanced")
+        );
 
         assert_eq!(disk_rate_and_label(Provider::Aws, 0), (0.08, "gp3"));
         assert_eq!(disk_rate_and_label(Provider::Aws, 1), (0.10, "gp2"));
@@ -555,7 +583,10 @@ mod tests {
         assert_eq!(
             win,
             vec![
-                ("WIN_DD_IMAGE_URL".into(), "https://example.com/win.img".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.img".into()
+                ),
                 ("WIN_PASSWORD".into(), "secret".into()),
             ]
         );
@@ -602,9 +633,11 @@ mod tests {
             max_session_hours: " 4 ".into(),
             gcp_daily_stop_cron: " 0 3 * * * ".into(),
             gcp_timezone: " UTC ".into(),
+            aws_daily_stop_cron: " 30 5 * * * ".into(),
+            aws_timezone: " America/New_York ".into(),
         };
         assert_eq!(
-            serialize_safety_settings(&safety_input, false),
+            serialize_safety_settings(&safety_input, false, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
@@ -612,13 +645,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            serialize_safety_settings(&safety_input, true),
+            serialize_safety_settings(&safety_input, true, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 3 * * *".into()),
                 ("GCP_TIMEZONE".into(), "UTC".into()),
+            ]
+        );
+        assert_eq!(
+            serialize_safety_settings(&safety_input, false, true),
+            vec![
+                ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
+                ("GAME_IDLE_MIN".into(), "20".into()),
+                ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "30 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "America/New_York".into()),
             ]
         );
     }
@@ -671,6 +714,8 @@ mod tests {
                 max_session_hours: " 6 ".into(),
                 gcp_daily_stop_cron: " 0 4 * * * ".into(),
                 gcp_timezone: " Asia/Kuala_Lumpur ".into(),
+                aws_daily_stop_cron: " 0 5 * * * ".into(),
+                aws_timezone: " UTC ".into(),
             },
             github_token: "ghp_clean".into(),
         };
@@ -711,6 +756,8 @@ mod tests {
                 ("GAME_MAX_SESSION_HOURS".into(), "6".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 4 * * *".into()),
                 ("GCP_TIMEZONE".into(), "Asia/Kuala_Lumpur".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "UTC".into()),
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
             ]
         );

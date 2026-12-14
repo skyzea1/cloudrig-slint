@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 var (
@@ -185,23 +185,16 @@ func consumeTerminatedVolumes(region, name string) []string {
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
 // Python pip shims (e.g. ~/.local/bin/aws.cmd) when present.
 func FindAWSCLI() string {
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return "aws"
+	return toolpath.Command("aws")
 }
 
 const maxUserDataBytes = 16384
 
-var runAWSFunc = defaultRunAWS
+var (
+	runAWSFunc        = defaultRunAWS
+	startWaitInterval = 3 * time.Second
+	startWaitTimeout  = 5 * time.Minute
+)
 
 func redactAWSArgs(args []string) []string {
 	redacted := make([]string, len(args))
@@ -235,6 +228,16 @@ func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) 
 		return nil, err
 	}
 	return runAWSFunc(ctx, region, args...)
+}
+
+func wrapEC2PowerShellUserData(script string) (string, error) {
+	if strings.Contains(strings.ToLower(script), "</powershell>") {
+		return "", fmt.Errorf("windows boot script must not contain closing </powershell> tag")
+	}
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
+	return "<powershell>\n" + script + "</powershell>\n", nil
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag.
@@ -336,12 +339,12 @@ func normalizeRFC3339(raw string) string {
 	return s
 }
 
-func buildWindowsUserData(env *config.Env, customAMI string) string {
+func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	if strings.TrimSpace(customAMI) == "" {
 		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
-		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript)
+		return gcp.BuildWindowsReinstallScript(env, false, bootstrapScript), nil
 	}
-	return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
 // CreateInstance launches either:
@@ -350,6 +353,26 @@ func buildWindowsUserData(env *config.Env, customAMI string) string {
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstance(ctx context.Context, env *config.Env) error {
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if val := strings.TrimSpace(env.Get(key)); val != "" {
+			if msg := config.Validate(key, val); msg != "" {
+				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+			}
+		}
+	}
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		if _, err := ToAWSSchedulerCron(cron); err != nil {
+			return fmt.Errorf("invalid AWS_DAILY_STOP_CRON: %w", err)
+		}
+		tz := strings.TrimSpace(env.Get("AWS_TIMEZONE"))
+		if tz == "" {
+			tz = "UTC"
+		}
+		if msg := config.ValidateTimezone(tz); msg != "" {
+			return fmt.Errorf("invalid AWS_TIMEZONE: %s", msg)
+		}
+	}
+
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
 		return err
@@ -392,22 +415,29 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
-			amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 				"--query", "Parameter.Value", "--output", "text")
 			if err != nil {
 				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
 			}
 			amiID = strings.TrimSpace(string(amiRaw))
-			userData = buildWindowsUserData(env, "")
+			userData, err = buildWindowsUserData(env, "")
+			if err != nil {
+				return err
+			}
 		} else {
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			userData = buildWindowsUserData(env, amiID)
+			var err error
+			userData, err = buildWindowsUserData(env, amiID)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
-		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+		amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
 			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
 			"--query", "Parameter.Value", "--output", "text")
 		if err != nil {
@@ -500,8 +530,25 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	_, err = runAWS(ctx, region, args...)
-	return err
+	raw, err := runAWS(ctx, region, args...)
+	if err != nil {
+		return err
+	}
+
+	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
+		var runResp struct {
+			Instances []struct {
+				InstanceId string `json:"InstanceId"`
+			} `json:"Instances"`
+		}
+		if err := json.Unmarshal(raw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
+		}
+		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
+			return fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", runResp.Instances[0].InstanceId, err)
+		}
+	}
+	return nil
 }
 
 func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
@@ -515,7 +562,7 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance.
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -524,8 +571,50 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err := ValidateInstanceID(st.InstanceID); err != nil {
 		return err
 	}
-	_, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID)
-	return err
+	if _, err := runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+		return err
+	}
+	return waitForInstanceRunning(ctx, env)
+}
+
+func waitForInstanceRunning(ctx context.Context, env *config.Env) error {
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
+		defer cancel()
+	}
+
+	ticker := time.NewTicker(startWaitInterval)
+	defer ticker.Stop()
+
+	for {
+		st, err := GetStatus(waitCtx, env)
+		if err != nil {
+			if waitCtx.Err() != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state: %w", env.Get("AWS_INSTANCE_NAME"), waitCtx.Err())
+			}
+			return fmt.Errorf("poll AWS instance status while starting: %w", err)
+		}
+		if !st.Exists {
+			return fmt.Errorf("AWS instance %q disappeared while waiting for RUNNING state", env.Get("AWS_INSTANCE_NAME"))
+		}
+		if st.Status == "RUNNING" {
+			return nil
+		}
+
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state (last status: %s)", env.Get("AWS_INSTANCE_NAME"), st.Status)
+		case <-ticker.C:
+		}
+	}
 }
 
 // StopInstance stops a running EC2 instance.
@@ -551,7 +640,8 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance cancels any persistent Spot request before terminating the EC2 instance.
+// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
+// and removes its EventBridge daily stop schedule.
 func DeleteInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -570,7 +660,7 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 		return err
 	}
 	recordTerminatedVolumes(region, env.Get("AWS_INSTANCE_NAME"), st.VolumeIDs)
-	return nil
+	return DeleteDailyStopSchedule(ctx, env)
 }
 
 func isVolumeNotFoundErr(err error) bool {

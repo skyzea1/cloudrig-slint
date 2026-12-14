@@ -21,6 +21,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 const (
@@ -392,7 +393,7 @@ type machineInfo struct {
 	} `json:"accelerators"`
 }
 
-func listZonalPages[T any](ctx context.Context, c *Client, zone, resource string) []T {
+func listZonalPages[T any](ctx context.Context, c *Client, zone, resource, fields string) []T {
 	if zone == "" {
 		return nil
 	}
@@ -400,6 +401,9 @@ func listZonalPages[T any](ctx context.Context, c *Client, zone, resource string
 	pageToken := ""
 	for page := 0; page < 10; page++ {
 		q := url.Values{"maxResults": {"500"}}
+		if fields != "" {
+			q.Set("fields", fields)
+		}
 		if pageToken != "" {
 			q.Set("pageToken", pageToken)
 		}
@@ -435,7 +439,7 @@ func (c *Client) getAcceleratorTypeInZone(ctx context.Context, zone, gpuType str
 	if z == "" || gpu == "" {
 		return accelInfo{}, false
 	}
-	endpoint, err := c.computeURL("projects", c.Project, "zones", z, "acceleratorTypes", gpu)
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsAcceleratorType}}, "projects", c.Project, "zones", z, "acceleratorTypes", gpu)
 	if err != nil {
 		return accelInfo{}, false
 	}
@@ -470,6 +474,7 @@ func (c *Client) listZonesWithMachineType(ctx context.Context, machineType strin
 	for page := 0; page < 10; page++ {
 		q := url.Values{}
 		q.Set("filter", filter)
+		q.Set("fields", fieldsAggregatedMachineTypes)
 		q.Set("returnPartialSuccess", "true")
 		q.Set("maxResults", "500")
 		if pageToken != "" {
@@ -521,6 +526,7 @@ func (c *Client) listZonesWithAcceleratorType(ctx context.Context, gpuType strin
 	for page := 0; page < 10; page++ {
 		q := url.Values{}
 		q.Set("filter", filter)
+		q.Set("fields", fieldsAggregatedAcceleratorTypes)
 		q.Set("returnPartialSuccess", "true")
 		q.Set("maxResults", "500")
 		if pageToken != "" {
@@ -581,7 +587,7 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 		Description             string `json:"description"`
 		MaximumCardsPerInstance int    `json:"maximumCardsPerInstance"`
 	}
-	items := listZonalPages[accelItem](ctx, c, zone, "acceleratorTypes")
+	items := listZonalPages[accelItem](ctx, c, zone, "acceleratorTypes", fieldsAcceleratorTypesList)
 	out := make(map[string]accelInfo, len(items))
 	for _, it := range items {
 		name := strings.ToLower(strings.TrimSpace(it.Name))
@@ -598,7 +604,7 @@ func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) ma
 }
 
 func (c *Client) listMachineTypesInZone(ctx context.Context, zone string) []machineInfo {
-	return listZonalPages[machineInfo](ctx, c, zone, "machineTypes")
+	return listZonalPages[machineInfo](ctx, c, zone, "machineTypes", fieldsMachineTypesList)
 }
 
 type regionBillingRates struct {
@@ -1274,7 +1280,7 @@ func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string
 }
 
 func fetchProjectsGcloud(ctx context.Context) []string {
-	out, err := exec.CommandContext(ctx, "gcloud", "projects", "list", "--format=value(projectId)").Output()
+	out, err := exec.CommandContext(ctx, toolpath.Command("gcloud"), "projects", "list", "--format=value(projectId)").Output()
 	if err != nil {
 		return nil
 	}
@@ -1288,14 +1294,19 @@ func fetchProjectsGcloud(ctx context.Context) []string {
 }
 
 func (c *Client) listZones(ctx context.Context) []string {
-	endpoint, err := c.computeURL("projects", c.Project, "zones")
+	endpoint, err := c.computeURLWithQuery(
+		url.Values{
+			"fields": {fieldsItemsNameOnly},
+			"filter": {"status=UP"},
+		},
+		"projects", c.Project, "zones",
+	)
 	if err != nil {
 		return nil
 	}
 	var resp struct {
 		Items []struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
+			Name string `json:"name"`
 		} `json:"items"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
@@ -1303,7 +1314,7 @@ func (c *Client) listZones(ctx context.Context) []string {
 	}
 	out := make([]string, 0, len(resp.Items))
 	for _, z := range resp.Items {
-		if z.Status == "UP" && z.Name != "" {
+		if z.Name != "" {
 			out = append(out, z.Name)
 		}
 	}
@@ -1345,7 +1356,7 @@ func sortVMInfos(vms []VMInfo) {
 }
 
 func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint, err := c.computeURL("projects", c.Project, "aggregated", "instances")
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsAggregatedInstances}}, "projects", c.Project, "aggregated", "instances")
 	if err != nil {
 		return nil, err
 	}
@@ -1372,7 +1383,7 @@ func (c *Client) listAllInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
-	endpoint, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsZoneInstances}}, "projects", c.Project, "zones", c.Zone, "instances")
 	if err != nil {
 		return nil, err
 	}
@@ -1408,7 +1419,7 @@ func sortDiskInfos(disks []DiskInfo) {
 }
 
 func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint, err := c.computeURL("projects", c.Project, "aggregated", "disks")
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsAggregatedDisks}}, "projects", c.Project, "aggregated", "disks")
 	if err != nil {
 		return nil, err
 	}
@@ -1435,7 +1446,7 @@ func (c *Client) listAllDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
-	endpoint, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsZoneDisks}}, "projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
 		return nil, err
 	}
@@ -1454,7 +1465,7 @@ func (c *Client) listDisks(ctx context.Context) ([]DiskInfo, error) {
 }
 
 func (c *Client) listFirewalls(ctx context.Context) []FirewallInfo {
-	endpoint, err := c.computeURL("projects", c.Project, "global", "firewalls")
+	endpoint, err := c.computeURLWithQuery(url.Values{"fields": {fieldsFirewallsList}}, "projects", c.Project, "global", "firewalls")
 	if err != nil {
 		return nil
 	}

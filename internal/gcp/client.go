@@ -23,12 +23,36 @@ import (
 )
 
 const (
-	computeBaseURL         = "https://compute.googleapis.com/compute/v1"
 	maxGCPResponseBytes    = 8 << 20 // 8 MiB
 	defaultOpTimeout       = 15 * time.Minute
 	managedByLabelValue    = "cloudrig-slint"
 	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+
+	// Explicit Compute Engine partial-response field projections matching the
+	// exact JSON fields decoded by each caller.
+	fieldsNameOnly                   = "name"
+	fieldsItemsNameOnly              = "items(name)"
+	fieldsOperation                  = "name,status,error(errors(code,message))"
+	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsSerialPortOutput           = "contents"
+	fieldsAggregatedInstances        = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsZoneInstances              = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
+	fieldsAggregatedDisks            = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsZoneDisks                  = "items(name,sizeGb,type,status,users)"
+	fieldsFirewallsList              = "items(name,network,allowed(IPProtocol,ports))"
+	fieldsAcceleratorType            = "name,description,maximumCardsPerInstance"
+	fieldsAcceleratorTypesList       = "items(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedAcceleratorTypes = "items/*/acceleratorTypes(name,description,maximumCardsPerInstance),nextPageToken"
+	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
+	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
+	fieldsDiskSize                   = "sizeGb"
+	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
+	fieldsQuotas                     = "quotas(metric,limit,usage)"
+	fieldsResourcePolicy             = "name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule))"
+	fieldsResourcePoliciesList       = "items(name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule)))"
 )
+
+var computeBaseURL = "https://compute.googleapis.com/compute/v1"
 
 // Client talks directly to Google Compute Engine v1 REST API.
 type Client struct {
@@ -271,11 +295,11 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
-	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPResponseBytes))
+		if err != nil {
+			return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
+		}
 		return resp.StatusCode, &APIError{
 			Method:     method,
 			URL:        rawURL,
@@ -283,10 +307,12 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 			Body:       strings.TrimSpace(string(raw)),
 		}
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
 			return resp.StatusCode, fmt.Errorf("decode GCP response: %w", err)
 		}
+	} else {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGCPResponseBytes))
 	}
 	return resp.StatusCode, nil
 }
@@ -312,7 +338,7 @@ func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(cmp.Or(c.pollInterval, interval))
 	defer ticker.Stop()
 
 	for {
@@ -348,11 +374,22 @@ func (c *Client) waitOp(ctx context.Context, opName string) error {
 	if opName == "" {
 		return fmt.Errorf("gcp zonal operation name is empty")
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "operations", opName)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsOperation}}, "projects", c.Project, "zones", c.Zone, "operations", opName)
 	if err != nil {
 		return err
 	}
 	return c.pollOp(ctx, reqURL, opName, cmp.Or(c.pollInterval, 3*time.Second), "gcp operation")
+}
+
+func (c *Client) waitRegionalOp(ctx context.Context, region, opName string) error {
+	if strings.TrimSpace(opName) == "" {
+		return nil
+	}
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsOperation}}, "projects", c.Project, "regions", region, "operations", opName)
+	if err != nil {
+		return err
+	}
+	return c.pollOp(ctx, reqURL, opName, cmp.Or(c.pollInterval, 3*time.Second), "gcp regional operation")
 }
 
 type gceInstanceResp struct {
@@ -393,11 +430,11 @@ func (c *Client) TestConnection(ctx context.Context) error {
 	)
 	switch {
 	case strings.TrimSpace(c.Zone) != "":
-		reqURL, err = c.computeURL("projects", c.Project, "zones", strings.TrimSpace(c.Zone))
+		reqURL, err = c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "zones", strings.TrimSpace(c.Zone))
 	case strings.TrimSpace(c.Region) != "":
-		reqURL, err = c.computeURL("projects", c.Project, "regions", strings.TrimSpace(c.Region))
+		reqURL, err = c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "regions", strings.TrimSpace(c.Region))
 	default:
-		reqURL, err = c.computeURLWithQuery(url.Values{"maxResults": {"1"}}, "projects", c.Project, "zones")
+		reqURL, err = c.computeURLWithQuery(url.Values{"maxResults": {"1"}, "fields": {fieldsItemsNameOnly}}, "projects", c.Project, "zones")
 	}
 	if err != nil {
 		return err
@@ -504,7 +541,7 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 			Status:   "NOT_FOUND",
 		}, nil
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
 	if err != nil {
 		return nil, err
 	}
@@ -600,13 +637,25 @@ export CLOUDRIG_GAME_RES=%s
 }
 
 func escapePowerShellSingleQuoted(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == 0 {
-			return -1
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\r', '\n', 0, '\u0085', '\u2028', '\u2029':
+			continue
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
 		}
-		return r
-	}, s)
-	return strings.ReplaceAll(s, "'", "''")
+	}
+	return b.String()
+}
+
+func powerShellBase64Expr(s string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(s))
+	return fmt.Sprintf("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))", encoded)
 }
 
 func shellSingleQuote(s string) string {
@@ -726,6 +775,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
+	b.WriteString("umask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
 	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
@@ -833,24 +883,214 @@ reboot
 	return b.String()
 }
 
-// writePowerShellTailscaleUp writes PowerShell statements that store the
-// Tailscale auth key in a restricted temporary file under %SystemRoot%\Temp,
-// invoke `tailscale.exe up --authkey=file:<path>`, and delete the file in a
-// finally block so the raw key never appears on the tailscale.exe command line.
+// BuildWindowsWatchdogConfig returns the JSON configuration written to
+// C:\ProgramData\CloudRig\watchdog.json for the Windows Layer 2 watchdog.
+func BuildWindowsWatchdogConfig(env *config.Env) string {
+	idleMin := env.GetInt("GAME_IDLE_MIN", 15)
+	if idleMin < 0 {
+		idleMin = 15
+	}
+	maxHours := env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+	if maxHours < 0 {
+		maxHours = 6
+	}
+	return fmt.Sprintf(`{"IDLE_LIMIT":%d,"MAX_SESSION_HOURS":%d,"BOOT_GRACE":20}`, idleMin, maxHours)
+}
+
+// BuildWindowsWatchdogScript returns the self-contained PowerShell Layer 2
+// 3-signal idle & max-session watchdog script (mirroring lib/bootstrap.sh).
+func BuildWindowsWatchdogScript() string {
+	return `# CloudRig Layer-2 Windows on-host dead-man's switch.
+# Checks 3 busy signals before counting an idle minute:
+#   1. Streaming   -> outbound bytes on Tailscale adapter >= 200 KB/min
+#   2. Downloading -> inbound bytes on default WAN NIC >= 10 MB/min
+#   3. Installing  -> Steam appmanifest StateFlags & 1024 with recent file writes
+$ErrorActionPreference = 'SilentlyContinue'
+
+$crDir = 'C:\ProgramData\CloudRig'
+$confPath = Join-Path $crDir 'watchdog.json'
+$stateDir = Join-Path $crDir 'watchdog'
+$logPath = Join-Path $crDir 'watchdog.log'
+New-Item -ItemType Directory -Force -Path $stateDir -ErrorAction SilentlyContinue | Out-Null
+
+$idleLimit = 15
+$maxSessionHours = 6
+$bootGrace = 20
+$txThreshold = [int64]204800
+$rxThreshold = [int64]10485760
+$steamQuiet = 10
+
+if (Test-Path $confPath) {
+  try {
+    $cfg = Get-Content -Path $confPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($null -ne $cfg.IDLE_LIMIT) { $idleLimit = [int]$cfg.IDLE_LIMIT }
+    if ($null -ne $cfg.MAX_SESSION_HOURS) { $maxSessionHours = [int]$cfg.MAX_SESSION_HOURS }
+    if ($null -ne $cfg.BOOT_GRACE) { $bootGrace = [int]$cfg.BOOT_GRACE }
+  } catch {}
+}
+
+function Write-WatchdogLog([string]$msg) {
+  $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+  Add-Content -Path $logPath -Value "$ts [cloudrig-watchdog] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+$uptimeSec = [int64]0
+try {
+  $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+  $uptimeSec = [int64]((Get-Date) - $os.LastBootUpTime).TotalSeconds
+} catch {
+  $uptimeSec = [int64]([Environment]::TickCount64 / 1000)
+}
+if ($uptimeSec -lt 0) { $uptimeSec = 0 }
+$uptimeMin = [math]::Floor($uptimeSec / 60)
+
+if ($maxSessionHours -gt 0 -and $uptimeSec -ge ($maxSessionHours * 3600)) {
+  Write-WatchdogLog "Max session limit (${maxSessionHours}h) reached. Powering off."
+  & shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig max session cap"
+  exit 0
+}
+
+if ($uptimeMin -lt $bootGrace) {
+  Set-Content -Path (Join-Path $stateDir 'idle') -Value '0' -Encoding Ascii -ErrorAction SilentlyContinue
+  exit 0
+}
+
+if ($idleLimit -le 0) {
+  exit 0
+}
+
+function Get-CounterDelta([string]$key, [int64]$nowVal) {
+  $p = Join-Path $stateDir $key
+  $prev = $nowVal
+  if (Test-Path $p) {
+    $raw = Get-Content -Path $p -Raw -ErrorAction SilentlyContinue
+    if ($raw -and ($raw.Trim() -match '^\d+$')) { $prev = [int64]$raw.Trim() }
+  }
+  Set-Content -Path $p -Value $nowVal.ToString() -Encoding Ascii -ErrorAction SilentlyContinue
+  $d = $nowVal - $prev
+  if ($d -lt 0) { $d = 0 }
+  return $d
+}
+
+$tsTx = [int64]0
+$tsAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+  $_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*')
+}
+foreach ($a in $tsAdapters) {
+  $st = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue
+  if ($st) { $tsTx += [int64]$st.SentBytes }
+}
+
+$wanRx = [int64]0
+$wanIf = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+  Sort-Object -Property @{Expression={ $_.RouteMetric + $_.InterfaceMetric }} |
+  ForEach-Object { Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue } |
+  Where-Object { $_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*' } |
+  Select-Object -First 1
+if (-not $wanIf) {
+  $wanIf = Get-NetAdapter -ErrorAction SilentlyContinue |
+    Where-Object { $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*' } |
+    Select-Object -First 1
+}
+if ($wanIf) {
+  $st = Get-NetAdapterStatistics -Name $wanIf.Name -ErrorAction SilentlyContinue
+  if ($st) { $wanRx = [int64]$st.ReceivedBytes }
+}
+
+function Test-SteamWorking {
+  $libs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($base in @('C:\Program Files (x86)\Steam', 'C:\Program Files\Steam')) {
+    if (Test-Path $base) { [void]$libs.Add($base) }
+    foreach ($vf in @((Join-Path $base 'steamapps\libraryfolders.vdf'), (Join-Path $base 'config\libraryfolders.vdf'))) {
+      if (Test-Path $vf) {
+        foreach ($line in (Get-Content -Path $vf -ErrorAction SilentlyContinue)) {
+          if ($line -match '"path"\s*"([^"]+)"') {
+            $lp = $Matches[1] -replace '\\\\', '\'
+            if (Test-Path $lp) { [void]$libs.Add($lp) }
+          }
+        }
+      }
+    }
+  }
+  foreach ($drv in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+    foreach ($sub in @('SteamLibrary', 'Games')) {
+      $cand = Join-Path $drv.Root $sub
+      if (Test-Path (Join-Path $cand 'steamapps')) { [void]$libs.Add($cand) }
+    }
+  }
+  $cutoff = (Get-Date).AddMinutes(-$steamQuiet)
+  foreach ($lib in $libs) {
+    $sa = Join-Path $lib 'steamapps'
+    if (-not (Test-Path $sa)) { continue }
+    $manifests = Get-ChildItem -Path $sa -Filter 'appmanifest_*.acf' -File -ErrorAction SilentlyContinue
+    foreach ($mf in $manifests) {
+      $content = Get-Content -Path $mf.FullName -Raw -ErrorAction SilentlyContinue
+      if ($content -match '"StateFlags"\s*"(\d+)"') {
+        $flags = [int64]$Matches[1]
+        if (($flags -band 1024) -ne 0) {
+          foreach ($dirName in @('downloading', 'common')) {
+            $d = Join-Path $sa $dirName
+            if (Test-Path $d) {
+              $recent = Get-ChildItem -Path $d -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff } | Select-Object -First 1
+              if ($recent) { return $true }
+            }
+          }
+        }
+      }
+    }
+  }
+  return $false
+}
+
+$txDelta = Get-CounterDelta 'tx' $tsTx
+$rxDelta = Get-CounterDelta 'rx' $wanRx
+$streaming = if ($txDelta -ge $txThreshold) { 1 } else { 0 }
+$downloading = if ($rxDelta -ge $rxThreshold) { 1 } else { 0 }
+$installing = if (Test-SteamWorking) { 1 } else { 0 }
+
+$idleFile = Join-Path $stateDir 'idle'
+$idle = 0
+if (Test-Path $idleFile) {
+  $rawIdle = Get-Content -Path $idleFile -Raw -ErrorAction SilentlyContinue
+  if ($rawIdle -and ($rawIdle.Trim() -match '^\d+$')) { $idle = [int]$rawIdle.Trim() }
+}
+if ($streaming -eq 1 -or $downloading -eq 1 -or $installing -eq 1) {
+  $idle = 0
+} else {
+  $idle += 1
+}
+Set-Content -Path $idleFile -Value $idle.ToString() -Encoding Ascii -ErrorAction SilentlyContinue
+Write-WatchdogLog "tx=${txDelta}B rx=${rxDelta}B streaming=${streaming} downloading=${downloading} installing=${installing} idle=${idle}/${idleLimit}"
+
+if ($idle -ge $idleLimit) {
+  Write-WatchdogLog "Idle limit (${idleLimit}m) reached with no stream, download, or Steam install. Powering off."
+  & shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig idle watchdog"
+}
+`
+}
+
+// writePowerShellTailscaleUp writes PowerShell statements that Base64-decode
+// the Tailscale auth key and hostname into PowerShell variables, store the
+// auth key in a restricted temporary file under %SystemRoot%\Temp, invoke
+// `tailscale.exe up "--authkey=file:$tsKeyFile" --hostname=$tsHost`, and
+// delete the file in a finally block so the raw key never appears on the
+// tailscale.exe command line and no raw single-quoted interpolation occurs.
 func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkExit bool) {
+	fmt.Fprintf(b, "$tsKey = %s\n", powerShellBase64Expr(tsKey))
+	fmt.Fprintf(b, "$tsHost = %s\n", powerShellBase64Expr(tsHost))
 	b.WriteString("$tsKeyFile = Join-Path $env:SystemRoot (\"Temp\\cloudrig-tskey-\" + [guid]::NewGuid().ToString('N') + \".tmp\")\n")
 	b.WriteString("try {\n")
 	b.WriteString("  New-Item -ItemType File -Path $tsKeyFile -Force | Out-Null\n")
 	b.WriteString("  icacls $tsKeyFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null\n")
-	fmt.Fprintf(b, "  [System.IO.File]::WriteAllText($tsKeyFile, '%s', (New-Object System.Text.UTF8Encoding($false)))\n", tsKey)
+	b.WriteString("  [System.IO.File]::WriteAllText($tsKeyFile, $tsKey, (New-Object System.Text.UTF8Encoding($false)))\n")
 	if checkExit {
-		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended *>$null\n", tsHost)
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null\n")
 		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
 		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
 		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
 		b.WriteString("  }\n")
 	} else {
-		fmt.Fprintf(b, "  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname='%s' --unattended 2>$null\n", tsHost)
+		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended 2>$null\n")
 	}
 	b.WriteString("} finally {\n")
 	b.WriteString("  Remove-Item -LiteralPath $tsKeyFile -Force -ErrorAction SilentlyContinue\n")
@@ -858,11 +1098,16 @@ func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkE
 }
 
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
-// pre-baked Windows gaming images to ensure Tailscale and Sunshine are running.
+// pre-baked Windows gaming images to ensure Tailscale, Sunshine, and updated
+// Layer 2 watchdog thresholds are active on every boot.
 func BuildWindowsBootScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	wdCfg := escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env))
 	var b strings.Builder
+	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	fmt.Fprintf(&b, "Set-Content -Path (Join-Path $crDir 'watchdog.json') -Value '%s' -Encoding UTF8\n", wdCfg)
 	b.WriteString("Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
@@ -883,10 +1128,10 @@ func BuildWindowsBootScript(env *config.Env) string {
 //   - Sunshine game streaming server (NVIDIA NVENC configured)
 //   - Steam client
 func BuildWindowsBootstrapScript(env *config.Env) string {
-	tsKey := escapePowerShellSingleQuoted(strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")))
-	tsHost := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box"))
-	sunUser := escapePowerShellSingleQuoted(cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig"))
-	sunPass := escapePowerShellSingleQuoted(resolveNonDefaultPassword(env, "SUNSHINE_PASS", false))
+	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	sunUser := cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig")
+	sunPass := resolveNonDefaultPassword(env, "SUNSHINE_PASS", false)
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
@@ -1024,7 +1269,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
+		b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
+		b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
 	}
 
 	b.WriteString("  # 8. Install Sunshine game streaming server\n")
@@ -1042,10 +1289,15 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
 	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
-	fmt.Fprintf(&b, "  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds '%s' '%s' *>$null\n", sunUser, sunPass)
-	b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
-	b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $LASTEXITCODE\"\n")
+	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
+	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))
+	fmt.Fprintf(&b, "  $sunPass = %s\n", powerShellBase64Expr(sunPass))
+	b.WriteString("  & 'C:\\Program Files\\Sunshine\\sunshine.exe' --creds $sunUser $sunPass *>$null\n")
+	b.WriteString("  $sunExitCode = $LASTEXITCODE\n")
+	b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
+	b.WriteString("  if ($sunExitCode -ne 0) {\n")
+	b.WriteString("    $script:LastExitCode = $sunExitCode\n")
+	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $sunExitCode\"\n")
 	b.WriteString("  }\n")
 	b.WriteString("  Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 
@@ -1080,6 +1332,15 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
 	b.WriteString("  schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
 
+	b.WriteString("  # 12. Install 3-signal Layer 2 idle & max-session watchdog Scheduled Task (runs every minute as SYSTEM)\n")
+	b.WriteString("  $script:CurrentStep = 'cloudrig-watchdog'\n")
+	fmt.Fprintf(&b, "  Set-Content -Path (Join-Path $crDir 'watchdog.json') -Value '%s' -Encoding UTF8\n", escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env)))
+	b.WriteString("  $watchdogScript = @'\n")
+	b.WriteString(BuildWindowsWatchdogScript())
+	b.WriteString("'@\n")
+	b.WriteString("  Set-Content -Path (Join-Path $crDir 'watchdog.ps1') -Value $watchdogScript -Encoding UTF8\n")
+	b.WriteString("  schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\watchdog.ps1' 2>$null | Out-Null\n")
+
 	b.WriteString("  Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o) -Encoding UTF8\n")
 	b.WriteString("  Write-CloudRigLog '[cloudrig] Bootstrap complete'\n")
 	b.WriteString("} catch {\n")
@@ -1104,6 +1365,23 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 //     with full Windows 11 Pro gaming drivers bootstrap metadata
 //   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
 func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if val := strings.TrimSpace(env.Get(key)); val != "" {
+			if msg := config.Validate(key, val); msg != "" {
+				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+			}
+		}
+	}
+	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
+		if msg := config.ValidateCron(cron); msg != "" {
+			return fmt.Errorf("invalid GCP_DAILY_STOP_CRON: %s", msg)
+		}
+		tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
+		if msg := config.ValidateTimezone(tz); msg != "" {
+			return fmt.Errorf("invalid GCP_TIMEZONE: %s", msg)
+		}
+	}
+
 	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
 	if err := env.EnsureProvisioningCredentials(isWindows); err != nil {
 		return err
@@ -1262,9 +1540,14 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 		}
 	}
 
-	// Best-effort: attach cloud-side daily stop schedule if configured without blocking VM creation.
+	// Attach cloud-side daily stop schedule if configured and surface any API failure.
 	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
-		if policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, env.Get("GCP_TIMEZONE")); err == nil && policyRef != "" {
+		tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
+		policyRef, err := c.EnsureDailyStopSchedule(ctx, name, cron, tz)
+		if err != nil {
+			return fmt.Errorf("configure GCP daily stop schedule (%s %s): %w", cron, tz, err)
+		}
+		if policyRef != "" {
 			payload["resourcePolicies"] = []string{policyRef}
 		}
 	}
@@ -1349,7 +1632,7 @@ func (c *Client) waitGlobalOp(ctx context.Context, opName string) error {
 	if opName == "" {
 		return fmt.Errorf("gcp global operation name is empty")
 	}
-	reqURL, err := c.computeURL("projects", c.Project, "global", "operations", opName)
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsOperation}}, "projects", c.Project, "global", "operations", opName)
 	if err != nil {
 		return err
 	}
@@ -1369,7 +1652,7 @@ func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, 
 	if !found {
 		return "", fmt.Errorf("GCP instance %q not found in project %s", name, c.Project)
 	}
-	reqURL, err := c.computeURLWithQuery(url.Values{"port": {"1"}}, "projects", c.Project, "zones", c.Zone, "instances", name, "serialPort")
+	reqURL, err := c.computeURLWithQuery(url.Values{"port": {"1"}, "fields": {fieldsSerialPortOutput}}, "projects", c.Project, "zones", c.Zone, "instances", name, "serialPort")
 	if err != nil {
 		return "", err
 	}

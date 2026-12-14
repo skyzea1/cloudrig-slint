@@ -26,26 +26,27 @@ var (
 
 // knownComputeLiterals lists allowed static path segments in Compute Engine REST URLs.
 var knownComputeLiterals = map[string]bool{
-	"projects":            true,
-	"zones":               true,
-	"regions":             true,
-	"global":              true,
-	"aggregated":          true,
-	"instances":           true,
-	"disks":               true,
-	"snapshots":           true,
-	"operations":          true,
-	"images":              true,
-	"firewalls":           true,
-	"resourcePolicies":    true,
-	"acceleratorTypes":    true,
-	"machineTypes":        true,
-	"start":               true,
-	"stop":                true,
-	"serialPort":          true,
-	"resize":              true,
-	"createSnapshot":      true,
-	"addResourcePolicies": true,
+	"projects":               true,
+	"zones":                  true,
+	"regions":                true,
+	"global":                 true,
+	"aggregated":             true,
+	"instances":              true,
+	"disks":                  true,
+	"snapshots":              true,
+	"operations":             true,
+	"images":                 true,
+	"firewalls":              true,
+	"resourcePolicies":       true,
+	"acceleratorTypes":       true,
+	"machineTypes":           true,
+	"start":                  true,
+	"stop":                   true,
+	"serialPort":             true,
+	"resize":                 true,
+	"createSnapshot":         true,
+	"addResourcePolicies":    true,
+	"removeResourcePolicies": true,
 }
 
 func validateProjectID(project string) error {
@@ -155,6 +156,10 @@ func computeURLWithBase(baseURL string, query url.Values, segments ...string) (s
 				}
 			case "operations":
 				expectKind = "operation"
+			case "machineTypes":
+				if prevLiteral != "aggregated" {
+					expectKind = "machine type"
+				}
 			}
 			prevLiteral = seg
 		}

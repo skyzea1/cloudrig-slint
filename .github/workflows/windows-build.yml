@@ -34,28 +34,41 @@ jobs:
           go-version-file: "go.mod"
           check-latest: true
 
-      - name: Vet & test Go backend
+      - name: Format, vet & test Go backend
         shell: pwsh
         run: |
+          $unformatted = gofmt -l .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($unformatted) {
+            Write-Host "The following Go files are not gofmt-formatted:"
+            $unformatted | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -race ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: gui
 
-      - name: Lint & test Rust Slint GUI
+      - name: Format, lint & test Rust Slint GUI
         shell: pwsh
         working-directory: gui
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-windows:
     name: Build Windows Release Artifacts
@@ -172,8 +185,8 @@ jobs:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
           CLOUDRIG_RELEASE_PUBKEY: ${{ steps.signing_key.outputs.pubkey }}
         run: |
-          cargo test
-          cargo build --release
+          cargo test --locked
+          cargo build --release --locked
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets

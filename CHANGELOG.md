@@ -2,6 +2,55 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.8.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.7) — 2026-12-13
+- **Native Windows Watchdog, AWS EventBridge Scheduler & Strict Safety Validation (`#66` — Wave 3B):**
+  - Added a native Windows Layer 2 3-signal idle & max-session watchdog (`C:\ProgramData\CloudRig\watchdog.ps1`, `watchdog.json`, and 1-minute `SYSTEM` Scheduled Task `CloudRigWatchdog`) across `BuildWindowsBootstrapScript`, `BuildWindowsBootScript` (refreshing thresholds on every boot), and `lib/windows-bootstrap.ps1`, mirroring the Linux watchdog thresholds (`200 KB/min` Tailscale TX, `10 MB/min` WAN RX, Steam `StateFlags & 1024` + recent writes, 20-minute boot grace, hard session cap).
+  - Added `gcp.Client.waitRegionalOp`, GCP Instance Schedule policy drift detection/recreation (detach, delete, recreate), expanded `fieldsResourcePolicy` projection, pre-launch safety validation, and surfaced `EnsureDailyStopSchedule` errors during `CreateInstance`.
+  - Added AWS EventBridge Scheduler Layer 3 daily stop (`internal/aws/watchdog.go`, `AWS_DAILY_STOP_CRON`, `AWS_TIMEZONE`) with 5-to-6-field `cron(...)` conversion and a least-privilege IAM role (`CloudRigEventBridgeStopRole`) scoped to `ec2:StopInstances` on the instance ARN with `ec2:ResourceTag/ManagedBy=cloudrig-slint`, wired into `aws.CreateInstance`, `aws.DeleteInstance`, and `cloudrig aws watchdog`.
+  - Enforced strict 5-field cron and IANA timezone validation in Go (`internal/config/config.go` with embedded `time/tzdata`) and Rust (`gui/src/validation.rs`), and exposed GCP + AWS Layer 3 daily stop controls with inline validation errors and save-then-act `arm_daily_stop` in `SafetyTab`.
+- **GUI Redundant Cloud Sync & Snapshot Spawn Removal (`#43` — Wave 4A):**
+  - Removed redundant `backend::fetch_snapshots` spawns from `AppController::init_and_bind` and `refresh_all` (since `gcp discover --json` already returns `GcpDiscovery.snapshots`), updated `GcpDiscovered` to replace `self.snapshots` unconditionally so deleting the last snapshot clears stale rows, and removed dead `fetch_snapshots` / `BackendEvent::SnapshotsLoaded` plumbing.
+  - Removed the duplicate pre-save `refresh_all` call from `on_save_and_sync_cloud` so `SettingsSaved` (`ok && refresh_cloud`) triggers a single post-save cloud sync wave.
+
+## [v0.8.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.6) — 2026-12-13
+- **PowerShell Base64 Secret Encoding & EC2 User-Data Tag Guard (`#10` — Completes Wave 2B Security):**
+  - Updated `BuildWindowsBootScript`, `BuildWindowsBootstrapScript`, and `writePowerShellTailscaleUp` (`internal/gcp/client.go`) to Base64-decode `TAILSCALE_AUTH_KEY`, `TAILSCALE_HOSTNAME`, `SUNSHINE_USER`, and `SUNSHINE_PASS` into PowerShell variables (`$tsKey`, `$tsHost`, `$sunUser`, `$sunPass`) inside `#33`'s `Stop-Transcript` blocks and pass them as separate arguments, preventing Unicode single-quote (`U+2018`–`U+201B`) breakout.
+  - Hardened `escapePowerShellSingleQuoted` to strip `\r`, `\n`, `\0`, and Unicode line terminators (`U+0085`, `U+2028`, `U+2029`) and double all five PowerShell single-quote delimiters.
+  - Added `wrapEC2PowerShellUserData` (`internal/aws/client.go`) to reject case-insensitive `</powershell>` tags before wrapping custom Windows AMI boot scripts in `<powershell>...</powershell>`.
+- **CI Format Enforcement (`gofmt` & `cargo fmt --check`) & LF Line-Ending Policy (`#35` — Completes Wave 2A CI):**
+  - Added strict `gofmt -l .` and `cargo fmt --check` gates (with `components: rustfmt, clippy` and explicit `$LASTEXITCODE` checks, preserving `--locked` Cargo verification) to the `Verify Go & Rust` job in `.github/workflows/windows-build.yml`.
+  - Added `gui/rustfmt.toml` (`newline_style = "Unix"`), extended `.gitattributes` (`*.go text eol=lf`, `*.rs text eol=lf`), and formatted the Rust GUI sources (`gui/build.rs`, `gui/src/*.rs`) for cross-platform formatting consistency.
+  - Updated `README.md` for Base64 PowerShell hardening, EC2 user-data tag validation, and `gofmt`/`cargo fmt` CI checks.
+
+## [v0.8.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.5) — 2026-12-13
+- **Shared Stdlib-Only CLI Binary Resolver (`internal/toolpath`, `#36`):**
+  - Added the zero-dependency `internal/toolpath` package (`Resolve`, `Command`) resolving `aws`, `gcloud`, `tailscale`, `ssh`, and `Moonlight` consistently across `PATH` and standard Windows install locations while preferring native AWS CLI v2 over broken Python pip shims.
+  - Routed `internal/aws` (`FindAWSCLI`), `internal/gcp` (`tokenFromGcloud`, `fetchProjectsGcloud`), and `internal/stream` (`FindMoonlight`, `ResolveTailscaleIP`, `CheckDeps`, `FetchBootstrapLog`, `OpenSSH`) through `internal/toolpath`, eliminating duplicated binary lookup logic and bare `exec.Command` calls.
+  - Updated `README.md` architecture documentation for `internal/toolpath`.
+
+## [v0.8.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.4) — 2026-12-13
+- **VM Script Hardening & End-to-End Log Secret Redaction (`#33`):**
+  - Added `umask 077` before creating `/var/log/cloudrig-reinstall.log` in `BuildWindowsReinstallScript`, paused/resumed PowerShell `Start-Transcript` around Tailscale auth-key and Sunshine credential invocations in `BuildWindowsBootstrapScript`, and restricted `/var/log/cloudrig-bootstrap.log` permissions (`umask 077`, `0600` pre-user / `0640 root:gamer` post-user) in `lib/bootstrap.sh`.
+  - Added zero-dependency `stream.RedactSecrets` (`internal/stream/redact.go`) and applied it across `parseSerialBootstrapStatus` (preserving `[cloudrig] Bootstrap complete` / `cloudrig-ready` detection) and `stream.FetchBootstrapLog` (including error output, without requiring `sudo`).
+  - Added `AppController::redact_secrets` in `gui/src/controller.rs` scrubbing active `.env` secrets (longest-first), CLI credential flags (`--password`, `--authkey`, `--creds`, `--user-data`), secret env assignments, and raw token prefixes (`tskey-`, `ghp_`, `github_pat_`) across live logs (`append_log`) and exported diagnostics bundles (`format_diagnostics_bundle`).
+- **GCP Compute Engine Field/Filter Projections & Streaming JSON Decode (`#24`):**
+  - Added explicit partial-response `fields` projections (and server-side `filter=status=UP` on zone listings) across Compute Engine `GET` endpoints (`GetStatus`, `waitOp`, `waitGlobalOp`, `TestConnection`, `GetSerialPortOutput`, `listZones`, `listAllInstances`, `listInstances`, `listAllDisks`, `listDisks`, `listFirewalls`, `listZonalPages`, `EnsureGamesDisk`, `ResizeDisk`, `ListSnapshots`, `CheckGPUQuotas`, `EnsureDailyStopSchedule`, `ListResourcePolicies`), retaining `lastStartTimestamp` and `guestAccelerators.acceleratorCount` for `#72` and `resourceFamily` for `#9`/`#15`.
+  - Updated `gcp.Client.doJSON` to stream 2xx JSON payloads directly via `json.NewDecoder(io.LimitReader(...))`, eliminating intermediate response buffering.
+- **Event-Driven GUI Wakeups & On-Demand 1 Hz Session Timer (`#39`):**
+  - Removed the 100ms (10 Hz) UI-thread polling timer in `gui/src/main.rs` and introduced `CoalescingEventQueue` with a blocking `backend-event-relay` thread waking the Slint UI via `slint::invoke_from_event_loop` (0 wakeups/sec while idle).
+  - Replaced polling-based toast and session timers with a `TimerMode::SingleShot` toast timer and an on-demand 1 Hz `session_timer` guarded by elapsed-second deduplication (`last_rendered_session_sec`) across both `running_started_unix` and `running_since`.
+
+## [v0.8.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.3) — 2026-12-13
+- **Deterministic Rust Lockfile & `--locked` CI Enforcement (`#11`):**
+  - Committed `gui/Cargo.lock` for the `cloudrig-gui` binary crate (including `sha2` and `ed25519-dalek` from `#50`) for deterministic dependency resolution and stable `Swatinem/rust-cache@v2` cache keys.
+  - Updated `.github/workflows/windows-build.yml` (`verify` and `build-windows`) to enforce `cargo clippy --locked`, `cargo test --locked`, and `cargo build --release --locked`, and documented `--locked` verification and lockfile refresh steps in `AGENTS.md` and `README.md`.
+- **Unified `open` Lifecycle Readiness Polling & Detached Layer 1 Auto-Stop (`#31`):**
+  - Updated `aws.StartInstance` to poll `GetStatus` until EC2 reaches `RUNNING` (matching `gcp.StartInstance`) and refreshed post-start public IP in both `handleGCP` and `handleAWS`.
+  - Split `cmd.Start()` / `cmd.Wait()` in `stream.LaunchMoonlightWithContext` with typed `*stream.MoonlightExitError` (`Err`, `Cancelled`) so pre-launch errors skip auto-stop while post-launch crashes and `SIGINT`/`SIGTERM` cancellations reliably stop the VM.
+  - Added `cmd/cloudrig/open.go` with bounded context-aware readiness polling (re-resolving Tailscale IP and probing TCP `47989` with periodic NDJSON progress events) and detached `context.WithoutCancel` Layer 1 auto-stop (`stopVMDetached`).
+- **GUI JSON Fetch Worker Consolidation (`#48`):**
+  - Consolidated the nine `fetch_*` worker functions in `gui/src/backend.rs` onto shared private `spawn_json_fetch` and `dispatch_json_result` helpers with explicit `JsonFetchErrorPolicy` handling and unit tests.
+
 ## [v0.8.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.2) — 2026-12-13
 - **Generated VM Credentials & Tailscale-Scoped Firewall Rules (`#12`):**
   - Removed hardcoded default passwords (`cloudrig-pass`, `CloudRig2026!`) from `.env.example`, `internal/config/config.go`, `internal/gcp/client.go`, `lib/bootstrap.sh`, and `lib/windows-bootstrap.ps1`.

@@ -9,20 +9,99 @@ use crate::state::{
     GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
+use crate::validation;
 use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+
+thread_local! {
+    static ACTIVE_CONTROLLER: RefCell<Option<RcWeak<RefCell<AppController>>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct CoalescingEventQueue<T> {
+    queue: Mutex<VecDeque<T>>,
+    wakeup_scheduled: AtomicBool,
+}
+
+impl<T> CoalescingEventQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            wakeup_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Pushes an event into the shared queue and returns `true` only when the
+    /// wakeup flag transitions from `false` to `true`, coalescing burst events
+    /// into a single UI-thread wakeup.
+    pub(crate) fn push(&self, event: T) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(event);
+        !self.wakeup_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Resets the wakeup flag if scheduling a UI-thread wakeup failed.
+    pub(crate) fn reset_wakeup(&self) {
+        let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.wakeup_scheduled.store(false, Ordering::Release);
+    }
+
+    /// Drains all queued events until empty, clearing the wakeup flag under
+    /// the queue lock so concurrent pushes cannot lose a wakeup.
+    pub(crate) fn drain(&self, mut handle: impl FnMut(T)) {
+        loop {
+            let batch = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    self.wakeup_scheduled.store(false, Ordering::Release);
+                    break;
+                }
+                std::mem::take(&mut *q)
+            };
+            for ev in batch {
+                handle(ev);
+            }
+        }
+    }
+}
+
+fn spawn_event_relay<T, F>(
+    rx: Receiver<T>,
+    event_queue: Arc<CoalescingEventQueue<T>>,
+    mut wake_ui: F,
+) -> thread::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: FnMut() -> bool + Send + 'static,
+{
+    thread::Builder::new()
+        .name("backend-event-relay".into())
+        .spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if event_queue.push(ev) && !wake_ui() {
+                    event_queue.reset_wakeup();
+                }
+            }
+        })
+        .expect("failed to spawn backend-event-relay thread")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAction {
@@ -173,12 +252,7 @@ impl LogBuffer {
         self.append_at(line, Instant::now(), AppController::utc_hms)
     }
 
-    fn append_at(
-        &mut self,
-        line: String,
-        now: Instant,
-        utc_hms: impl FnOnce() -> String,
-    ) -> bool {
+    fn append_at(&mut self, line: String, now: Instant, utc_hms: impl FnOnce() -> String) -> bool {
         let (has_ts, body) = parse_log_line(&line);
         if body.is_empty() {
             return false;
@@ -308,16 +382,20 @@ pub struct AppController {
     hours_per_week: f32,
     running_since: Option<Instant>,
     running_started_unix: Option<i64>,
+    last_rendered_session_sec: Option<u64>,
+    session_timer: Timer,
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
-    toast_expires_at: Option<Instant>,
+    toast_timer: Timer,
     logs: LogBuffer,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
 
+    self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
-    rx: Receiver<BackendEvent>,
+    rx: Option<Receiver<BackendEvent>>,
+    event_queue: Arc<CoalescingEventQueue<BackendEvent>>,
 }
 
 impl AppController {
@@ -358,20 +436,29 @@ impl AppController {
             hours_per_week: 10.0,
             running_since: None,
             running_started_unix: None,
+            last_rendered_session_sec: None,
+            session_timer: Timer::default(),
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
-            toast_expires_at: None,
+            toast_timer: Timer::default(),
             logs: LogBuffer::new(MAX_LOG_LINES),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
+            self_weak: None,
             tx,
-            rx,
+            rx: Some(rx),
+            event_queue: Arc::new(CoalescingEventQueue::new()),
         }
     }
 
     pub fn init_and_bind(ui: &AppWindow) -> Rc<RefCell<Self>> {
         let controller = Rc::new(RefCell::new(Self::new()));
+        let ctrl_weak = Rc::downgrade(&controller);
+        controller.borrow_mut().self_weak = Some(ctrl_weak.clone());
+        ACTIVE_CONTROLLER.with(|slot| {
+            *slot.borrow_mut() = Some(ctrl_weak);
+        });
 
         {
             let mut ctrl = controller.borrow_mut();
@@ -397,7 +484,6 @@ impl AppController {
                 backend::fetch_deps(ctrl.tx.clone());
                 backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
                 backend::fetch_gcp_discover(ctrl.tx.clone());
-                backend::fetch_snapshots(ctrl.tx.clone());
             }
 
             updater::check_for_updates(
@@ -422,6 +508,28 @@ impl AppController {
         }
 
         Self::bind_callbacks(ui, &controller);
+
+        let (rx, event_queue) = {
+            let mut ctrl = controller.borrow_mut();
+            (ctrl.rx.take(), Arc::clone(&ctrl.event_queue))
+        };
+        if let Some(rx) = rx {
+            let ui_weak = ui.as_weak();
+            let _ = spawn_event_relay(rx, event_queue, move || {
+                let ui_weak = ui_weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(window) = ui_weak.upgrade() {
+                        let ctrl = ACTIVE_CONTROLLER
+                            .with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+                        if let Some(ctrl_rc) = ctrl {
+                            ctrl_rc.borrow_mut().poll_events(&window);
+                        }
+                    }
+                })
+                .is_ok()
+            });
+        }
+
         controller
     }
 
@@ -433,7 +541,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_select_provider(move |idx| {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().select_provider(&ui, Provider::from_index(idx));
+                    ctrl.borrow_mut()
+                        .select_provider(&ui, Provider::from_index(idx));
                 }
             });
         }
@@ -446,7 +555,14 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.currency = Currency::from_index(idx);
                     ui.global::<AppState>().set_currency_index(idx);
-                    c.push_ui_log(&ui, "ui", format!("Switched display currency to {}", if idx == 1 { "USD ($)" } else { "MYR (RM)" }));
+                    c.push_ui_log(
+                        &ui,
+                        "ui",
+                        format!(
+                            "Switched display currency to {}",
+                            if idx == 1 { "USD ($)" } else { "MYR (RM)" }
+                        ),
+                    );
                     c.sync_hero_metrics(&ui);
                     c.sync_gpu_presets(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
@@ -512,7 +628,8 @@ impl AppController {
             let weak = ui.as_weak();
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppState>().set_error_hint(SharedString::default());
+                    ui.global::<AppState>()
+                        .set_error_hint(SharedString::default());
                 }
             });
         }
@@ -522,7 +639,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_toast(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().toast_expires_at = None;
+                    ctrl.borrow_mut().toast_timer.stop();
                     ui.global::<AppState>().set_toast_visible(false);
                 }
             });
@@ -596,7 +713,12 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let args = match c.provider {
                         Provider::Gcp => {
-                            let mut a = vec!["gcp".into(), "stop".into(), "--name".into(), name.to_string()];
+                            let mut a = vec![
+                                "gcp".into(),
+                                "stop".into(),
+                                "--name".into(),
+                                name.to_string(),
+                            ];
                             if !location.is_empty() {
                                 a.push("--zone".into());
                                 a.push(location.to_string());
@@ -624,7 +746,11 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let name_str = name.to_string();
-                    c.selected_vm_name = if name_str.is_empty() { None } else { Some(name_str) };
+                    c.selected_vm_name = if name_str.is_empty() {
+                        None
+                    } else {
+                        Some(name_str)
+                    };
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_cost_estimator(&ui);
                 }
@@ -636,8 +762,11 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_play_own_pc(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut()
-                        .start_action(&ui, vec!["own".into(), "open".into()], "Play Own PC");
+                    ctrl.borrow_mut().start_action(
+                        &ui,
+                        vec!["own".into(), "open".into()],
+                        "Play Own PC",
+                    );
                 }
             });
         }
@@ -745,7 +874,11 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.gpu_filter_index = idx;
                     ui.global::<AppState>().set_gpu_filter_index(idx);
-                    let lbl = match idx { 1 => "NVIDIA", 2 => "Google / Other", _ => "All" };
+                    let lbl = match idx {
+                        1 => "NVIDIA",
+                        2 => "Google / Other",
+                        _ => "All",
+                    };
                     c.push_ui_log(&ui, "ui", format!("GPU vendor filter set to {lbl}"));
                     c.sync_gpu_presets(&ui);
                 }
@@ -760,7 +893,11 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.selected_gpu_type_index = idx;
                     ui.global::<AppState>().set_selected_gpu_type_index(idx);
-                    let fam = c.gpu_type_options.get(idx as usize).cloned().unwrap_or_else(|| "All GPUs".into());
+                    let fam = c
+                        .gpu_type_options
+                        .get(idx as usize)
+                        .cloned()
+                        .unwrap_or_else(|| "All GPUs".into());
                     c.push_ui_log(&ui, "ui", format!("GPU type filter set to {fam}"));
                     c.sync_gpu_presets(&ui);
                     c.sync_hero_metrics(&ui);
@@ -805,7 +942,13 @@ impl AppController {
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
                     c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
                     c.sync_vm_specs(&ui);
-                    c.save_entries(&ui, "machine", "VM OS Mode", vec![("VM_OS_MODE".into(), val.into())], false);
+                    c.save_entries(
+                        &ui,
+                        "machine",
+                        "VM OS Mode",
+                        vec![("VM_OS_MODE".into(), val.into())],
+                        false,
+                    );
                 }
             });
         }
@@ -826,7 +969,13 @@ impl AppController {
                     c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(&ui, "machine", "Disk Type", vec![(key.into(), val.into())], false);
+                    c.save_entries(
+                        &ui,
+                        "machine",
+                        "Disk Type",
+                        vec![(key.into(), val.into())],
+                        false,
+                    );
                 }
             });
         }
@@ -841,11 +990,24 @@ impl AppController {
                     let val = settings::bool_to_env(enabled);
                     c.config.insert(key.into(), val.into());
                     ui.global::<AppState>().set_use_spot(enabled);
-                    c.push_ui_log(&ui, "ui", format!("Provisioning model set to {}", if enabled { "Spot" } else { "On-Demand" }));
+                    c.push_ui_log(
+                        &ui,
+                        "ui",
+                        format!(
+                            "Provisioning model set to {}",
+                            if enabled { "Spot" } else { "On-Demand" }
+                        ),
+                    );
                     c.sync_hero_metrics(&ui);
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
-                    c.save_entries(&ui, "machine", "Provisioning Mode", vec![(key.into(), val.into())], false);
+                    c.save_entries(
+                        &ui,
+                        "machine",
+                        "Provisioning Mode",
+                        vec![(key.into(), val.into())],
+                        false,
+                    );
                 }
             });
         }
@@ -914,6 +1076,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_safety_fields(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_safety_settings(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_safety_settings(&ui);
@@ -930,7 +1102,13 @@ impl AppController {
                     let val = if enabled { "1" } else { "0" };
                     c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
                     ui.global::<AppState>().set_auto_stop_on_exit(enabled);
-                    c.save_entries(&ui, "safety", "Auto-Stop setting", vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())], false);
+                    c.save_entries(
+                        &ui,
+                        "safety",
+                        "Auto-Stop setting",
+                        vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())],
+                        false,
+                    );
                 }
             });
         }
@@ -938,13 +1116,9 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_arm_gcp_daily_stop(move || {
+            logic.on_arm_daily_stop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "watchdog".into()],
-                        "Arm GCP Daily Stop",
-                    );
+                    ctrl.borrow_mut().arm_daily_stop(&ui);
                 }
             });
         }
@@ -1123,12 +1297,18 @@ impl AppController {
                             false,
                         );
                     } else if let Err(err) = updater::save_github_token(&token) {
-                        c.push_log(&ui, format!("[WARN] Could not save GitHub token to .env: {err}"));
+                        c.push_log(
+                            &ui,
+                            format!("[WARN] Could not save GitHub token to .env: {err}"),
+                        );
                     }
                     state.set_update_status_level("info".into());
-                    state.set_update_status_text("Verifying GitHub token & checking releases...".into());
+                    state.set_update_status_text(
+                        "Verifying GitHub token & checking releases...".into(),
+                    );
                     state.set_banner_ok(true);
-                    state.set_banner_text("Verifying GitHub token & checking for updates...".into());
+                    state
+                        .set_banner_text("Verifying GitHub token & checking for updates...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
                 }
             });
@@ -1141,7 +1321,6 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.save_all_settings(&ui);
-                    c.refresh_all(&ui);
                 }
             });
         }
@@ -1254,7 +1433,11 @@ impl AppController {
                         c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
-                        c.push_ui_log(&ui, "ui", format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"));
+                        c.push_ui_log(
+                            &ui,
+                            "ui",
+                            format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"),
+                        );
                         c.sync_vm_specs(&ui);
                         c.sync_cost_estimator(&ui);
                         c.save_entries(
@@ -1265,8 +1448,14 @@ impl AppController {
                             false,
                         );
                     } else {
-                        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
-                        state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
+                        let kbps: f64 = state
+                            .get_game_bitrate_kbps()
+                            .trim()
+                            .parse()
+                            .unwrap_or(20000.0);
+                        state.set_game_bitrate_mbps_label(
+                            format!("{:.1} Mbps", kbps / 1000.0).into(),
+                        );
                         c.push_ui_log(&ui, "ui", "Bitrate set to Custom");
                         c.sync_vm_specs(&ui);
                         c.sync_cost_estimator(&ui);
@@ -1295,7 +1484,8 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.log_newest_first = !c.log_newest_first;
-                    ui.global::<AppState>().set_log_newest_first(c.log_newest_first);
+                    ui.global::<AppState>()
+                        .set_log_newest_first(c.log_newest_first);
                     c.sync_log_models(&ui);
                 }
             });
@@ -1338,410 +1528,424 @@ impl AppController {
     }
 
     pub fn poll_events(&mut self, ui: &AppWindow) {
+        if let Some(rx) = &self.rx {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = self.event_queue.push(ev);
+            }
+        }
+        let queue = Arc::clone(&self.event_queue);
         let mut logs_dirty = false;
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                BackendEvent::ConfigPathLoaded(path) => {
-                    self.env_path = path.clone();
-                    ui.global::<AppState>().set_env_path(path.into());
+        queue.drain(|ev| {
+            logs_dirty |= self.handle_backend_event(ui, ev);
+        });
+        if logs_dirty {
+            self.sync_log_models(ui);
+        }
+    }
+
+    fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
+        let mut logs_dirty = false;
+        match ev {
+            BackendEvent::ConfigPathLoaded(path) => {
+                self.env_path = path.clone();
+                ui.global::<AppState>().set_env_path(path.into());
+            }
+            BackendEvent::ConfigLoaded(map) => {
+                let key_count = map.len();
+                let dirty = DirtySections::from_state(&ui.global::<AppState>());
+                Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                if !dirty.gcp {
+                    self.selected_gpu_count = Self::parse_gpu_count(
+                        self.config
+                            .get("GCP_GPU_COUNT")
+                            .map(|s| s.as_str())
+                            .unwrap_or("1"),
+                    );
                 }
-                BackendEvent::ConfigLoaded(map) => {
-                    let key_count = map.len();
-                    let dirty = DirtySections::from_state(&ui.global::<AppState>());
-                    Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
-                    if !dirty.gcp {
-                        self.selected_gpu_count = Self::parse_gpu_count(
-                            self.config
-                                .get("GCP_GPU_COUNT")
-                                .map(|s| s.as_str())
-                                .unwrap_or("1"),
-                        );
-                    }
-                    self.push_config_to_ui(ui);
-                    self.update_setup_incomplete(ui);
-                    self.sync_region_model(ui);
-                    self.sync_gpu_presets(ui);
-                    self.sync_hero_metrics(ui);
-                    self.sync_vm_specs(ui);
-                    self.sync_cost_estimator(ui);
-                    let skipped = dirty.dirty_labels();
-                    if !skipped.is_empty() {
-                        logs_dirty |= self.append_ui_log(
-                            "ui",
-                            format!(
-                                "Preserved unsaved edits in dirty section(s) during config reload: {}.",
-                                skipped.join(", ")
-                            ),
-                        );
-                    }
-                    let env_path = self.env_path.clone();
-                    logs_dirty |= self.append_ui_log("ui", format!("Configuration loaded ({key_count} keys from {env_path})."));
+                self.push_config_to_ui(ui);
+                self.update_setup_incomplete(ui);
+                self.sync_region_model(ui);
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+                let skipped = dirty.dirty_labels();
+                if !skipped.is_empty() {
+                    logs_dirty |= self.append_ui_log(
+                        "ui",
+                        format!(
+                            "Preserved unsaved edits in dirty section(s) during config reload: {}.",
+                            skipped.join(", ")
+                        ),
+                    );
                 }
-                BackendEvent::SettingsSaved {
-                    section,
-                    ok,
-                    message,
-                    detail,
-                    refresh_cloud,
-                } => {
-                    self.busy = false;
-                    let state = ui.global::<AppState>();
-                    state.set_busy(false);
-                    state.set_banner_ok(ok);
-                    state.set_banner_text(message.clone().into());
+                let env_path = self.env_path.clone();
+                logs_dirty |= self.append_ui_log(
+                    "ui",
+                    format!("Configuration loaded ({key_count} keys from {env_path})."),
+                );
+            }
+            BackendEvent::SettingsSaved {
+                section,
+                ok,
+                message,
+                detail,
+                refresh_cloud,
+            } => {
+                self.busy = false;
+                let state = ui.global::<AppState>();
+                state.set_busy(false);
+                state.set_banner_ok(ok);
+                state.set_banner_text(message.clone().into());
+                if ok {
+                    match section.as_str() {
+                        "gcp" => state.set_gcp_dirty(false),
+                        "aws" => state.set_aws_dirty(false),
+                        "windows" => state.set_windows_dirty(false),
+                        "own" => state.set_own_dirty(false),
+                        "streaming" => state.set_streaming_dirty(false),
+                        "safety" => state.set_safety_dirty(false),
+                        "all" => {
+                            state.set_gcp_dirty(false);
+                            state.set_aws_dirty(false);
+                            state.set_windows_dirty(false);
+                            state.set_own_dirty(false);
+                            state.set_streaming_dirty(false);
+                            state.set_safety_dirty(false);
+                        }
+                        _ => {}
+                    }
+                    state.set_last_saved_section(section.into());
+                }
+                self.show_toast(ui, ok, message.clone());
+                logs_dirty |= self.append_log(format!(
+                    "{} [CONFIG] {detail}",
+                    if ok { "[OK]" } else { "[ERROR]" }
+                ));
+                if let Some(pending) = self.pending_action.take() {
                     if ok {
-                        match section.as_str() {
-                            "gcp" => state.set_gcp_dirty(false),
-                            "aws" => state.set_aws_dirty(false),
-                            "windows" => state.set_windows_dirty(false),
-                            "own" => state.set_own_dirty(false),
-                            "streaming" => state.set_streaming_dirty(false),
-                            "safety" => state.set_safety_dirty(false),
-                            "all" => {
-                                state.set_gcp_dirty(false);
-                                state.set_aws_dirty(false);
-                                state.set_windows_dirty(false);
-                                state.set_own_dirty(false);
-                                state.set_streaming_dirty(false);
-                                state.set_safety_dirty(false);
-                            }
-                            _ => {}
-                        }
-                        state.set_last_saved_section(section.into());
-                    }
-                    self.show_toast(ui, ok, message.clone());
-                    logs_dirty |= self.append_log(format!(
-                        "{} [CONFIG] {detail}",
-                        if ok { "[OK]" } else { "[ERROR]" }
-                    ));
-                    if let Some(pending) = self.pending_action.take() {
-                        if ok {
-                            self.start_action(ui, pending.args, &pending.label);
-                        } else {
-                            let err_msg = format!(
-                                "Aborted {} because saving settings failed: {message}",
-                                pending.label
-                            );
-                            state.set_banner_ok(false);
-                            state.set_banner_text(err_msg.clone().into());
-                            self.show_toast(ui, false, err_msg.clone());
-                            logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
-                        }
-                    } else if ok && refresh_cloud {
-                        self.refresh_all(ui);
-                    }
-                }
-                BackendEvent::StatusLoaded(st) => {
-                    let is_running = st.state.eq_ignore_ascii_case("RUNNING");
-                    if is_running {
-                        if let Some(unix_ts) = parse_rfc3339_to_unix_secs(&st.last_start_time) {
-                            self.running_started_unix = Some(unix_ts);
-                        } else {
-                            self.running_started_unix = None;
-                        }
-                        if self.running_since.is_none() {
-                            self.running_since = Some(Instant::now());
-                        }
+                        self.start_action(ui, pending.args, &pending.label);
                     } else {
-                        self.running_started_unix = None;
-                        self.running_since = None;
+                        let err_msg = format!(
+                            "Aborted {} because saving settings failed: {message}",
+                            pending.label
+                        );
+                        state.set_banner_ok(false);
+                        state.set_banner_text(err_msg.clone().into());
+                        self.show_toast(ui, false, err_msg.clone());
+                        logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
                     }
-                    self.status = st;
-                    self.sync_hero_metrics(ui);
+                } else if ok && refresh_cloud {
+                    self.refresh_all(ui);
                 }
-                BackendEvent::DepsLoaded(deps) => {
-                    self.deps = deps;
-                    self.sync_deps_model(ui);
-                }
-                BackendEvent::BootstrapLoaded(bs) => {
-                    self.bootstrap = bs;
-                    let state = ui.global::<AppState>();
-                    state.set_checking_bootstrap(false);
-                    state.set_bootstrap_ready(self.bootstrap.ready);
-                    let tail: Vec<SharedString> = self
-                        .bootstrap
-                        .last_lines
-                        .iter()
-                        .rev()
-                        .take(8)
-                        .rev()
-                        .map(|s| SharedString::from(s.as_str()))
-                        .collect();
-                    let count = tail.len();
-                    state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
-                    let status_msg = if self.bootstrap.ready {
-                        "VM bootstrap complete — ready for Start & Play!".to_string()
-                    } else {
-                        format!("VM bootstrap still running — loaded {count} recent console line(s).")
-                    };
-                    state.set_banner_ok(true);
-                    state.set_banner_text(status_msg.clone().into());
-                    logs_dirty |= self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
-                }
-                BackendEvent::BootstrapError(err) => {
-                    let state = ui.global::<AppState>();
-                    state.set_checking_bootstrap(false);
-                    let msg = format!("Bootstrap check failed: {err}");
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
-                    self.show_toast(ui, false, msg.clone());
-                    logs_dirty |= self.append_ui_log("warn", msg);
-                }
-                BackendEvent::SnapshotsLoaded(snaps) => {
-                    self.snapshots = snaps;
-                    self.sync_storage_models(ui);
-                    self.sync_multi_vm_and_inventory(ui);
-                }
-                BackendEvent::GcpDiscovered(disc) => {
-                    for w in &disc.warnings {
-                        let clean = backend::clean_log_message(w);
-                        logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
+            }
+            BackendEvent::StatusLoaded(st) => {
+                let is_running = st.state.eq_ignore_ascii_case("RUNNING");
+                if is_running {
+                    let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
+                    if self.running_started_unix != parsed_unix {
+                        self.running_started_unix = parsed_unix;
+                        self.last_rendered_session_sec = None;
                     }
-                    if !disc.snapshots.is_empty() {
-                        self.snapshots = disc.snapshots.clone();
+                    if self.running_since.is_none() {
+                        self.running_since = Some(Instant::now());
+                        self.last_rendered_session_sec = None;
                     }
-                    self.gcp_disc = Some(disc);
-                    self.sync_region_model(ui);
-                    self.sync_gpu_presets(ui);
-                    self.sync_hero_metrics(ui);
-                    self.sync_vm_specs(ui);
-                    self.sync_cost_estimator(ui);
-                    self.sync_storage_models(ui);
-                    self.sync_multi_vm_and_inventory(ui);
-                    if let Some(d) = &self.gcp_disc {
-                        let summary = format!(
+                    self.start_session_timer(ui);
+                } else {
+                    self.stop_session_timer();
+                }
+                self.status = st;
+                self.sync_hero_metrics(ui);
+            }
+            BackendEvent::DepsLoaded(deps) => {
+                self.deps = deps;
+                self.sync_deps_model(ui);
+            }
+            BackendEvent::BootstrapLoaded(bs) => {
+                self.bootstrap = bs;
+                let state = ui.global::<AppState>();
+                state.set_checking_bootstrap(false);
+                state.set_bootstrap_ready(self.bootstrap.ready);
+                let tail: Vec<SharedString> = self
+                    .bootstrap
+                    .last_lines
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .rev()
+                    .map(|s| SharedString::from(s.as_str()))
+                    .collect();
+                let count = tail.len();
+                state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
+                let status_msg = if self.bootstrap.ready {
+                    "VM bootstrap complete — ready for Start & Play!".to_string()
+                } else {
+                    format!("VM bootstrap still running — loaded {count} recent console line(s).")
+                };
+                state.set_banner_ok(true);
+                state.set_banner_text(status_msg.clone().into());
+                logs_dirty |=
+                    self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+            }
+            BackendEvent::BootstrapError(err) => {
+                let state = ui.global::<AppState>();
+                state.set_checking_bootstrap(false);
+                let msg = format!("Bootstrap check failed: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
+            }
+            BackendEvent::GcpDiscovered(disc) => {
+                for w in &disc.warnings {
+                    let clean = backend::clean_log_message(w);
+                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
+                }
+                self.snapshots = disc.snapshots.clone();
+                self.gcp_disc = Some(disc);
+                self.sync_region_model(ui);
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+                self.sync_storage_models(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                if let Some(d) = &self.gcp_disc {
+                    let summary = format!(
                             "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
                             d.instances.len(),
                             d.disks.len(),
                             self.snapshots.len(),
                             d.presets.len()
                         );
-                        logs_dirty |= self.append_ui_log("ui", summary);
-                    }
-                    let state = ui.global::<AppState>();
-                    state.set_banner_ok(true);
-                    state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
+                    logs_dirty |= self.append_ui_log("ui", summary);
                 }
-                BackendEvent::AwsDiscovered(disc) => {
-                    for w in &disc.warnings {
-                        let clean = backend::clean_log_message(w);
-                        logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
-                    }
-                    self.aws_disc = Some(disc);
-                    self.sync_region_model(ui);
-                    self.sync_gpu_presets(ui);
-                    self.sync_hero_metrics(ui);
-                    self.sync_vm_specs(ui);
-                    self.sync_cost_estimator(ui);
-                    self.sync_storage_models(ui);
-                    self.sync_multi_vm_and_inventory(ui);
-                    if let Some(d) = &self.aws_disc {
-                        let summary = format!(
-                            "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
-                            d.instances.len(),
-                            d.disks.len(),
-                            d.presets.len()
-                        );
-                        logs_dirty |= self.append_ui_log("ui", summary);
-                    }
-                    let state = ui.global::<AppState>();
-                    state.set_banner_ok(true);
-                    state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(true);
+                state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
+            }
+            BackendEvent::AwsDiscovered(disc) => {
+                for w in &disc.warnings {
+                    let clean = backend::clean_log_message(w);
+                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
                 }
-                BackendEvent::QuotaLoaded(rep) => {
-                    ui.global::<AppState>().set_checking_quota(false);
-                    self.quota_report = Some(rep);
-                    self.sync_quota_model(ui);
+                self.aws_disc = Some(disc);
+                self.sync_region_model(ui);
+                self.sync_gpu_presets(ui);
+                self.sync_hero_metrics(ui);
+                self.sync_vm_specs(ui);
+                self.sync_cost_estimator(ui);
+                self.sync_storage_models(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                if let Some(d) = &self.aws_disc {
+                    let summary = format!(
+                        "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
+                        d.instances.len(),
+                        d.disks.len(),
+                        d.presets.len()
+                    );
+                    logs_dirty |= self.append_ui_log("ui", summary);
                 }
-                BackendEvent::AwsSpendLoaded(rep) => {
-                    ui.global::<AppState>().set_checking_spend(false);
-                    self.aws_spend = Some(rep);
-                    self.sync_aws_spend(ui);
-                }
-                BackendEvent::LatencyLoaded(rep) => {
-                    self.testing_latency = false;
-                    let state = ui.global::<AppState>();
-                    state.set_testing_latency(false);
-                    let rep_provider = if rep.provider.eq_ignore_ascii_case("aws") {
-                        Provider::Aws
-                    } else {
-                        Provider::Gcp
-                    };
-                    let rec = rep.recommended_region.clone();
-                    let rec_ms = rep.recommended_ms;
-                    let reachable_count = rep.regions.iter().filter(|r| r.reachable).count();
-                    let total_count = rep.regions.len();
-                    let dur_ms = rep.duration_ms;
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(true);
+                state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
+            }
+            BackendEvent::QuotaLoaded(rep) => {
+                ui.global::<AppState>().set_checking_quota(false);
+                self.quota_report = Some(rep);
+                self.sync_quota_model(ui);
+            }
+            BackendEvent::AwsSpendLoaded(rep) => {
+                ui.global::<AppState>().set_checking_spend(false);
+                self.aws_spend = Some(rep);
+                self.sync_aws_spend(ui);
+            }
+            BackendEvent::LatencyLoaded(rep) => {
+                self.testing_latency = false;
+                let state = ui.global::<AppState>();
+                state.set_testing_latency(false);
+                let rep_provider = if rep.provider.eq_ignore_ascii_case("aws") {
+                    Provider::Aws
+                } else {
+                    Provider::Gcp
+                };
+                let rec = rep.recommended_region.clone();
+                let rec_ms = rep.recommended_ms;
+                let reachable_count = rep.regions.iter().filter(|r| r.reachable).count();
+                let total_count = rep.regions.len();
+                let dur_ms = rep.duration_ms;
 
-                    match rep_provider {
-                        Provider::Gcp => self.gcp_latency = Some(rep),
-                        Provider::Aws => self.aws_latency = Some(rep),
-                    }
-                    if rep_provider == self.provider {
-                        self.sync_region_model(ui);
-                    }
-                    let msg = if !rec.is_empty() {
-                        format!(
+                match rep_provider {
+                    Provider::Gcp => self.gcp_latency = Some(rep),
+                    Provider::Aws => self.aws_latency = Some(rep),
+                }
+                if rep_provider == self.provider {
+                    self.sync_region_model(ui);
+                }
+                let msg = if !rec.is_empty() {
+                    format!(
                             "{} latency test complete ({reachable_count}/{total_count} reachable in {dur_ms} ms) — fastest: {rec} ({rec_ms} ms).",
                             rep_provider.short_label()
                         )
-                    } else {
-                        format!(
+                } else {
+                    format!(
                             "{} latency test complete ({total_count} regions timed out in {dur_ms} ms).",
                             rep_provider.short_label()
                         )
-                    };
-                    state.set_banner_ok(reachable_count > 0);
-                    state.set_banner_text(msg.clone().into());
-                    logs_dirty |= self.append_ui_log(
-                        if reachable_count > 0 { "ok" } else { "warn" },
-                        msg,
-                    );
+                };
+                state.set_banner_ok(reachable_count > 0);
+                state.set_banner_text(msg.clone().into());
+                logs_dirty |=
+                    self.append_ui_log(if reachable_count > 0 { "ok" } else { "warn" }, msg);
+            }
+            BackendEvent::LatencyError(err) => {
+                self.testing_latency = false;
+                let state = ui.global::<AppState>();
+                state.set_testing_latency(false);
+                let msg = format!("Latency test failed: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, false, msg.clone());
+                logs_dirty |= self.append_ui_log("warn", msg);
+            }
+            BackendEvent::UpdateChecked(info) => {
+                self.update_info = Some(info);
+                self.sync_update_ui(ui);
+            }
+            BackendEvent::UpdateProgress {
+                percent,
+                downloaded_bytes,
+                total_bytes,
+                stage,
+            } => {
+                let state = ui.global::<AppState>();
+                let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+                state.set_update_progress(frac);
+                state.set_update_progress_percent(percent as i32);
+                let detail = if total_bytes > 0 {
+                    let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                    format!("{stage} ({dl_mb:.1} / {tot_mb:.1} MB)")
+                } else if downloaded_bytes > 0 {
+                    let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    format!("{stage} ({dl_mb:.1} MB)")
+                } else {
+                    stage
+                };
+                state.set_update_progress_text(detail.clone().into());
+                state.set_banner_ok(true);
+                state.set_banner_text(detail.into());
+            }
+            BackendEvent::UpdateApplied {
+                ok,
+                message,
+                restart_exe,
+            } => {
+                self.updating = false;
+                let state = ui.global::<AppState>();
+                state.set_updating(false);
+                state.set_update_progress(if ok { 1.0 } else { 0.0 });
+                state.set_update_progress_percent(if ok { 100 } else { 0 });
+                if !ok {
+                    state.set_update_progress_text(SharedString::default());
                 }
-                BackendEvent::LatencyError(err) => {
-                    self.testing_latency = false;
-                    let state = ui.global::<AppState>();
-                    state.set_testing_latency(false);
-                    let msg = format!("Latency test failed: {err}");
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
-                    self.show_toast(ui, false, msg.clone());
-                    logs_dirty |= self.append_ui_log("warn", msg);
-                }
-                BackendEvent::UpdateChecked(info) => {
-                    self.update_info = Some(info);
-                    self.sync_update_ui(ui);
-                }
-                BackendEvent::UpdateProgress {
-                    percent,
-                    downloaded_bytes,
-                    total_bytes,
-                    stage,
-                } => {
-                    let state = ui.global::<AppState>();
-                    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
-                    state.set_update_progress(frac);
-                    state.set_update_progress_percent(percent as i32);
-                    let detail = if total_bytes > 0 {
-                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
-                        let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
-                        format!("{stage} ({dl_mb:.1} / {tot_mb:.1} MB)")
-                    } else if downloaded_bytes > 0 {
-                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
-                        format!("{stage} ({dl_mb:.1} MB)")
-                    } else {
-                        stage
-                    };
-                    state.set_update_progress_text(detail.clone().into());
-                    state.set_banner_ok(true);
-                    state.set_banner_text(detail.into());
-                }
-                BackendEvent::UpdateApplied {
-                    ok,
-                    message,
-                    restart_exe,
-                } => {
-                    self.updating = false;
-                    let state = ui.global::<AppState>();
-                    state.set_updating(false);
-                    state.set_update_progress(if ok { 1.0 } else { 0.0 });
-                    state.set_update_progress_percent(if ok { 100 } else { 0 });
-                    if !ok {
-                        state.set_update_progress_text(SharedString::default());
-                    }
-                    state.set_banner_ok(ok);
-                    state.set_banner_text(message.clone().into());
-                    logs_dirty |= self.append_log(format!(
-                        "{} {message}",
-                        if ok { "[OK]" } else { "[ERROR]" }
-                    ));
-                    if ok {
-                        if let Some(exe) = restart_exe {
-                            let exe_path = std::path::PathBuf::from(&exe);
-                            match restart_or_rollback(&exe_path, |p| {
-                                std::process::Command::new(p).spawn().map(|_| ())
-                            }) {
-                                Ok(()) => {
-                                    let _ = ui.hide();
-                                }
-                                Err(err_msg) => {
-                                    state.set_update_progress(0.0);
-                                    state.set_update_progress_percent(0);
-                                    state.set_update_progress_text(SharedString::default());
-                                    state.set_banner_ok(false);
-                                    state.set_banner_text(err_msg.clone().into());
-                                    logs_dirty |= self.append_log(format!("[ERROR] {err_msg}"));
-                                }
+                state.set_banner_ok(ok);
+                state.set_banner_text(message.clone().into());
+                logs_dirty |=
+                    self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
+                if ok {
+                    if let Some(exe) = restart_exe {
+                        let exe_path = std::path::PathBuf::from(&exe);
+                        match restart_or_rollback(&exe_path, |p| {
+                            std::process::Command::new(p).spawn().map(|_| ())
+                        }) {
+                            Ok(()) => {
+                                let _ = ui.hide();
+                            }
+                            Err(err_msg) => {
+                                state.set_update_progress(0.0);
+                                state.set_update_progress_percent(0);
+                                state.set_update_progress_text(SharedString::default());
+                                state.set_banner_ok(false);
+                                state.set_banner_text(err_msg.clone().into());
+                                logs_dirty |= self.append_log(format!("[ERROR] {err_msg}"));
                             }
                         }
                     }
                 }
-                BackendEvent::DepInstallProgress {
-                    tool_name,
-                    percent,
-                    stage,
-                } => {
-                    let state = ui.global::<AppState>();
-                    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
-                    state.set_dep_installing(true);
-                    state.set_dep_installing_name(tool_name.into());
-                    state.set_dep_install_progress(frac);
-                    state.set_dep_install_percent(percent as i32);
-                    state.set_dep_install_text(stage.clone().into());
-                    state.set_banner_ok(true);
-                    state.set_banner_text(stage.into());
+            }
+            BackendEvent::DepInstallProgress {
+                tool_name,
+                percent,
+                stage,
+            } => {
+                let state = ui.global::<AppState>();
+                let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+                state.set_dep_installing(true);
+                state.set_dep_installing_name(tool_name.into());
+                state.set_dep_install_progress(frac);
+                state.set_dep_install_percent(percent as i32);
+                state.set_dep_install_text(stage.clone().into());
+                state.set_banner_ok(true);
+                state.set_banner_text(stage.into());
+            }
+            BackendEvent::LogLine(line) => {
+                logs_dirty |= self.append_log(line);
+            }
+            BackendEvent::ActionFinished {
+                ok,
+                message,
+                error_hint,
+            } => {
+                self.busy = false;
+                let state = ui.global::<AppState>();
+                let was_dep_install = state.get_dep_installing();
+                state.set_busy(false);
+                state.set_dep_installing(false);
+                state.set_dep_installing_name(SharedString::default());
+                state.set_dep_install_progress(0.0);
+                state.set_dep_install_percent(0);
+                state.set_dep_install_text(SharedString::default());
+                state.set_banner_ok(ok);
+                state.set_banner_text(message.clone().into());
+                state.set_error_hint(error_hint.unwrap_or_default().into());
+                if was_dep_install {
+                    self.show_toast(ui, ok, message.clone());
                 }
-                BackendEvent::LogLine(line) => {
-                    logs_dirty |= self.append_log(line);
-                }
-                BackendEvent::ActionFinished {
-                    ok,
-                    message,
-                    error_hint,
-                } => {
-                    self.busy = false;
-                    let state = ui.global::<AppState>();
-                    let was_dep_install = state.get_dep_installing();
-                    state.set_busy(false);
-                    state.set_dep_installing(false);
-                    state.set_dep_installing_name(SharedString::default());
-                    state.set_dep_install_progress(0.0);
-                    state.set_dep_install_percent(0);
-                    state.set_dep_install_text(SharedString::default());
-                    state.set_banner_ok(ok);
-                    state.set_banner_text(message.clone().into());
-                    state.set_error_hint(error_hint.unwrap_or_default().into());
-                    if was_dep_install {
-                        self.show_toast(ui, ok, message.clone());
-                    }
-                    logs_dirty |= self.append_log(format!(
-                        "{} {message}",
-                        if ok { "[OK]" } else { "[ERROR]" }
-                    ));
-                    backend::fetch_status(self.tx.clone(), self.provider);
-                    backend::fetch_deps(self.tx.clone());
-                    if ok && message.contains("Custom") {
-                        backend::fetch_config(self.tx.clone());
-                    }
+                logs_dirty |=
+                    self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
+                backend::fetch_status(self.tx.clone(), self.provider);
+                backend::fetch_deps(self.tx.clone());
+                if ok && message.contains("Custom") {
+                    backend::fetch_config(self.tx.clone());
                 }
             }
         }
-        if logs_dirty {
-            self.sync_log_models(ui);
-        }
+        logs_dirty
+    }
 
-        // Auto-dismiss save/feedback toast after timeout
-        if let Some(exp) = self.toast_expires_at {
-            if Instant::now() >= exp {
-                self.toast_expires_at = None;
-                ui.global::<AppState>().set_toast_visible(false);
-            }
+    fn start_session_timer(&mut self, ui: &AppWindow) {
+        if self.session_timer.running() {
+            return;
         }
+        let ui_weak = ui.as_weak();
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        self.session_timer
+            .start(TimerMode::Repeated, SESSION_TIMER_INTERVAL, move || {
+                if let (Some(window), Some(ctrl_rc)) = (ui_weak.upgrade(), ctrl_weak.upgrade()) {
+                    ctrl_rc.borrow_mut().sync_session_timer(&window, false);
+                }
+            });
+    }
 
-        // Live 1-second session timer refresh while VM is running
-        if self.running_started_unix.is_some() || self.running_since.is_some() {
-            self.sync_session_timer(ui);
-        }
+    fn stop_session_timer(&mut self) {
+        self.running_since = None;
+        self.running_started_unix = None;
+        self.last_rendered_session_sec = None;
+        self.session_timer.stop();
     }
 
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
@@ -1750,10 +1954,16 @@ impl AppController {
         }
         self.provider = provider;
         self.selected_vm_name = None;
-        self.push_ui_log(ui, "ui", format!("Switched active cloud provider to {}", provider.short_label()));
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!(
+                "Switched active cloud provider to {}",
+                provider.short_label()
+            ),
+        );
         self.status = BoxStatus::default();
-        self.running_since = None;
-        self.running_started_unix = None;
+        self.stop_session_timer();
         self.quota_report = None;
         let state = ui.global::<AppState>();
         state.set_provider_index(provider.to_index());
@@ -1768,6 +1978,7 @@ impl AppController {
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
+        self.validate_safety_inputs(ui);
         self.refresh_all(ui);
     }
 
@@ -1778,19 +1989,24 @@ impl AppController {
         self.push_ui_log(
             ui,
             "ui",
-            format!("Syncing {} cloud status, resources & live pricing...", self.provider.short_label()),
+            format!(
+                "Syncing {} cloud status, resources & live pricing...",
+                self.provider.short_label()
+            ),
         );
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text(
-            format!("Syncing {} cloud status & live Spot pricing...", self.provider.short_label())
-                .into(),
+            format!(
+                "Syncing {} cloud status & live Spot pricing...",
+                self.provider.short_label()
+            )
+            .into(),
         );
         backend::fetch_status(self.tx.clone(), self.provider);
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone());
-                backend::fetch_snapshots(self.tx.clone());
             }
             Provider::Aws => {
                 backend::fetch_aws_discover(self.tx.clone());
@@ -1811,26 +2027,20 @@ impl AppController {
             | "GCP_GAMES_DISK_GB"
             | "GCP_DISK_TYPE"
             | "GCP_SPOT" => Some(ConfigSection::Gcp),
-            "AWS_INSTANCE_NAME"
-            | "AWS_CUSTOM_AMI"
-            | "AWS_DISK_GB"
-            | "AWS_DISK_TYPE"
+            "AWS_INSTANCE_NAME" | "AWS_CUSTOM_AMI" | "AWS_DISK_GB" | "AWS_DISK_TYPE"
             | "AWS_SPOT" => Some(ConfigSection::Aws),
             "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
             "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
-            "TAILSCALE_AUTH_KEY"
-            | "TAILSCALE_HOSTNAME"
-            | "GAME_RES"
-            | "GAME_FPS"
-            | "GAME_BITRATE_KBPS"
-            | "GAME_DISPLAY_MODE"
-            | "GAME_VIDEO_CODEC"
+            "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "GAME_RES" | "GAME_FPS"
+            | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE" | "GAME_VIDEO_CODEC"
             | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
             "GAME_AUTO_STOP_ON_EXIT"
             | "GAME_IDLE_MIN"
             | "GAME_MAX_SESSION_HOURS"
             | "GCP_DAILY_STOP_CRON"
-            | "GCP_TIMEZONE" => Some(ConfigSection::Safety),
+            | "GCP_TIMEZONE"
+            | "AWS_DAILY_STOP_CRON"
+            | "AWS_TIMEZONE" => Some(ConfigSection::Safety),
             _ => None,
         }
     }
@@ -1840,9 +2050,7 @@ impl AppController {
         incoming: BTreeMap<String, String>,
         dirty: DirtySections,
     ) {
-        current.retain(|k, _| {
-            Self::config_key_section(k).is_some_and(|sec| dirty.is_dirty(sec))
-        });
+        current.retain(|k, _| Self::config_key_section(k).is_some_and(|sec| dirty.is_dirty(sec)));
         for (k, v) in incoming {
             if !Self::config_key_section(&k).is_some_and(|sec| dirty.is_dirty(sec)) {
                 current.insert(k, v);
@@ -1871,7 +2079,11 @@ impl AppController {
             return;
         }
         self.busy = true;
-        self.push_ui_log(ui, "ui", format!("Action started: {label} (cloudrig {})", args.join(" ")));
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Action started: {label} (cloudrig {})", args.join(" ")),
+        );
         let state = ui.global::<AppState>();
         state.set_busy(true);
         state.set_banner_ok(true);
@@ -1902,7 +2114,8 @@ impl AppController {
                 info.latest_version.clone(),
                 info.asset_size,
             )
-        }) else {
+        })
+        else {
             return;
         };
         if asset_url.is_empty() {
@@ -2181,7 +2394,8 @@ impl AppController {
         match self.provider {
             Provider::Gcp => {
                 self.selected_gpu_count = parsed;
-                self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+                self.config
+                    .insert("GCP_GPU_COUNT".into(), formatted.clone());
                 self.push_ui_log(ui, "ui", format!("GPU count changed to {formatted}"));
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
@@ -2197,7 +2411,11 @@ impl AppController {
             }
             Provider::Aws => {
                 self.aws_selected_gpu_count = parsed;
-                self.push_ui_log(ui, "ui", format!("AWS GPU count filter changed to {formatted}"));
+                self.push_ui_log(
+                    ui,
+                    "ui",
+                    format!("AWS GPU count filter changed to {formatted}"),
+                );
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
@@ -2216,7 +2434,11 @@ impl AppController {
                 // Default zone to "Any" (empty GCP_ZONE) so all zones in the region are discovered.
                 self.config.insert("GCP_REGION".into(), code.clone());
                 self.config.insert("GCP_ZONE".into(), String::new());
-                self.push_ui_log(ui, "ui", format!("GCP Region changed to {code} (Zone: Any)"));
+                self.push_ui_log(
+                    ui,
+                    "ui",
+                    format!("GCP Region changed to {code} (Zone: Any)"),
+                );
                 self.sync_zone_dropdown(ui, &code, "");
                 self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
@@ -2237,7 +2459,13 @@ impl AppController {
                 ui.global::<AppState>().set_selected_region_index(idx);
                 self.sync_latency_ui(ui);
                 self.sync_hero_metrics(ui);
-                self.save_entries(ui, "machine", "AWS Region", vec![("AWS_REGION".into(), code)], true);
+                self.save_entries(
+                    ui,
+                    "machine",
+                    "AWS Region",
+                    vec![("AWS_REGION".into(), code)],
+                    true,
+                );
             }
         }
     }
@@ -2256,14 +2484,24 @@ impl AppController {
             self.region_codes
                 .get(r_idx as usize)
                 .cloned()
-                .or_else(|| self.config.get("GCP_REGION").cloned().filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    self.config
+                        .get("GCP_REGION")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                })
                 .unwrap_or_default()
         };
         if !active_region.is_empty() {
-            self.config.insert("GCP_REGION".into(), active_region.clone());
+            self.config
+                .insert("GCP_REGION".into(), active_region.clone());
         }
         self.config.insert("GCP_ZONE".into(), code.clone());
-        let label = if code.is_empty() { "Any" } else { code.as_str() };
+        let label = if code.is_empty() {
+            "Any"
+        } else {
+            code.as_str()
+        };
         self.push_ui_log(ui, "ui", format!("GCP Zone changed to {label}"));
         ui.global::<AppState>().set_selected_zone_index(idx);
         self.sync_hero_metrics(ui);
@@ -2290,7 +2528,8 @@ impl AppController {
                 {
                     let formatted = Self::format_gpu_count(fixed_count);
                     self.selected_gpu_count = fixed_count;
-                    self.config.insert("GCP_GPU_COUNT".into(), formatted.clone());
+                    self.config
+                        .insert("GCP_GPU_COUNT".into(), formatted.clone());
                     entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
                 entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
@@ -2315,7 +2554,13 @@ impl AppController {
         state.set_toast_ok(ok);
         state.set_toast_text(message.into().into());
         state.set_toast_visible(true);
-        self.toast_expires_at = Some(Instant::now() + Duration::from_secs(4));
+        let ui_weak = ui.as_weak();
+        self.toast_timer
+            .start(TimerMode::SingleShot, TOAST_DURATION, move || {
+                if let Some(window) = ui_weak.upgrade() {
+                    window.global::<AppState>().set_toast_visible(false);
+                }
+            });
     }
 
     fn save_entries(
@@ -2406,6 +2651,8 @@ impl AppController {
             max_session_hours: state.get_game_max_session_hours().to_string(),
             gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
             gcp_timezone: state.get_gcp_timezone().to_string(),
+            aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
+            aws_timezone: state.get_aws_timezone().to_string(),
         }
     }
 
@@ -2416,7 +2663,13 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "gcp", "GCP settings", entries, self.provider == Provider::Gcp);
+        self.save_entries(
+            ui,
+            "gcp",
+            "GCP settings",
+            entries,
+            self.provider == Provider::Gcp,
+        );
     }
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
@@ -2425,12 +2678,19 @@ impl AppController {
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
-        self.save_entries(ui, "aws", "AWS settings", entries, self.provider == Provider::Aws);
+        self.save_entries(
+            ui,
+            "aws",
+            "AWS settings",
+            entries,
+            self.provider == Provider::Aws,
+        );
     }
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
+        let entries =
+            settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
@@ -2438,28 +2698,99 @@ impl AppController {
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
+        let entries =
+            settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let entries = settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
+        let entries =
+            settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
         self.apply_config_entries(&entries);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
-    fn save_safety_settings(&mut self, ui: &AppWindow) {
+    fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
         let state = ui.global::<AppState>();
-        let entries = settings::serialize_safety_settings(
+        let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
+        let max_err = validation::validate_max_session_hours(&state.get_game_max_session_hours());
+        let (cron_val, tz_val, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let cron_err = validation::validate_cron(&cron_val, is_aws);
+        let tz_err = validation::validate_timezone(&tz_val);
+
+        let has_errors =
+            idle_err.is_some() || max_err.is_some() || cron_err.is_some() || tz_err.is_some();
+        state.set_safety_idle_error(idle_err.unwrap_or_default().into());
+        state.set_safety_max_session_error(max_err.unwrap_or_default().into());
+        state.set_safety_cron_error(cron_err.unwrap_or_default().into());
+        state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
+        state.set_safety_has_errors(has_errors);
+        !has_errors
+    }
+
+    fn collect_safety_entries(&self, ui: &AppWindow) -> Vec<(String, String)> {
+        let state = ui.global::<AppState>();
+        settings::serialize_safety_settings(
             &Self::safety_settings_from_state(&state),
             self.provider == Provider::Gcp,
-        );
+            self.provider == Provider::Aws,
+        )
+    }
+
+    fn save_safety_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        let entries = self.collect_safety_entries(ui);
         self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
+    }
+
+    fn arm_daily_stop(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before arming the daily stop schedule.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
+        let label = format!("Arm {} Daily Stop", self.provider.short_label());
+        let entries = self.collect_safety_entries(ui);
+        let state = ui.global::<AppState>();
+        let has_unsaved_diff = state.get_safety_dirty()
+            || entries
+                .iter()
+                .any(|(k, v)| self.config.get(k).map(|s| s.trim()) != Some(v.as_str()));
+
+        if has_unsaved_diff {
+            state.set_safety_dirty(true);
+        }
+        self.start_action(ui, args, &label);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
@@ -2467,6 +2798,14 @@ impl AppController {
     }
 
     fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
         let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
@@ -2599,8 +2938,10 @@ impl AppController {
             state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
             state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            self.validate_safety_inputs(ui);
         }
-
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
             state.set_github_token(gh.into());
@@ -2645,7 +2986,11 @@ impl AppController {
 
     fn vm_is_missing(&self) -> bool {
         let s = self.status.state.to_ascii_uppercase();
-        !self.status.exists || s.is_empty() || s == "NOT_FOUND" || s == "NOT_CREATED" || s == "UNKNOWN"
+        !self.status.exists
+            || s.is_empty()
+            || s == "NOT_FOUND"
+            || s == "NOT_CREATED"
+            || s == "UNKNOWN"
     }
 
     fn is_spot_enabled(&self) -> bool {
@@ -2700,8 +3045,13 @@ impl AppController {
                         .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
                         .or_else(|| d.presets.iter().find(|p| p.machine_type == mt))
                 }) {
-                    let (spot_usd, ondemand_usd) = self.attachable_preset_prices(p, self.selected_gpu_count);
-                    if spot { spot_usd } else { ondemand_usd }
+                    let (spot_usd, ondemand_usd) =
+                        self.attachable_preset_prices(p, self.selected_gpu_count);
+                    if spot {
+                        spot_usd
+                    } else {
+                        ondemand_usd
+                    }
                 } else {
                     0.0
                 }
@@ -2720,7 +3070,7 @@ impl AppController {
         }
     }
 
-    fn sync_hero_metrics(&self, ui: &AppWindow) {
+    fn sync_hero_metrics(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let raw_state = if self.status.state.is_empty() {
             if state.get_setup_incomplete() {
@@ -2742,11 +3092,7 @@ impl AppController {
                 if !self.status.zone.is_empty() {
                     gcp_zone_label(&self.status.zone)
                 } else {
-                    let cfg_zone = self
-                        .config
-                        .get("GCP_ZONE")
-                        .map(|s| s.trim())
-                        .unwrap_or("");
+                    let cfg_zone = self.config.get("GCP_ZONE").map(|s| s.trim()).unwrap_or("");
                     if !cfg_zone.is_empty() && !cfg_zone.eq_ignore_ascii_case("any") {
                         gcp_zone_label(cfg_zone)
                     } else {
@@ -2801,31 +3147,49 @@ impl AppController {
         state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
-        self.sync_session_timer(ui);
+        self.sync_session_timer(ui, true);
     }
 
-    fn sync_session_timer(&self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
+    fn format_session_timer_text_at(
+        &mut self,
+        now: Instant,
+        now_unix: Option<i64>,
+        force: bool,
+    ) -> Option<String> {
         let elapsed_secs = if let Some(start_unix) = self.running_started_unix {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(start_unix);
-            Some(now_unix.saturating_sub(start_unix).max(0) as u64)
+            let current_unix = now_unix.unwrap_or(start_unix);
+            Some(current_unix.saturating_sub(start_unix).max(0) as u64)
         } else {
-            self.running_since.map(|started| started.elapsed().as_secs())
+            self.running_since
+                .map(|started| now.saturating_duration_since(started).as_secs())
         };
 
         if let Some(secs) = elapsed_secs {
+            if !force && self.last_rendered_session_sec == Some(secs) {
+                return None;
+            }
+            self.last_rendered_session_sec = Some(secs);
             let hrs = secs / 3600;
             let mins = (secs % 3600) / 60;
             let rem = secs % 60;
             let usd = (secs as f64 / 3600.0) * self.current_spot_usd_per_hr();
-            state.set_vm_session_timer(
-                format!("{hrs:02}:{mins:02}:{rem:02} ({})", self.format_money(usd)).into(),
-            );
+            Some(format!(
+                "{hrs:02}:{mins:02}:{rem:02} ({})",
+                self.format_money(usd)
+            ))
         } else {
-            state.set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+            self.last_rendered_session_sec = None;
+            Some(format!("Idle ({})", self.format_money(0.0)))
+        }
+    }
+
+    fn sync_session_timer(&mut self, ui: &AppWindow, force: bool) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64);
+        if let Some(text) = self.format_session_timer_text_at(Instant::now(), now_unix, force) {
+            ui.global::<AppState>().set_vm_session_timer(text.into());
         }
     }
 
@@ -2860,14 +3224,15 @@ impl AppController {
             codes.push(z);
         }
 
-        let selected_idx = if current_zone.trim().is_empty() || current_zone.eq_ignore_ascii_case("any") {
-            0
-        } else {
-            codes
-                .iter()
-                .position(|z| !z.is_empty() && z == current_zone)
-                .unwrap_or(0) as i32
-        };
+        let selected_idx =
+            if current_zone.trim().is_empty() || current_zone.eq_ignore_ascii_case("any") {
+                0
+            } else {
+                codes
+                    .iter()
+                    .position(|z| !z.is_empty() && z == current_zone)
+                    .unwrap_or(0) as i32
+            };
         self.zone_codes = codes;
         let state = ui.global::<AppState>();
         state.set_zone_options(ModelRc::new(VecModel::from(labels)));
@@ -2962,7 +3327,10 @@ impl AppController {
         let can_use_fastest = !rep.recommended_region.is_empty()
             && !active_region.is_empty()
             && active_region != rep.recommended_region
-            && self.region_codes.iter().any(|r| r == &rep.recommended_region);
+            && self
+                .region_codes
+                .iter()
+                .any(|r| r == &rep.recommended_region);
         state.set_can_use_fastest_region(can_use_fastest);
     }
 
@@ -3042,10 +3410,7 @@ impl AppController {
                 let selected_region_idx = if regions.is_empty() {
                     -1
                 } else {
-                    regions
-                        .iter()
-                        .position(|r| r == &cur_region)
-                        .unwrap_or(0) as i32
+                    regions.iter().position(|r| r == &cur_region).unwrap_or(0) as i32
                 };
                 let region_labels: Vec<SharedString> = regions
                     .iter()
@@ -3079,11 +3444,7 @@ impl AppController {
                         }
                     }
                 }
-                let current = self
-                    .config
-                    .get("AWS_REGION")
-                    .cloned()
-                    .unwrap_or_default();
+                let current = self.config.get("AWS_REGION").cloned().unwrap_or_default();
                 if !current.is_empty() && !list.iter().any(|c| c == &current) {
                     list.insert(0, current.clone());
                 }
@@ -3177,7 +3538,10 @@ impl AppController {
             return false;
         }
         if self.selected_gpu_type_index > 0 {
-            if let Some(target) = self.gpu_type_options.get(self.selected_gpu_type_index as usize) {
+            if let Some(target) = self
+                .gpu_type_options
+                .get(self.selected_gpu_type_index as usize)
+            {
                 let family = Self::gpu_display_family(gpu_type, gpu_label);
                 if !family.eq_ignore_ascii_case(target) {
                     return false;
@@ -3256,7 +3620,9 @@ impl AppController {
                             if !Self::gpu_count_eq(p.effective_gpu_count(), count) {
                                 continue;
                             }
-                        } else if count < 0.999 || count > p.effective_max_gpu_count() as f64 + 0.001 {
+                        } else if count < 0.999
+                            || count > p.effective_max_gpu_count() as f64 + 0.001
+                        {
                             continue;
                         }
                         let (spot_usd, ondemand_usd) = if p.effective_built_in() {
@@ -3357,7 +3723,11 @@ impl AppController {
             "Linux (Ubuntu 22.04 + NVIDIA + Steam)".to_string()
         };
 
-        let prov_mode = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
+        let prov_mode = if self.is_spot_enabled() {
+            "Spot"
+        } else {
+            "On-Demand"
+        };
         let machine_text = match self.provider {
             Provider::Gcp => {
                 let mt = self
@@ -3382,7 +3752,13 @@ impl AppController {
                     let cnt = disc_preset
                         .filter(|p| p.effective_built_in())
                         .map(|p| p.effective_gpu_count())
-                        .unwrap_or_else(|| if self.selected_gpu_count > 0.0 { self.selected_gpu_count } else { 1.0 });
+                        .unwrap_or_else(|| {
+                            if self.selected_gpu_count > 0.0 {
+                                self.selected_gpu_count
+                            } else {
+                                1.0
+                            }
+                        });
                     if gpu.is_empty() {
                         format!("{mt} ({prov_mode})")
                     } else if Self::gpu_count_eq(cnt, 1.0) {
@@ -3422,11 +3798,19 @@ impl AppController {
         };
 
         let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
-        let kbps: f64 = state.get_game_bitrate_kbps().trim().parse().unwrap_or(20000.0);
+        let kbps: f64 = state
+            .get_game_bitrate_kbps()
+            .trim()
+            .parse()
+            .unwrap_or(20000.0);
         state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
         let stream_text = format!(
             "{} · {} @ {} FPS · {:.1} Mbps ({:.0} kbps)",
-            if self.provider == Provider::Gcp { tier } else { "EC2" },
+            if self.provider == Provider::Gcp {
+                tier
+            } else {
+                "EC2"
+            },
             state.get_game_res(),
             state.get_game_fps(),
             kbps / 1000.0,
@@ -3457,9 +3841,8 @@ impl AppController {
                 .cloned()
                 .unwrap_or_else(|| "g4dn.xlarge".into()),
         };
-        let mut est_options: Vec<SharedString> = vec![
-            format!("Configured VM ({configured_shape})").into(),
-        ];
+        let mut est_options: Vec<SharedString> =
+            vec![format!("Configured VM ({configured_shape})").into()];
 
         // Collect discovered VMs for the active provider
         let discovered_names: Vec<String> = match self.provider {
@@ -3505,15 +3888,21 @@ impl AppController {
                         } else {
                             v.machine_type.clone()
                         };
-                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
+                        let hr_usd =
+                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
                         let rate_lbl = format!(
                             "{} {}",
                             self.format_rate(hr_usd),
                             if v.spot { "Spot" } else { "On-Demand" }
                         );
                         est_options.push(
-                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
-                                .into(),
+                            format!(
+                                "{} ({} · {})",
+                                v.name,
+                                v.machine_type,
+                                v.status.to_ascii_uppercase()
+                            )
+                            .into(),
                         );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
@@ -3528,7 +3917,11 @@ impl AppController {
                         });
                     }
                     for d in &disc.disks {
-                        let status_lbl = if d.in_use { "Attached" } else { "Unattached (Billed)" };
+                        let status_lbl = if d.in_use {
+                            "Attached"
+                        } else {
+                            "Unattached (Billed)"
+                        };
                         res_rows.push(ResourceRow {
                             kind: "Disk".into(),
                             name: d.name.clone().into(),
@@ -3559,7 +3952,8 @@ impl AppController {
                         res_rows.push(ResourceRow {
                             kind: "Schedule".into(),
                             name: sc.name.clone().into(),
-                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone).into(),
+                            detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone)
+                                .into(),
                             status: "Armed".into(),
                             warn: false,
                         });
@@ -3588,8 +3982,13 @@ impl AppController {
                             if v.spot { "Spot" } else { "On-Demand" }
                         );
                         est_options.push(
-                            format!("{} ({} · {})", v.name, v.machine_type, v.status.to_ascii_uppercase())
-                                .into(),
+                            format!(
+                                "{} ({} · {})",
+                                v.name,
+                                v.machine_type,
+                                v.status.to_ascii_uppercase()
+                            )
+                            .into(),
                         );
                         vm_rows.push(ActiveVmRow {
                             name: v.name.clone().into(),
@@ -3638,18 +4037,19 @@ impl AppController {
         let monthly_hours = (self.hours_per_week as f64) * 4.33;
 
         // Check if a specific VM from the Multi-VM tracker is selected
-        let selected_vm = self.selected_vm_name.as_deref().and_then(|sel_name| {
-            match self.provider {
-                Provider::Gcp => self
-                    .gcp_disc
-                    .as_ref()
-                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
-                Provider::Aws => self
-                    .aws_disc
-                    .as_ref()
-                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
-            }
-        });
+        let selected_vm =
+            self.selected_vm_name
+                .as_deref()
+                .and_then(|sel_name| match self.provider {
+                    Provider::Gcp => self
+                        .gcp_disc
+                        .as_ref()
+                        .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+                    Provider::Aws => self
+                        .aws_disc
+                        .as_ref()
+                        .and_then(|d| d.instances.iter().find(|v| v.name == sel_name)),
+                });
 
         let (hourly_usd, pricing_tag) = if let Some(vm) = selected_vm {
             let rate = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
@@ -3657,7 +4057,11 @@ impl AppController {
             (rate, tag)
         } else {
             let rate = self.current_spot_usd_per_hr();
-            let tag = if self.is_spot_enabled() { "Spot" } else { "On-Demand" };
+            let tag = if self.is_spot_enabled() {
+                "Spot"
+            } else {
+                "On-Demand"
+            };
             (rate, tag)
         };
 
@@ -3666,7 +4070,11 @@ impl AppController {
         let total_disk_gb: f64 = match self.provider {
             Provider::Gcp => {
                 let os_gb: f64 = state.get_gcp_disk_gb().trim().parse().unwrap_or(60.0);
-                let games_gb: f64 = state.get_gcp_games_disk_gb().trim().parse().unwrap_or(100.0);
+                let games_gb: f64 = state
+                    .get_gcp_games_disk_gb()
+                    .trim()
+                    .parse()
+                    .unwrap_or(100.0);
                 os_gb + games_gb
             }
             Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
@@ -3697,10 +4105,16 @@ impl AppController {
 
         state.set_monthly_hours_label(format!("({:.0} hrs/month)", monthly_hours).into());
         state.set_monthly_compute_text(self.format_money(monthly_compute_usd).into());
-        state.set_monthly_compute_sub(format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into());
+        state.set_monthly_compute_sub(
+            format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into(),
+        );
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
         state.set_monthly_disk_sub(
-            format!("{:.0} GB {} (${:.2}/GB)", total_disk_gb, disk_type_lbl, disk_rate_usd).into(),
+            format!(
+                "{:.0} GB {} (${:.2}/GB)",
+                total_disk_gb, disk_type_lbl, disk_rate_usd
+            )
+            .into(),
         );
         state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
         state.set_monthly_egress_free(monthly_egress_usd < 0.01);
@@ -3713,9 +4127,8 @@ impl AppController {
             )
             .into(),
         );
-        state.set_monthly_total_text(
-            format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into(),
-        );
+        state
+            .set_monthly_total_text(format!("RM {:.2} (${:.2})", total_usd * fx, total_usd).into());
         state.set_fx_rate_sub(format!("FX: 1 USD = RM {:.2}", fx).into());
         let tip = match self.provider {
             Provider::Gcp => {
@@ -3748,11 +4161,16 @@ impl AppController {
             let usage_note = if running {
                 format!("RUNNING ({} live)", self.format_rate(hourly_usd))
             } else {
-                format!("{} (Disk only: {}/mo)", vm.status.to_ascii_uppercase(), self.format_money(monthly_disk_usd))
+                format!(
+                    "{} (Disk only: {}/mo)",
+                    vm.status.to_ascii_uppercase(),
+                    self.format_money(monthly_disk_usd)
+                )
             };
             state.set_selected_vm_name(vm.name.clone().into());
             state.set_selected_vm_summary(
-                format!("{shape} · {loc} · {pricing_tag} · {total_disk_gb:.0} GB {disk_type_lbl}").into(),
+                format!("{shape} · {loc} · {pricing_tag} · {total_disk_gb:.0} GB {disk_type_lbl}")
+                    .into(),
             );
             state.set_selected_vm_hourly_text(
                 format!("{} ({pricing_tag})", self.format_rate(hourly_usd)).into(),
@@ -3821,7 +4239,11 @@ impl AppController {
         let total = if rep.total_myr > 0.0 && self.currency == Currency::Myr {
             format!("RM {:.2} (${:.2})", rep.total_myr, rep.total_usd)
         } else {
-            format!("{} (${:.2})", self.format_money(rep.total_usd), rep.total_usd)
+            format!(
+                "{} (${:.2})",
+                self.format_money(rep.total_usd),
+                rep.total_usd
+            )
         };
         state.set_aws_spend_total(total.into());
         state.set_aws_spend_period(format!("{} -> {}", rep.period_start, rep.period_end).into());
@@ -3972,7 +4394,10 @@ impl AppController {
             (m, "ok", true)
         } else {
             (
-                format!("Connected to GitHub — up to date ({}).", info.latest_version),
+                format!(
+                    "Connected to GitHub — up to date ({}).",
+                    info.latest_version
+                ),
                 "ok",
                 true,
             )
@@ -4046,27 +4471,250 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
-        let state = ui.global::<AppState>();
-        let mut out = String::new();
-        out.push_str("=== CloudRig Diagnostics Log ===\n");
-        out.push_str(&format!("App Version : {}\n", APP_VERSION));
-        out.push_str(&format!("Config File : {}\n", self.env_path));
-        out.push_str(&format!("Backend Bin : {}\n", backend::find_backend().display()));
-        out.push_str(&format!("Provider    : {}\n", self.provider.short_label()));
-        out.push_str(&format!("VM State    : {}\n", state.get_vm_state()));
-        out.push_str(&format!("Location    : {}\n", Self::ascii_safe(&state.get_vm_location())));
-        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(&state.get_spec_machine_text())));
-        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(&state.get_spec_os_text())));
-        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(&state.get_spec_storage_text())));
-        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(&state.get_spec_stream_text())));
-        out.push_str(&format!("Log Entries : {}\n", self.logs.len()));
-        out.push_str("================================\n\n");
-        for line in self.logs.iter_texts() {
-            out.push_str(&Self::ascii_safe(line));
-            out.push('\n');
+    fn consume_value_token(bytes: &[u8], start: usize) -> usize {
+        let mut i = start;
+        let len = bytes.len();
+        while i < len {
+            match bytes[i] {
+                b'\'' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'\'') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'"' => {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
+                        i += rel_end + 2;
+                    } else {
+                        break;
+                    }
+                }
+                b'\\' if i + 1 < len => {
+                    i += 2;
+                }
+                b if b.is_ascii_whitespace() => break,
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        i
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn is_secret_config_key(key: &str) -> bool {
+        let up = key.to_ascii_uppercase();
+        matches!(
+            up.as_str(),
+            "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
+        ) || up.contains("TOKEN")
+            || up.contains("PASS")
+            || up.contains("SECRET")
+            || up.contains("AUTH_KEY")
+            || up.contains("API_KEY")
+    }
+
+    fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
+        // 0. Scrub active secret values from configuration (longest-first).
+        let mut scrubbed = input.to_string();
+        let mut secret_vals: Vec<&str> = config
+            .iter()
+            .filter(|(k, v)| Self::is_secret_config_key(k) && !v.trim().is_empty())
+            .map(|(_, v)| v.as_str())
+            .collect();
+        secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        secret_vals.dedup();
+        for secret in secret_vals {
+            if scrubbed.contains(secret) {
+                scrubbed = scrubbed.replace(secret, "[REDACTED]");
+            }
+        }
+
+        let input = scrubbed.as_str();
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+
+        const ENV_KEYS: &[&str] = &[
+            "CLOUDRIG_TS_AUTH_KEY=",
+            "CLOUDRIG_SUNSHINE_PASS=",
+            "TAILSCALE_AUTH_KEY=",
+            "SUNSHINE_PASS=",
+            "WIN_PASSWORD=",
+            "GITHUB_TOKEN=",
+        ];
+
+        const TOKEN_PREFIXES: &[&str] = &["tskey-", "ghp_", "github_pat_"];
+
+        while i < len {
+            // 1. --password / --authkey / --creds / --user-data flags (case-insensitive)
+            let mut matched = false;
+            if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+                for &(flag, max_args) in &[
+                    ("--password", 1usize),
+                    ("--authkey", 1usize),
+                    ("--user-data", 1usize),
+                    ("--creds", 2usize),
+                ] {
+                    let flen = flag.len();
+                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                        let sep_start = i + flen;
+                        let mut sep_end = sep_start;
+                        if bytes[sep_start] == b'=' {
+                            sep_end += 1;
+                        } else if bytes[sep_start].is_ascii_whitespace() {
+                            while sep_end < len && bytes[sep_end].is_ascii_whitespace() {
+                                sep_end += 1;
+                            }
+                        } else {
+                            continue;
+                        }
+                        let val_end = Self::consume_value_token(bytes, sep_end);
+                        if val_end > sep_end {
+                            let mut end = val_end;
+                            if max_args == 2 {
+                                let mut ws = val_end;
+                                while ws < len && bytes[ws].is_ascii_whitespace() {
+                                    ws += 1;
+                                }
+                                if ws > val_end && ws < len {
+                                    let second_end = Self::consume_value_token(bytes, ws);
+                                    if second_end > ws {
+                                        end = second_end;
+                                    }
+                                }
+                            }
+                            out.push_str(&input[i..sep_end]);
+                            out.push_str("[REDACTED]");
+                            i = end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 2. Secret environment variable assignments (case-insensitive, word boundary)
+            let at_word_boundary = i == 0 || !Self::is_ident_byte(bytes[i - 1]);
+            if at_word_boundary {
+                for &key in ENV_KEYS {
+                    let klen = key.len();
+                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                        let val_start = i + klen;
+                        let val_end = Self::consume_value_token(bytes, val_start);
+                        if val_end > val_start {
+                            out.push_str(&input[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // 3. Raw token prefixes: tskey-..., ghp_..., github_pat_...
+            for &prefix in TOKEN_PREFIXES {
+                if i + prefix.len() < len && bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut end = i + prefix.len();
+                    while end < len
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'-'
+                            || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > i + prefix.len() {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+
+            // Copy next UTF-8 character verbatim
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_diagnostics_bundle_from_fields(
+        app_version: &str,
+        env_path: &str,
+        backend_bin: &str,
+        provider_label: &str,
+        vm_state: &str,
+        vm_location: &str,
+        machine: &str,
+        os_mode: &str,
+        storage: &str,
+        streaming: &str,
+        logs: &[String],
+        config: &BTreeMap<String, String>,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str("=== CloudRig Diagnostics Log ===\n");
+        out.push_str(&format!("App Version : {}\n", app_version));
+        out.push_str(&format!("Config File : {}\n", env_path));
+        out.push_str(&format!("Backend Bin : {}\n", backend_bin));
+        out.push_str(&format!("Provider    : {}\n", provider_label));
+        out.push_str(&format!("VM State    : {}\n", vm_state));
+        out.push_str(&format!(
+            "Location    : {}\n",
+            Self::ascii_safe(vm_location)
+        ));
+        out.push_str(&format!("Machine     : {}\n", Self::ascii_safe(machine)));
+        out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(os_mode)));
+        out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(storage)));
+        out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(streaming)));
+        out.push_str(&format!("Log Entries : {}\n", logs.len()));
+        out.push_str("================================\n\n");
+        for line in logs {
+            out.push_str(&Self::redact_secrets(&Self::ascii_safe(line), config));
+            out.push('\n');
+        }
+        Self::redact_secrets(&out, config)
+    }
+
+    fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
+        let state = ui.global::<AppState>();
+        let backend_bin = backend::find_backend().display().to_string();
+        let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
+        Self::format_diagnostics_bundle_from_fields(
+            APP_VERSION,
+            &self.env_path,
+            &backend_bin,
+            self.provider.short_label(),
+            &state.get_vm_state(),
+            &state.get_vm_location(),
+            &state.get_spec_machine_text(),
+            &state.get_spec_os_text(),
+            &state.get_spec_storage_text(),
+            &state.get_spec_stream_text(),
+            &logs,
+            &self.config,
+        )
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
@@ -4079,7 +4727,11 @@ impl AppController {
             Ok(()) => {
                 state.set_banner_ok(true);
                 state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                self.push_ui_log(ui, "ok", format!("Copied {} log lines to clipboard.", self.logs.len()));
+                self.push_ui_log(
+                    ui,
+                    "ok",
+                    format!("Copied {} log lines to clipboard.", self.logs.len()),
+                );
             }
             Err(err) => {
                 state.set_banner_ok(false);
@@ -4093,10 +4745,7 @@ impl AppController {
         if self.logs.is_empty() {
             return;
         }
-        let default_name = format!(
-            "cloudrig-logs-{}.txt",
-            Self::utc_hms().replace(':', "")
-        );
+        let default_name = format!("cloudrig-logs-{}.txt", Self::utc_hms().replace(':', ""));
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Log / Text File", &["txt", "log"])
             .set_file_name(&default_name)
@@ -4111,7 +4760,11 @@ impl AppController {
                 let p_str = path.display().to_string();
                 state.set_banner_ok(true);
                 state.set_banner_text(format!("Saved diagnostic logs to {p_str}").into());
-                self.push_ui_log(ui, "ok", format!("Exported {} log lines to {p_str}", self.logs.len()));
+                self.push_ui_log(
+                    ui,
+                    "ok",
+                    format!("Exported {} log lines to {p_str}", self.logs.len()),
+                );
             }
             Err(err) => {
                 state.set_banner_ok(false);
@@ -4122,7 +4775,8 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        self.logs.append(line)
+        let redacted = Self::redact_secrets(&line, &self.config);
+        self.logs.append(redacted)
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
@@ -4300,11 +4954,7 @@ pub(crate) fn estimate_vm_hourly_usd(
         Provider::Aws => {
             if let Some(disc) = aws_disc {
                 if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
-                    return if spot {
-                        p.est_spot_usd_per_hour
-                    } else {
-                        0.0
-                    };
+                    return if spot { p.est_spot_usd_per_hour } else { 0.0 };
                 }
             }
             0.0
@@ -4322,8 +4972,11 @@ mod tests {
     use std::fs;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TestPlatform;
 
@@ -4372,6 +5025,403 @@ mod tests {
         ctrl
     }
 
+    struct FakeBackend {
+        dir: PathBuf,
+        slots_dir: PathBuf,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "cloudrig-gui-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            let slots_dir = dir.join("slots");
+            std::fs::create_dir_all(&slots_dir).expect("create temp slots dir");
+
+            #[cfg(unix)]
+            let script_path = {
+                use std::os::unix::fs::PermissionsExt;
+                let p = dir.join("cloudrig");
+                let script = format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "cloudrig test"
+    exit 0
+fi
+if [ ! -d "{slots}" ]; then
+    exit 0
+fi
+n=0
+while [ "$n" -lt 500 ]; do
+    n=$((n + 1))
+    slot="{slots}/s$n"
+    if mkdir "$slot" 2>/dev/null; then
+        printf '%s\n' "$*" > "$slot/cmd.tmp"
+        mv "$slot/cmd.tmp" "$slot/cmd.txt"
+        break
+    fi
+done
+if [ "$1" = "gcp" ] && [ "$2" = "status" ]; then
+    echo '{{"state":"STOPPED"}}'
+    exit 0
+fi
+if [ "$1" = "gcp" ] && [ "$2" = "discover" ]; then
+    echo '{{"zones":[],"presets":[],"instances":[],"disks":[],"snapshots":[]}}'
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "set" ]; then
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "path" ]; then
+    echo ".env"
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "list" ]; then
+    echo '{{}}'
+    exit 0
+fi
+if [ "$1" = "deps" ]; then
+    echo '[]'
+    exit 0
+fi
+exit 0
+"#,
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend script");
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).expect("chmod fake backend");
+                p
+            };
+
+            #[cfg(windows)]
+            let script_path = {
+                let p = dir.join("cloudrig.cmd");
+                let script = format!(
+                    "@echo off\r\n\
+if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
+if not exist \"{slots}\" exit /b 0\r\n\
+set /a _n=0\r\n\
+:pick_slot\r\n\
+set /a _n+=1\r\n\
+mkdir \"{slots}\\s%_n%\" 2>nul\r\n\
+if not errorlevel 1 goto got_slot\r\n\
+if %_n% LSS 500 goto pick_slot\r\n\
+exit /b 0\r\n\
+:got_slot\r\n\
+>\"{slots}\\s%_n%\\cmd.tmp\" echo %*\r\n\
+move /y \"{slots}\\s%_n%\\cmd.tmp\" \"{slots}\\s%_n%\\cmd.txt\" >nul\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"status\" (echo {{\"state\":\"STOPPED\"}} & exit /b 0)\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"discover\" (echo {{\"zones\":[],\"presets\":[],\"instances\":[],\"disks\":[],\"snapshots\":[]}} & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"set\" (exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"path\" (echo .env & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"list\" (echo {{}} & exit /b 0)\r\n\
+if \"%1\"==\"deps\" (echo [] & exit /b 0)\r\n\
+exit /b 0\r\n",
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend cmd");
+                p
+            };
+
+            backend::set_test_backend_override(Some(script_path));
+            Self { dir, slots_dir }
+        }
+
+        fn clear_log(&self) {
+            if let Ok(entries) = std::fs::read_dir(&self.slots_dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        fn invocations(&self) -> Vec<String> {
+            let mut entries: Vec<(u64, PathBuf)> = std::fs::read_dir(&self.slots_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    let idx = s.strip_prefix('s')?.parse::<u64>().ok()?;
+                    Some((idx, entry.path().join("cmd.txt")))
+                })
+                .collect();
+            entries.sort_by_key(|(idx, _)| *idx);
+            entries
+                .into_iter()
+                .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+
+        fn wait_for_invocations(&self, expected: usize, timeout: Duration) -> Vec<String> {
+            let start = Instant::now();
+            loop {
+                let list = self.invocations();
+                if list.len() >= expected || start.elapsed() >= timeout {
+                    return list;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            backend::set_test_backend_override(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn gcp_discovered_replaces_snapshots_unconditionally_on_empty_list() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+
+            let initial_disc = GcpDiscovery {
+                snapshots: vec![SnapshotInfo {
+                    name: "snap-old".into(),
+                    disk_size_gb: "100".into(),
+                    status: "READY".into(),
+                    created_at: "2026-01-01".into(),
+                }],
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(initial_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(ctrl.snapshots.len(), 1);
+            assert_eq!(state.get_snapshot_rows().row_count(), 1);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                1
+            );
+
+            let empty_disc = GcpDiscovery {
+                snapshots: Vec::new(),
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(empty_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                ctrl.snapshots.is_empty(),
+                "empty GcpDiscovery.snapshots should clear stale snapshots"
+            );
+            assert_eq!(state.get_snapshot_rows().row_count(), 0);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn gcp_refresh_all_spawns_two_subprocesses_and_no_snapshot_list() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok, "fake backend should be detected");
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            ctrl.refresh_all(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            // Brief settle window to ensure no redundant 3rd subprocess is spawned
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "GCP refresh_all should spawn exactly 2 subprocesses (status + discover), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(
+                !cmds.iter().any(|c| c.contains("snapshot")),
+                "GCP refresh_all must not spawn gcp snapshot list, got: {cmds:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn settings_saved_gates_single_refresh_wave() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok);
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            // Failed save must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: false,
+                    message: "Failed to save".into(),
+                    detail: "exit status 1".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "failed SettingsSaved must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=false must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "windows".into(),
+                    ok: true,
+                    message: "Saved".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "SettingsSaved with refresh_cloud=false must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=true triggers exactly one refresh wave (2 subprocesses)
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: true,
+                    message: "All settings saved to .env".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: true,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "SettingsSaved(ok=true, refresh_cloud=true) should trigger 1 refresh wave (2 subprocesses), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(!cmds.iter().any(|c| c.contains("snapshot")));
+        });
+    }
+
+    #[test]
+    fn save_and_sync_cloud_runs_single_sync_wave_after_save() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let ctrl = Rc::new(RefCell::new(AppController::new()));
+            assert!(ctrl.borrow().backend_ok);
+            ctrl.borrow_mut().provider = Provider::Gcp;
+            AppController::bind_callbacks(&ui, &ctrl);
+            fake.clear_log();
+
+            // Trigger the wizard's Save & Sync Cloud callback
+            ui.global::<AppLogic>().invoke_save_and_sync_cloud();
+
+            // Wait for the async `config set --json ...` subprocess to run
+            let pre_poll_cmds = fake.wait_for_invocations(1, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let pre_poll_cmds = if fake.invocations().len() > pre_poll_cmds.len() {
+                fake.invocations()
+            } else {
+                pre_poll_cmds
+            };
+
+            assert_eq!(
+                pre_poll_cmds.len(),
+                1,
+                "on_save_and_sync_cloud must not start a pre-save sync wave before SettingsSaved, got: {pre_poll_cmds:?}"
+            );
+            assert!(
+                pre_poll_cmds[0].starts_with("config set --json"),
+                "expected config set command, got: {:?}",
+                pre_poll_cmds[0]
+            );
+
+            // Now poll events so SettingsSaved triggers the single post-save refresh_all wave
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if fake.invocations().len() >= 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_cmds = fake.invocations();
+            assert_eq!(
+                all_cmds.len(),
+                3,
+                "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover), got: {all_cmds:?}"
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| c.starts_with("config set --json"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp status --json")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp discover --json")
+                    .count(),
+                1
+            );
+            assert!(
+                !all_cmds.iter().any(|c| c.contains("snapshot")),
+                "Save & Sync Cloud must not spawn gcp snapshot list, got: {all_cmds:?}"
+            );
+        });
+    }
+
     fn fixed_ts() -> String {
         "12:00:00".to_string()
     }
@@ -4411,6 +5461,104 @@ mod tests {
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_secrets_masks_flags_env_vars_tokens_and_active_config() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveSunPass".into());
+        config.insert("WIN_PASSWORD".into(), "ActiveSunPassExtended!".into());
+        config.insert(
+            "GITHUB_TOKEN".into(),
+            "github_pat_11ACTIVESECRET_XYZ".into(),
+        );
+        config.insert("GCP_PROJECT".into(), "my-safe-project".into());
+
+        let input = concat!(
+            "reinstall.sh windows --password='MARKER_WIN_PASS_12345' --allow-ping\n",
+            "tailscale.exe up --authkey='MARKER_TS_KEY_67890' --hostname='cloudrig-box'\n",
+            "sunshine.exe --creds 'cloudrig' 'MARKER_SUN_PASS_54321' 2>$null\n",
+            "aws ec2 run-instances --user-data IyEvdXNyL2Jpbi9lbnYgYmFzaAo= --image-id ami-123\n",
+            "export CLOUDRIG_TS_AUTH_KEY=\"tskey-auth-k123456CNTRL-abcdef987654\"\n",
+            "export CLOUDRIG_SUNSHINE_PASS=\"SuperSecretSun99\"\n",
+            "token seen: tskey-auth-k99999CNTRL-zyxwvu123456 and ghp_AbCdEf0123456789 in serial log\n",
+            "active creds ActiveSunPassExtended! and ActiveSunPass and github_pat_11ACTIVESECRET_XYZ in my-safe-project\n",
+            "[cloudrig] Bootstrap complete"
+        );
+        let redacted = AppController::redact_secrets(input, &config);
+
+        for secret in [
+            "MARKER_WIN_PASS_12345",
+            "MARKER_TS_KEY_67890",
+            "MARKER_SUN_PASS_54321",
+            "IyEvdXNyL2Jpbi9lbnYgYmFzaAo=",
+            "tskey-auth-k123456CNTRL-abcdef987654",
+            "SuperSecretSun99",
+            "tskey-auth-k99999CNTRL-zyxwvu123456",
+            "ghp_AbCdEf0123456789",
+            "ActiveSunPassExtended!",
+            "ActiveSunPass",
+            "github_pat_11ACTIVESECRET_XYZ",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "expected secret {secret} to be redacted, got:\n{redacted}"
+            );
+        }
+
+        assert!(redacted.contains("--password=[REDACTED] --allow-ping"));
+        assert!(redacted.contains("--authkey=[REDACTED] --hostname='cloudrig-box'"));
+        assert!(redacted.contains("--creds [REDACTED] 2>$null"));
+        assert!(redacted.contains("--user-data [REDACTED] --image-id ami-123"));
+        assert!(redacted.contains("CLOUDRIG_TS_AUTH_KEY=[REDACTED]"));
+        assert!(redacted.contains("CLOUDRIG_SUNSHINE_PASS=[REDACTED]"));
+        assert!(redacted.contains("token seen: [REDACTED] and [REDACTED] in serial log"));
+        assert!(redacted
+            .contains("active creds [REDACTED] and [REDACTED] and [REDACTED] in my-safe-project"));
+        assert!(redacted.contains("[cloudrig] Bootstrap complete"));
+    }
+
+    #[test]
+    fn format_diagnostics_bundle_redacts_secrets_in_logs() {
+        let mut config = BTreeMap::new();
+        config.insert("SUNSHINE_PASS".into(), "ActiveBundlePass99!".into());
+        config.insert("WIN_PASSWORD".into(), "WinAdmin#2026Pass".into());
+
+        let logs = vec![
+            "[12:00:00] + bash /root/reinstall.sh dd --password=MARKER_WIN_PASS_12345 --allow-ping"
+                .to_string(),
+            "[12:00:01] tailscale up --authkey tskey-auth-k111-secret222 --ssh".to_string(),
+            "[12:00:02] su - gamer -c \"sunshine --creds 'cloudrig' 'MARKER_SUN_PASS_54321'\""
+                .to_string(),
+            "[12:00:03] active values ActiveBundlePass99! and WinAdmin#2026Pass".to_string(),
+            "[12:00:04] [cloudrig] Bootstrap complete".to_string(),
+        ];
+
+        let bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "asia-southeast1-b",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &logs,
+            &config,
+        );
+
+        assert!(!bundle.contains("MARKER_WIN_PASS_12345"));
+        assert!(!bundle.contains("tskey-auth-k111-secret222"));
+        assert!(!bundle.contains("MARKER_SUN_PASS_54321"));
+        assert!(!bundle.contains("ActiveBundlePass99!"));
+        assert!(!bundle.contains("WinAdmin#2026Pass"));
+        assert!(bundle.contains("--password=[REDACTED] --allow-ping"));
+        assert!(bundle.contains("--authkey [REDACTED] --ssh"));
+        assert!(bundle.contains("sunshine --creds [REDACTED]\""));
+        assert!(bundle.contains("active values [REDACTED] and [REDACTED]"));
+        assert!(bundle.contains("[cloudrig] Bootstrap complete"));
     }
 
     #[test]
@@ -4939,6 +6087,263 @@ mod tests {
     }
 
     #[test]
+    fn session_timer_deduplicates_within_same_second_and_updates_on_next_second() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 1.0;
+
+        let first = ctrl.format_session_timer_text_at(t0, None, false);
+        assert_eq!(first.as_deref(), Some("00:00:00 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(0));
+
+        // Repeated ticks within the same second are skipped.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(100), None, false),
+            None
+        );
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(999), None, false),
+            None
+        );
+
+        // Next elapsed second triggers exactly one render.
+        let second = ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), None, false);
+        assert_eq!(second.as_deref(), Some("00:00:01 (RM 0.00)"));
+        assert_eq!(ctrl.last_rendered_session_sec, Some(1));
+
+        // Subsequent tick in second 1 is skipped again.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(1500), None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn session_timer_deduplicates_with_running_started_unix_and_clears_on_stop() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        let start_unix = 1_700_000_000i64;
+        ctrl.running_started_unix = Some(start_unix);
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Usd;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.40;
+
+        // 1 hour after start_unix renders restored elapsed time & cost.
+        let one_hr = start_unix + 3600;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr), false)
+                .as_deref(),
+            Some("01:00:00 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3600));
+
+        // Same Unix second is deduplicated even if Instant advances.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_millis(400), Some(one_hr), false),
+            None
+        );
+
+        // Next Unix second triggers one render.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(1), Some(one_hr + 1), false)
+                .as_deref(),
+            Some("01:00:01 ($0.40)")
+        );
+        assert_eq!(ctrl.last_rendered_session_sec, Some(3601));
+
+        // Stopping clears running_started_unix, running_since, and last_rendered_session_sec.
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0, Some(one_hr + 2), true)
+                .as_deref(),
+            Some("Idle ($0.00)")
+        );
+    }
+
+    #[test]
+    fn session_timer_force_refresh_repaints_on_currency_and_pricing_changes() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.currency = Currency::Myr;
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 3.6;
+
+        let t_one_hr = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr, None, false)
+                .as_deref(),
+            Some("01:00:00 (RM 16.02)")
+        );
+
+        // Unforced tick in the same second is deduplicated.
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, false),
+            None
+        );
+
+        // Currency toggle forces immediate repaint in the same second.
+        ctrl.currency = Currency::Usd;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(200), None, true)
+                .as_deref(),
+            Some("01:00:00 ($3.60)")
+        );
+
+        // Pricing update forces immediate repaint in the same second.
+        ctrl.status.est_hourly_usd = 7.2;
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t_one_hr + Duration::from_millis(400), None, true)
+                .as_deref(),
+            Some("01:00:00 ($7.20)")
+        );
+    }
+
+    #[test]
+    fn session_timer_clears_state_when_stopped() {
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        assert!(ctrl
+            .format_session_timer_text_at(t0 + Duration::from_secs(5), None, false)
+            .is_some());
+        assert_eq!(ctrl.last_rendered_session_sec, Some(5));
+
+        ctrl.stop_session_timer();
+        assert!(ctrl.running_since.is_none());
+        assert!(ctrl.running_started_unix.is_none());
+        assert!(ctrl.last_rendered_session_sec.is_none());
+        assert_eq!(
+            ctrl.format_session_timer_text_at(t0 + Duration::from_secs(5), None, true)
+                .as_deref(),
+            Some("Idle (RM 0.00)")
+        );
+    }
+
+    #[test]
+    fn coalescing_queue_coalesces_bursts_and_rearms_after_drain() {
+        let queue = CoalescingEventQueue::new();
+        let mut wakeups = 0usize;
+        for i in 0..50usize {
+            if queue.push(i) {
+                wakeups += 1;
+            }
+        }
+        assert_eq!(wakeups, 1, "burst of 50 events should schedule 1 wakeup");
+
+        let mut drained = Vec::new();
+        queue.drain(|ev| drained.push(ev));
+        assert_eq!(drained, (0..50).collect::<Vec<_>>());
+
+        // Pushing after drain must re-arm the wakeup flag.
+        assert!(queue.push(99));
+        let mut drained2 = Vec::new();
+        queue.drain(|ev| drained2.push(ev));
+        assert_eq!(drained2, vec![99]);
+    }
+
+    #[test]
+    fn coalescing_relay_drains_concurrent_bursts_without_lost_events_or_wakeups() {
+        let (tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wakeup_count = Arc::new(AtomicUsize::new(0));
+
+        let relay_handle = {
+            let wake_count = Arc::clone(&wakeup_count);
+            spawn_event_relay(rx, Arc::clone(&queue), move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+                wake_tx.send(()).is_ok()
+            })
+        };
+
+        let threads = 4usize;
+        let per_thread = 500usize;
+        let total = threads * per_thread;
+
+        let mut producers = Vec::new();
+        for t in 0..threads {
+            let tx_clone = tx.clone();
+            producers.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    tx_clone.send(t * per_thread + i).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+
+        // Simulate the UI thread waking only when signalled by the relay.
+        let mut received = Vec::with_capacity(total);
+        while received.len() < total {
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for UI wakeup — possible lost wakeup");
+            queue.drain(|ev| received.push(ev));
+        }
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        // Relay thread must exit cleanly once all senders are dropped.
+        relay_handle.join().unwrap();
+
+        received.sort_unstable();
+        assert_eq!(received.len(), total);
+        assert_eq!(received, (0..total).collect::<Vec<_>>());
+        assert!(
+            wakeup_count.load(Ordering::Relaxed) <= total,
+            "wakeups should never exceed event count"
+        );
+    }
+
+    #[test]
+    fn measure_idle_and_running_wakeup_rates() {
+        // Idle state: no active timers, relay blocked on rx.recv() -> 0 wakeups/sec.
+        let (_tx, rx) = mpsc::channel::<usize>();
+        let queue = Arc::new(CoalescingEventQueue::new());
+        let idle_wakeups = Arc::new(AtomicUsize::new(0));
+        let idle_wakeups_ref = Arc::clone(&idle_wakeups);
+        let relay = spawn_event_relay(rx, Arc::clone(&queue), move || {
+            idle_wakeups_ref.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            idle_wakeups.load(Ordering::Relaxed),
+            0,
+            "idle UI should receive 0 wakeups/sec (down from 10/sec with 100ms polling)"
+        );
+        drop(_tx);
+        relay.join().unwrap();
+
+        // Running state: 100ms ticks (10 Hz) vs 1 Hz second-guarded renders over 3 simulated seconds.
+        let mut ctrl = AppController::new();
+        let t0 = Instant::now();
+        ctrl.running_since = Some(t0);
+        ctrl.status.exists = true;
+        ctrl.status.est_hourly_usd = 0.5;
+        let mut renders_at_10hz_calls = 0usize;
+        for step in 0..30u64 {
+            if ctrl
+                .format_session_timer_text_at(t0 + Duration::from_millis(step * 100), None, false)
+                .is_some()
+            {
+                renders_at_10hz_calls += 1;
+            }
+        }
+        assert_eq!(
+            renders_at_10hz_calls, 3,
+            "3 seconds should render at most 3 times (1/sec), not 30 times (10/sec)"
+        );
+    }
+
+    #[test]
     fn config_loaded_preserves_dirty_sections_and_refreshes_clean_sections() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -4969,7 +6374,7 @@ mod tests {
             incoming.insert("GAME_IDLE_MIN".into(), "30".into());
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5046,7 +6451,7 @@ mod tests {
             };
 
             let (tx, rx) = mpsc::channel();
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
             tx.send(BackendEvent::AwsDiscovered(disc)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -5055,11 +6460,17 @@ mod tests {
                 ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
                 Some("2")
             );
-            assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 1.0));
+            assert!(AppController::gpu_count_eq(
+                ctrl.aws_selected_gpu_count,
+                1.0
+            ));
 
             // Select 4 GPUs on AWS: must only update AWS display state, not GCP_GPU_COUNT
             ctrl.select_gpu_count(&ui, 1);
-            assert!(AppController::gpu_count_eq(ctrl.aws_selected_gpu_count, 4.0));
+            assert!(AppController::gpu_count_eq(
+                ctrl.aws_selected_gpu_count,
+                4.0
+            ));
             assert!(AppController::gpu_count_eq(ctrl.selected_gpu_count, 2.0));
             assert_eq!(
                 ctrl.config.get("GCP_GPU_COUNT").map(String::as_str),
@@ -5129,7 +6540,7 @@ mod tests {
             // Detach backend channel before triggering so we drive SettingsSaved deterministically
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Box");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.busy);
             assert_eq!(
@@ -5178,7 +6589,7 @@ mod tests {
             state.set_windows_dirty(true);
             let (tx, rx) = mpsc::channel();
             ctrl.start_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
-            ctrl.rx = rx;
+            ctrl.rx = Some(rx);
 
             assert!(ctrl.pending_action.is_some());
 
@@ -5223,7 +6634,7 @@ mod tests {
             logic.invoke_select_game_res(2); // 2560x1440
             {
                 let mut c = ctrl_rc.borrow_mut();
-                c.rx = rx;
+                c.rx = Some(rx);
                 assert_eq!(
                     c.config.get("GAME_RES").map(String::as_str),
                     Some("2560x1440")
@@ -5272,6 +6683,62 @@ mod tests {
                 Some("120")
             );
             assert!(ctrl_rc.borrow().busy);
+        });
+    }
+
+    #[test]
+    fn arm_daily_stop_uses_pending_action_pipeline() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Invalid cron must fail validation without queuing pending_action
+            state.set_gcp_daily_stop_cron("bad cron".into());
+            ctrl.arm_daily_stop(&ui);
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(state.get_safety_has_errors());
+
+            // Valid dirty safety settings queue save-then-act via pending_action
+            state.set_gcp_daily_stop_cron("30 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            state.set_safety_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.arm_daily_stop(&ui);
+            ctrl.rx = Some(rx);
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "watchdog".into()],
+                    label: "Arm GCP Daily Stop".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
+
+            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_safety_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Arm GCP Daily Stop..."
+            );
         });
     }
 }

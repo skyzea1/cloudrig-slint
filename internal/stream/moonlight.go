@@ -6,15 +6,14 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 var reValidHostname = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
@@ -73,24 +72,7 @@ type LaunchOptions struct {
 
 // FindMoonlight locates the Moonlight executable on Windows, macOS, or Linux.
 func FindMoonlight() string {
-	for _, bin := range []string{"Moonlight", "moonlight", "moonlight-qt"} {
-		if p, err := exec.LookPath(bin); err == nil {
-			return p
-		}
-	}
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Moonlight Game Streaming", "Moonlight.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Moonlight Game Streaming", "Moonlight.exe"),
-			filepath.Join(os.Getenv("LocalAppData"), "Programs", "Moonlight Game Streaming", "Moonlight.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
-		}
-	}
-	return ""
+	return toolpath.Resolve("Moonlight")
 }
 
 // ResolveTailscaleIP asks the local Tailscale client for a peer's IPv4 address.
@@ -99,7 +81,11 @@ func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 	if err := ValidateHost(hostname); err != nil {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, "tailscale", "ip", "-4", "--", hostname)
+	bin := toolpath.Resolve("tailscale")
+	if bin == "" {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, bin, "ip", "-4", "--", hostname)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -107,14 +93,36 @@ func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// MoonlightExitError indicates that Moonlight started successfully and later
+// exited abnormally (non-zero exit status or context cancellation).
+type MoonlightExitError struct {
+	Err       error
+	Cancelled bool
+}
+
+func (e *MoonlightExitError) Error() string {
+	if e.Cancelled {
+		return fmt.Sprintf("moonlight cancelled: %v", e.Err)
+	}
+	return fmt.Sprintf("moonlight exited with error: %v", e.Err)
+}
+
+func (e *MoonlightExitError) Unwrap() error {
+	return e.Err
+}
+
+var findMoonlightFunc = FindMoonlight
+
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
-// when opts.WaitForExit is true.
+// when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
+// process start) return a plain error; post-launch abnormal exits return
+// *MoonlightExitError so callers can distinguish them for auto-stop decisions.
 func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	host := strings.TrimSpace(opts.Host)
 	if err := ValidateHost(host); err != nil {
 		return fmt.Errorf("invalid Moonlight target host: %w", err)
 	}
-	bin := FindMoonlight()
+	bin := findMoonlightFunc()
 	if bin == "" {
 		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
 	}
@@ -158,7 +166,16 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	}
 	if opts.WaitForExit {
 		cmd := exec.CommandContext(ctx, bin, args...)
-		return cmd.Run()
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start moonlight: %w", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			return &MoonlightExitError{
+				Err:       err,
+				Cancelled: ctx.Err() != nil,
+			}
+		}
+		return nil
 	}
 	cmd := exec.Command(bin, args...)
 	return cmd.Start()
@@ -178,55 +195,8 @@ func summarizeDepFailure(name, raw string, err error) string {
 	return fmt.Sprintf("%s failed health check: %v", name, err)
 }
 
-func resolveToolBinary(name, bin string) string {
-	if runtime.GOOS == "windows" && name == "aws" {
-		// Always prefer the official native AWS CLI v2 binary over broken Python pip shims in PATH
-		for _, candidate := range []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Amazon", "AWSCLIV2", "aws.exe"),
-			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Amazon", "AWSCLIV2", "aws.exe"),
-		} {
-			if candidate != "" {
-				if _, err := os.Stat(candidate); err == nil {
-					return candidate
-				}
-			}
-		}
-	}
-	if p, err := exec.LookPath(bin); err == nil {
-		return p
-	}
-	if runtime.GOOS == "windows" {
-		var fallbacks []string
-		switch name {
-		case "gcloud":
-			fallbacks = []string{
-				filepath.Join(os.Getenv("LocalAppData"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-				filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-				filepath.Join(os.Getenv("ProgramFiles"), "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-			}
-		case "tailscale":
-			fallbacks = []string{
-				filepath.Join(os.Getenv("ProgramFiles"), "Tailscale", "tailscale.exe"),
-				filepath.Join(os.Getenv("ProgramFiles(x86)"), "Tailscale", "tailscale.exe"),
-			}
-		case "ssh":
-			fallbacks = []string{
-				filepath.Join(os.Getenv("SystemRoot"), "System32", "OpenSSH", "ssh.exe"),
-			}
-		}
-		for _, candidate := range fallbacks {
-			if candidate != "" {
-				if _, err := os.Stat(candidate); err == nil {
-					return candidate
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func probeCLI(parent context.Context, name, bin string, versionArgs []string, req string) DepStatus {
-	p := resolveToolBinary(name, bin)
+func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
+	p := toolpath.Resolve(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
@@ -266,15 +236,14 @@ func CheckDeps(ctx context.Context) []DepStatus {
 	type spec struct {
 		idx  int
 		name string
-		bin  string
 		args []string
 		req  string
 	}
 	specs := []spec{
-		{1, "tailscale", "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
-		{2, "gcloud", "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
-		{3, "aws", "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
-		{4, "ssh", "ssh", []string{"-V"}, "Direct shell / own Linux host"},
+		{1, "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
+		{2, "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
+		{3, "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
+		{4, "ssh", []string{"-V"}, "Direct shell / own Linux host"},
 	}
 
 	var wg sync.WaitGroup
@@ -282,7 +251,7 @@ func CheckDeps(ctx context.Context) []DepStatus {
 		wg.Add(1)
 		go func(sp spec) {
 			defer wg.Done()
-			results[sp.idx] = probeCLI(ctx, sp.name, sp.bin, sp.args, sp.req)
+			results[sp.idx] = probeCLI(ctx, sp.name, sp.args, sp.req)
 		}(s)
 	}
 	wg.Wait()
