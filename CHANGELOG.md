@@ -2,6 +2,14 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.1) — 2026-12-14
+- **Paired Fetch Error Events, Quota JSON Contract Alignment & Multi-Line GCE Error Parsing (`#68` — Wave 4A):**
+  - Added paired error events (`StatusError`, `GcpDiscoverError`, `AwsDiscoverError`, `QuotaError`, `AwsSpendError`) to `BackendEvent` and `JsonFetchErrorPolicy` (`gui/src/state.rs`, `gui/src/backend.rs`) and handled them in `AppController` (`gui/src/controller.rs`) to clear `checking_quota`, `checking_spend`, and stale syncing indicators while surfacing an actionable red error banner, error hint, and toast (preserving `#74`'s `status_in_flight_gen` cleanup and adaptive polling timer).
+  - Extended monotonic `provider_generation` guards across `GcpDiscovered`/`GcpDiscoverError`, `AwsDiscovered`/`AwsDiscoverError`, and `QuotaLoaded`/`QuotaError` alongside `StatusLoaded`/`StatusError` so stale responses after rapid provider switches are discarded.
+  - Updated `handleGCP`'s fallback `quota` path via `buildFallbackGCPQuotaReport` (`cmd/cloudrig/main.go`) to emit a typed `gcp.QuotaReport` with structured `[]gcp.QuotaItem` entries (`GPUS_ALL_REGIONS`, `PREEMPTIBLE_NVIDIA_T4_GPUS`, `PREEMPTIBLE_NVIDIA_L4_GPUS`), matching Rust's `QuotaReport` schema even without GCP credentials.
+  - Added `formatGCEAPIError` (`internal/gcp/client.go`) and `extract_json_error_summary` (`gui/src/backend.rs` across `clean_log_message`, `extract_clean_stderr`, and `run_action_command_blocking`) so multi-line Google Compute Engine JSON errors condense into a single human-readable diagnostic line instead of collapsing to `{`.
+  - Separated `saving_settings` (`saving_settings_in_flight`) from active action `busy` state (`effective_busy()`) so `SettingsSaved` never clears an in-flight action lock and `start_action` / `start_boot_wait_action` reject launches while saves are in flight.
+
 ## [v0.9.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.0) — 2026-12-14
 - **CLI Boot-Wait Loop, Structured NDJSON Stage Progress & Adaptive GUI Polling (`#74` — Completes Wave 3C & All of Wave 3 100%):**
   - Added `cmd/cloudrig/boot_wait.go` (`refreshPostStartIP`, `waitForStreamingReady`, `populateStreamingReadiness`, `BOOT_WAIT_TIMEOUT_SEC` defaulting to `180s`) and wired `cmd/cloudrig/open.go` (`runOpenSession`) to emit structured NDJSON stage events (`vm-start`, `ip-refresh`, `network-wait`, `sunshine-probe`, `moonlight`) while polling post-start public IP, Tailscale peer resolution, and Sunshine TCP `47989` every `3s`, naming the last completed stage on timeout and preserving detached Layer 1 auto-stop.
