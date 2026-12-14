@@ -191,16 +191,24 @@ type InstanceStatus struct {
 	Spot                  bool     `json:"spot"`
 	Status                string   `json:"status"`
 	ExternalIP            string   `json:"external_ip,omitempty"`
+	TailscaleIP           string   `json:"tailscale_ip,omitempty"`
+	SunshineReady         bool     `json:"sunshine_ready"`
 	EstHourlyUSD          float64  `json:"est_hourly_usd"`
 	LastStartTime         string   `json:"last_start_time,omitempty"`
 }
+
+const (
+	defaultStartWaitTimeout = 180 * time.Second
+	defaultStartPollDelay   = 3 * time.Second
+)
 
 var (
 	// runAWSFunc executes the local AWS CLI v2 binary. It is a package variable so
 	// unit tests can substitute a mock runner without adding an AWS SDK dependency.
 	runAWSFunc               = runAWSExec
-	startWaitInterval        = 3 * time.Second
-	startWaitTimeout         = 5 * time.Minute
+	startPollDelay           = defaultStartPollDelay
+	startWaitInterval        = defaultStartPollDelay
+	startWaitTimeout         = defaultStartWaitTimeout
 	volumeDetachTimeout      = 60 * time.Second
 	volumeDetachPollInterval = 2 * time.Second
 
@@ -309,6 +317,29 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseDescribeInstancesStatus(ctx, raw, name, region)
+}
+
+// GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID.
+func GetStatusByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return nil, err
+	}
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+		"--instance-ids", instanceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return parseDescribeInstancesStatus(ctx, raw, instanceID, region)
+}
+
+func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName, region string) (*InstanceStatus, error) {
 	var resp struct {
 		Reservations []struct {
 			Instances []struct {
@@ -321,6 +352,10 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				State                 struct {
 					Name string `json:"Name"`
 				} `json:"State"`
+				Tags []struct {
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Tags"`
 				BlockDeviceMappings []struct {
 					Ebs struct {
 						VolumeId string `json:"VolumeId"`
@@ -334,6 +369,13 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}
 	for _, r := range resp.Reservations {
 		for _, inst := range r.Instances {
+			name := fallbackName
+			for _, t := range inst.Tags {
+				if t.Key == "Name" && strings.TrimSpace(t.Value) != "" {
+					name = strings.TrimSpace(t.Value)
+					break
+				}
+			}
 			var volumeIDs []string
 			seenVol := map[string]struct{}{}
 			for _, bdm := range inst.BlockDeviceMappings {
@@ -368,7 +410,7 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	return &InstanceStatus{
 		Provider: "aws",
 		Exists:   false,
-		Name:     name,
+		Name:     fallbackName,
 		Region:   region,
 		Status:   "NOT_FOUND",
 	}, nil
@@ -899,7 +941,66 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
+func waitUntilRunningWithFetch(ctx context.Context, label string, fetch func(context.Context) (*InstanceStatus, error)) (*InstanceStatus, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitTimeout := startWaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = defaultStartWaitTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+	}
+
+	pollDelay := defaultStartPollDelay
+	if startPollDelay != defaultStartPollDelay && startPollDelay > 0 {
+		pollDelay = startPollDelay
+	} else if startWaitInterval > 0 {
+		pollDelay = startWaitInterval
+	}
+
+	for {
+		st, err := fetch(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("wait for AWS instance running: %w", err)
+		}
+		if !st.Exists {
+			return nil, fmt.Errorf("AWS instance %q disappeared while waiting for running state", label)
+		}
+		switch st.Status {
+		case "RUNNING":
+			return st, nil
+		case "TERMINATED", "SHUTTING-DOWN":
+			return nil, fmt.Errorf("AWS instance %s entered %s state while starting", st.InstanceID, st.Status)
+		}
+
+		timer := time.NewTimer(pollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// WaitUntilRunning polls EC2 until the configured instance reaches the RUNNING
+// state or the context deadline/cancellation triggers.
+func WaitUntilRunning(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	return waitUntilRunningWithFetch(ctx, env.Get("AWS_INSTANCE_NAME"), func(pollCtx context.Context) (*InstanceStatus, error) {
+		return GetStatus(pollCtx, env)
+	})
+}
+
+// WaitUntilRunningByID polls EC2 until the specified instance ID reaches the
+// RUNNING state or the context deadline/cancellation triggers.
+func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	return waitUntilRunningWithFetch(ctx, instanceID, func(pollCtx context.Context) (*InstanceStatus, error) {
+		return GetStatusByID(pollCtx, region, instanceID)
+	})
+}
+
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -908,50 +1009,30 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err := ValidateInstanceID(st.InstanceID); err != nil {
 		return err
 	}
-	if _, err := runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
-		return err
+	if st.Status != "RUNNING" {
+		if _, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+			return err
+		}
 	}
-	return waitForInstanceRunning(ctx, env)
+	_, err = WaitUntilRunning(ctx, env)
+	return err
 }
 
-func waitForInstanceRunning(ctx context.Context, env *config.Env) error {
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
-		defer cancel()
+// StartInstanceByID starts a specific EC2 instance by ID and waits until it reaches RUNNING.
+func StartInstanceByID(ctx context.Context, region, instanceID string) error {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return err
 	}
-
-	ticker := time.NewTicker(startWaitInterval)
-	defer ticker.Stop()
-
-	for {
-		st, err := GetStatus(waitCtx, env)
-		if err != nil {
-			if waitCtx.Err() != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state: %w", env.Get("AWS_INSTANCE_NAME"), waitCtx.Err())
-			}
-			return fmt.Errorf("poll AWS instance status while starting: %w", err)
-		}
-		if !st.Exists {
-			return fmt.Errorf("AWS instance %q disappeared while waiting for RUNNING state", env.Get("AWS_INSTANCE_NAME"))
-		}
-		if st.Status == "RUNNING" {
-			return nil
-		}
-
-		select {
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state (last status: %s)", env.Get("AWS_INSTANCE_NAME"), st.Status)
-		case <-ticker.C:
-		}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
 	}
+	if _, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", instanceID); err != nil {
+		return err
+	}
+	_, err := WaitUntilRunningByID(ctx, region, instanceID)
+	return err
 }
 
 // StopInstance stops a running EC2 instance.

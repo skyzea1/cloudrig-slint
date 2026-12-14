@@ -235,6 +235,8 @@ type InstanceStatus struct {
 	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
 	ExternalIP    string  `json:"external_ip,omitempty"`
 	InternalIP    string  `json:"internal_ip,omitempty"`
+	TailscaleIP   string  `json:"tailscale_ip,omitempty"`
+	SunshineReady bool    `json:"sunshine_ready"`
 	NetworkTier   string  `json:"network_tier,omitempty"`
 	EstHourlyUSD  float64 `json:"est_hourly_usd"`
 	LastStartTime string  `json:"last_start_time,omitempty"`
