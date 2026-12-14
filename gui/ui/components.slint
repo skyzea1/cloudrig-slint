@@ -195,6 +195,7 @@ export component SegmentedOption inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
+    accessible-checkable: true;
     accessible-checked: root.active;
     accessible-action-default => {
         if (root.enabled) {
