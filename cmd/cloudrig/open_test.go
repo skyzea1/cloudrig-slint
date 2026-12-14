@@ -116,7 +116,7 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 	events := parseEvents(t, stderr)
 	readinessSteps := 0
 	for _, ev := range events {
-		if ev.Type == "step" && ev.ID == "readiness" && ev.State == "running" {
+		if ev.Type == "step" && (ev.ID == "network-wait" || ev.ID == "sunshine-probe") && ev.State == "running" {
 			readinessSteps++
 		}
 	}

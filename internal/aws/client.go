@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +21,42 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
+const maxUserDataBytes = 16384
+
+// CreateOptions customizes AWS EC2 instance creation (e.g. one-shot On-Demand override).
+type CreateOptions struct {
+	ForceOnDemand bool
+	OnProgress    func(string)
+}
+
+// IsCapacityError returns true when an AWS EC2 error indicates Availability Zone capacity exhaustion.
+func IsCapacityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "insufficientinstancecapacity") ||
+		strings.Contains(lower, "insufficient instance capacity") ||
+		strings.Contains(lower, "insufficientcapacity") ||
+		strings.Contains(lower, "spotmaxpricetoolow")
+}
+
+func formatAZList(zones []string) string {
+	switch len(zones) {
+	case 0:
+		return ""
+	case 1:
+		return zones[0]
+	case 2:
+		return zones[0] + " and " + zones[1]
+	default:
+		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
+	}
+}
+
 var (
 	reRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	reAZ           = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+[a-z]$`)
 	reInstanceID   = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
 	reInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
 	reAMIID        = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
@@ -34,8 +69,8 @@ type ec2Filter struct {
 }
 
 type ebsBlockDevice struct {
-	VolumeSize          int    `json:"VolumeSize"`
-	VolumeType          string `json:"VolumeType"`
+	VolumeSize          int    `json:"VolumeSize,omitempty"`
+	VolumeType          string `json:"VolumeType,omitempty"`
 	DeleteOnTermination bool   `json:"DeleteOnTermination"`
 }
 
@@ -53,6 +88,10 @@ type tagSpecification struct {
 	Tags         []ec2Tag `json:"Tags"`
 }
 
+type ec2Placement struct {
+	AvailabilityZone string `json:"AvailabilityZone"`
+}
+
 func hasControlChar(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
@@ -66,6 +105,14 @@ func hasControlChar(s string) bool {
 func ValidateRegion(region string) error {
 	if region == "" || strings.HasPrefix(region, "-") || !reRegion.MatchString(region) {
 		return fmt.Errorf("invalid AWS_REGION: must be a valid AWS region (e.g. ap-southeast-1)")
+	}
+	return nil
+}
+
+// ValidateAvailabilityZone checks that az is a valid AWS Availability Zone identifier.
+func ValidateAvailabilityZone(az string) error {
+	if az == "" || strings.HasPrefix(az, "-") || !reAZ.MatchString(az) {
+		return fmt.Errorf("invalid AWS availability zone: must be a valid AZ (e.g. ap-southeast-1a)")
 	}
 	return nil
 }
@@ -144,11 +191,24 @@ type InstanceStatus struct {
 	Spot                  bool     `json:"spot"`
 	Status                string   `json:"status"`
 	ExternalIP            string   `json:"external_ip,omitempty"`
+	TailscaleIP           string   `json:"tailscale_ip,omitempty"`
+	SunshineReady         bool     `json:"sunshine_ready"`
 	EstHourlyUSD          float64  `json:"est_hourly_usd"`
 	LastStartTime         string   `json:"last_start_time,omitempty"`
 }
 
+const (
+	defaultStartWaitTimeout = 180 * time.Second
+	defaultStartPollDelay   = 3 * time.Second
+)
+
 var (
+	// runAWSFunc executes the local AWS CLI v2 binary. It is a package variable so
+	// unit tests can substitute a mock runner without adding an AWS SDK dependency.
+	runAWSFunc               = runAWSExec
+	startPollDelay           = defaultStartPollDelay
+	startWaitInterval        = defaultStartPollDelay
+	startWaitTimeout         = defaultStartWaitTimeout
 	volumeDetachTimeout      = 60 * time.Second
 	volumeDetachPollInterval = 2 * time.Second
 
@@ -188,14 +248,6 @@ func FindAWSCLI() string {
 	return toolpath.Command("aws")
 }
 
-const maxUserDataBytes = 16384
-
-var (
-	runAWSFunc        = defaultRunAWS
-	startWaitInterval = 3 * time.Second
-	startWaitTimeout  = 5 * time.Minute
-)
-
 func redactAWSArgs(args []string) []string {
 	redacted := make([]string, len(args))
 	copy(redacted, args)
@@ -210,10 +262,14 @@ func redactAWSArgs(args []string) []string {
 	return redacted
 }
 
-func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
+func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
 	if err := ValidateRegion(region); err != nil {
 		return nil, err
 	}
+	return runAWSFunc(ctx, region, args...)
+}
+
+func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, error) {
 	full := append([]string{"--region", region, "--output", "json"}, args...)
 	cmd := exec.CommandContext(ctx, FindAWSCLI(), full...)
 	out, err := cmd.CombinedOutput()
@@ -223,11 +279,9 @@ func defaultRunAWS(ctx context.Context, region string, args ...string) ([]byte, 
 	return out, nil
 }
 
-func runAWS(ctx context.Context, region string, args ...string) ([]byte, error) {
-	if err := ValidateRegion(region); err != nil {
-		return nil, err
-	}
-	return runAWSFunc(ctx, region, args...)
+// GamesVolumeName returns the canonical Name tag for an instance's persistent games EBS volume.
+func GamesVolumeName(instanceName string) string {
+	return instanceName + "-games"
 }
 
 func wrapEC2PowerShellUserData(script string) (string, error) {
@@ -263,6 +317,29 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseDescribeInstancesStatus(ctx, raw, name, region)
+}
+
+// GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID.
+func GetStatusByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return nil, err
+	}
+	raw, err := runAWS(ctx, region, "ec2", "describe-instances",
+		"--instance-ids", instanceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return parseDescribeInstancesStatus(ctx, raw, instanceID, region)
+}
+
+func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName, region string) (*InstanceStatus, error) {
 	var resp struct {
 		Reservations []struct {
 			Instances []struct {
@@ -275,6 +352,10 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 				State                 struct {
 					Name string `json:"Name"`
 				} `json:"State"`
+				Tags []struct {
+					Key   string `json:"Key"`
+					Value string `json:"Value"`
+				} `json:"Tags"`
 				BlockDeviceMappings []struct {
 					Ebs struct {
 						VolumeId string `json:"VolumeId"`
@@ -288,6 +369,13 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	}
 	for _, r := range resp.Reservations {
 		for _, inst := range r.Instances {
+			name := fallbackName
+			for _, t := range inst.Tags {
+				if t.Key == "Name" && strings.TrimSpace(t.Value) != "" {
+					name = strings.TrimSpace(t.Value)
+					break
+				}
+			}
 			var volumeIDs []string
 			seenVol := map[string]struct{}{}
 			for _, bdm := range inst.BlockDeviceMappings {
@@ -322,10 +410,45 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	return &InstanceStatus{
 		Provider: "aws",
 		Exists:   false,
-		Name:     name,
+		Name:     fallbackName,
 		Region:   region,
 		Status:   "NOT_FOUND",
 	}, nil
+}
+
+func listEligibleAvailabilityZones(ctx context.Context, region, instType string) ([]string, error) {
+	filtersJSON, err := json.Marshal([]ec2Filter{
+		{Name: "instance-type", Values: []string{instType}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode instance-type offering filters: %w", err)
+	}
+	raw, err := runAWS(ctx, region, "ec2", "describe-instance-type-offerings",
+		"--location-type", "availability-zone",
+		"--filters", string(filtersJSON),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		InstanceTypeOfferings []struct {
+			Location string `json:"Location"`
+		} `json:"InstanceTypeOfferings"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(resp.InstanceTypeOfferings))
+	out := make([]string, 0, len(resp.InstanceTypeOfferings))
+	for _, o := range resp.InstanceTypeOfferings {
+		loc := strings.TrimSpace(o.Location)
+		if loc != "" && !seen[loc] {
+			seen[loc] = true
+			out = append(out, loc)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 func normalizeRFC3339(raw string) string {
@@ -339,6 +462,73 @@ func normalizeRFC3339(raw string) string {
 	return s
 }
 
+// GetConsoleOutput fetches the latest EC2 console output for an instance
+// (works before Tailscale or SSH is reachable).
+func GetConsoleOutput(ctx context.Context, region, instanceID string) (string, error) {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return "", err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return "", err
+	}
+	raw, err := runAWS(ctx, region, "ec2", "get-console-output", "--instance-id", instanceID, "--latest")
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Output string `json:"Output"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("decode EC2 console output: %w", err)
+	}
+	return resp.Output, nil
+}
+
+type existingEBSVolume struct {
+	VolumeID         string
+	AvailabilityZone string
+	SizeGB           int
+}
+
+func findAvailableGamesVolume(ctx context.Context, region, volName string) (*existingEBSVolume, error) {
+	filtersJSON, err := json.Marshal([]ec2Filter{
+		{Name: "tag:Name", Values: []string{volName}},
+		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
+		{Name: "status", Values: []string{"available"}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode games volume filters: %w", err)
+	}
+	raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
+		"--filters", string(filtersJSON),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Volumes []struct {
+			VolumeId         string `json:"VolumeId"`
+			AvailabilityZone string `json:"AvailabilityZone"`
+			Size             int    `json:"Size"`
+		} `json:"Volumes"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	for _, v := range resp.Volumes {
+		if v.VolumeId != "" {
+			return &existingEBSVolume{
+				VolumeID:         v.VolumeId,
+				AvailabilityZone: v.AvailabilityZone,
+				SizeGB:           v.Size,
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
 func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	if strings.TrimSpace(customAMI) == "" {
 		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
@@ -347,12 +537,19 @@ func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
 }
 
-// CreateInstance launches either:
-//   - Linux mode: automated Ubuntu 22.04 GPU Spot VM
+// CreateInstance launches an EC2 GPU VM with duplicate protection and multi-AZ
+// Spot capacity fallback.
+func CreateInstance(ctx context.Context, env *config.Env) error {
+	return CreateInstanceWithOptions(ctx, env, CreateOptions{})
+}
+
+// CreateInstanceWithOptions launches either:
+//   - Linux mode: automated Ubuntu 22.04 GPU Spot/On-Demand VM
 //   - Windows mode (default): Ubuntu 22.04 base AMI converted to Windows 11 Pro
 //     via bin456789/reinstall (Feature 2 DD image or official ISO, no Windows Server fee)
+//     with BuildWindowsBootstrapScript staged for Windows first boot
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
-func CreateInstance(ctx context.Context, env *config.Env) error {
+func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
 	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
 		if val := strings.TrimSpace(env.Get(key)); val != "" {
 			if msg := config.Validate(key, val); msg != "" {
@@ -381,7 +578,8 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	name := env.Get("AWS_INSTANCE_NAME")
 	instType := strings.TrimSpace(env.Get("AWS_INSTANCE_TYPE"))
 	diskGB := env.GetInt("AWS_DISK_GB", 80)
-	useSpot := env.Get("AWS_SPOT") != "0"
+	gamesDiskGB := env.GetInt("AWS_GAMES_DISK_GB", 100)
+	useSpot := !opts.ForceOnDemand && env.Get("AWS_SPOT") != "0"
 	keyName := strings.TrimSpace(env.Get("AWS_KEY_NAME"))
 
 	diskType := strings.TrimSpace(env.Get("AWS_DISK_TYPE"))
@@ -404,6 +602,9 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if diskGB < 40 {
 		return fmt.Errorf("invalid AWS_DISK_GB: must be at least 40")
 	}
+	if gamesDiskGB < 0 {
+		return fmt.Errorf("invalid AWS_GAMES_DISK_GB: must be 0 or greater")
+	}
 	if err := ValidateKeyName(keyName); err != nil {
 		return err
 	}
@@ -414,14 +615,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
-			amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
-				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
-				"--query", "Parameter.Value", "--output", "text")
-			if err != nil {
-				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
-			}
-			amiID = strings.TrimSpace(string(amiRaw))
+			var err error
 			userData, err = buildWindowsUserData(env, "")
 			if err != nil {
 				return err
@@ -437,14 +631,6 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 			}
 		}
 	} else {
-		amiRaw, err := runAWSFunc(ctx, region, "ssm", "get-parameter",
-			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
-			"--query", "Parameter.Value", "--output", "text")
-		if err != nil {
-			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
-		}
-		amiID = strings.TrimSpace(string(amiRaw))
-
 		script, err := gcp.BuildStartupScript(env)
 		if err != nil {
 			return err
@@ -454,6 +640,34 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 
 	if len(userData) > maxUserDataBytes {
 		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userData), maxUserDataBytes)
+	}
+
+	// Guard against creating duplicate EC2 instances with the same Name tag.
+	st, err := GetStatus(ctx, env)
+	if err != nil {
+		return fmt.Errorf("check existing AWS instance before launch: %w", err)
+	}
+	if st.Exists {
+		return fmt.Errorf("AWS instance %q already exists (%s, status=%s) in %s; start or delete it before creating a new one",
+			st.Name, st.InstanceID, st.Status, st.Region)
+	}
+
+	if amiID == "" {
+		// Boot free Ubuntu 22.04 (used for both Linux mode and Windows 11 Pro reinstall)
+		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
+			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
+			"--query", "Parameter.Value", "--output", "text")
+		if err != nil {
+			if isWindows {
+				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
+			}
+			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
+		}
+		amiID = strings.TrimSpace(string(amiRaw))
+	}
+
+	if err := ValidateAMIID(amiID); err != nil {
+		return err
 	}
 
 	tmpFile, err := os.CreateTemp("", "cloudrig-userdata-*")
@@ -479,8 +693,13 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		return fmt.Errorf("close user-data temp file: %w", err)
 	}
 
-	if err := ValidateAMIID(amiID); err != nil {
-		return err
+	var existingGamesVol *existingEBSVolume
+	gamesVolName := GamesVolumeName(name)
+	if gamesDiskGB > 0 {
+		existingGamesVol, err = findAvailableGamesVolume(ctx, region, gamesVolName)
+		if err != nil {
+			return fmt.Errorf("lookup persistent games volume %q: %w", gamesVolName, err)
+		}
 	}
 
 	blockDevJSON, err := json.Marshal([]blockDeviceMapping{
@@ -515,7 +734,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		return fmt.Errorf("encode EC2 tag specifications: %w", err)
 	}
 
-	args := []string{
+	baseArgs := []string{
 		"ec2", "run-instances",
 		"--image-id", amiID,
 		"--instance-type", instType,
@@ -524,15 +743,175 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 		"--tag-specifications", string(tagsJSON),
 	}
 	if keyName != "" {
-		args = append(args, "--key-name", keyName)
+		baseArgs = append(baseArgs, "--key-name", keyName)
 	}
 	if useSpot {
-		args = append(args, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
+		baseArgs = append(baseArgs, "--instance-market-options", `{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}`)
 	}
 
-	raw, err := runAWS(ctx, region, args...)
-	if err != nil {
-		return err
+	var runRaw []byte
+	if existingGamesVol != nil && existingGamesVol.AvailabilityZone != "" {
+		if err := ValidateAvailabilityZone(existingGamesVol.AvailabilityZone); err != nil {
+			return err
+		}
+		placementJSON, err := json.Marshal(ec2Placement{AvailabilityZone: existingGamesVol.AvailabilityZone})
+		if err != nil {
+			return fmt.Errorf("encode EC2 placement: %w", err)
+		}
+		args := append(slices.Clone(baseArgs), "--placement", string(placementJSON))
+		runRaw, err = runAWS(ctx, region, args...)
+		if err != nil {
+			return err
+		}
+	} else {
+		azs, azErr := listEligibleAvailabilityZones(ctx, region, instType)
+		if azErr != nil || len(azs) == 0 {
+			// Fall back to a single unplaced launch if AZ offerings couldn't be enumerated.
+			runRaw, err = runAWS(ctx, region, baseArgs...)
+			if err != nil {
+				return err
+			}
+		} else {
+			var exhaustedAZs []string
+			var lastCapErr error
+			launched := false
+
+			for idx, az := range azs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := ValidateAvailabilityZone(az); err != nil {
+					return err
+				}
+				if idx > 0 && opts.OnProgress != nil {
+					opts.OnProgress(fmt.Sprintf("Availability Zone %s out of capacity — retrying in %s (%d/%d)...", azs[idx-1], az, idx+1, len(azs)))
+				}
+				placementJSON, err := json.Marshal(ec2Placement{AvailabilityZone: az})
+				if err != nil {
+					return fmt.Errorf("encode EC2 placement: %w", err)
+				}
+				args := append(slices.Clone(baseArgs), "--placement", string(placementJSON))
+				var runErr error
+				runRaw, runErr = runAWS(ctx, region, args...)
+				if runErr != nil {
+					if IsCapacityError(runErr) {
+						exhaustedAZs = append(exhaustedAZs, az)
+						lastCapErr = runErr
+						continue
+					}
+					return runErr
+				}
+				launched = true
+				break
+			}
+
+			if !launched {
+				mode := "Spot"
+				if !useSpot {
+					mode = "On-Demand"
+				}
+				return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
+					mode, formatAZList(exhaustedAZs), instType, lastCapErr)
+			}
+		}
+	}
+
+	if gamesDiskGB > 0 {
+		var runResp struct {
+			Instances []struct {
+				InstanceId string `json:"InstanceId"`
+				Placement  struct {
+					AvailabilityZone string `json:"AvailabilityZone"`
+				} `json:"Placement"`
+			} `json:"Instances"`
+		}
+		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 {
+			return fmt.Errorf("parse launched EC2 instance for games volume attachment: %w", err)
+		}
+		instID := strings.TrimSpace(runResp.Instances[0].InstanceId)
+		az := strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
+		if err := ValidateInstanceID(instID); err != nil {
+			return err
+		}
+
+		var volID string
+		if existingGamesVol != nil {
+			volID = strings.TrimSpace(existingGamesVol.VolumeID)
+			if err := ValidateVolumeID(volID); err != nil {
+				return err
+			}
+			if existingGamesVol.SizeGB > 0 && gamesDiskGB > existingGamesVol.SizeGB {
+				_, _ = runAWS(ctx, region, "ec2", "modify-volume",
+					"--volume-id", volID,
+					"--size", fmt.Sprintf("%d", gamesDiskGB))
+			}
+		} else {
+			if err := ValidateAvailabilityZone(az); err != nil {
+				return fmt.Errorf("launched EC2 instance %s did not report a valid AvailabilityZone for games volume creation: %w", instID, err)
+			}
+			gamesTagsJSON, err := json.Marshal([]tagSpecification{
+				{
+					ResourceType: "volume",
+					Tags: []ec2Tag{
+						{Key: "Name", Value: gamesVolName},
+						{Key: "ManagedBy", Value: "cloudrig-slint"},
+					},
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("encode games volume tag specifications: %w", err)
+			}
+			volRaw, err := runAWS(ctx, region, "ec2", "create-volume",
+				"--availability-zone", az,
+				"--size", fmt.Sprintf("%d", gamesDiskGB),
+				"--volume-type", diskType,
+				"--tag-specifications", string(gamesTagsJSON),
+			)
+			if err != nil {
+				return fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err)
+			}
+			var volResp struct {
+				VolumeId string `json:"VolumeId"`
+			}
+			if err := json.Unmarshal(volRaw, &volResp); err != nil || volResp.VolumeId == "" {
+				return fmt.Errorf("parse created games volume %q: %w", gamesVolName, err)
+			}
+			volID = strings.TrimSpace(volResp.VolumeId)
+			if err := ValidateVolumeID(volID); err != nil {
+				return err
+			}
+			if _, err := runAWS(ctx, region, "ec2", "wait", "volume-available", "--volume-ids", volID); err != nil {
+				return fmt.Errorf("wait for games volume %s to become available: %w", volID, err)
+			}
+		}
+
+		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
+			return fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err)
+		}
+		if _, err := runAWS(ctx, region, "ec2", "attach-volume",
+			"--volume-id", volID,
+			"--instance-id", instID,
+			"--device", "/dev/sdf",
+		); err != nil {
+			return fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
+		}
+		modifyBDMJSON, err := json.Marshal([]blockDeviceMapping{
+			{
+				DeviceName: "/dev/sdf",
+				Ebs: ebsBlockDevice{
+					DeleteOnTermination: false,
+				},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("encode games volume block device mapping: %w", err)
+		}
+		if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
+			"--instance-id", instID,
+			"--block-device-mappings", string(modifyBDMJSON),
+		); err != nil {
+			return fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
+		}
 	}
 
 	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
@@ -541,7 +920,7 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 				InstanceId string `json:"InstanceId"`
 			} `json:"Instances"`
 		}
-		if err := json.Unmarshal(raw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
 			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
 		}
 		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
@@ -562,7 +941,66 @@ func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceSta
 	return st, nil
 }
 
-// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING state.
+func waitUntilRunningWithFetch(ctx context.Context, label string, fetch func(context.Context) (*InstanceStatus, error)) (*InstanceStatus, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitTimeout := startWaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = defaultStartWaitTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+	}
+
+	pollDelay := defaultStartPollDelay
+	if startPollDelay != defaultStartPollDelay && startPollDelay > 0 {
+		pollDelay = startPollDelay
+	} else if startWaitInterval > 0 {
+		pollDelay = startWaitInterval
+	}
+
+	for {
+		st, err := fetch(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("wait for AWS instance running: %w", err)
+		}
+		if !st.Exists {
+			return nil, fmt.Errorf("AWS instance %q disappeared while waiting for running state", label)
+		}
+		switch st.Status {
+		case "RUNNING":
+			return st, nil
+		case "TERMINATED", "SHUTTING-DOWN":
+			return nil, fmt.Errorf("AWS instance %s entered %s state while starting", st.InstanceID, st.Status)
+		}
+
+		timer := time.NewTimer(pollDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("timed out waiting for AWS instance %s to reach RUNNING (last state: %s): %w", st.InstanceID, st.Status, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// WaitUntilRunning polls EC2 until the configured instance reaches the RUNNING
+// state or the context deadline/cancellation triggers.
+func WaitUntilRunning(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	return waitUntilRunningWithFetch(ctx, env.Get("AWS_INSTANCE_NAME"), func(pollCtx context.Context) (*InstanceStatus, error) {
+		return GetStatus(pollCtx, env)
+	})
+}
+
+// WaitUntilRunningByID polls EC2 until the specified instance ID reaches the
+// RUNNING state or the context deadline/cancellation triggers.
+func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	return waitUntilRunningWithFetch(ctx, instanceID, func(pollCtx context.Context) (*InstanceStatus, error) {
+		return GetStatusByID(pollCtx, region, instanceID)
+	})
+}
+
+// StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -571,50 +1009,30 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 	if err := ValidateInstanceID(st.InstanceID); err != nil {
 		return err
 	}
-	if _, err := runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
-		return err
+	if st.Status != "RUNNING" {
+		if _, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
+			return err
+		}
 	}
-	return waitForInstanceRunning(ctx, env)
+	_, err = WaitUntilRunning(ctx, env)
+	return err
 }
 
-func waitForInstanceRunning(ctx context.Context, env *config.Env) error {
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, startWaitTimeout)
-		defer cancel()
+// StartInstanceByID starts a specific EC2 instance by ID and waits until it reaches RUNNING.
+func StartInstanceByID(ctx context.Context, region, instanceID string) error {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return err
 	}
-
-	ticker := time.NewTicker(startWaitInterval)
-	defer ticker.Stop()
-
-	for {
-		st, err := GetStatus(waitCtx, env)
-		if err != nil {
-			if waitCtx.Err() != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state: %w", env.Get("AWS_INSTANCE_NAME"), waitCtx.Err())
-			}
-			return fmt.Errorf("poll AWS instance status while starting: %w", err)
-		}
-		if !st.Exists {
-			return fmt.Errorf("AWS instance %q disappeared while waiting for RUNNING state", env.Get("AWS_INSTANCE_NAME"))
-		}
-		if st.Status == "RUNNING" {
-			return nil
-		}
-
-		select {
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("timed out waiting for AWS instance %q to reach RUNNING state (last status: %s)", env.Get("AWS_INSTANCE_NAME"), st.Status)
-		case <-ticker.C:
-		}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
 	}
+	if _, err := runAWS(ctx, region, "ec2", "start-instances", "--instance-ids", instanceID); err != nil {
+		return err
+	}
+	_, err := WaitUntilRunningByID(ctx, region, instanceID)
+	return err
 }
 
 // StopInstance stops a running EC2 instance.
@@ -641,16 +1059,20 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 }
 
 // DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
-// and removes its EventBridge daily stop schedule.
-func DeleteInstance(ctx context.Context, env *config.Env) error {
+// optionally waits for `aws ec2 wait instance-terminated` so attached EBS volumes
+// become available before cleanup, and removes its EventBridge daily stop schedule.
+func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
+		return err
+	}
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	if err := ValidateRegion(region); err != nil {
 		return err
 	}
 	if err := ValidateInstanceID(st.InstanceID); err != nil {
 		return err
 	}
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	if st.SpotInstanceRequestID != "" {
 		if _, err := runAWS(ctx, region, "ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", st.SpotInstanceRequestID); err != nil {
 			return fmt.Errorf("cancel spot instance request %s: %w", st.SpotInstanceRequestID, err)
@@ -660,6 +1082,11 @@ func DeleteInstance(ctx context.Context, env *config.Env) error {
 		return err
 	}
 	recordTerminatedVolumes(region, env.Get("AWS_INSTANCE_NAME"), st.VolumeIDs)
+	if waitTerminated {
+		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-terminated", "--instance-ids", st.InstanceID); err != nil {
+			return fmt.Errorf("wait for instance %s termination: %w", st.InstanceID, err)
+		}
+	}
 	return DeleteDailyStopSchedule(ctx, env)
 }
 
@@ -677,9 +1104,6 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 	seen := map[string]struct{}{}
 	for _, id := range volumeIDs {
 		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
 		if err := ValidateVolumeID(id); err != nil {
 			continue
 		}
@@ -773,7 +1197,7 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs .
 	seen := map[string]struct{}{}
 	addVolume := func(id string) {
 		id = strings.TrimSpace(id)
-		if id == "" {
+		if err := ValidateVolumeID(id); err != nil {
 			return
 		}
 		if _, ok := seen[id]; ok {
@@ -796,32 +1220,30 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs .
 		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
 	})
 	if err != nil {
-		return 0, fmt.Errorf("encode volume filters: %w", err)
-	}
-	raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
-		"--filters", string(filtersJSON))
-	if err != nil {
-		errs = append(errs, err)
+		errs = append(errs, fmt.Errorf("encode volume filters: %w", err))
 	} else {
-		var resp struct {
-			Volumes []struct {
-				VolumeId string `json:"VolumeId"`
-			} `json:"Volumes"`
-		}
-		if err := json.Unmarshal(raw, &resp); err != nil {
+		raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
+			"--filters", string(filtersJSON))
+		if err != nil {
 			errs = append(errs, err)
 		} else {
-			for _, v := range resp.Volumes {
-				addVolume(v.VolumeId)
+			var resp struct {
+				Volumes []struct {
+					VolumeId string `json:"VolumeId"`
+				} `json:"Volumes"`
+			}
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				errs = append(errs, err)
+			} else {
+				for _, v := range resp.Volumes {
+					addVolume(v.VolumeId)
+				}
 			}
 		}
 	}
 
 	deleted := 0
 	for _, volID := range toDelete {
-		if err := ValidateVolumeID(volID); err != nil {
-			continue
-		}
 		if _, err := runAWS(ctx, region, "ec2", "delete-volume", "--volume-id", volID); err != nil {
 			if isVolumeNotFoundErr(err) {
 				continue

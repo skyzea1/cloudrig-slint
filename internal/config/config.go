@@ -65,6 +65,7 @@ var Registry = []Setting{
 	{Key: "AWS_INSTANCE_TYPE", Kind: "text", Default: "g4dn.xlarge", Label: "AWS Instance Type", Group: "AWS", Note: "EC2 GPU instance type (e.g. g4dn.xlarge, g6.xlarge)."},
 	{Key: "AWS_CUSTOM_AMI", Kind: "text", Default: "", Label: "AWS Pre-Baked AMI", Group: "AWS", Note: "Optional pre-baked custom AMI ID (ami-...) for Windows mode (bypasses reinstall.sh DD/ISO when set)."},
 	{Key: "AWS_DISK_GB", Kind: "number", Default: "80", Rule: "40", Label: "AWS Disk (GB)", Group: "AWS", Note: "Root EBS volume size in GB."},
+	{Key: "AWS_GAMES_DISK_GB", Kind: "number", Default: "100", Rule: "0", Label: "AWS Games Disk (GB)", Group: "AWS", Note: "Separate persistent EBS volume for games (0 disables; survives VM destroy)."},
 	{Key: "AWS_DISK_TYPE", Kind: "choice", Default: "gp3", Rule: "gp3,gp2,io2", Label: "AWS Disk Type", Group: "AWS", Note: "gp3 (General Purpose SSD, recommended), gp2 (SSD), or io2 (Provisioned IOPS SSD)."},
 	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
 	{Key: "AWS_KEY_NAME", Kind: "text", Default: "", Label: "AWS EC2 Key Pair", Group: "AWS", Note: "Optional EC2 SSH key pair name."},
