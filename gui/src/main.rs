@@ -6,6 +6,7 @@ mod regions;
 mod settings;
 mod state;
 mod updater;
+mod validation;
 
 slint::include_modules!();
 

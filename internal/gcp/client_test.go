@@ -516,6 +516,21 @@ func TestBuildWindowsBootScriptEscaping(t *testing.T) {
 			t.Fatalf("expected tailscale.exe up to be omitted when TAILSCALE_AUTH_KEY is empty, got:\n%s", script)
 		}
 	})
+
+	t.Run("writes_updated_watchdog_config", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY":     "tskey-auth-abc123",
+				"TAILSCALE_HOSTNAME":     "my-gaming-rig",
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "8",
+			},
+		}
+		script := BuildWindowsBootScript(env)
+		if !strings.Contains(script, `"IDLE_LIMIT":25,"MAX_SESSION_HOURS":8,"BOOT_GRACE":20`) {
+			t.Fatalf("expected BuildWindowsBootScript to write updated watchdog.json, got:\n%s", script)
+		}
+	})
 }
 
 func TestBuildWindowsBootstrapScriptEscaping(t *testing.T) {
@@ -586,6 +601,36 @@ func TestEscapePowerShellSingleQuoted(t *testing.T) {
 	want := "a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bfghijkl"
 	if got := escapePowerShellSingleQuoted(in); got != want {
 		t.Fatalf("escapePowerShellSingleQuoted(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestBuildWindowsBootstrapScriptInstallsWatchdog(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-win",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "pass",
+			"GAME_IDLE_MIN":          "20",
+			"GAME_MAX_SESSION_HOURS": "4",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	required := []string{
+		`watchdog.json`,
+		`"IDLE_LIMIT":20,"MAX_SESSION_HOURS":4,"BOOT_GRACE":20`,
+		`watchdog.ps1`,
+		`schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F`,
+		`$txThreshold = [int64]204800`,
+		`$rxThreshold = [int64]10485760`,
+		`-band 1024`,
+		`$bootGrace = 20`,
+		`shutdown.exe /s /t 0 /f`,
+	}
+	for _, want := range required {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildWindowsBootstrapScript missing %q", want)
+		}
 	}
 }
 
@@ -1415,6 +1460,121 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	}
 }
 
+func newTestWatchdogGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	c := &Client{
+		Project:      "demo-proj",
+		Zone:         "asia-southeast1-b",
+		Region:       "asia-southeast1",
+		HTTP:         srv.Client(),
+		BaseURL:      srv.URL,
+		pollInterval: 5 * time.Millisecond,
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+	return c
+}
+
+func TestEnsureDailyStopSchedulePollsRegionalOp(t *testing.T) {
+	var mu sync.Mutex
+	opPolls := 0
+	created := false
+
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies":
+			created = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-1", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-create-1":
+			opPolls++
+			status := "RUNNING"
+			if opPolls >= 2 {
+				status = "DONE"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-1", "status": status})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	ref, err := c.EnsureDailyStopSchedule(context.Background(), "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur")
+	if err != nil {
+		t.Fatalf("EnsureDailyStopSchedule failed: %v", err)
+	}
+	mu.Lock()
+	gotCreated := created
+	gotPolls := opPolls
+	mu.Unlock()
+	if !gotCreated {
+		t.Fatalf("expected resourcePolicy POST")
+	}
+	if gotPolls < 2 {
+		t.Fatalf("expected regional operation to be polled until DONE, got %d polls", gotPolls)
+	}
+	wantRef := "projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop"
+	if ref != wantRef {
+		t.Fatalf("got ref %q, want %q", ref, wantRef)
+	}
+}
+
+func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "cloudrig-box-daily-stop",
+				"instanceSchedulePolicy": map[string]any{
+					"timeZone":       "UTC",
+					"vmStopSchedule": map[string]string{"schedule": "0 3 * * *"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/zones/asia-southeast1-b/instances/cloudrig-box/removeResourcePolicies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-detach-1", "status": "DONE"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/asia-southeast1-b/operations/op-detach-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-detach-1", "status": "DONE"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-del-1", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-del-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-del-1", "status": "DONE"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/resourcePolicies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-2", "status": "RUNNING"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/asia-southeast1/operations/op-create-2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-create-2", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	if _, err := c.EnsureDailyStopSchedule(context.Background(), "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur"); err != nil {
+		t.Fatalf("EnsureDailyStopSchedule drift recreate failed: %v", err)
+	}
+	mu.Lock()
+	joined := strings.Join(calls, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		"POST /projects/demo-proj/zones/asia-southeast1-b/instances/cloudrig-box/removeResourcePolicies",
+		"DELETE /projects/demo-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop",
+		"GET /projects/demo-proj/regions/asia-southeast1/operations/op-del-1",
+		"POST /projects/demo-proj/regions/asia-southeast1/resourcePolicies",
+		"GET /projects/demo-proj/regions/asia-southeast1/operations/op-create-2",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q in sequence:\n%s", want, joined)
+		}
+	}
+}
+
 func TestBuildWindowsReinstallScriptHardening(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{
@@ -1965,6 +2125,8 @@ func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies":
 			createdPolicy = true
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy"})
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/us-central1/operations/op-create-policy":
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy", "status": "DONE"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/missing":
 			http.Error(w, "not found", http.StatusNotFound)
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/missing":
@@ -2083,6 +2245,45 @@ func TestPathTraversalRejectedBeforeHTTP(t *testing.T) {
 	}
 }
 
+func TestCreateInstanceSurfacesScheduleError(t *testing.T) {
+	c := newTestWatchdogGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resourcePolicies/"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/resourcePolicies"):
+			http.Error(w, `{"error":{"message":"permission denied"}}`, http.StatusForbidden)
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+		}
+	})
+
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_INSTANCE_NAME":      "cloudrig-box",
+			"GCP_MACHINE_TYPE":       "g2-standard-4",
+			"GCP_GPU_TYPE":           "nvidia-l4",
+			"GCP_DISK_GB":            "60",
+			"GCP_GAMES_DISK_GB":      "0",
+			"GCP_DISK_TYPE":          "pd-balanced",
+			"GCP_NETWORK_TIER":       "STANDARD",
+			"GCP_SPOT":               "1",
+			"VM_OS_MODE":             "linux",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"GCP_DAILY_STOP_CRON":    "0 4 * * *",
+			"GCP_TIMEZONE":           "Asia/Kuala_Lumpur",
+		},
+	}
+
+	err := c.CreateInstance(context.Background(), env)
+	if err == nil {
+		t.Fatalf("expected CreateInstance to surface schedule creation failure, got nil")
+	}
+	if !strings.Contains(err.Error(), "configure GCP daily stop schedule") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestSecurityHardeningEmptyEnv(t *testing.T) {
 	emptyEnvPath := filepath.Join(t.TempDir(), ".env")
 	if err := os.WriteFile(emptyEnvPath, []byte(""), 0o600); err != nil {
@@ -2181,7 +2382,6 @@ func TestRejectLegacyDefaultCredentials(t *testing.T) {
 	assertNoInsecurePatterns(t, "BuildWindowsReinstallScript(legacy)", BuildWindowsReinstallScript(winEnv, true, ""))
 	assertNoInsecurePatterns(t, "BuildWindowsBootstrapScript(legacy)", BuildWindowsBootstrapScript(env))
 }
-
 func TestValidRequestsSucceedAndBuildExpectedURLs(t *testing.T) {
 	ctx := context.Background()
 	c, tr := newCaptureTestClient("demo-proj", "us-central1-a", "us-central1")
@@ -2398,7 +2598,7 @@ func TestTestConnectionOffline(t *testing.T) {
 
 func TestPollOpImmediateDone(t *testing.T) {
 	calls := 0
-	const wantURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-1"
+	wantURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-1"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if req.Method != http.MethodGet {
@@ -2421,7 +2621,7 @@ func TestPollOpImmediateDone(t *testing.T) {
 func TestPollOpMultiPollCompletion(t *testing.T) {
 	statuses := []string{"PENDING", "RUNNING", "DONE"}
 	calls := 0
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-multi"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-multi"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		idx := calls
 		if idx >= len(statuses) {
@@ -2440,7 +2640,7 @@ func TestPollOpMultiPollCompletion(t *testing.T) {
 }
 
 func TestPollOpHTTPErrorPropagation(t *testing.T) {
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-err"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-err"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusInternalServerError, `backend failure`), nil
 	})
@@ -2459,7 +2659,7 @@ func TestPollOpContextCancellation(t *testing.T) {
 	defer cancel()
 
 	calls := 0
-	const opURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-cancel"
+	opURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/operations/op-cancel"
 	c := newTestClient(func(req *http.Request) (*http.Response, error) {
 		calls++
 		if calls == 2 {
@@ -2531,7 +2731,7 @@ func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
 }
 
 func TestPostAndWait(t *testing.T) {
-	const targetURL = computeBaseURL + "/projects/test-project/zones/us-central1-a/instances/vm-1/start"
+	targetURL := computeBaseURL + "/projects/test-project/zones/us-central1-a/instances/vm-1/start"
 
 	t.Run("posts payload and waits on operation name", func(t *testing.T) {
 		var gotBody map[string]string
