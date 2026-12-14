@@ -30,7 +30,7 @@ const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
-const TOAST_DURATION: Duration = Duration::from_secs(4);
+const DEFAULT_TOAST_TIMEOUT_SECS: u64 = 4;
 const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -> Duration {
@@ -70,6 +70,125 @@ pub(crate) fn extract_parenthesized_value(text: &str) -> Option<String> {
 pub(crate) fn format_elapsed_mm_ss(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn toast_timeout_secs_from_index(idx: i32) -> u64 {
+    match idx {
+        1 => 10,
+        2 => 20,
+        3 => 0,
+        _ => DEFAULT_TOAST_TIMEOUT_SECS,
+    }
+}
+
+fn toast_timeout_index_from_secs(secs: u64) -> i32 {
+    match secs {
+        0 => 3,
+        10 => 1,
+        20 => 2,
+        _ => 0,
+    }
+}
+
+fn parse_toast_timeout_secs(raw: &str) -> u64 {
+    match raw.trim().parse::<u64>() {
+        Ok(0) => 0,
+        Ok(10) => 10,
+        Ok(20) => 20,
+        Ok(4) => 4,
+        _ => DEFAULT_TOAST_TIMEOUT_SECS,
+    }
+}
+
+struct ToastTimer {
+    expires_at: Option<Instant>,
+    remaining: Option<Duration>,
+    paused: bool,
+    timeout_secs: u64,
+}
+
+impl ToastTimer {
+    fn new() -> Self {
+        Self {
+            expires_at: None,
+            remaining: None,
+            paused: false,
+            timeout_secs: DEFAULT_TOAST_TIMEOUT_SECS,
+        }
+    }
+
+    fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
+    }
+
+    fn set_timeout_secs(&mut self, secs: u64) {
+        self.timeout_secs = secs;
+        if secs == 0 {
+            self.expires_at = None;
+            self.remaining = None;
+        }
+    }
+
+    fn show(&mut self, ok: bool, already_paused: bool, now: Instant) {
+        self.paused = already_paused;
+        self.remaining = None;
+        if !ok || self.timeout_secs == 0 {
+            // Error toasts and disabled auto-dismiss stay visible until dismissed.
+            self.expires_at = None;
+        } else {
+            let duration = Duration::from_secs(self.timeout_secs);
+            if already_paused {
+                self.expires_at = None;
+                self.remaining = Some(duration);
+            } else {
+                self.expires_at = Some(now + duration);
+            }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            if let Some(exp) = self.expires_at.take() {
+                self.remaining = Some(exp.saturating_duration_since(now));
+            }
+        } else if let Some(rem) = self.remaining.take() {
+            if self.timeout_secs > 0 {
+                self.expires_at = Some(now + rem);
+            }
+        }
+    }
+
+    fn dismiss(&mut self) {
+        self.expires_at = None;
+        self.remaining = None;
+        self.paused = false;
+    }
+
+    fn next_timeout(&self, now: Instant) -> Option<Duration> {
+        if self.paused {
+            return None;
+        }
+        self.expires_at
+            .map(|exp| exp.saturating_duration_since(now))
+    }
+
+    fn check_expired(&mut self, now: Instant) -> bool {
+        if self.paused {
+            return false;
+        }
+        if let Some(exp) = self.expires_at {
+            if now >= exp {
+                self.expires_at = None;
+                self.remaining = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 thread_local! {
@@ -506,7 +625,8 @@ pub struct AppController {
     env_path: String,
     log_filter_index: i32,
     log_newest_first: bool,
-    toast_timer: Timer,
+    toast_timer: ToastTimer,
+    toast_slint_timer: Timer,
     logs: LogBuffer,
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
@@ -581,7 +701,8 @@ impl AppController {
             env_path: ".env".into(),
             log_filter_index: 0,
             log_newest_first: true,
-            toast_timer: Timer::default(),
+            toast_timer: ToastTimer::new(),
+            toast_slint_timer: Timer::default(),
             logs: LogBuffer::new(MAX_LOG_LINES),
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
@@ -873,8 +994,36 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_toast(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().toast_timer.stop();
-                    ui.global::<AppState>().set_toast_visible(false);
+                    let mut c = ctrl.borrow_mut();
+                    c.toast_timer.dismiss();
+                    c.toast_slint_timer.stop();
+                    let state = ui.global::<AppState>();
+                    state.set_toast_visible(false);
+                    state.set_toast_paused(false);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_set_toast_paused(move |paused| {
+                if let Some(ui) = weak.upgrade() {
+                    let now = Instant::now();
+                    ui.global::<AppState>().set_toast_paused(paused);
+                    let mut c = ctrl.borrow_mut();
+                    c.toast_timer.set_paused(paused, now);
+                    c.sync_toast_slint_timer(&ui, now);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_toast_timeout(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().select_toast_timeout(&ui, idx);
                 }
             });
         }
@@ -2035,6 +2184,14 @@ impl AppController {
                 let key_count = map.len();
                 let dirty = DirtySections::from_state(&ui.global::<AppState>());
                 Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                let toast_secs = parse_toast_timeout_secs(
+                    self.config
+                        .get("UI_TOAST_TIMEOUT_SEC")
+                        .map(|s| s.as_str())
+                        .unwrap_or("4"),
+                );
+                self.toast_timer.set_timeout_secs(toast_secs);
+                self.sync_toast_slint_timer(ui, Instant::now());
                 if !dirty.gcp {
                     self.selected_gpu_count = Self::parse_gpu_count(
                         self.config
@@ -2493,7 +2650,10 @@ impl AppController {
                 let state = ui.global::<AppState>();
                 let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
                 state.set_update_progress(frac);
-                state.set_update_progress_percent(percent as i32);
+                let pct = percent as i32;
+                if state.get_update_progress_percent() != pct {
+                    state.set_update_progress_percent(pct);
+                }
                 let detail = if total_bytes > 0 {
                     let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
                     let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
@@ -2557,7 +2717,10 @@ impl AppController {
                 let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
                 state.set_dep_installing_name(tool_name.into());
                 state.set_dep_install_progress(frac);
-                state.set_dep_install_percent(percent as i32);
+                let pct = percent as i32;
+                if state.get_dep_install_percent() != pct {
+                    state.set_dep_install_percent(pct);
+                }
                 state.set_dep_install_text(stage.clone().into());
                 state.set_banner_ok(true);
                 state.set_banner_text(stage.into());
@@ -3832,16 +3995,76 @@ impl AppController {
 
     fn show_toast(&mut self, ui: &AppWindow, ok: bool, message: impl Into<String>) {
         let state = ui.global::<AppState>();
+        let already_paused = state.get_toast_visible() && state.get_toast_paused();
         state.set_toast_ok(ok);
         state.set_toast_text(message.into().into());
         state.set_toast_visible(true);
+        let now = Instant::now();
+        state.set_toast_paused(already_paused);
+        self.toast_timer.show(ok, already_paused, now);
+        self.sync_toast_slint_timer(ui, now);
+    }
+
+    fn sync_toast_slint_timer(&mut self, ui: &AppWindow, now: Instant) {
+        let Some(delay) = self.toast_timer.next_timeout(now) else {
+            self.toast_slint_timer.stop();
+            return;
+        };
+        if delay.is_zero() {
+            self.handle_toast_timer_fired(ui);
+            return;
+        }
         let ui_weak = ui.as_weak();
-        self.toast_timer
-            .start(TimerMode::SingleShot, TOAST_DURATION, move || {
-                if let Some(window) = ui_weak.upgrade() {
-                    window.global::<AppState>().set_toast_visible(false);
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        self.toast_slint_timer
+            .start(TimerMode::SingleShot, delay, move || {
+                if let (Some(window), Some(ctrl_rc)) = (ui_weak.upgrade(), ctrl_weak.upgrade()) {
+                    ctrl_rc.borrow_mut().handle_toast_timer_fired(&window);
                 }
             });
+    }
+
+    fn handle_toast_timer_fired(&mut self, ui: &AppWindow) {
+        let now = Instant::now();
+        if self.toast_timer.check_expired(now) {
+            self.toast_slint_timer.stop();
+            let state = ui.global::<AppState>();
+            state.set_toast_visible(false);
+            state.set_toast_paused(false);
+        } else {
+            self.sync_toast_slint_timer(ui, now);
+        }
+    }
+
+    fn select_toast_timeout(&mut self, ui: &AppWindow, idx: i32) {
+        let secs = toast_timeout_secs_from_index(idx);
+        let normalized_idx = toast_timeout_index_from_secs(secs);
+        self.toast_timer.set_timeout_secs(secs);
+        self.sync_toast_slint_timer(ui, Instant::now());
+        ui.global::<AppState>()
+            .set_toast_timeout_index(normalized_idx);
+        let val = secs.to_string();
+        self.config
+            .insert("UI_TOAST_TIMEOUT_SEC".into(), val.clone());
+        let label = if secs == 0 {
+            "Off (manual dismiss)".to_string()
+        } else {
+            format!("{secs}s")
+        };
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Notification auto-dismiss timeout set to {label}."),
+        );
+        self.save_entries(
+            ui,
+            "notifications",
+            "Notification Settings",
+            vec![("UI_TOAST_TIMEOUT_SEC".into(), val)],
+            false,
+        );
     }
 
     fn save_entries(
@@ -4114,6 +4337,7 @@ impl AppController {
             streaming: Self::streaming_settings_from_state(&state),
             safety: Self::safety_settings_from_state(&state),
             github_token: clean_gh.clone(),
+            ui_toast_timeout_sec: self.toast_timer.timeout_secs().to_string(),
         };
         let entries = settings::serialize_all_settings(&all);
         self.apply_config_entries(&entries);
@@ -4253,6 +4477,8 @@ impl AppController {
                 state.set_github_token(updater::read_github_token().into());
             }
         }
+        let toast_secs = parse_toast_timeout_secs(&get("UI_TOAST_TIMEOUT_SEC", "4"));
+        state.set_toast_timeout_index(toast_timeout_index_from_secs(toast_secs));
     }
 
     fn fx_rate(&self) -> f64 {
@@ -6955,6 +7181,9 @@ pub(crate) fn estimate_vm_hourly_usd(
 }
 
 #[cfg(test)]
+pub(crate) use tests::run_on_slint_thread;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::{AwsPreset, GcpPreset};
@@ -7019,7 +7248,7 @@ mod tests {
         }
     }
 
-    fn run_on_slint_thread<F>(f: F)
+    pub(crate) fn run_on_slint_thread<F>(f: F)
     where
         F: FnOnce(AppWindow) + Send + 'static,
     {
@@ -8741,6 +8970,129 @@ exit /b 0\r\n",
         eprintln!(
             "600-line burst timing: before={before_elapsed:?}, after={after_elapsed:?} ({:.1}x faster)",
             before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+
+    #[test]
+    fn error_toast_never_auto_dismisses() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        timer.show(false, false, t0);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(4)));
+        assert!(!timer.check_expired(t0 + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn success_toast_auto_dismisses_after_configured_timeout() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        timer.show(true, false, t0);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(3)));
+        assert!(timer.check_expired(t0 + Duration::from_secs(4)));
+        assert!(!timer.check_expired(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn success_toast_pauses_and_resumes_remaining_duration() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        timer.show(true, false, t0);
+
+        // Hover/focus after 1 second -> 3 seconds remain
+        let t1 = t0 + Duration::from_secs(1);
+        timer.set_paused(true, t1);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(10)));
+
+        // Unhover/blur at t=10s -> should expire at t=13s
+        let t2 = t0 + Duration::from_secs(10);
+        timer.set_paused(false, t2);
+        assert!(!timer.check_expired(t2 + Duration::from_secs(2)));
+        assert!(timer.check_expired(t2 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn success_toast_shown_while_already_paused_waits_for_resume() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        timer.show(true, true, t0);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(20)));
+
+        let t1 = t0 + Duration::from_secs(20);
+        timer.set_paused(false, t1);
+        assert!(!timer.check_expired(t1 + Duration::from_secs(3)));
+        assert!(timer.check_expired(t1 + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn disabling_auto_dismiss_keeps_success_toasts_persistent() {
+        let mut timer = ToastTimer::new();
+        timer.set_timeout_secs(0);
+        let t0 = Instant::now();
+        timer.show(true, false, t0);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(3600)));
+
+        // Also cancels expiration if toggled off while active
+        timer.set_timeout_secs(10);
+        timer.show(true, false, t0);
+        timer.set_timeout_secs(0);
+        assert!(!timer.check_expired(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn dismiss_resets_timer_state() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        timer.show(true, false, t0);
+        timer.set_paused(true, t0 + Duration::from_secs(1));
+        timer.dismiss();
+        assert!(!timer.paused);
+        assert!(timer.expires_at.is_none());
+        assert!(timer.remaining.is_none());
+        assert!(!timer.check_expired(t0 + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn next_timeout_tracks_active_paused_and_disabled_states() {
+        let mut timer = ToastTimer::new();
+        let t0 = Instant::now();
+        assert_eq!(timer.next_timeout(t0), None);
+
+        // Error toast has no scheduled timeout
+        timer.show(false, false, t0);
+        assert_eq!(timer.next_timeout(t0), None);
+
+        // Success toast schedules configured duration
+        timer.show(true, false, t0);
+        assert_eq!(timer.next_timeout(t0), Some(Duration::from_secs(4)));
+        assert_eq!(
+            timer.next_timeout(t0 + Duration::from_secs(1)),
+            Some(Duration::from_secs(3))
+        );
+
+        // Pausing stops the scheduled timeout; resuming returns remaining duration
+        timer.set_paused(true, t0 + Duration::from_secs(1));
+        assert_eq!(timer.next_timeout(t0 + Duration::from_secs(2)), None);
+        timer.set_paused(false, t0 + Duration::from_secs(10));
+        assert_eq!(
+            timer.next_timeout(t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(3))
+        );
+
+        // Disabling auto-dismiss cancels any pending timeout
+        timer.set_timeout_secs(0);
+        assert_eq!(timer.next_timeout(t0 + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn timeout_index_mapping_round_trips() {
+        for (idx, secs) in [(0, 4), (1, 10), (2, 20), (3, 0)] {
+            assert_eq!(toast_timeout_secs_from_index(idx), secs);
+            assert_eq!(toast_timeout_index_from_secs(secs), idx);
+            assert_eq!(parse_toast_timeout_secs(&secs.to_string()), secs);
+        }
+        assert_eq!(
+            parse_toast_timeout_secs("invalid"),
+            DEFAULT_TOAST_TIMEOUT_SECS
         );
     }
 

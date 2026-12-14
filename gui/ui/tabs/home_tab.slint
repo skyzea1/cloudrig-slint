@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -86,6 +86,8 @@ export component HomeTab inherits VerticalLayout {
 
     // Card 1: Hero Cloud Rig Launchpad
     Card {
+        accessible-title: "\{AppState.provider-short} Cloud Rig";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
@@ -94,12 +96,9 @@ export component HomeTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                Text {
+                SectionHeading {
                     text: "\{AppState.provider-short} Cloud Rig";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 2;
                 }
 
                 if AppState.active-target-name != "" : Rectangle {
@@ -538,11 +537,11 @@ export component HomeTab inherits VerticalLayout {
 
     // Card 2: Compact Companion Card — Quick Launch & Pairing
     Card {
-        Text {
+        accessible-title: "Quick Launch & Pairing";
+
+        SectionHeading {
             text: "Quick Launch & Pairing";
-            color: Theme.text-primary;
-            font-size: Theme.font-subhead;
-            font-weight: 700;
+            level: 3;
         }
 
         // Top Row: Own PC / Home Server

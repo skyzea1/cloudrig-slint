@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -52,13 +52,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // GCP Card (shown when GCP Spot GPU is active)
         if AppState.provider-index == 0 : Card {
+            accessible-title: "Google Cloud (GCP)";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Google Cloud (GCP)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    SectionHeading { text: "Google Cloud (GCP)"; level: 3; }
                     Text {
                         text: "Authentication, project ID, instance naming, and network tier for GCP Compute Engine Spot GPU VMs.";
                         color: Theme.text-muted;
@@ -160,13 +162,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // AWS Card (shown when AWS Spot GPU is active)
         if AppState.provider-index == 1 : Card {
+            accessible-title: "Amazon Web Services (AWS)";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Amazon Web Services (AWS)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    SectionHeading { text: "Amazon Web Services (AWS)"; level: 3; }
                     Text {
                         text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential setup.";
                         color: Theme.text-muted;
@@ -226,13 +230,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // Windows 11 Pro (Automated Setup) Card
         if AppState.vm-os-mode-index == 1 : Card {
+            accessible-title: "Windows 11 Pro (Automated Setup)";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Windows 11 Pro (Automated Setup)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    SectionHeading { text: "Windows 11 Pro (Automated Setup)"; level: 3; }
                     Text {
                         text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
                         color: Theme.text-muted;
@@ -289,13 +295,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // Own PC Card
         Card {
+            accessible-title: "Own PC / Home Server ($0.00/hr Streaming)";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Own PC / Home Server ($0.00/hr Streaming)"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    SectionHeading { text: "Own PC / Home Server ($0.00/hr Streaming)"; level: 3; }
                     Text {
                         text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
                         color: Theme.text-muted;
@@ -345,13 +353,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // Tailscale & Moonlight Card
         Card {
+            accessible-title: "Tailscale & Moonlight Streaming";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
                     spacing: 2px;
-                    Text { text: "Tailscale & Moonlight Streaming"; color: Theme.text-primary; font-size: Theme.font-subhead; font-weight: 700; }
+                    SectionHeading { text: "Tailscale & Moonlight Streaming"; level: 3; }
                     Text {
                         text: "Private VPN mesh connection and Moonlight video stream quality (lower bitrate reduces cloud egress cost).";
                         color: Theme.text-muted;
@@ -530,16 +540,15 @@ export component ConfigTab inherits VerticalLayout {
 
         // GitHub Token Card (with live inline verification status)
         Card {
+            accessible-title: "GitHub Token (Private Repo 1-Click Updates)";
+
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                Text {
+                SectionHeading {
                     text: "GitHub Token (Private Repo 1-Click Updates)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
 
                 HorizontalLayout {
@@ -607,6 +616,34 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
+        // Notifications & Accessibility Card
+        Card {
+            accessible-title: "Notifications & Accessibility";
+
+            VerticalLayout {
+                spacing: 2px;
+                SectionHeading {
+                    text: "Notifications & Accessibility";
+                    level: 3;
+                }
+                Text {
+                    text: "Control how long success toast notifications stay visible. Error notifications always remain until dismissed.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+            }
+
+            LabeledComboBox {
+                label: "Success Toast Auto-Dismiss";
+                hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
+                current-index <=> AppState.toast-timeout-index;
+                selected => { AppLogic.select-toast-timeout(AppState.toast-timeout-index); }
+            }
+        }
     }
 
     // SECTION 1: Tools & Updates
@@ -615,16 +652,14 @@ export component ConfigTab inherits VerticalLayout {
         alignment: start;
 
         Card {
+            accessible-title: "CloudRig Updates (Current: \{AppState.app-version})";
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                Text {
+                SectionHeading {
                     text: "CloudRig Updates (Current: \{AppState.app-version})";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
 
                 HorizontalLayout {
@@ -689,22 +724,14 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                Rectangle {
+                ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    background: Theme.bg-input;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.update-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
+                    progress: AppState.update-progress;
+                    percent: AppState.update-progress-percent;
+                    label: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update";
                 }
             }
 
@@ -722,14 +749,13 @@ export component ConfigTab inherits VerticalLayout {
         }
 
         Card {
+            accessible-title: "Windows Dependencies";
+
             HorizontalLayout {
                 alignment: space-between;
-                Text {
+                SectionHeading {
                     text: "Windows Dependencies";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 ActionButton {
                     text: "Recheck";
@@ -758,82 +784,66 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                Rectangle {
+                ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    background: Theme.bg-input;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        height: 100%;
-                        width: parent.width * AppState.dep-install-progress;
-                        border-radius: 4px;
-                        background: Theme.accent-sky;
-                    }
+                    progress: AppState.dep-install-progress;
+                    percent: AppState.dep-install-percent;
+                    label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}";
                 }
             }
 
-            Rectangle {
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-md;
+            DataTable {
+                label: "Windows Dependencies";
+                description: "Columns: Tool, Status, Location / Notes, Action";
+                row-count: AppState.dep-rows.length;
 
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
+                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
+                }
 
+                for d[idx] in AppState.dep-rows : DataTableRow {
+                    row-index: idx;
+                    row-padding: 6px;
+                    row-label: "Tool: \{d.name}, Status: \{d.broken ? "Broken" : d.installed ? "Installed" : "Missing"}";
+                    row-description: "Location / Notes: \{d.detail}, Action: \{((!d.installed || d.broken) && d.winget-id != "") ? (d.broken ? "Reinstall" : "Install (winget)") : "None"}";
+
+                    Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
                     HorizontalLayout {
-                        padding: 6px;
-                        spacing: 8px;
-                        Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
-                        Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                        Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
-                        Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
+                        width: 90px;
+                        alignment: start;
+                        StatusPill {
+                            text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
+                            accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
+                            bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                        }
                     }
-
-                    for d[idx] in AppState.dep-rows : Rectangle {
-                        background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
-                        border-radius: Theme.radius-sm;
-
-                        HorizontalLayout {
-                            padding: 6px;
-                            spacing: 8px;
-                            Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
-                            HorizontalLayout {
-                                width: 90px;
-                                alignment: start;
-                                StatusPill {
-                                    text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
-                                    accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
-                                    bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
-                                }
-                            }
-                            Text {
-                                text: d.detail;
-                                color: d.broken ? Theme.accent-red : Theme.text-muted;
-                                font-size: Theme.font-xs;
-                                horizontal-stretch: 1;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            HorizontalLayout {
-                                width: 130px;
-                                alignment: end;
-                                if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
-                                    text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
-                                        ? "Installing... \{AppState.dep-install-percent}%"
-                                        : (d.broken ? "Reinstall" : "Install (winget)");
-                                    variant: d.broken ? "primary" : "secondary";
-                                    compact: true;
-                                    enabled: !AppState.busy && !AppState.dep-installing;
-                                    clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
-                                }
-                            }
+                    Text {
+                        text: d.detail;
+                        color: d.broken ? Theme.accent-red : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    HorizontalLayout {
+                        width: 130px;
+                        alignment: end;
+                        if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
+                            text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                                ? "Installing... \{AppState.dep-install-percent}%"
+                                : (d.broken ? "Reinstall" : "Install (winget)");
+                            variant: d.broken ? "primary" : "secondary";
+                            compact: true;
+                            enabled: !AppState.busy && !AppState.dep-installing;
+                            clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                         }
                     }
                 }

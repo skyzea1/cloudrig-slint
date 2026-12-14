@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, ActionButton, SegmentedOption, StatusPill } from "../components.slint";
+import { SectionHeading, ActionButton, SegmentedOption, StatusPill } from "../components.slint";
 
 export component LogsTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -15,11 +15,9 @@ export component LogsTab inherits VerticalLayout {
         VerticalLayout {
             spacing: 2px;
             horizontal-stretch: 1;
-            Text {
+            SectionHeading {
                 text: "Live System & Backend Logs";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
+                level: 2;
             }
             Text {
                 text: "Unified frontend UI, config persistence, and backend CLI diagnostics · Config: \{AppState.env-path}";
@@ -148,6 +146,8 @@ export component LogsTab inherits VerticalLayout {
         border-width: 1px;
         border-radius: Theme.radius-lg;
         vertical-stretch: 1;
+        accessible-role: groupbox;
+        accessible-label: "System & Backend Log Output";
 
         VerticalLayout {
             padding: Theme.space-lg;
