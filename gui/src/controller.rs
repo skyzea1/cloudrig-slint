@@ -350,6 +350,8 @@ pub struct AppController {
     provider: Provider,
     currency: Currency,
     backend_ok: bool,
+    backend_bin_path: String,
+    copying_logs: bool,
     busy: bool,
     pending_action: Option<PendingAction>,
     updating: bool,
@@ -401,11 +403,12 @@ pub struct AppController {
 impl AppController {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let backend_ok = backend::backend_is_available();
         Self {
             provider: Provider::Gcp,
             currency: Currency::Myr,
-            backend_ok,
+            backend_ok: false,
+            backend_bin_path: String::new(),
+            copying_logs: false,
             busy: false,
             pending_action: None,
             updating: false,
@@ -472,19 +475,9 @@ impl AppController {
             state.set_hours_per_week(ctrl.hours_per_week);
             state.set_github_token(updater::read_github_token().into());
 
-            if !ctrl.backend_ok {
-                state.set_banner_ok(false);
-                state.set_banner_text(
-                    "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
-                );
-            } else {
-                state.set_banner_ok(true);
-                state.set_banner_text("Syncing cloud status & configuration...".into());
-                backend::fetch_config(ctrl.tx.clone());
-                backend::fetch_deps(ctrl.tx.clone());
-                backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
-                backend::fetch_gcp_discover(ctrl.tx.clone());
-            }
+            state.set_banner_ok(true);
+            state.set_banner_text("Checking CloudRig backend...".into());
+            backend::check_backend_async(ctrl.tx.clone());
 
             updater::check_for_updates(
                 ctrl.tx.clone(),
@@ -496,15 +489,6 @@ impl AppController {
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
-            let startup_level = if ctrl.backend_ok { "ui" } else { "error" };
-            let startup_msg = format!(
-                "CloudRig {} started (provider={}, backend={}, bin={})",
-                APP_VERSION,
-                ctrl.provider.short_label(),
-                if ctrl.backend_ok { "ready" } else { "missing" },
-                backend::find_backend().display()
-            );
-            ctrl.push_ui_log(ui, startup_level, startup_msg);
         }
 
         Self::bind_callbacks(ui, &controller);
@@ -1546,6 +1530,66 @@ impl AppController {
     fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
         let mut logs_dirty = false;
         match ev {
+            BackendEvent::BackendChecked {
+                available,
+                bin_path,
+            } => {
+                self.backend_ok = available;
+                self.backend_bin_path = bin_path;
+                let state = ui.global::<AppState>();
+                state.set_backend_ok(available);
+                if !available {
+                    state.set_banner_ok(false);
+                    state.set_banner_text(
+                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
+                    );
+                } else {
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Syncing cloud status & configuration...".into());
+                    backend::fetch_config(self.tx.clone());
+                    backend::fetch_deps(self.tx.clone());
+                    backend::fetch_status(self.tx.clone(), self.provider);
+                    match self.provider {
+                        Provider::Gcp => {
+                            backend::fetch_gcp_discover(self.tx.clone());
+                        }
+                        Provider::Aws => {
+                            backend::fetch_aws_discover(self.tx.clone());
+                        }
+                    }
+                }
+                let startup_level = if self.backend_ok { "ui" } else { "error" };
+                let startup_msg = format!(
+                    "CloudRig {} started (provider={}, backend={}, bin={})",
+                    APP_VERSION,
+                    self.provider.short_label(),
+                    if self.backend_ok { "ready" } else { "missing" },
+                    self.backend_bin_path
+                );
+                logs_dirty |= self.append_ui_log(startup_level, startup_msg);
+            }
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                self.copying_logs = false;
+                let state = ui.global::<AppState>();
+                if ok {
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Copied system & backend logs to clipboard.".into());
+                    logs_dirty |= self.append_ui_log(
+                        "ok",
+                        format!("Copied {line_count} log lines to clipboard."),
+                    );
+                } else {
+                    let err = error.unwrap_or_else(|| "unknown clipboard error".into());
+                    state.set_banner_ok(false);
+                    state.set_banner_text(format!("Failed to copy logs: {err}").into());
+                    logs_dirty |=
+                        self.append_ui_log("error", format!("Clipboard copy failed: {err}"));
+                }
+            }
             BackendEvent::ConfigPathLoaded(path) => {
                 self.env_path = path.clone();
                 ui.global::<AppState>().set_env_path(path.into());
@@ -4721,12 +4765,16 @@ impl AppController {
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
         let state = ui.global::<AppState>();
-        let backend_bin = backend::find_backend().display().to_string();
+        let backend_bin = if self.backend_bin_path.is_empty() {
+            "unknown"
+        } else {
+            self.backend_bin_path.as_str()
+        };
         let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
         Self::format_diagnostics_bundle_from_fields(
             APP_VERSION,
             &self.env_path,
-            &backend_bin,
+            backend_bin,
             self.provider.short_label(),
             &state.get_vm_state(),
             &state.get_vm_location(),
@@ -4740,27 +4788,16 @@ impl AppController {
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
-        if self.logs.is_empty() {
+        if self.logs.is_empty() || self.copying_logs {
             return;
         }
+        self.copying_logs = true;
         let bundle = self.format_diagnostics_bundle(ui);
+        let line_count = self.logs.len();
         let state = ui.global::<AppState>();
-        match backend::copy_text_to_clipboard(&bundle) {
-            Ok(()) => {
-                state.set_banner_ok(true);
-                state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                self.push_ui_log(
-                    ui,
-                    "ok",
-                    format!("Copied {} log lines to clipboard.", self.logs.len()),
-                );
-            }
-            Err(err) => {
-                state.set_banner_ok(false);
-                state.set_banner_text(format!("Failed to copy logs: {err}").into());
-                self.push_ui_log(ui, "error", format!("Clipboard copy failed: {err}"));
-            }
-        }
+        state.set_banner_ok(true);
+        state.set_banner_text("Copying system & backend logs to clipboard...".into());
+        backend::copy_text_to_clipboard_async(self.tx.clone(), bundle, line_count);
     }
 
     fn download_logs(&mut self, ui: &AppWindow) {
@@ -5003,6 +5040,22 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn app_controller_new_is_non_blocking_and_initializes_async_fields() {
+        let start = Instant::now();
+        let ctrl = AppController::new();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "AppController::new() blocked for {:?}",
+            elapsed
+        );
+        assert!(!ctrl.backend_ok);
+        assert!(ctrl.backend_bin_path.is_empty());
+        assert!(!ctrl.copying_logs);
+    }
 
     struct TestPlatform;
 
@@ -5269,8 +5322,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let mut ctrl = AppController::new();
-            assert!(ctrl.backend_ok, "fake backend should be detected");
+            let mut ctrl = new_test_controller();
             ctrl.provider = Provider::Gcp;
             fake.clear_log();
 
@@ -5301,8 +5353,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let mut ctrl = AppController::new();
-            assert!(ctrl.backend_ok);
+            let mut ctrl = new_test_controller();
             ctrl.provider = Provider::Gcp;
             fake.clear_log();
 
@@ -5373,8 +5424,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let ctrl = Rc::new(RefCell::new(AppController::new()));
-            assert!(ctrl.borrow().backend_ok);
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
             ctrl.borrow_mut().provider = Provider::Gcp;
             AppController::bind_callbacks(&ui, &ctrl);
             fake.clear_log();

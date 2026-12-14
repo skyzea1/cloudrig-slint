@@ -415,6 +415,15 @@ pub struct NdjsonEvent {
 
 #[derive(Debug)]
 pub enum BackendEvent {
+    BackendChecked {
+        available: bool,
+        bin_path: String,
+    },
+    ClipboardCopied {
+        ok: bool,
+        line_count: usize,
+        error: Option<String>,
+    },
     ConfigLoaded(BTreeMap<String, String>),
     ConfigPathLoaded(String),
     SettingsSaved {
