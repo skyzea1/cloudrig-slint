@@ -597,6 +597,88 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
 
+                        // Target VM Identity Summary
+                        Rectangle {
+                            background: Theme.bg-input;
+                            border-color: Theme.accent-red;
+                            border-width: 1px;
+                            border-radius: Theme.radius-sm;
+                            vertical-stretch: 0;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: "TARGET VM TO DELETE";
+                                    color: Theme.accent-red;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 700;
+                                    letter-spacing: 0.6px;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-sm;
+                                    Text {
+                                        text: "Name:";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: AppState.active-target-name != "" ? AppState.active-target-name : "—";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-sm;
+                                        font-weight: 700;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if AppState.active-target-source != "" : Text {
+                                        text: AppState.active-target-source;
+                                        color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space-sm;
+                                    Text {
+                                        text: AppState.provider-index == 0 ? "Zone:" : "Region:";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: AppState.active-target-location != "" ? AppState.active-target-location : AppState.vm-location;
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if AppState.provider-index == 1 || AppState.active-target-instance-id != "" : HorizontalLayout {
+                                    spacing: Theme.space-sm;
+                                    Text {
+                                        text: "Instance ID:";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: AppState.active-target-instance-id != "" ? AppState.active-target-instance-id : "—";
+                                        color: Theme.text-secondary;
+                                        font-size: Theme.font-xs;
+                                        font-family: "Consolas";
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
                         Text {
                             text: AppState.destroy-include-resources
                                 ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."

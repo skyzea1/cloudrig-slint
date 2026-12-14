@@ -5,8 +5,9 @@ use crate::regions::{
 };
 use crate::settings;
 use crate::state::{
-    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, Currency, DepStatus,
-    GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
+    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo, Currency,
+    DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo,
+    UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -142,6 +143,15 @@ where
             }
         })
         .expect("failed to spawn backend-event-relay thread")
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVmTarget {
+    name: String,
+    location: String,
+    instance_id: String,
+    is_selected: bool,
+    discovered: Option<CloudVmInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,11 +413,16 @@ impl LogBuffer {
 
 pub struct AppController {
     provider: Provider,
+    provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
     backend_bin_path: String,
     copying_logs: bool,
     action_in_flight: bool,
+    cloud_synced: bool,
+    cloud_syncing: bool,
+    status_synced: bool,
+    discovery_synced: bool,
     saving_config_count: usize,
     dep_installing: bool,
     post_save_action: PostSaveAction,
@@ -448,7 +463,6 @@ pub struct AppController {
     active_process: Option<Arc<backend::ActiveProcess>>,
     next_action_id: u64,
     active_action_id: Option<u64>,
-    provider_generation: u64,
     status_in_flight_gen: [Option<u64>; 2],
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
@@ -475,11 +489,16 @@ impl AppController {
         let (tx, rx) = mpsc::channel();
         Self {
             provider: Provider::Gcp,
+            provider_generation: 1,
             currency: Currency::Myr,
             backend_ok: false,
             backend_bin_path: String::new(),
             copying_logs: false,
             action_in_flight: false,
+            cloud_synced: false,
+            cloud_syncing: true,
+            status_synced: false,
+            discovery_synced: false,
             saving_config_count: 0,
             dep_installing: false,
             post_save_action: PostSaveAction::None,
@@ -518,7 +537,6 @@ impl AppController {
             active_process: None,
             next_action_id: 0,
             active_action_id: None,
-            provider_generation: 1,
             status_in_flight_gen: [None, None],
             status_poll_timer: Timer::default(),
             boot_elapsed_timer: Timer::default(),
@@ -556,6 +574,8 @@ impl AppController {
             state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
             state.set_app_version(APP_VERSION.into());
             state.set_backend_ok(ctrl.backend_ok);
+            state.set_cloud_synced(ctrl.cloud_synced);
+            state.set_cloud_syncing(ctrl.cloud_syncing);
             state.set_provider_index(ctrl.provider.to_index());
             state.set_currency_index(0);
             state.set_hours_per_week(ctrl.hours_per_week);
@@ -828,7 +848,11 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
-                    c.start_boot_wait_action(&ui, vec![p, "open".into()], "Start & Play");
+                    let target = c.active_vm_target();
+                    let mut args = vec![p, "open".into()];
+                    c.append_target_flags(&mut args, &target);
+                    let label = format!("Start & Play ({})", target.name);
+                    c.start_boot_wait_action(&ui, args, &label);
                 }
             });
         }
@@ -850,7 +874,11 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
-                    c.start_action(&ui, vec![p, "stop".into()], "Stop Box");
+                    let target = c.active_vm_target();
+                    let mut args = vec![p, "stop".into()];
+                    c.append_target_flags(&mut args, &target);
+                    let label = format!("Stop VM ({})", target.name);
+                    c.start_action(&ui, args, &label);
                 }
             });
         }
@@ -872,14 +900,16 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
+                    let target = c.active_vm_target();
                     let mut args = vec![p, "destroy".into()];
                     let label = if include_resources {
                         args.push("--include-disks".into());
-                        "Delete VM & Related Resources"
+                        format!("Delete VM & Related Resources ({})", target.name)
                     } else {
-                        "Delete VM"
+                        format!("Delete VM ({})", target.name)
                     };
-                    c.start_action(&ui, args, label);
+                    c.append_target_flags(&mut args, &target);
+                    c.start_action(&ui, args, &label);
                 }
             });
         }
@@ -930,7 +960,9 @@ impl AppController {
                     } else {
                         Some(name_str)
                     };
+                    c.update_running_since_for_active_target(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
+                    c.sync_hero_metrics(&ui);
                     c.sync_cost_estimator(&ui);
                 }
             });
@@ -980,12 +1012,21 @@ impl AppController {
             logic.on_check_bootstrap(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    let target = c.active_vm_target();
+                    let mut target_args = Vec::new();
+                    c.append_target_flags(&mut target_args, &target);
                     let state = ui.global::<AppState>();
                     state.set_checking_bootstrap(true);
                     state.set_banner_ok(true);
-                    state.set_banner_text("Checking live VM bootstrap logs...".into());
-                    c.push_ui_log(&ui, "ui", "Checking live VM bootstrap status...");
-                    backend::fetch_bootstrap(c.tx.clone());
+                    state.set_banner_text(
+                        format!("Checking live VM bootstrap logs for {}...", target.name).into(),
+                    );
+                    c.push_ui_log(
+                        &ui,
+                        "ui",
+                        format!("Checking live VM bootstrap status for {}...", target.name),
+                    );
+                    backend::fetch_bootstrap(c.tx.clone(), target_args);
                 }
             });
         }
@@ -995,11 +1036,12 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_bake_gcp_image(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "image".into(), "create".into()],
-                        "Save Custom GCP Image",
-                    );
+                    let mut c = ctrl.borrow_mut();
+                    let target = c.active_vm_target();
+                    let mut args = vec!["gcp".into(), "image".into(), "create".into()];
+                    c.append_target_flags(&mut args, &target);
+                    let label = format!("Save Custom GCP Image ({})", target.name);
+                    c.start_action(&ui, args, &label);
                 }
             });
         }
@@ -1361,7 +1403,9 @@ impl AppController {
                         }
                     };
                     ui.global::<AppState>().set_selected_estimator_vm_index(idx);
+                    c.update_running_since_for_active_target(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
+                    c.sync_hero_metrics(&ui);
                     c.sync_cost_estimator(&ui);
                 }
             });
@@ -1752,6 +1796,8 @@ impl AppController {
                 let state = ui.global::<AppState>();
                 state.set_backend_ok(available);
                 if !available {
+                    self.cloud_syncing = false;
+                    state.set_cloud_syncing(false);
                     state.set_banner_ok(false);
                     state.set_banner_text(
                         "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
@@ -1964,22 +2010,10 @@ impl AppController {
                 if !self.is_current_provider_event(provider, generation) {
                     return logs_dirty;
                 }
-                let is_running = st.state.eq_ignore_ascii_case("RUNNING");
-                if is_running {
-                    let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
-                    if self.running_started_unix != parsed_unix {
-                        self.running_started_unix = parsed_unix;
-                        self.last_rendered_session_sec = None;
-                    }
-                    if self.running_since.is_none() {
-                        self.running_since = Some(Instant::now());
-                        self.last_rendered_session_sec = None;
-                    }
-                    self.start_session_timer(ui);
-                } else {
-                    self.stop_session_timer();
-                }
                 self.status = st;
+                self.status_synced = true;
+                self.update_running_since_for_active_target(ui);
+                self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
                 self.schedule_status_poll_timer();
             }
@@ -2004,6 +2038,9 @@ impl AppController {
                 }
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
+                self.status_synced = true;
+                self.maybe_finish_cloud_sync(ui);
+                self.sync_hero_metrics(ui);
                 self.schedule_status_poll_timer();
             }
             BackendEvent::StageEvent {
@@ -2068,13 +2105,16 @@ impl AppController {
                 }
                 self.snapshots = disc.snapshots.clone();
                 self.gcp_disc = Some(disc);
+                self.discovery_synced = true;
+                self.maybe_finish_cloud_sync(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                self.update_running_since_for_active_target(ui);
                 self.sync_region_model(ui);
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
                 self.sync_storage_models(ui);
-                self.sync_multi_vm_and_inventory(ui);
                 if let Some(d) = &self.gcp_disc {
                     let summary = format!(
                             "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
@@ -2093,6 +2133,10 @@ impl AppController {
                 if !self.is_current_provider_event(Provider::Gcp, generation) {
                     return false;
                 }
+                self.discovery_synced = true;
+                self.maybe_finish_cloud_sync(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                self.sync_hero_metrics(ui);
                 let msg = format!("GCP sync failed: {error}");
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
@@ -2116,13 +2160,16 @@ impl AppController {
                 }
                 self.aws_disc = Some(disc);
                 self.update_setup_incomplete(ui);
+                self.discovery_synced = true;
+                self.maybe_finish_cloud_sync(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                self.update_running_since_for_active_target(ui);
                 self.sync_region_model(ui);
                 self.sync_gpu_presets(ui);
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
                 self.sync_storage_models(ui);
-                self.sync_multi_vm_and_inventory(ui);
                 if let Some(d) = &self.aws_disc {
                     let summary = format!(
                         "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
@@ -2140,6 +2187,10 @@ impl AppController {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
                     return false;
                 }
+                self.discovery_synced = true;
+                self.maybe_finish_cloud_sync(ui);
+                self.sync_multi_vm_and_inventory(ui);
+                self.sync_hero_metrics(ui);
                 let msg = format!("AWS sync failed: {error}");
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
@@ -2390,7 +2441,16 @@ impl AppController {
                     "[ERROR]"
                 };
                 logs_dirty |= self.append_log(format!("{log_prefix} {message}"));
+                let gen = self.provider_generation;
                 self.request_status_poll();
+                match self.provider {
+                    Provider::Gcp => {
+                        backend::fetch_gcp_discover(self.tx.clone(), gen);
+                    }
+                    Provider::Aws => {
+                        backend::fetch_aws_discover(self.tx.clone(), gen);
+                    }
+                }
                 backend::fetch_deps(self.tx.clone());
                 if ok
                     && (message.contains("Custom")
@@ -2560,9 +2620,22 @@ impl AppController {
         self.status = BoxStatus::default();
         self.stop_session_timer();
         self.quota_report = None;
+        self.cloud_synced = false;
+        self.cloud_syncing = self.backend_ok;
+        self.status_synced = false;
+        self.discovery_synced = false;
         true
     }
 
+    fn maybe_finish_cloud_sync(&mut self, ui: &AppWindow) {
+        if self.status_synced && self.discovery_synced {
+            self.cloud_synced = true;
+            self.cloud_syncing = false;
+            let state = ui.global::<AppState>();
+            state.set_cloud_synced(true);
+            state.set_cloud_syncing(false);
+        }
+    }
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
         if self.provider == provider {
             return;
@@ -2596,6 +2669,8 @@ impl AppController {
             ),
         );
         let state = ui.global::<AppState>();
+        state.set_cloud_synced(false);
+        state.set_cloud_syncing(self.backend_ok);
         state.set_provider_index(provider.to_index());
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
@@ -2619,6 +2694,11 @@ impl AppController {
         if !self.backend_ok {
             return;
         }
+        self.provider_generation = self.provider_generation.wrapping_add(1);
+        self.status_synced = false;
+        self.discovery_synced = false;
+        self.cloud_syncing = true;
+        let gen = self.provider_generation;
         self.push_ui_log(
             ui,
             "ui",
@@ -2628,6 +2708,7 @@ impl AppController {
             ),
         );
         let state = ui.global::<AppState>();
+        state.set_cloud_syncing(true);
         state.set_banner_ok(true);
         state.set_banner_text(
             format!(
@@ -2636,7 +2717,7 @@ impl AppController {
             )
             .into(),
         );
-        let gen = self.provider_generation;
+        self.sync_hero_metrics(ui);
         self.request_status_poll();
         match self.provider {
             Provider::Gcp => {
@@ -2650,10 +2731,14 @@ impl AppController {
 
     fn create_or_start_box(&mut self, ui: &AppWindow) {
         let p = self.provider.as_str().to_string();
-        if self.vm_is_missing() {
-            self.start_action(ui, vec![p, "create".into()], "Create Box");
+        if self.active_vm_is_missing() {
+            self.start_action(ui, vec![p, "create".into()], "Create Cloud VM");
         } else {
-            self.start_action(ui, vec![p, "start".into()], "Start Box");
+            let target = self.active_vm_target();
+            let mut args = vec![p, "start".into()];
+            self.append_target_flags(&mut args, &target);
+            let label = format!("Start VM ({})", target.name);
+            self.start_action(ui, args, &label);
         }
     }
 
@@ -4021,6 +4106,197 @@ impl AppController {
             || s == "UNKNOWN"
     }
 
+    fn configured_vm_name(&self) -> String {
+        let key = match self.provider {
+            Provider::Gcp => "GCP_INSTANCE_NAME",
+            Provider::Aws => "AWS_INSTANCE_NAME",
+        };
+        self.config
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cloudrig-box")
+            .to_string()
+    }
+
+    fn active_vm_target(&self) -> ActiveVmTarget {
+        if let Some(sel_name) = self.selected_vm_name.as_deref() {
+            let found = match self.provider {
+                Provider::Gcp => self
+                    .gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name))
+                    .cloned(),
+                Provider::Aws => self
+                    .aws_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == sel_name))
+                    .cloned(),
+            };
+            if let Some(vm) = found {
+                let location = match self.provider {
+                    Provider::Gcp => vm.zone.clone(),
+                    Provider::Aws => {
+                        if !vm.zone.is_empty() {
+                            vm.zone.clone()
+                        } else {
+                            self.config
+                                .get("AWS_REGION")
+                                .map(|s| s.trim())
+                                .unwrap_or("")
+                                .to_string()
+                        }
+                    }
+                };
+                return ActiveVmTarget {
+                    name: vm.name.clone(),
+                    location,
+                    instance_id: vm.instance_id.clone(),
+                    is_selected: true,
+                    discovered: Some(vm),
+                };
+            }
+        }
+
+        let default_name = if !self.status.name.is_empty() {
+            self.status.name.clone()
+        } else {
+            self.configured_vm_name()
+        };
+        match self.provider {
+            Provider::Gcp => {
+                let location = if !self.status.zone.is_empty() {
+                    self.status.zone.clone()
+                } else {
+                    self.config
+                        .get("GCP_ZONE")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("any"))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let discovered = self
+                    .gcp_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == default_name).cloned());
+                ActiveVmTarget {
+                    name: default_name,
+                    location,
+                    instance_id: String::new(),
+                    is_selected: false,
+                    discovered,
+                }
+            }
+            Provider::Aws => {
+                let location = if !self.status.region.is_empty() {
+                    self.status.region.clone()
+                } else {
+                    self.config
+                        .get("AWS_REGION")
+                        .map(|s| s.trim())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let discovered = self
+                    .aws_disc
+                    .as_ref()
+                    .and_then(|d| d.instances.iter().find(|v| v.name == default_name).cloned());
+                let instance_id = if !self.status.instance_id.is_empty() {
+                    self.status.instance_id.clone()
+                } else {
+                    discovered
+                        .as_ref()
+                        .map(|v| v.instance_id.clone())
+                        .unwrap_or_default()
+                };
+                ActiveVmTarget {
+                    name: default_name,
+                    location,
+                    instance_id,
+                    is_selected: false,
+                    discovered,
+                }
+            }
+        }
+    }
+
+    fn active_vm_is_missing(&self) -> bool {
+        let target = self.active_vm_target();
+        if target.is_selected {
+            if let Some(vm) = &target.discovered {
+                let s = vm.status.to_ascii_uppercase();
+                return s.is_empty() || s == "NOT_FOUND" || s == "NOT_CREATED" || s == "UNKNOWN";
+            }
+        }
+        self.vm_is_missing()
+    }
+
+    fn active_vm_is_running(&self) -> bool {
+        let target = self.active_vm_target();
+        if target.is_selected {
+            if let Some(vm) = &target.discovered {
+                return vm.status.eq_ignore_ascii_case("RUNNING");
+            }
+        }
+        self.status.state.eq_ignore_ascii_case("RUNNING")
+    }
+
+    fn update_running_since_for_active_target(&mut self, ui: &AppWindow) {
+        if self.active_vm_is_running() {
+            let target = self.active_vm_target();
+            let matches_default_status = !target.is_selected
+                || (!self.status.name.is_empty() && target.name == self.status.name)
+                || target.name == self.configured_vm_name();
+            let parsed_unix = if matches_default_status {
+                parse_rfc3339_to_unix_secs(&self.status.last_start_time)
+            } else {
+                None
+            };
+            if self.running_started_unix != parsed_unix {
+                self.running_started_unix = parsed_unix;
+                self.last_rendered_session_sec = None;
+            }
+            if self.running_since.is_none() {
+                self.running_since = Some(Instant::now());
+                self.last_rendered_session_sec = None;
+            }
+            self.start_session_timer(ui);
+        } else {
+            self.stop_session_timer();
+        }
+    }
+
+    fn active_target_hourly_usd(&self) -> f64 {
+        let target = self.active_vm_target();
+        if target.is_selected {
+            if let Some(vm) = &target.discovered {
+                return self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+            }
+        }
+        self.current_spot_usd_per_hr()
+    }
+
+    fn append_target_flags(&self, args: &mut Vec<String>, target: &ActiveVmTarget) {
+        match self.provider {
+            Provider::Gcp => {
+                if !target.name.is_empty() {
+                    args.push("--name".into());
+                    args.push(target.name.clone());
+                }
+                if !target.location.is_empty() {
+                    args.push("--zone".into());
+                    args.push(target.location.clone());
+                }
+            }
+            Provider::Aws => {
+                if !target.instance_id.is_empty() {
+                    args.push("--instance-id".into());
+                    args.push(target.instance_id.clone());
+                }
+            }
+        }
+    }
+
     fn is_spot_enabled(&self) -> bool {
         settings::is_spot_enabled(self.provider, &self.config)
     }
@@ -4100,6 +4376,78 @@ impl AppController {
 
     fn sync_hero_metrics(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let target = self.active_vm_target();
+        state.set_provider_short(self.provider.short_label().into());
+        state.set_active_target_name(target.name.clone().into());
+        state.set_active_target_location(target.location.clone().into());
+        state.set_active_target_instance_id(target.instance_id.clone().into());
+        state.set_active_target_source(
+            if target.is_selected {
+                "Selected VM"
+            } else {
+                ".env default"
+            }
+            .into(),
+        );
+        state.set_active_target_is_selected(target.is_selected);
+
+        if !self.cloud_synced || self.cloud_syncing {
+            state.set_vm_state("SYNCING".into());
+            state.set_vm_running(false);
+            state.set_vm_missing(true);
+            state.set_vm_location("Syncing...".into());
+            state.set_vm_shape("—".into());
+            state.set_vm_spot_rate("—".into());
+            state.set_vm_public_ip(SharedString::default());
+            state.set_vm_tailscale_ip(SharedString::default());
+            self.sync_session_timer(ui, true);
+            return;
+        }
+
+        if target.is_selected {
+            if let Some(vm) = &target.discovered {
+                let raw_state = if vm.status.is_empty() {
+                    "UNKNOWN"
+                } else {
+                    vm.status.as_str()
+                };
+                let running = raw_state.eq_ignore_ascii_case("RUNNING");
+                state.set_vm_state(raw_state.to_ascii_uppercase().into());
+                state.set_vm_running(running);
+                state.set_vm_missing(self.active_vm_is_missing());
+
+                let loc_pretty = match self.provider {
+                    Provider::Gcp => {
+                        if !vm.zone.is_empty() {
+                            gcp_zone_label(&vm.zone)
+                        } else {
+                            "—".into()
+                        }
+                    }
+                    Provider::Aws => {
+                        if !target.location.is_empty() {
+                            aws_region_label(&target.location)
+                        } else {
+                            "—".into()
+                        }
+                    }
+                };
+                state.set_vm_location(loc_pretty.into());
+                state.set_vm_shape(vm.machine_type.clone().into());
+                let hr_usd = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+                state.set_vm_spot_rate(self.format_rate(hr_usd).into());
+                state.set_vm_public_ip(vm.external_ip.clone().into());
+                let ts_ip = if vm.name == self.configured_vm_name() {
+                    self.status.tailscale_ip.clone()
+                } else {
+                    String::new()
+                };
+                state.set_vm_tailscale_ip(ts_ip.into());
+                self.sync_session_timer(ui, true);
+                return;
+            }
+        }
+
         let raw_state = if self.status.state.is_empty() {
             if state.get_setup_incomplete() {
                 "SETUP NEEDED"
@@ -4110,7 +4458,6 @@ impl AppController {
             self.status.state.as_str()
         };
         let running = raw_state.eq_ignore_ascii_case("RUNNING");
-        state.set_provider_short(self.provider.short_label().into());
         state.set_vm_state(raw_state.to_ascii_uppercase().into());
         state.set_vm_running(running);
         state.set_vm_missing(self.vm_is_missing());
@@ -4201,7 +4548,7 @@ impl AppController {
             let hrs = secs / 3600;
             let mins = (secs % 3600) / 60;
             let rem = secs % 60;
-            let usd = (secs as f64 / 3600.0) * self.current_spot_usd_per_hr();
+            let usd = (secs as f64 / 3600.0) * self.active_target_hourly_usd();
             Some(format!(
                 "{hrs:02}:{mins:02}:{rem:02} ({})",
                 self.format_money(usd)
@@ -4213,6 +4560,12 @@ impl AppController {
     }
 
     fn sync_session_timer(&mut self, ui: &AppWindow, force: bool) {
+        if !self.cloud_synced || self.cloud_syncing {
+            self.last_rendered_session_sec = None;
+            ui.global::<AppState>()
+                .set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+            return;
+        }
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -7056,6 +7409,57 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn active_vm_target_prefers_selected_gcp_vm_and_builds_flags() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Gcp;
+        ctrl.config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.config
+            .insert("GCP_ZONE".into(), "asia-southeast1-a".into());
+        ctrl.gcp_disc = Some(GcpDiscovery {
+            instances: vec![
+                CloudVmInfo {
+                    name: "cloudrig-box".into(),
+                    zone: "asia-southeast1-a".into(),
+                    status: "TERMINATED".into(),
+                    machine_type: "n1-standard-4".into(),
+                    ..Default::default()
+                },
+                CloudVmInfo {
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    status: "RUNNING".into(),
+                    machine_type: "g2-standard-4".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-dev-l4".into());
+
+        let target = ctrl.active_vm_target();
+        assert!(target.is_selected);
+        assert_eq!(target.name, "cloudrig-dev-l4");
+        assert_eq!(target.location, "asia-southeast1-b");
+        assert!(ctrl.active_vm_is_running());
+        assert!(!ctrl.active_vm_is_missing());
+
+        let mut args = vec!["gcp".into(), "stop".into()];
+        ctrl.append_target_flags(&mut args, &target);
+        assert_eq!(
+            args,
+            vec![
+                "gcp",
+                "stop",
+                "--name",
+                "cloudrig-dev-l4",
+                "--zone",
+                "asia-southeast1-b"
+            ]
+        );
+    }
+
+    #[test]
     fn res_preset_index_roundtrip_includes_auto_and_custom() {
         assert_eq!(AppController::res_preset_from_index(0), Some("auto"));
         assert_eq!(AppController::res_preset_from_index(1), Some("1280x720"));
@@ -7352,6 +7756,7 @@ exit /b 0\r\n",
 
         // Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
         ctrl.currency = Currency::Usd;
+        ctrl.discovery_synced = true;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -7375,7 +7780,7 @@ exit /b 0\r\n",
         let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
 
         let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
-            provider: Provider::Gcp,
+            provider: ctrl.provider,
             generation: ctrl.provider_generation,
             status: BoxStatus {
                 exists: true,
@@ -7388,6 +7793,7 @@ exit /b 0\r\n",
                 sunshine_ready: false,
                 est_hourly_usd: 0.40,
                 last_start_time: ts,
+                ..Default::default()
             },
         });
         ctrl.poll_events(&ui);
@@ -7676,6 +8082,88 @@ exit /b 0\r\n",
             "600-line burst timing: before={before_elapsed:?}, after={after_elapsed:?} ({:.1}x faster)",
             before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9)
         );
+    }
+
+    #[test]
+    fn active_vm_target_falls_back_to_env_when_selection_stale() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Gcp;
+        ctrl.config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.config
+            .insert("GCP_ZONE".into(), "asia-southeast1-a".into());
+        ctrl.gcp_disc = Some(GcpDiscovery {
+            instances: vec![],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("deleted-vm".into());
+
+        let target = ctrl.active_vm_target();
+        assert!(!target.is_selected);
+        assert_eq!(target.name, "cloudrig-box");
+        assert_eq!(target.location, "asia-southeast1-a");
+    }
+
+    #[test]
+    fn active_vm_target_aws_uses_instance_id_flag() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Aws;
+        ctrl.config
+            .insert("AWS_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.config
+            .insert("AWS_REGION".into(), "ap-southeast-1".into());
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-2".into(),
+                instance_id: "i-0abc123def456".into(),
+                status: "STOPPED".into(),
+                machine_type: "g5.xlarge".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-aws-2".into());
+
+        let target = ctrl.active_vm_target();
+        assert!(target.is_selected);
+        assert_eq!(target.name, "cloudrig-aws-2");
+        assert_eq!(target.location, "ap-southeast-1");
+        assert_eq!(target.instance_id, "i-0abc123def456");
+        assert!(!ctrl.active_vm_is_running());
+        assert!(!ctrl.active_vm_is_missing());
+
+        let mut args = vec!["aws".into(), "destroy".into()];
+        ctrl.append_target_flags(&mut args, &target);
+        assert_eq!(
+            args,
+            vec!["aws", "destroy", "--instance-id", "i-0abc123def456"]
+        );
+    }
+
+    #[test]
+    fn provider_generation_rejects_aba_stale_events() {
+        let mut ctrl = AppController::new();
+        assert_eq!(ctrl.provider, Provider::Gcp);
+        let gen0 = ctrl.provider_generation;
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gen0));
+
+        // Switch GCP -> AWS -> GCP (A -> B -> A)
+        assert!(ctrl.switch_provider_state(Provider::Aws));
+        let gen1 = ctrl.provider_generation;
+        assert_ne!(gen1, gen0);
+        assert!(ctrl.is_current_provider_event(Provider::Aws, gen1));
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gen0));
+
+        assert!(ctrl.switch_provider_state(Provider::Gcp));
+        let gen2 = ctrl.provider_generation;
+        assert_ne!(gen2, gen1);
+        assert_ne!(gen2, gen0);
+
+        // Stale GCP event from gen0 must be rejected even though provider is GCP again.
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, gen0));
+        assert!(!ctrl.is_current_provider_event(Provider::Aws, gen1));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, gen2));
+        assert!(!ctrl.cloud_synced);
     }
 
     #[test]

@@ -123,9 +123,11 @@ export component SpendingTab inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 StatusPill {
-                    text: "\{AppState.active-vm-count} Running";
-                    accent: AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted;
-                    bg: AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input;
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} Running";
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
+                        : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
+                        : (AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input);
                 }
             }
 
@@ -137,7 +139,14 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.active-vms.length == 0 : Text {
+        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+            text: "Syncing \{AppState.provider-short} cloud VMs...";
+            color: Theme.accent-sky;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length == 0 : Text {
             text: "No cloud VMs found in your \{AppState.provider-short} account. Create a VM from Home or click Sync Cloud in the top bar.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
@@ -198,12 +207,12 @@ export component SpendingTab inherits VerticalLayout {
                     }
 
                     if vm.selected : StatusPill {
-                        text: "Selected";
+                        text: "Active Target";
                         accent: Theme.accent-sky;
                         bg: Theme.bg-card;
                     }
                     if !vm.selected : ActionButton {
-                        text: "Estimate";
+                        text: "Manage";
                         compact: true;
                         clicked => { AppLogic.select-active-vm(vm.name); }
                     }

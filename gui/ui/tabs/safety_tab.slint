@@ -355,9 +355,11 @@ export component SafetyTab inherits VerticalLayout {
                     vertical-alignment: center;
                 }
                 StatusPill {
-                    text: "\{AppState.resource-inventory.length} Items";
-                    accent: AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted;
-                    bg: AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input;
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
                 }
             }
 
@@ -369,7 +371,14 @@ export component SafetyTab inherits VerticalLayout {
             }
         }
 
-        if AppState.resource-inventory.length == 0 : Text {
+        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+            text: "Syncing \{AppState.provider-short} disks, snapshots, firewalls, and schedules...";
+            color: Theme.accent-sky;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.resource-inventory.length == 0 : Text {
             text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;

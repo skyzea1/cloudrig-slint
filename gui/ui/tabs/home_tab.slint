@@ -103,21 +103,51 @@ export component HomeTab inherits VerticalLayout {
                     vertical-alignment: center;
                 }
 
+                if AppState.active-target-name != "" : Rectangle {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
+                    border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        alignment: center;
+
+                        Text {
+                            text: AppState.active-target-location != ""
+                                ? "Managing: \{AppState.active-target-name} (\{AppState.active-target-location}) · \{AppState.active-target-source}"
+                                : "Managing: \{AppState.active-target-name} · \{AppState.active-target-source}";
+                            color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
                 StatusPill {
-                    text: AppState.boot-wait-active
-                        ? "● BOOTING · \{AppState.boot-elapsed-text}"
-                        : (AppState.vm-running && AppState.sunshine-ready)
-                            ? "● ONLINE READY"
-                            : AppState.vm-state;
-                    accent: AppState.boot-wait-active ? Theme.accent-sky
-                        : AppState.vm-state == "SYNCING" ? Theme.accent-sky
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
+                        ? AppState.vm-state
+                        : AppState.boot-wait-active
+                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            : (AppState.vm-running && AppState.sunshine-ready)
+                                ? "● ONLINE READY"
+                                : AppState.vm-state;
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
+                        : AppState.boot-wait-active ? Theme.accent-sky
                         : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
                         : AppState.vm-running ? Theme.accent-sky
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
-                    bg: AppState.boot-wait-active ? Theme.accent-sky-soft
-                        : AppState.vm-state == "SYNCING" ? Theme.accent-sky-soft
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky-soft
+                        : AppState.boot-wait-active ? Theme.accent-sky-soft
                         : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
                         : AppState.vm-running ? Theme.accent-sky-soft
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
@@ -135,6 +165,28 @@ export component HomeTab inherits VerticalLayout {
                 text: AppState.auto-stop-on-exit ? "Auto-Stop on Exit: ON" : "Auto-Stop on Exit: OFF";
                 accent: AppState.auto-stop-on-exit ? Theme.accent-green : Theme.accent-amber;
                 bg: AppState.auto-stop-on-exit ? Theme.accent-green-soft : Theme.accent-amber-soft;
+            }
+        }
+
+        // Compact Active-VM Target Switcher (keeps target switching on HomeTab even when Multi-VM Tracker is relocated)
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length > 0 : HorizontalLayout {
+            spacing: Theme.space-xs;
+            alignment: start;
+
+            Text {
+                text: "Target VM:";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            for vm in AppState.active-vms : ActionButton {
+                text: vm.selected ? "● \{vm.name}" : vm.name;
+                variant: vm.selected ? "primary" : "secondary";
+                compact: true;
+                enabled: !vm.selected && !AppState.busy;
+                clicked => { AppLogic.select-active-vm(vm.name); }
             }
         }
 
@@ -426,7 +478,7 @@ export component HomeTab inherits VerticalLayout {
                 ActionButton {
                     text: "Start & Play";
                     variant: "success";
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                     clicked => { AppLogic.start-and-play(); }
                 }
                 Text {
@@ -442,7 +494,7 @@ export component HomeTab inherits VerticalLayout {
                 ActionButton {
                     text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
                     clicked => { AppLogic.create-box(); }
                 }
             }
@@ -452,7 +504,7 @@ export component HomeTab inherits VerticalLayout {
                 ActionButton {
                     text: "Stop VM";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
                     clicked => { AppLogic.stop-box(); }
                 }
             }
@@ -462,7 +514,7 @@ export component HomeTab inherits VerticalLayout {
                 ActionButton {
                     text: "Save Custom Image";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                     clicked => { AppLogic.bake-gcp-image(); }
                 }
             }
@@ -474,7 +526,7 @@ export component HomeTab inherits VerticalLayout {
                 ActionButton {
                     text: "Delete VM";
                     variant: "danger";
-                    enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
                     clicked => { AppState.confirm-destroy-open = true; }
                 }
             }
