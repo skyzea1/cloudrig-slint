@@ -3,20 +3,24 @@ use std::collections::BTreeMap;
 
 struct DiskTypeOption {
     env_value: &'static str,
+    display_label: &'static str,
     rate_usd: f64,
 }
 
 const GCP_DISK_TYPES: &[DiskTypeOption] = &[
     DiskTypeOption {
         env_value: "pd-balanced",
+        display_label: "Balanced SSD",
         rate_usd: 0.10,
     },
     DiskTypeOption {
         env_value: "pd-ssd",
+        display_label: "Fast Performance SSD",
         rate_usd: 0.17,
     },
     DiskTypeOption {
         env_value: "pd-standard",
+        display_label: "Budget HDD",
         rate_usd: 0.04,
     },
 ];
@@ -24,14 +28,17 @@ const GCP_DISK_TYPES: &[DiskTypeOption] = &[
 const AWS_DISK_TYPES: &[DiskTypeOption] = &[
     DiskTypeOption {
         env_value: "gp3",
+        display_label: "General Purpose SSD",
         rate_usd: 0.08,
     },
     DiskTypeOption {
         env_value: "gp2",
+        display_label: "Standard SSD",
         rate_usd: 0.10,
     },
     DiskTypeOption {
         env_value: "io2",
+        display_label: "High-Speed IOPS SSD",
         rate_usd: 0.125,
     },
 ];
@@ -131,6 +138,14 @@ pub fn disk_rate_and_label(provider: Provider, index: i32) -> (f64, &'static str
         Provider::Aws => disk_option(AWS_DISK_TYPES, index),
     };
     (opt.rate_usd, opt.env_value)
+}
+
+pub fn disk_display_label(provider: Provider, index: i32) -> &'static str {
+    let opt = match provider {
+        Provider::Gcp => disk_option(GCP_DISK_TYPES, index),
+        Provider::Aws => disk_option(AWS_DISK_TYPES, index),
+    };
+    opt.display_label
 }
 
 pub fn vm_os_mode_to_env(index: i32) -> &'static str {
