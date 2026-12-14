@@ -2,6 +2,13 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.6](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.6) — 2026-12-14
+- **Plain-English Copy & Guided Desktop Controls (`#69` — Wave 4B):**
+  - Cleaned up app shell labels in `gui/ui/app.slint` (window title `CloudRig {version} — Cloud Gaming`, version-only sidebar subtitle, and an `ACTIVE CLOUD` footer status card showing the active provider and live connection status instead of stack labels).
+  - Replaced internal script names, env keys, and raw cloud disk SKUs across `MachineTab`, `ConfigTab`, `types.slint`, and `gui/src/settings.rs` (`disk_display_label`) with plain-English copy (`Windows 11 Pro (Automated Setup)`, `Custom Windows Image URL (optional)`, `your Sunshine password`, and plain storage tiers: `Balanced SSD` / `Fast Performance SSD` / `Budget HDD` for GCP and `General Purpose SSD` / `Standard SSD` / `High-Speed IOPS SSD` for AWS) while keeping `.env` keys and CLI compatibility unchanged.
+  - Upgraded Safety Tab Layer 3 (`gui/ui/tabs/safety_tab.slint`, `gui/src/controller.rs`) with structured **Daily Stop Time** (`12:00 AM`–`11:00 PM`) and **Timezone** preset dropdown pickers (plus custom IANA timezone input), a live plain-English schedule preview banner, and a `Use custom cron schedule (advanced)` toggle that auto-enables for non-standard `.env` cron expressions and refreshes cleanly on provider switch or discard.
+  - Added an inline 3-step **How to pair Moonlight:** guide inside the `HomeTab` **Quick Launch & Pairing** card (`gui/ui/tabs/home_tab.slint`), renamed `Pair Sunshine` to `Pair Moonlight`, and rewrote OS mode, storage tier, and machine selection UI logs in `gui/src/controller.rs` to readable summaries without raw env keys or Rust debug formatting.
+
 ## [v0.9.5](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.5) — 2026-12-14
 - **Streamlined Launchpad, Top-Level Setup Tab & Unified Config Save Bar (`#76` — Wave 4B):**
   - Streamlined `HomeTab` (`gui/ui/tabs/home_tab.slint`) into a focused two-card launchpad (**Hero Cloud Rig** with disambiguated `Start & Play` + `Create VM Only` / `Start VM Only`, `Stop VM`, and right-aligned `Delete VM`, plus a compact **Quick Launch & Pairing** card combining `Own PC / Home Server` and `Moonlight Pairing`), removing duplicate per-card refresh triggers in favor of top-bar **Sync Cloud** while preserving `#75`'s `Managing:` target badge, inline `Target VM:` switcher, and sync-gated `SYNCING` states.
