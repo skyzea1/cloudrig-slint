@@ -220,6 +220,7 @@ pub struct AwsSettings {
     pub instance_name: String,
     pub custom_ami: String,
     pub disk_gb: String,
+    pub games_disk_gb: String,
     pub disk_type_index: i32,
 }
 
@@ -254,6 +255,8 @@ pub struct SafetySettings {
     pub max_session_hours: String,
     pub gcp_daily_stop_cron: String,
     pub gcp_timezone: String,
+    pub aws_daily_stop_cron: String,
+    pub aws_timezone: String,
 }
 
 #[derive(Debug, Clone)]
@@ -299,6 +302,7 @@ pub fn serialize_aws_settings(s: &AwsSettings) -> Vec<(String, String)> {
         ("AWS_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         ("AWS_CUSTOM_AMI".into(), s.custom_ami.trim().into()),
         ("AWS_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("AWS_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
         (
             "AWS_DISK_TYPE".into(),
             aws_disk_type_to_env(s.disk_type_index).into(),
@@ -354,6 +358,7 @@ pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, Strin
 pub fn serialize_safety_settings(
     s: &SafetySettings,
     include_gcp_schedule: bool,
+    include_aws_schedule: bool,
 ) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = vec![
         (
@@ -373,11 +378,18 @@ pub fn serialize_safety_settings(
         ));
         entries.push(("GCP_TIMEZONE".into(), s.gcp_timezone.trim().into()));
     }
+    if include_aws_schedule {
+        entries.push((
+            "AWS_DAILY_STOP_CRON".into(),
+            s.aws_daily_stop_cron.trim().into(),
+        ));
+        entries.push(("AWS_TIMEZONE".into(), s.aws_timezone.trim().into()));
+    }
     entries
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(34);
+    let mut entries = Vec::with_capacity(37);
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -391,7 +403,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     entries.extend(serialize_windows_settings(&s.windows));
     entries.extend(serialize_own_pc_settings(&s.own_pc));
     entries.extend(serialize_streaming_settings(&s.streaming));
-    entries.extend(serialize_safety_settings(&s.safety, true));
+    entries.extend(serialize_safety_settings(&s.safety, true, true));
     entries.push(("GITHUB_TOKEN".into(), s.github_token.clone()));
     entries
 }
@@ -554,6 +566,7 @@ mod tests {
             instance_name: " aws-rig ".into(),
             custom_ami: " ami-123 ".into(),
             disk_gb: " 120 ".into(),
+            games_disk_gb: " 100 ".into(),
             disk_type_index: 2,
         });
         assert_eq!(
@@ -562,6 +575,7 @@ mod tests {
                 ("AWS_INSTANCE_NAME".into(), "aws-rig".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-123".into()),
                 ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
             ]
         );
@@ -623,9 +637,11 @@ mod tests {
             max_session_hours: " 4 ".into(),
             gcp_daily_stop_cron: " 0 3 * * * ".into(),
             gcp_timezone: " UTC ".into(),
+            aws_daily_stop_cron: " 30 5 * * * ".into(),
+            aws_timezone: " America/New_York ".into(),
         };
         assert_eq!(
-            serialize_safety_settings(&safety_input, false),
+            serialize_safety_settings(&safety_input, false, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
@@ -633,13 +649,23 @@ mod tests {
             ]
         );
         assert_eq!(
-            serialize_safety_settings(&safety_input, true),
+            serialize_safety_settings(&safety_input, true, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 3 * * *".into()),
                 ("GCP_TIMEZONE".into(), "UTC".into()),
+            ]
+        );
+        assert_eq!(
+            serialize_safety_settings(&safety_input, false, true),
+            vec![
+                ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
+                ("GAME_IDLE_MIN".into(), "20".into()),
+                ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "30 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "America/New_York".into()),
             ]
         );
     }
@@ -664,6 +690,7 @@ mod tests {
                 instance_name: " aws-box ".into(),
                 custom_ami: " ami-abc ".into(),
                 disk_gb: " 80 ".into(),
+                games_disk_gb: " 100 ".into(),
                 disk_type_index: 2,
             },
             use_spot: true,
@@ -692,6 +719,8 @@ mod tests {
                 max_session_hours: " 6 ".into(),
                 gcp_daily_stop_cron: " 0 4 * * * ".into(),
                 gcp_timezone: " Asia/Kuala_Lumpur ".into(),
+                aws_daily_stop_cron: " 0 5 * * * ".into(),
+                aws_timezone: " UTC ".into(),
             },
             github_token: "ghp_clean".into(),
         };
@@ -712,6 +741,7 @@ mod tests {
                 ("AWS_INSTANCE_NAME".into(), "aws-box".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-abc".into()),
                 ("AWS_DISK_GB".into(), "80".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
                 ("AWS_SPOT".into(), "1".into()),
                 ("VM_OS_MODE".into(), "windows".into()),
@@ -732,6 +762,8 @@ mod tests {
                 ("GAME_MAX_SESSION_HOURS".into(), "6".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 4 * * *".into()),
                 ("GCP_TIMEZONE".into(), "Asia/Kuala_Lumpur".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "UTC".into()),
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
             ]
         );

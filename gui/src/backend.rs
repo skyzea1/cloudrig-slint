@@ -103,6 +103,14 @@ fn extract_embedded_backend() -> Option<PathBuf> {
     extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
 }
 
+#[cfg(test)]
+static TEST_BACKEND_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_test_backend_override(path: Option<PathBuf>) {
+    *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
+}
+
 fn resolve_backend_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -128,9 +136,14 @@ fn resolve_backend_path() -> PathBuf {
 }
 
 pub fn find_backend() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+        return override_path;
+    }
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
+#[allow(dead_code)]
 pub fn backend_is_available() -> bool {
     let bin = find_backend();
     hidden_command(&bin)
@@ -142,6 +155,23 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn check_backend_async(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        let bin = find_backend();
+        let bin_path = bin.display().to_string();
+        let available = hidden_command(&bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(BackendEvent::BackendChecked {
+            available,
+            bin_path,
+        });
+    });
+}
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -197,6 +227,25 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         }
         Err("no clipboard utility found (wl-copy, xclip, or pbcopy)".into())
     }
+}
+
+pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: true,
+                line_count,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: false,
+                line_count,
+                error: Some(err),
+            });
+        }
+    });
 }
 
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
@@ -842,8 +891,8 @@ fn run_action_with_command(
 
 pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
     let label = label.into();
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_action_with_command(tx, cmd, label, ACTION_TIMEOUT);
@@ -891,9 +940,8 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     }
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    let mut cmd = hidden_command(&bin);
+fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command(bin);
     cmd.args(args);
     let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -907,6 +955,11 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
+}
+
+fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+    let bin = find_backend();
+    run_json_cmd_with_bin(&bin, args)
 }
 
 enum JsonFetchErrorPolicy {
@@ -996,11 +1049,12 @@ fn spawn_json_fetch<T, F, A>(
     F: FnOnce(T) -> BackendEvent + Send + 'static,
     A: AsRef<[&'static str]> + Send + 'static,
 {
+    let bin = find_backend();
     thread::spawn(move || {
         if let Some(msg) = pre_log {
             let _ = tx.send(BackendEvent::LogLine(msg));
         }
-        let result = run_json_cmd(args.as_ref());
+        let result = run_json_cmd_with_bin(&bin, args.as_ref());
         dispatch_json_result(&tx, result, on_ok, error_policy);
     });
 }
@@ -1112,16 +1166,6 @@ pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<
     });
 }
 
-pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
-    spawn_json_fetch(
-        tx,
-        None,
-        ["gcp", "snapshot", "list", "--json"],
-        BackendEvent::SnapshotsLoaded,
-        JsonFetchErrorPolicy::Silent,
-    );
-}
-
 pub fn fetch_deps(tx: Sender<BackendEvent>) {
     spawn_json_fetch(
         tx,
@@ -1209,8 +1253,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -1282,6 +1326,60 @@ pub fn save_config_batch(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn check_backend_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        check_backend_async(tx);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "check_backend_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected BackendChecked event");
+        match ev {
+            BackendEvent::BackendChecked { bin_path, .. } => {
+                assert!(!bin_path.is_empty(), "bin_path should be populated");
+            }
+            other => panic!("expected BackendChecked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        copy_text_to_clipboard_async(tx, "line1\nline2\n".to_string(), 2);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "copy_text_to_clipboard_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ClipboardCopied event");
+        match ev {
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                assert_eq!(line_count, 2);
+                if ok {
+                    assert!(error.is_none());
+                } else {
+                    assert!(error.is_some());
+                }
+            }
+            other => panic!("expected ClipboardCopied, got {:?}", other),
+        }
+    }
 
     #[test]
     fn dispatch_json_result_sends_parsed_event_on_valid_json() {
@@ -1393,7 +1491,7 @@ mod tests {
         dispatch_json_result(
             &tx,
             Err("command failed".to_string()),
-            BackendEvent::SnapshotsLoaded,
+            BackendEvent::DepsLoaded,
             JsonFetchErrorPolicy::Silent,
         );
         assert!(rx.try_recv().is_err());

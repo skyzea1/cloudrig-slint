@@ -353,6 +353,16 @@ export component MachineTab inherits VerticalLayout {
                 text <=> AppState.aws-disk-gb;
                 edited => { AppState.aws-dirty = true; }
             }
+
+            Text { text: "Persistent Games EBS (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-games-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
+
+            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
 
         // Wizard Step Footer
@@ -838,7 +848,7 @@ export component MachineTab inherits VerticalLayout {
                     Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 108px; }
                     Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
                     Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 70px; horizontal-alignment: right; }
-                    if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 78px; horizontal-alignment: right; }
+                    Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 78px; horizontal-alignment: right; }
                     Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 42px; horizontal-alignment: center; }
                     Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 74px; horizontal-alignment: right; }
                 }
@@ -880,7 +890,7 @@ export component MachineTab inherits VerticalLayout {
                             horizontal-alignment: right;
                             vertical-alignment: center;
                         }
-                        if AppState.provider-index == 0 : Text {
+                        Text {
                             text: preset.ondemand-price;
                             color: Theme.text-muted;
                             font-size: Theme.font-sm;
