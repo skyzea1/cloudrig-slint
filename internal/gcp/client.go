@@ -686,8 +686,8 @@ func resolveNonDefaultPassword(env *config.Env, key string, needWin bool) string
 
 // BuildWindowsBootTaskScript returns the C:\ProgramData\CloudRig\boot.ps1 script
 // executed by the CloudRigBoot scheduled task on every Windows boot. It polls
-// GCP metadata or AWS EC2 user-data when available and falls back to starting
-// Tailscale and Sunshine services.
+// GCP metadata or AWS EC2 user-data (IMDSv2 with IMDSv1 fallback) when available
+// and falls back to starting Tailscale and Sunshine services.
 func BuildWindowsBootTaskScript() string {
 	var b strings.Builder
 	b.WriteString("$ranMeta = $false\n")
@@ -1312,7 +1312,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 
 	b.WriteString("  # 10. Initialize or extend persistent secondary Games disk (if attached)\n")
 	b.WriteString("  $script:CurrentStep = 'games-disk'\n")
-	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 -and $_.OperationalStatus -eq 'Online' } | ForEach-Object {\n")
+	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {\n")
+	b.WriteString("    if ($_.OperationalStatus -eq 'Offline') { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue }\n")
+	b.WriteString("    if ($_.IsReadOnly) { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue }\n")
 	b.WriteString("    if ($_.PartitionStyle -eq 'RAW') {\n")
 	b.WriteString("      Initialize-Disk -Number $_.Number -PartitionStyle GPT -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false | Out-Null\n")
 	b.WriteString("    } else {\n")

@@ -98,6 +98,8 @@ func TestDiscoverOfflineMatchesSharedFixture(t *testing.T) {
 					{"InstanceType": "g4dn.xlarge", "SpotPrice": "0.1580"}
 				]
 			}`), nil
+		case "get-products":
+			return []byte(`{"PriceList":[]}`), nil
 		case "describe-instances":
 			return []byte(`{
 				"Reservations": [{
@@ -178,11 +180,15 @@ func stubDiscoverDeps(
 	t.Helper()
 	origAWS := runAWSFunc
 	origFX := fetchUSDToMYRFunc
+	origCacheDir := awsPricingCacheDir
+	cacheDir := t.TempDir()
 	runAWSFunc = awsFn
 	fetchUSDToMYRFunc = fxFn
+	awsPricingCacheDir = func() string { return cacheDir }
 	t.Cleanup(func() {
 		runAWSFunc = origAWS
 		fetchUSDToMYRFunc = origFX
+		awsPricingCacheDir = origCacheDir
 	})
 }
 
@@ -272,6 +278,7 @@ func fixtureAWSResponses() map[string][]byte {
 				{"InstanceType": "unknown.type", "SpotPrice": "0.100"}
 			]
 		}`),
+		"get-products": []byte(`{"PriceList":[]}`),
 	}
 }
 
@@ -338,6 +345,8 @@ func TestDiscoverConcurrentStages(t *testing.T) {
 				if err := waitStage2(ctx); err != nil {
 					return nil, err
 				}
+			case "get-products":
+				return fixtures[cmd], nil
 			default:
 				return nil, fmt.Errorf("unexpected aws command: %v", args)
 			}
@@ -374,10 +383,16 @@ func TestDiscoverOutputParity(t *testing.T) {
 	stubDiscoverDeps(
 		t,
 		func(ctx context.Context, region string, args ...string) ([]byte, error) {
-			mu.Lock()
-			seenRegions = append(seenRegions, region)
-			mu.Unlock()
 			cmd := subcommandFromArgs(args)
+			if cmd == "get-products" {
+				if region != "us-east-1" {
+					t.Errorf("expected pricing API region us-east-1, got %q", region)
+				}
+			} else {
+				mu.Lock()
+				seenRegions = append(seenRegions, region)
+				mu.Unlock()
+			}
 			raw, ok := fixtures[cmd]
 			if !ok {
 				return nil, fmt.Errorf("unexpected aws command: %v", args)

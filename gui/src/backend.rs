@@ -208,6 +208,7 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
+#[allow(dead_code)]
 pub fn backend_is_available() -> bool {
     let bin = find_backend();
     hidden_command(&bin)
@@ -219,6 +220,23 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn check_backend_async(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        let bin = find_backend();
+        let bin_path = bin.display().to_string();
+        let available = hidden_command(&bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(BackendEvent::BackendChecked {
+            available,
+            bin_path,
+        });
+    });
+}
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -274,6 +292,25 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         }
         Err("no clipboard utility found (wl-copy, xclip, or pbcopy)".into())
     }
+}
+
+pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: true,
+                line_count,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: false,
+                line_count,
+                error: Some(err),
+            });
+        }
+    });
 }
 
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
@@ -837,16 +874,24 @@ pub fn run_action(
     args: Vec<String>,
     label: impl Into<String>,
 ) -> Arc<ActiveProcess> {
-    let bin = find_backend();
-    let mut cmd = hidden_command(&bin);
-    cmd.arg("--json").args(&args);
-    run_action_with_command(tx, action_id, cmd, label, configured_action_timeout())
+    let label = label.into();
+    let timeout = configured_action_timeout();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
+    thread::spawn(move || {
+        let bin = find_backend();
+        let mut cmd = hidden_command(&bin);
+        cmd.arg("--json").args(&args);
+        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+    });
+    proc_handle
 }
 
+#[cfg(all(test, unix))]
 fn run_action_with_command(
     tx: Sender<BackendEvent>,
     action_id: u64,
-    mut cmd: Command,
+    cmd: Command,
     label: impl Into<String>,
     timeout: Duration,
 ) -> Arc<ActiveProcess> {
@@ -854,152 +899,174 @@ fn run_action_with_command(
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: format!("Failed to start backend: {e}"),
-                    error_hint: Some("Check that cloudrig.exe is available.".to_string()),
-                });
-                return;
-            }
-        };
-
-        worker_handle.set_pid(child.id());
-
-        // Drain stdout and stderr concurrently on dedicated helper threads so
-        // large output on either pipe can never deadlock on OS pipe buffers.
-        let stdout_tx = tx.clone();
-        let stdout_handle = child.stdout.take().map(|stdout| {
-            thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
-                    }
-                }
-            })
-        });
-
-        let stderr_tx = tx.clone();
-        let stderr_handle = child.stderr.take().map(|stderr| {
-            thread::spawn(move || {
-                let mut last_error_text = String::new();
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Some(ev) = parse_ndjson_line(trimmed) {
-                        if ev.t == "step" && !ev.id.is_empty() {
-                            let _ = stderr_tx.send(BackendEvent::StageEvent {
-                                action_id,
-                                id: ev.id.clone(),
-                                state: ev.state.clone(),
-                                text: ev.text.clone(),
-                            });
-                        }
-                        if !ev.text.is_empty() {
-                            if ev.t == "error" {
-                                last_error_text = ev.text.clone();
-                            }
-                            let prefix = if ev.t == "error" {
-                                "[ERROR]"
-                            } else if ev.t == "warn" {
-                                "[WARN]"
-                            } else if ev.state == "ok" {
-                                "[OK]"
-                            } else {
-                                "[INFO]"
-                            };
-                            let _ = stderr_tx
-                                .send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
-                        }
-                    } else {
-                        last_error_text = trimmed.to_string();
-                        let _ = stderr_tx.send(BackendEvent::LogLine(trimmed.to_string()));
-                    }
-                }
-                last_error_text
-            })
-        });
-
-        let outcome = wait_child_with_timeout(&mut child, timeout, Some(&worker_handle));
-
-        if let Some(h) = stdout_handle {
-            let _ = h.join();
-        }
-        let last_error_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-
-        match outcome {
-            WaitOutcome::Cancelled => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: true,
-                    message: format!("{label} cancelled."),
-                    error_hint: None,
-                });
-            }
-            WaitOutcome::TimedOut => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: format!("{label} timed out after {}.", format_timeout(timeout)),
-                    error_hint: Some(format!(
-                        "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
-                        format_timeout(timeout)
-                    )),
-                });
-            }
-            WaitOutcome::WaitError(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: worker_handle.is_cancelled(),
-                    message: format!("{label} failed: {e}"),
-                    error_hint: None,
-                });
-            }
-            WaitOutcome::Exited(status) => {
-                let cancelled = worker_handle.is_cancelled();
-                let ok = !cancelled && status.success();
-                let hint = if ok || cancelled {
-                    None
-                } else {
-                    translate_error_hint(&last_error_text)
-                };
-                let message = if cancelled {
-                    format!("{label} cancelled.")
-                } else if ok {
-                    format!("{label} completed.")
-                } else if !last_error_text.is_empty() {
-                    format!("{label} failed: {last_error_text}")
-                } else {
-                    format!("{label} failed.")
-                };
-
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok,
-                    cancelled,
-                    message,
-                    error_hint: hint,
-                });
-            }
-        }
+        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
     });
     proc_handle
+}
+
+fn run_action_command_blocking(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
+    label: String,
+    timeout: Duration,
+    worker_handle: Arc<ActiveProcess>,
+) {
+    if worker_handle.is_cancelled() {
+        let _ = tx.send(BackendEvent::ActionFinished {
+            action_id,
+            ok: false,
+            cancelled: true,
+            message: format!("{label} cancelled."),
+            error_hint: None,
+        });
+        return;
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!("Failed to start backend: {e}"),
+                error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+            });
+            return;
+        }
+    };
+
+    worker_handle.set_pid(child.id());
+
+    // Drain stdout and stderr concurrently on dedicated helper threads so
+    // large output on either pipe can never deadlock on OS pipe buffers.
+    let stdout_tx = tx.clone();
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        })
+    });
+
+    let stderr_tx = tx.clone();
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut last_error_text = String::new();
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(ev) = parse_ndjson_line(trimmed) {
+                    if ev.t == "step" && !ev.id.is_empty() {
+                        let _ = stderr_tx.send(BackendEvent::StageEvent {
+                            action_id,
+                            id: ev.id.clone(),
+                            state: ev.state.clone(),
+                            text: ev.text.clone(),
+                        });
+                    }
+                    if !ev.text.is_empty() {
+                        if ev.t == "error" {
+                            last_error_text = ev.text.clone();
+                        }
+                        let prefix = if ev.t == "error" {
+                            "[ERROR]"
+                        } else if ev.t == "warn" {
+                            "[WARN]"
+                        } else if ev.state == "ok" {
+                            "[OK]"
+                        } else {
+                            "[INFO]"
+                        };
+                        let _ =
+                            stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                    }
+                } else {
+                    last_error_text = trimmed.to_string();
+                    let _ = stderr_tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+            last_error_text
+        })
+    });
+
+    let outcome = wait_child_with_timeout(&mut child, timeout, Some(&worker_handle));
+
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    let last_error_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    match outcome {
+        WaitOutcome::Cancelled => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: true,
+                message: format!("{label} cancelled."),
+                error_hint: None,
+            });
+        }
+        WaitOutcome::TimedOut => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!("{label} timed out after {}.", format_timeout(timeout)),
+                error_hint: Some(format!(
+                    "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
+                    format_timeout(timeout)
+                )),
+            });
+        }
+        WaitOutcome::WaitError(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: worker_handle.is_cancelled(),
+                message: format!("{label} failed: {e}"),
+                error_hint: None,
+            });
+        }
+        WaitOutcome::Exited(status) => {
+            let cancelled = worker_handle.is_cancelled();
+            let ok = !cancelled && status.success();
+            let hint = if ok || cancelled {
+                None
+            } else {
+                translate_error_hint(&last_error_text)
+            };
+            let message = if cancelled {
+                format!("{label} cancelled.")
+            } else if ok {
+                format!("{label} completed.")
+            } else if !last_error_text.is_empty() {
+                format!("{label} failed: {last_error_text}")
+            } else {
+                format!("{label} failed.")
+            };
+
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                error_hint: hint,
+            });
+        }
+    }
 }
 
 fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
@@ -1385,8 +1452,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -1458,6 +1525,60 @@ pub fn save_config_batch(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn check_backend_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        check_backend_async(tx);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "check_backend_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected BackendChecked event");
+        match ev {
+            BackendEvent::BackendChecked { bin_path, .. } => {
+                assert!(!bin_path.is_empty(), "bin_path should be populated");
+            }
+            other => panic!("expected BackendChecked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        copy_text_to_clipboard_async(tx, "line1\nline2\n".to_string(), 2);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "copy_text_to_clipboard_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ClipboardCopied event");
+        match ev {
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                assert_eq!(line_count, 2);
+                if ok {
+                    assert!(error.is_none());
+                } else {
+                    assert!(error.is_some());
+                }
+            }
+            other => panic!("expected ClipboardCopied, got {:?}", other),
+        }
+    }
 
     #[test]
     fn dispatch_json_result_sends_parsed_event_on_valid_json() {
