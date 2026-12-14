@@ -8,10 +8,10 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 ## Key Features
 
-- **Windows Installer & Portable Single-File Slint App:** Install with **`cloudrig-setup-vX.Y.Z.exe`** (per-user Inno Setup installer, Start Menu & Desktop shortcuts, no admin UAC required) or run the portable **`cloudrig-slint-gui-vX.Y.Z.exe`** (atomically extracts bundled `cloudrig.exe` via `OnceLock` off the UI thread with stale binary pruning, non-blocking startup backend probes & clipboard copies, and concurrent subprocess pipe draining + bounded timeouts). Renders a hardware-accelerated WCAG AA dark slate UI powered by **Slint 1.19** (`fluent-dark`) with event-driven coalescing wakeups (0 idle wakeups/sec), an on-demand 1 Hz session timer, deduplicated single-wave cloud syncs, sidebar navigation, live KPI tiles, status pills, save-then-act dirty-state guards, inline Safety validation, inline Spot stockout recovery banners, and per-card save toasts.
+- **Windows Installer & Portable Single-File Slint App:** Install with **`cloudrig-setup-vX.Y.Z.exe`** (per-user Inno Setup installer, Start Menu & Desktop shortcuts, no admin UAC required) or run the portable **`cloudrig-slint-gui-vX.Y.Z.exe`** (atomically extracts bundled `cloudrig.exe` via `OnceLock` off the UI thread with stale binary pruning, non-blocking startup backend probes & clipboard copies, and concurrent subprocess pipe draining + bounded timeouts + clean process-tree cancellation). Renders a hardware-accelerated WCAG AA dark slate UI powered by **Slint 1.19** (`fluent-dark`) with event-driven coalescing wakeups (0 idle wakeups/sec), an on-demand 1 Hz session timer, adaptive background status polling (`5s` transitional / `30s` steady-state), a live 4-step cold-boot readiness stepper (`VM Started` → `IP Assigned` → `Tailscale Online` → `Sunshine Ready`) with `Cancel Wait`, deduplicated single-wave cloud syncs, sidebar navigation, live KPI tiles, status pills, save-then-act dirty-state guards, inline Safety validation, inline Spot stockout recovery banners, and per-card save toasts.
 - **100% Live Sync-Only Cloud Discovery, Multi-Zone Spot Fallback & Regional Latency Probe:** No hardcoded GPU, machine preset, region/zone, GPU count, or pricing fallbacks. Queries live GCP zones (with parallel aggregated zone resolution, explicit Compute Engine `fields`/`filter` partial responses, and streaming JSON decoding), multi-GPU built-in (`g2-standard-*`, `a2-*`, `a3-*`) and attachable accelerator shapes, field-masked Cloud Billing Catalog API (`6F81-5844-456A`) Spot/On-Demand SKUs with a 6-hour atomic global region cache, VMs, disks, and snapshots — plus 2-stage parallel AWS regional GPU offerings, GPU counts, Spot price history (1-hour local cache), and concurrent AWS Pricing API On-Demand rates (6-hour per-region cache with graceful degradation) — with real-time **USD / MYR (RM)** conversion and an on-demand TCP-443 **Test Latency** / **Use Fastest Region** picker (`cloudrig latency`). Automatically retries across eligible zones/AZs on GCP (`ZONE_RESOURCE_POOL_EXHAUSTED`) or AWS (`InsufficientInstanceCapacity`) Spot stockouts (prioritizing existing persistent games disk zones, cleaning up empty failed-zone disks, preventing duplicate EC2 launches, and persisting the winning `GCP_ZONE`), never silently switching to On-Demand—and surfaces an inline **Retry Spot** / **Launch On-Demand (\<rate\>)** banner (`--on-demand` one-shot override) if all zones are exhausted.
 - **3-Layer Cost Protection Across Linux, Windows, GCP & AWS (Zero Surprise Bills):**
-  - **Layer 1 (Client):** Polls cold-start readiness (AWS/GCP `RUNNING` state, fresh IP, Tailscale + Sunshine TCP `47989`) and auto-stops your cloud VM via a detached cleanup context when Moonlight closes, crashes, or receives `SIGINT`/`SIGTERM` (`GAME_AUTO_STOP_ON_EXIT=1`).
+  - **Layer 1 (Client):** Polls cold-start readiness with structured NDJSON stage progress (`vm-start`, `ip-refresh`, `network-wait`, `sunshine-probe`, `moonlight`; 180s default `BOOT_WAIT_TIMEOUT_SEC`), verifies AWS/GCP `RUNNING` state, fresh public IP, Tailscale peer resolution, and Sunshine TCP `47989`, and auto-stops your cloud VM via a detached cleanup context when Moonlight closes, crashes, or receives `SIGINT`/`SIGTERM` (`GAME_AUTO_STOP_ON_EXIT=1`).
   - **Layer 2 (In-VM 3-Signal Watchdog — Linux & Windows):** Tracks Tailscale outbound stream traffic (`>= 200 KB/min`), WAN game downloads (`>= 10 MB/min`), and Steam unpacking/disk writes (with a 20-minute boot grace period and hard `GAME_MAX_SESSION_HOURS` cap), running natively on Linux (systemd/cron) and Windows (`C:\ProgramData\CloudRig\watchdog.ps1` + 1-minute `SYSTEM` Scheduled Task `CloudRigWatchdog`, refreshing `watchdog.json` on every boot).
   - **Layer 3 (Cloud-Side Schedule — GCP & AWS):** GCP Compute Instance Schedule (with regional operation polling and automatic policy drift recreation) and Amazon EventBridge Scheduler (`ec2:StopInstances` via a least-privilege instance-scoped IAM role), enforced by strict 5-field cron and IANA timezone validation in both Go and Rust (`GCP_DAILY_STOP_CRON`/`GCP_TIMEZONE`, `AWS_DAILY_STOP_CRON`/`AWS_TIMEZONE`).
 - **Live GPU Quota Checker & Multi-VM Inventory:** Verify GCP & AWS Spot GPU quotas directly from the **Safety** tab before launching a VM, track multiple cloud VMs and non-deleted disks/schedules from **Home**, and optionally purge attached disks on deletion.
@@ -44,7 +44,7 @@ Spin up Spot GPU gaming VMs on **Google Cloud (GCP)** or **Amazon Web Services (
 
 | Layer | Where It Runs | What It Does | Key Setting(s) |
 | :--- | :--- | :--- | :--- |
-| **Layer 1** | Windows PC (CloudRig) | Polls boot/Sunshine readiness, launches Moonlight, and stops your cloud VM via a detached cleanup context on exit, crash, or `SIGINT`/`SIGTERM`. | `GAME_AUTO_STOP_ON_EXIT=1` |
+| **Layer 1** | Windows PC (CloudRig) | Polls boot/IP/Tailscale/Sunshine readiness with live NDJSON progress, launches Moonlight, and stops your cloud VM via a detached cleanup context on exit, crash, or `SIGINT`/`SIGTERM`. | `GAME_AUTO_STOP_ON_EXIT=1`, `BOOT_WAIT_TIMEOUT_SEC=180` |
 | **Layer 2** | Inside Cloud VM (Linux & Windows) | 3-signal idle watchdog (stream + downloads + Steam unpacking) + hard session cap (`CloudRigWatchdog` on Windows; systemd/cron on Linux). | `GAME_IDLE_MIN=15`, `GAME_MAX_SESSION_HOURS=6` |
 | **Layer 3** | Google Cloud & AWS | Cloud-side daily forced stop even if the VM OS hangs (GCP Instance Schedule with drift recreation; AWS EventBridge Scheduler with least-privilege IAM role). | `GCP_DAILY_STOP_CRON`, `GCP_TIMEZONE`, `AWS_DAILY_STOP_CRON`, `AWS_TIMEZONE` |
 
@@ -56,15 +56,15 @@ All GUI actions wrap the Go CLI backend, which you can also run directly from Wi
 
 ```powershell
 # GCP Spot GPU
-cloudrig gcp status [--json]
+cloudrig gcp status [--name <vm>] [--zone <zone>] [--json]
 cloudrig gcp discover [--json]
 cloudrig gcp machines [--json]
 cloudrig gcp regions [--json]
 cloudrig gcp quota [--json]
 cloudrig gcp test
 cloudrig gcp init [--on-demand]       # auto-retries eligible zones on Spot stockout
-cloudrig gcp start
-cloudrig gcp open                     # starts VM, launches Moonlight, auto-stops on exit
+cloudrig gcp start [--name <vm>] [--zone <zone>]
+cloudrig gcp open [--name <vm>] [--zone <zone>] # starts VM, polls readiness, launches Moonlight, auto-stops on exit
 cloudrig gcp stop [--name <vm>] [--zone <zone>]
 cloudrig gcp destroy [--include-disks] [--name <vm>] [--zone <zone>]
 cloudrig gcp image create [--name <image-name>]
@@ -74,13 +74,13 @@ cloudrig gcp snapshot [list|create|delete <name>]
 cloudrig gcp watchdog                 # arms GCP cloud-side daily stop schedule
 
 # AWS Spot GPU
-cloudrig aws status [--json]
+cloudrig aws status [--instance-id <id>] [--json]
 cloudrig aws discover [--json]
 cloudrig aws quota [--json]
 cloudrig aws spend [--json]
 cloudrig aws init [--on-demand]       # duplicate guard + multi-AZ Spot fallback
-cloudrig aws start
-cloudrig aws open
+cloudrig aws start [--instance-id <id>]
+cloudrig aws open [--instance-id <id>]
 cloudrig aws stop [--instance-id <id>]
 cloudrig aws destroy [--include-disks]
 cloudrig aws watchdog                 # arms AWS EventBridge Scheduler daily stop
@@ -132,15 +132,16 @@ The **Logs** tab uses a virtualized `ListView` backed by a 600-line ring buffer 
 ## Architecture
 
 - **Go Backend (`cmd/cloudrig/`, `internal/`, `lib/`):**
-  - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens, safe URL builder, explicit `fields`/`filter` partial-response projections, streaming JSON decode, parallel aggregated zone resolution, intra-region multi-zone Spot fallback with empty games disk cleanup & `--on-demand` override, field-masked Cloud Billing Catalog SKU lookup with 6-hour global region cache, regional op polling & Instance Schedule drift recreation, live hourly pricing & RFC 3339 launch timestamps, serial console logs, and custom image baking) and AWS CLI v2 wrapper with 2-stage parallel discovery, 1-hour Spot cache + 6-hour On-Demand Pricing API cache, duplicate EC2 guard + multi-AZ Spot fallback, EC2 console log fallback, persistent games EBS volume management (`AWS_GAMES_DISK_GB`), quota checks, EventBridge Scheduler daily stop (`internal/aws/watchdog.go`), and Cost Explorer spend.
+  - `cmd/cloudrig/boot_wait.go` & `cmd/cloudrig/open.go` — Unified cold-boot readiness loop (`vm-start`, `ip-refresh`, `network-wait`, `sunshine-probe`, `moonlight`), live `sunshine_ready` status probing, explicit multi-VM target flags, and detached Layer 1 auto-stop.
+  - `internal/gcp` & `internal/aws` — Compute Engine REST API client (with cached OAuth2 tokens, safe URL builder, explicit `fields`/`filter` partial-response projections, streaming JSON decode, parallel aggregated zone resolution, intra-region multi-zone Spot fallback with empty games disk cleanup & `--on-demand` override, field-masked Cloud Billing Catalog SKU lookup with 6-hour global region cache, regional op polling & Instance Schedule drift recreation, live hourly pricing & RFC 3339 launch timestamps, serial console logs, and custom image baking) and AWS CLI v2 wrapper with 2-stage parallel discovery, 1-hour Spot cache + 6-hour On-Demand Pricing API cache, duplicate EC2 guard + multi-AZ Spot fallback, EC2 `RUNNING` wait (`WaitUntilRunning`/`WaitUntilRunningByID`), EC2 console log fallback, persistent games EBS volume management (`AWS_GAMES_DISK_GB`), quota checks, EventBridge Scheduler daily stop (`internal/aws/watchdog.go`), and Cost Explorer spend.
   - `internal/toolpath` — Stdlib-only cross-platform CLI binary resolver (`aws`, `gcloud`, `tailscale`, `ssh`, `Moonlight`) shared across `internal/aws`, `internal/gcp`, and `internal/stream`, preferring native AWS CLI v2 over broken PATH shims on Windows.
   - `internal/latency` — Zero-dependency concurrent TCP-443 regional latency probe for GCP and AWS.
   - `internal/fx` — Shared live USD→MYR exchange rate client.
   - `internal/stream` — Native Moonlight launcher (with typed post-launch exit classification), Tailscale IP resolution, private/Tailscale-restricted Sunshine PIN pairing, shared log secret redaction (`RedactSecrets`), and OS-aware least-privilege SSH bootstrap log inspection.
   - `internal/config`, `internal/contract`, `internal/output` — Atomic owner-only `.env` batch persistence with strict 5-field cron & embedded-`tzdata` IANA timezone validation, `crypto/rand` credential generation, and `--stdin` secret IPC, CLI/GUI contract registry, and NDJSON stderr event streaming.
 - **Rust + Slint Frontend (`gui/`):**
-  - `gui/ui/` — Declarative Slint 1.19 UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular `tabs/*.slint` views).
-  - `gui/src/` & `gui/Cargo.lock` — Rust host (`main.rs`, `controller.rs`, `backend.rs`, `settings.rs`, `state.rs`, `validation.rs`, `regions.rs`, `updater.rs`) with committed lockfile (`--locked` builds) bridging background Go CLI workers (with non-blocking startup probes, async clipboard writes, concurrent pipe draining, bounded timeouts, consolidated JSON fetch helpers, structured Spot stockout recovery classification, and atomic `OnceLock` binary extraction) to Slint via an event-driven coalescing wakeup relay, save-then-act sequencing, single-shot toast timer, and on-demand 1 Hz session timer.
+  - `gui/ui/` — Declarative Slint 1.19 UI (`theme.slint`, `types.slint`, `components.slint`, `app.slint`, and 6 modular `tabs/*.slint` views including the 4-step Home boot readiness stepper).
+  - `gui/src/` & `gui/Cargo.lock` — Rust host (`main.rs`, `controller.rs`, `backend.rs`, `settings.rs`, `state.rs`, `validation.rs`, `regions.rs`, `updater.rs`) with committed lockfile (`--locked` builds) bridging background Go CLI workers (with non-blocking startup probes, async clipboard writes, concurrent pipe draining, bounded timeouts, `ActiveProcess` process-tree cancellation, NDJSON `StageEvent` streaming, consolidated JSON fetch helpers, structured Spot stockout recovery classification, and atomic `OnceLock` binary extraction) to Slint via an event-driven coalescing wakeup relay, save-then-act sequencing, single-shot toast timer, on-demand 1 Hz session timer, and adaptive `5s`/`30s` background status polling timer.
 - **Windows Packaging & Release Signing (`packaging/`, `scripts/`):**
   - `packaging/cloudrig.iss` — Inno Setup per-user Windows Installer script.
   - `scripts/release-sign` — Go helper for Ed25519 release public-key derivation and `SHA256SUMS.txt` signing.
