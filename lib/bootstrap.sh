@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# CloudRig Ubuntu LTS GPU VM Bootstrap Script
-# Installs full NVIDIA desktop/graphics drivers (Vulkan + OpenGL + NVENC),
-# disables NVIDIA DRM KMS for reliable headless X11 capture, locks virtual
-# DFP-0 to 1920x1080, configures LightDM autologin + PulseAudio, installs
-# Tailscale + Sunshine (packet_size=1024 for Tailscale 1280 MTU) + Steam,
-# mounts persistent games disk, and installs a 3-signal idle + max-session watchdog.
+# CloudRig Ubuntu LTS GPU VM Bootstrap Script (NVIDIA + X11/DFP-0 + Sunshine + Tailscale + Steam + Watchdog)
 set -euo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
@@ -57,6 +52,19 @@ else
   GAME_RES_H=1080
 fi
 
+FALLBACK_W=1920 FALLBACK_H=1080 FALLBACK_FPS=60
+if [[ "${CLOUDRIG_GAME_RES:-}" =~ ^([1-9][0-9]{2,3})[xX]([1-9][0-9]{2,3})$ ]] && (( BASH_REMATCH[1] >= 640 && BASH_REMATCH[1] <= 7680 && BASH_REMATCH[2] >= 480 && BASH_REMATCH[2] <= 4320 )); then
+  FALLBACK_W="${BASH_REMATCH[1]}" FALLBACK_H="${BASH_REMATCH[2]}"
+fi
+FALLBACK_RES="${FALLBACK_W}x${FALLBACK_H}"
+if [[ "${CLOUDRIG_GAME_FPS:-}" =~ ^[1-9][0-9]*$ ]] && (( CLOUDRIG_GAME_FPS >= 24 && CLOUDRIG_GAME_FPS <= 240 )); then
+  FALLBACK_FPS="$CLOUDRIG_GAME_FPS"
+fi
+VIRTUAL_W=5120
+VIRTUAL_H=2160
+(( FALLBACK_W > VIRTUAL_W )) && VIRTUAL_W="$FALLBACK_W"
+(( FALLBACK_H > VIRTUAL_H )) && VIRTUAL_H="$FALLBACK_H"
+
 export DEBIAN_FRONTEND=noninteractive
 
 run_tailscale_up() {
@@ -89,7 +97,7 @@ fi
 echo "[cloudrig] [2/8] Installing desktop, audio, and system packages..."
 dpkg --add-architecture i386 || true
 apt-get install -y --no-install-recommends \
-  xorg xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
+  xorg x11-xserver-utils xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
 
 # 2. Create gaming user if missing (restricted to non-root desktop/streaming groups)
@@ -152,8 +160,9 @@ KMS_EOF
     XORG_BUS="PCI:$((16#$BUS_HEX)):$((16#$DEV_HEX)):$FUNC_DEC"
   fi
 
-  # Lock virtual DFP-0 to 1920x1080 so Sunshine never loses capture on reconnect;
-  # Moonlight scales cleanly on the client side.
+  # Virtual DFP-0 with high-ceiling framebuffer and 30-240 Hz range for cvt+xrandr switching
+  XORG_MODES='"1920x1080"'
+  [ "$FALLBACK_RES" != "1920x1080" ] && XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
   mkdir -p /etc/X11
   cat << XORG_EOF > /etc/X11/xorg.conf
 Section "ServerLayout"
@@ -163,8 +172,8 @@ EndSection
 
 Section "Monitor"
     Identifier     "Monitor0"
-    HorizSync       28.0 - 160.0
-    VertRefresh     30.0 - 144.0
+    HorizSync       28.0 - 550.0
+    VertRefresh     30.0 - 240.0
     Option         "DPMS" "false"
 EndSection
 
@@ -176,6 +185,7 @@ Section "Device"
     Option         "AllowEmptyInitialConfiguration" "true"
     Option         "UseDisplayDevice" "None"
     Option         "ConnectedMonitor" "DFP-0"
+    Option         "ModeValidation" "AllowNonEdidModes, NoMaxPClkCheck, NoEdidMaxPClkCheck"
 EndSection
 
 Section "Screen"
@@ -185,8 +195,8 @@ Section "Screen"
     DefaultDepth    24
     SubSection     "Display"
         Depth       24
-        Virtual     ${GAME_RES_W} ${GAME_RES_H}
-        Modes      "${GAME_RES}"
+        Virtual     ${VIRTUAL_W} ${VIRTUAL_H}
+        Modes      ${XORG_MODES}
     EndSubSection
 EndSection
 XORG_EOF
@@ -220,7 +230,50 @@ if ! command -v sunshine >/dev/null 2>&1; then
 fi
 
 if command -v sunshine >/dev/null 2>&1; then
-  # Tune Sunshine for Tailscale's 1280-byte MTU (packet_size=1024 prevents UDP fragmentation stutter)
+  cat << DISPCONF_EOF > /etc/cloudrig-display.conf
+FALLBACK_WIDTH=${FALLBACK_W}
+FALLBACK_HEIGHT=${FALLBACK_H}
+FALLBACK_FPS=${FALLBACK_FPS}
+DISPLAY_OUTPUT=DFP-0
+DISPCONF_EOF
+
+  cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
+#!/usr/bin/env bash
+set -u
+export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
+[[ -r /etc/cloudrig-display.conf ]] && . /etc/cloudrig-display.conf
+FW="${FALLBACK_WIDTH:-1920}" FH="${FALLBACK_HEIGHT:-1080}" FF="${FALLBACK_FPS:-60}" OUT="${DISPLAY_OUTPUT:-DFP-0}"
+log(){ echo "[cloudrig-display] [$1] ${*:2}" >&2; logger -t cloudrig-display "[cloudrig-display] [$1] ${*:2}" 2>/dev/null || true; }
+get_out(){ xrandr --query 2>/dev/null | grep -q "^${OUT} connected" && { echo "$OUT"; return; }; local f; f=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}'); echo "${f:-$OUT}"; }
+chk(){ local r="${1%%.*}"; [[ "$r" =~ ^[1-9][0-9]*$ ]] && (( r >= $2 && r <= $3 )) && echo "$r"; }
+apply(){
+  local w h f o ml tm m
+  o=$(get_out)
+  w=$(chk "$1" 640 7680) || { log WARN "Invalid width: ${1:-}"; return 1; }
+  h=$(chk "$2" 480 4320) || { log WARN "Invalid height: ${2:-}"; return 1; }
+  f=$(chk "$3" 24 240) || { log WARN "Invalid FPS: ${3:-}"; return 1; }
+  ml=$(cvt "$w" "$h" "$f" 2>/dev/null | sed -n 's/^[[:space:]]*Modeline[[:space:]]\+//p' | head -n1)
+  [[ -z "$ml" ]] && { log WARN "cvt failed for ${w}x${h}@${f}"; return 1; }
+  read -r _ tm <<< "$ml"
+  [[ -z "$tm" || ! "$tm" =~ ^[0-9.[:space:]+a-zA-Z-]+$ ]] && { log WARN "Bad cvt timings"; return 1; }
+  m="cloudrig_${w}x${h}_${f}"
+  xrandr --newmode "$m" $tm 2>/dev/null || true
+  xrandr --addmode "$o" "$m" 2>/dev/null || true
+  xrandr --output "$o" --mode "$m" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  xrandr --output "$o" --mode "${w}x${h}" --rate "$f" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  log WARN "xrandr rejected ${w}x${h}@${f}Hz on $o"; return 1
+}
+fallback(){ apply "$FW" "$FH" "$FF" && return 0; local o; o=$(get_out); xrandr --output "$o" --mode 1920x1080 2>/dev/null || true; log WARN "Restored 1920x1080 on $o"; }
+case "${1:-start}" in
+  start) apply "${SUNSHINE_CLIENT_WIDTH:-}" "${SUNSHINE_CLIENT_HEIGHT:-}" "${SUNSHINE_CLIENT_FPS:-$FF}" || fallback ;;
+  stop) fallback ;;
+  *) log WARN "Unknown action: ${1:-}" ;;
+esac
+exit 0
+DISPSWITCH_EOF
+  chmod +x /usr/local/bin/cloudrig-display-switch.sh
+
+  # Tune Sunshine for Tailscale MTU + dynamic display switching
   mkdir -p /home/gamer/.config/sunshine
   if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
     cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
@@ -228,6 +281,7 @@ capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = lan
+global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]
 SUNCONF_EOF
   fi
   chown -R gamer:gamer /home/gamer/.config/sunshine
