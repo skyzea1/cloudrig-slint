@@ -107,6 +107,15 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
 	}
+	if got := reloaded.Get("AWS_GAMES_DISK_GB"); got != "100" {
+		t.Fatalf("AWS_GAMES_DISK_GB default = %q, want 100", got)
+	}
+	if msg := Validate("AWS_GAMES_DISK_GB", "0"); msg != "" {
+		t.Fatalf("expected AWS_GAMES_DISK_GB=0 valid, got %q", msg)
+	}
+	if msg := Validate("AWS_GAMES_DISK_GB", "-10"); msg == "" {
+		t.Fatalf("expected negative AWS_GAMES_DISK_GB rejected")
+	}
 }
 
 func TestValidateCronAndTimezone(t *testing.T) {
