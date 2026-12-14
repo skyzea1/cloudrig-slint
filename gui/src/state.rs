@@ -67,6 +67,10 @@ impl Currency {
 pub struct BoxStatus {
     #[serde(default)]
     pub exists: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub instance_id: String,
     #[serde(default, alias = "status")]
     pub state: String,
     #[serde(default)]

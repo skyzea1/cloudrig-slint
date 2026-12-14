@@ -219,29 +219,36 @@ var (
 	terminatedVolumes   = map[string][]string{}
 )
 
-func terminatedVolumeKey(region, name string) string {
-	return region + "\x00" + name
-}
-
-func recordTerminatedVolumes(region, name string, volumeIDs []string) {
-	terminatedVolumesMu.Lock()
-	defer terminatedVolumesMu.Unlock()
-	key := terminatedVolumeKey(region, name)
+func recordTerminatedVolumes(region string, volumeIDs []string) {
 	if len(volumeIDs) == 0 {
-		delete(terminatedVolumes, key)
 		return
 	}
-	cp := make([]string, len(volumeIDs))
-	copy(cp, volumeIDs)
-	terminatedVolumes[key] = cp
-}
-
-func consumeTerminatedVolumes(region, name string) []string {
 	terminatedVolumesMu.Lock()
 	defer terminatedVolumesMu.Unlock()
-	key := terminatedVolumeKey(region, name)
-	vols := terminatedVolumes[key]
-	delete(terminatedVolumes, key)
+	existing := terminatedVolumes[region]
+	seen := make(map[string]struct{}, len(existing)+len(volumeIDs))
+	for _, id := range existing {
+		seen[id] = struct{}{}
+	}
+	for _, id := range volumeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		existing = append(existing, id)
+	}
+	terminatedVolumes[region] = existing
+}
+
+func consumeTerminatedVolumes(region string) []string {
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	vols := terminatedVolumes[region]
+	delete(terminatedVolumes, region)
 	return vols
 }
 
@@ -1085,15 +1092,8 @@ func StopInstanceByID(ctx context.Context, region, instanceID string) error {
 	return err
 }
 
-// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
-// optionally waits for `aws ec2 wait instance-terminated` so attached EBS volumes
-// become available before cleanup, and removes its EventBridge daily stop schedule.
-func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) error {
-	st, err := requireExistingInstance(ctx, env)
-	if err != nil {
-		return err
-	}
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
+func deleteInstanceStatus(ctx context.Context, region string, st *InstanceStatus, waitTerminated bool) error {
+	region = strings.TrimSpace(region)
 	if err := ValidateRegion(region); err != nil {
 		return err
 	}
@@ -1108,15 +1108,49 @@ func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) e
 	if _, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", st.InstanceID); err != nil {
 		return err
 	}
-	recordTerminatedVolumes(region, env.Get("AWS_INSTANCE_NAME"), st.VolumeIDs)
+	recordTerminatedVolumes(region, st.VolumeIDs)
 	if waitTerminated {
 		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-terminated", "--instance-ids", st.InstanceID); err != nil {
 			return fmt.Errorf("wait for instance %s termination: %w", st.InstanceID, err)
 		}
 	}
+	return nil
+}
+
+// DeleteInstance cancels any persistent Spot request, terminates the EC2 instance,
+// optionally waits for `aws ec2 wait instance-terminated` so attached EBS volumes
+// become available before cleanup, and removes its EventBridge daily stop schedule.
+func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) error {
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
+	}
+	if err := deleteInstanceStatus(ctx, strings.TrimSpace(env.Get("AWS_REGION")), st, waitTerminated); err != nil {
+		return err
+	}
 	return DeleteDailyStopSchedule(ctx, env)
 }
 
+// DeleteInstanceByID cancels any persistent Spot request before terminating a specific EC2 instance by ID,
+// optionally waiting for `aws ec2 wait instance-terminated` before returning.
+func DeleteInstanceByID(ctx context.Context, region, instanceID string, waitTerminated bool) error {
+	region = strings.TrimSpace(region)
+	instanceID = strings.TrimSpace(instanceID)
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	if err := ValidateInstanceID(instanceID); err != nil {
+		return err
+	}
+	st, err := GetStatusByID(ctx, region, instanceID)
+	if err != nil {
+		return fmt.Errorf("check AWS instance %s status: %w", instanceID, err)
+	}
+	if !st.Exists {
+		return fmt.Errorf("no AWS instance %q found in %s", instanceID, region)
+	}
+	return deleteInstanceStatus(ctx, region, st, waitTerminated)
+}
 func isVolumeNotFoundErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "InvalidVolume.NotFound")
 }
@@ -1208,15 +1242,14 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 }
 
 // DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes
-// in the region as well as any detached volumes recorded from the terminated instance.
+// in the region as well as any detached volumes recorded from terminated instances.
 func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	if err := ValidateRegion(region); err != nil {
 		return 0, err
 	}
-	name := env.Get("AWS_INSTANCE_NAME")
 
-	recorded := consumeTerminatedVolumes(region, name)
+	recorded := consumeTerminatedVolumes(region)
 	recorded = append(recorded, extraVolumeIDs...)
 
 	var errs []error

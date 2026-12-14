@@ -2,6 +2,14 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.4](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.4) — 2026-12-14
+- **Unified Active VM Targeting & Sync-Gated Home States (`#75` — Wave 4B):**
+  - Added an active VM target header badge (`Managing: <name> (<location>) · <Selected VM | .env default>`) and compact inline **Target VM** switcher pills in `HomeTab` (`gui/ui/tabs/home_tab.slint`, `gui/ui/types.slint`, `gui/src/controller.rs`), keeping Hero metrics, status pills, session timer, and cost estimation synchronized with the selected VM (`active_vm_target`, `active_vm_is_running`, `active_target_hourly_usd`) and falling back cleanly to the `.env` default if a selected VM disappears.
+  - Updated `Start & Play`, `Stop VM`, `Start VM` (`create_or_start_box`), `Delete VM`, `Check Bootstrap` (`backend::fetch_bootstrap`), and `Save Custom Image` to pass explicit `--name`/`--zone` (GCP) or `--instance-id` (AWS) target flags, renamed the Cloud VMs row badge/button to `Active Target` / `Manage`, and triggered post-action discovery refreshes alongside status polls.
+  - Extended `cloudrig logs` / `bootstrap-log`, `cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>]`, and `cloudrig aws destroy [--instance-id <id>]` (`cmd/cloudrig/main.go`, `internal/aws/client.go`), adding `aws.DeleteInstanceByID` (canceling persistent Spot requests before termination and tracking region-scoped terminated volumes for cleanup).
+  - Added a `TARGET VM TO DELETE` confirmation summary block inside the `Confirm Delete Cloud VM` modal (`gui/ui/app.slint`) displaying the exact target VM name, source (`.env default` or `Selected VM`), zone/region, and AWS instance ID.
+  - Added `cloud-synced` and `cloud-syncing` state gating (`maybe_finish_cloud_sync`, defaulting `vm-state` to `SYNCING` and `vm-missing` to `true`), disabling Hero lifecycle actions and showing explicit syncing copy in Hero, Cloud VMs, and Resource Inventory cards on cold start and provider switches until both status and discovery sync complete.
+
 ## [v0.9.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.3) — 2026-12-14
 - **Dynamic Per-Session Display Matching via Sunshine & Moonlight (`#63` — Wave 4B):**
   - Added strict display validation and sanitization (`ParseResolution`, `SanitizeResolution`, `SanitizeFPS` in `internal/config/config.go` and `.env.example`), allowing `GAME_RES=auto` or any `<width>x<height>` within `640x480`–`7680x4320` and `GAME_FPS` within `24`–`240` while keeping existing defaults (`1920x1080`, `60`) backward compatible.
