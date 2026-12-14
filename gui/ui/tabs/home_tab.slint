@@ -18,7 +18,23 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    if AppState.error-hint != "" : Rectangle {
+    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
+        message: AppState.error-hint;
+        secondary-action-label: "Retry Spot";
+        primary-action-label: AppState.error-hint-ondemand-label;
+        action-label: "Dismiss";
+        action-ghost: true;
+        actions-enabled: !AppState.busy && AppState.backend-ok;
+        show-alert-icon: true;
+        accent: Theme.accent-red;
+        text-color: #FFDAD6;
+        bg: Theme.accent-red-soft;
+        secondary-action-clicked => { AppLogic.retry-spot-create(); }
+        primary-action-clicked => { AppLogic.launch-on-demand(); }
+        action-clicked => { AppLogic.dismiss-error-hint(); }
+    }
+
+    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
         vertical-stretch: 0;
         background: Theme.accent-red-soft;
         border-color: Theme.accent-red;

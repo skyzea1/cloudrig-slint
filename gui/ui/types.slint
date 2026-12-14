@@ -78,6 +78,8 @@ export global AppState {
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
     in-out property <string> error-hint: "";
+    in-out property <bool> error-hint-is-stockout: false;
+    in-out property <string> error-hint-ondemand-label: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
@@ -280,6 +282,8 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback retry-spot-create();
+    callback launch-on-demand();
     callback dismiss-toast();
 
     // Home actions

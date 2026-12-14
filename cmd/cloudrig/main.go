@@ -676,8 +676,35 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			st.Name, cmp.Or(st.Zone, c.Region, "any zone"), st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
-		out.Step("gcp-create", fmt.Sprintf("Creating GCP Spot GPU VM %s (%s) in %s...", name, env.Get("GCP_MACHINE_TYPE"), cmp.Or(c.Zone, c.Region, "auto-zone")))
-		if err := c.CreateInstance(ctx, env); err != nil {
+		onDemand := false
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--on-demand" {
+				onDemand = true
+			}
+		}
+		targetLoc := c.Zone
+		if targetLoc == "" {
+			if r := c.EffectiveRegion(); r != "" {
+				targetLoc = r + " (auto-zone)"
+			} else {
+				targetLoc = "auto-zone"
+			}
+		}
+		modeLabel := "Spot"
+		if onDemand || env.Get("GCP_SPOT") == "0" {
+			modeLabel = "Standard (On-Demand)"
+		}
+		out.Step("gcp-create", fmt.Sprintf("Creating GCP %s GPU VM %s (%s) in %s...", modeLabel, name, env.Get("GCP_MACHINE_TYPE"), targetLoc))
+		err := c.CreateInstanceWithOptions(ctx, env, gcp.CreateOptions{
+			ForceOnDemand: onDemand,
+			OnProgress: func(msg string) {
+				out.Step("gcp-create", msg)
+			},
+			OnWarn: func(msg string) {
+				out.Warn(msg)
+			},
+		})
+		if err != nil {
 			out.Fail(err)
 			return 1
 		}
@@ -810,10 +837,22 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 		}
+		if c.Zone == "" {
+			if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
+				if !includeResources {
+					out.Fail(err)
+					return 1
+				}
+				if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(targetName)); diskErr != nil {
+					out.Fail(err)
+					return 1
+				}
+			}
+		}
 		if includeResources {
-			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s and related disks/schedules/snapshots...", targetName))
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s and related disks/schedules/snapshots...", targetName, c.Zone))
 		} else {
-			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s (persistent games disk is kept)...", targetName))
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s (persistent games disk is kept)...", targetName, c.Zone))
 		}
 		if err := c.DeleteInstance(ctx, targetName); err != nil {
 			out.Fail(err)
@@ -935,6 +974,14 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					i++
 				}
 			}
+			if c.Zone == "" {
+				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+					if _, zoneErr := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); zoneErr != nil {
+						out.Fail(zoneErr)
+						return 1
+					}
+				}
+			}
 			diskType := env.Get("GCP_DISK_TYPE")
 			if c.Zone == "" {
 				if _, err := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); err != nil {
@@ -977,7 +1024,15 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			return 0
 		case "create":
-			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s...", gcp.GamesDiskName(name)))
+			if c.Zone == "" {
+				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+					if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(name)); diskErr != nil {
+						out.Fail(err)
+						return 1
+					}
+				}
+			}
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", gcp.GamesDiskName(name), c.Zone))
 			snapName, err := c.CreateGamesSnapshot(ctx, name)
 			if err != nil {
 				out.Fail(err)
@@ -1002,7 +1057,13 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
-		out.Step("gcp-watchdog", "Attaching GCP cloud-side daily stop schedule...")
+		if c.Zone == "" {
+			if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+				out.Fail(err)
+				return 1
+			}
+		}
+		out.Step("gcp-watchdog", fmt.Sprintf("Attaching GCP cloud-side daily stop schedule in %s...", c.Zone))
 		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
 			out.Fail(err)
 			return 1
@@ -1080,8 +1141,24 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		fmt.Printf("AWS %s (%s): %s | %s | IP: %s | ~$%.2f/h\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
-		out.Step("aws-create", fmt.Sprintf("Launching AWS Spot GPU VM %s (%s) in %s...", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
-		if err := aws.CreateInstance(ctx, env); err != nil {
+		onDemand := false
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--on-demand" {
+				onDemand = true
+			}
+		}
+		modeLabel := "Spot"
+		if onDemand || env.Get("AWS_SPOT") == "0" {
+			modeLabel = "On-Demand"
+		}
+		out.Step("aws-create", fmt.Sprintf("Launching AWS %s GPU VM %s (%s) in %s...", modeLabel, env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
+		err := aws.CreateInstanceWithOptions(ctx, env, aws.CreateOptions{
+			ForceOnDemand: onDemand,
+			OnProgress: func(msg string) {
+				out.Step("aws-create", msg)
+			},
+		})
+		if err != nil {
 			out.Fail(err)
 			return 1
 		}
