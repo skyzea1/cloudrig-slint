@@ -18,20 +18,72 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    if AppState.error-hint != "" : CalloutBanner {
-        message: AppState.error-hint-is-stockout ? AppState.error-hint : "Tip: \{AppState.error-hint}";
-        secondary-action-label: AppState.error-hint-is-stockout ? "Retry Spot" : "";
-        primary-action-label: AppState.error-hint-is-stockout ? AppState.error-hint-ondemand-label : "";
+    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
+        message: AppState.error-hint;
+        secondary-action-label: "Retry Spot";
+        primary-action-label: AppState.error-hint-ondemand-label;
         action-label: "Dismiss";
-        action-ghost: AppState.error-hint-is-stockout;
+        action-ghost: true;
         actions-enabled: !AppState.busy && AppState.backend-ok;
-        show-alert-icon: AppState.error-hint-is-stockout;
+        show-alert-icon: true;
         accent: Theme.accent-red;
-        text-color: AppState.error-hint-is-stockout ? #FFDAD6 : Theme.accent-red;
+        text-color: #FFDAD6;
         bg: Theme.accent-red-soft;
         secondary-action-clicked => { AppLogic.retry-spot-create(); }
         primary-action-clicked => { AppLogic.launch-on-demand(); }
         action-clicked => { AppLogic.dismiss-error-hint(); }
+    }
+
+    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.accent-red-soft;
+        border-color: Theme.accent-red;
+        border-width: 1px;
+        border-radius: Theme.radius-md;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            Text {
+                text: "Tip: \{AppState.error-hint}";
+                color: Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                if AppState.vm-running : ActionButton {
+                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                    clicked => { AppLogic.check-bootstrap(); }
+                }
+
+                if AppState.vm-running : ActionButton {
+                    text: "Stop VM";
+                    variant: "danger";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.stop-box(); }
+                }
+
+                ActionButton {
+                    text: "Dismiss";
+                    variant: "secondary";
+                    compact: true;
+                    clicked => { AppLogic.dismiss-error-hint(); }
+                }
+            }
+        }
     }
 
     // Hero VM Status Card
@@ -53,14 +105,28 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 StatusPill {
-                    text: AppState.vm-state;
-                    accent: AppState.vm-running ? Theme.accent-green
+                    text: AppState.boot-wait-active
+                        ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                        : (AppState.vm-running && AppState.sunshine-ready)
+                            ? "● ONLINE READY"
+                            : AppState.vm-state;
+                    accent: AppState.boot-wait-active ? Theme.accent-sky
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
+                        : AppState.vm-running ? Theme.accent-sky
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
-                    bg: AppState.vm-running ? Theme.accent-green-soft
+                    bg: AppState.boot-wait-active ? Theme.accent-sky-soft
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
+                        : AppState.vm-running ? Theme.accent-sky-soft
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
                         : Theme.bg-input;
+                }
+
+                if AppState.boot-wait-active || AppState.vm-running : StatusPill {
+                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
+                    bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
                 }
             }
 
@@ -90,13 +156,173 @@ export component HomeTab inherits VerticalLayout {
             }
             MetricTile {
                 label: "SESSION TIMER";
-                value: AppState.vm-session-timer;
-                value-color: AppState.vm-running ? Theme.accent-green : Theme.text-muted;
+                value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.vm-running ? Theme.accent-green
+                    : Theme.text-muted;
+            }
+        }
+
+        // Embedded Horizontal 4-Step Boot Readiness Stepper (visible while Start & Play is booting/waiting)
+        if AppState.boot-wait-active : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                // Step 1: VM Started
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-1-state == "ok" ? "✓"
+                            : AppState.boot-step-1-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-1-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-1-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "VM Started";
+                            color: AppState.boot-step-1-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-1-detail;
+                            color: AppState.boot-step-1-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 2: IP Assigned
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-2-state == "ok" ? "✓"
+                            : AppState.boot-step-2-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-2-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-2-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: AppState.boot-step-2-title;
+                            color: AppState.boot-step-2-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-2-detail;
+                            color: AppState.boot-step-2-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 3: Tailscale Online
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-3-state == "ok" ? "✓"
+                            : AppState.boot-step-3-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-3-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-3-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Tailscale Online";
+                            color: AppState.boot-step-3-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-3-detail;
+                            color: AppState.boot-step-3-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 4: Sunshine Ready (47989)
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-4-state == "ok" ? "✓"
+                            : AppState.boot-step-4-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-4-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-4-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: AppState.boot-step-4-title;
+                            color: AppState.boot-step-4-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-4-detail;
+                            color: AppState.boot-step-4-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
         }
 
         // Pre-Launch VM Specification Summary (OS & Storage on top, GPU/Hardware & Stream below)
-        Rectangle {
+        if !AppState.boot-wait-active : Rectangle {
             background: Theme.bg-input;
             border-color: Theme.border-subtle;
             border-width: 1px;
@@ -165,7 +391,18 @@ export component HomeTab inherits VerticalLayout {
             spacing: Theme.space-sm;
             alignment: start;
 
-            ActionButton {
+            if AppState.boot-wait-active : ActionButton {
+                text: "Launching...";
+                variant: "primary";
+                enabled: false;
+            }
+            if AppState.boot-wait-active : ActionButton {
+                text: "Cancel Wait";
+                variant: "secondary";
+                enabled: true;
+                clicked => { AppLogic.cancel-wait(); }
+            }
+            if !AppState.boot-wait-active : ActionButton {
                 text: "Start & Play";
                 variant: "success";
                 enabled: !AppState.busy && AppState.backend-ok;
@@ -177,13 +414,13 @@ export component HomeTab inherits VerticalLayout {
                 enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
                 clicked => { AppLogic.stop-box(); }
             }
-            ActionButton {
+            if !AppState.boot-wait-active : ActionButton {
                 text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
                 variant: "secondary";
                 enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
                 clicked => { AppLogic.create-box(); }
             }
-            if AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
+            if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
                 text: "Save Custom Image";
                 variant: "secondary";
                 enabled: !AppState.busy && AppState.backend-ok;
