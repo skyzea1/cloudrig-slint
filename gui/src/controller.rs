@@ -14,7 +14,7 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak as RcWeak};
@@ -27,8 +27,49 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
+const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -> Duration {
+    if boot_wait_active {
+        return FAST_POLL_INTERVAL;
+    }
+    let state_upper = status.state.trim().to_ascii_uppercase();
+    let transitional = matches!(
+        state_upper.as_str(),
+        "PROVISIONING"
+            | "STAGING"
+            | "PENDING"
+            | "STARTING"
+            | "STOPPING"
+            | "REPAIRING"
+            | "SHUTTING-DOWN"
+    );
+    if transitional || (state_upper == "RUNNING" && !status.sunshine_ready) {
+        FAST_POLL_INTERVAL
+    } else {
+        STEADY_POLL_INTERVAL
+    }
+}
+
+pub(crate) fn extract_parenthesized_value(text: &str) -> Option<String> {
+    let start = text.find('(')?;
+    let rest = &text[start + 1..];
+    let end = rest.find(')')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+pub(crate) fn format_elapsed_mm_ss(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
 
 thread_local! {
     static ACTIVE_CONTROLLER: RefCell<Option<RcWeak<RefCell<AppController>>>> =
@@ -369,6 +410,7 @@ pub struct AppController {
     copying_logs: bool,
     busy: bool,
     pending_action: Option<PendingAction>,
+    pending_action_boot_wait: bool,
     updating: bool,
     testing_latency: bool,
     update_check_manual: bool,
@@ -399,6 +441,16 @@ pub struct AppController {
     hours_per_week: f32,
     running_since: Option<Instant>,
     running_started_unix: Option<i64>,
+    boot_wait_active: bool,
+    boot_wait_started_at: Option<Instant>,
+    active_process: Option<Arc<backend::ActiveProcess>>,
+    next_action_id: u64,
+    active_action_id: Option<u64>,
+    provider_generation: u64,
+    status_in_flight_gen: [Option<u64>; 2],
+    status_poll_timer: Timer,
+    boot_elapsed_timer: Timer,
+    ui_weak: Option<Weak<AppWindow>>,
     last_rendered_session_sec: Option<u64>,
     session_timer: Timer,
     env_path: String,
@@ -427,6 +479,7 @@ impl AppController {
             copying_logs: false,
             busy: false,
             pending_action: None,
+            pending_action_boot_wait: false,
             updating: false,
             testing_latency: false,
             update_check_manual: false,
@@ -455,6 +508,16 @@ impl AppController {
             hours_per_week: 10.0,
             running_since: None,
             running_started_unix: None,
+            boot_wait_active: false,
+            boot_wait_started_at: None,
+            active_process: None,
+            next_action_id: 0,
+            active_action_id: None,
+            provider_generation: 1,
+            status_in_flight_gen: [None, None],
+            status_poll_timer: Timer::default(),
+            boot_elapsed_timer: Timer::default(),
+            ui_weak: None,
             last_rendered_session_sec: None,
             session_timer: Timer::default(),
             env_path: ".env".into(),
@@ -482,6 +545,7 @@ impl AppController {
 
         {
             let mut ctrl = controller.borrow_mut();
+            ctrl.ui_weak = Some(ui.as_weak());
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
             state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
@@ -629,10 +693,38 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppState>()
-                        .set_error_hint(SharedString::default());
+                    ctrl.borrow().clear_error_hint(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_retry_spot_create(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "create".into()], "Retry Spot Create");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_launch_on_demand(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(
+                        &ui,
+                        vec![p, "create".into(), "--on-demand".into()],
+                        "Launch On-Demand",
+                    );
                 }
             });
         }
@@ -656,7 +748,17 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let p = c.provider.as_str().to_string();
-                    c.start_action(&ui, vec![p, "open".into()], "Start & Play");
+                    c.start_boot_wait_action(&ui, vec![p, "open".into()], "Start & Play");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_cancel_wait(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().cancel_wait(&ui);
                 }
             });
         }
@@ -1341,6 +1443,8 @@ impl AppController {
             logic.on_install_dep(move |winget_id, name, force_reinstall| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    let action_id = c.allocate_action_id();
+                    c.active_action_id = Some(action_id);
                     c.busy = true;
                     let verb = if force_reinstall {
                         "Reinstalling"
@@ -1359,6 +1463,7 @@ impl AppController {
                     state.set_banner_text(status.into());
                     backend::run_winget_install(
                         c.tx.clone(),
+                        action_id,
                         winget_id.to_string(),
                         name.to_string(),
                         force_reinstall,
@@ -1606,7 +1711,8 @@ impl AppController {
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
                     backend::fetch_deps(self.tx.clone());
-                    backend::fetch_status(self.tx.clone(), self.provider);
+                    self.request_status_poll();
+                    self.schedule_status_poll_timer();
                     match self.provider {
                         Provider::Gcp => {
                             backend::fetch_gcp_discover(self.tx.clone());
@@ -1725,8 +1831,13 @@ impl AppController {
                     if ok { "[OK]" } else { "[ERROR]" }
                 ));
                 if let Some(pending) = self.pending_action.take() {
+                    let boot_wait = std::mem::take(&mut self.pending_action_boot_wait);
                     if ok {
-                        self.start_action(ui, pending.args, &pending.label);
+                        if boot_wait {
+                            self.start_boot_wait_action(ui, pending.args, &pending.label);
+                        } else {
+                            self.start_action(ui, pending.args, &pending.label);
+                        }
                     } else {
                         let err_msg = format!(
                             "Aborted {} because saving settings failed: {message}",
@@ -1741,7 +1852,19 @@ impl AppController {
                     self.refresh_all(ui);
                 }
             }
-            BackendEvent::StatusLoaded(st) => {
+            BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                status: st,
+            } => {
+                let slot = provider.to_index() as usize;
+                if self.status_in_flight_gen[slot] == Some(generation) {
+                    self.status_in_flight_gen[slot] = None;
+                }
+                // Discard stale status responses from an older provider generation.
+                if !self.is_current_provider_event(provider, generation) {
+                    return logs_dirty;
+                }
                 let is_running = st.state.eq_ignore_ascii_case("RUNNING");
                 if is_running {
                     let parsed_unix = parse_rfc3339_to_unix_secs(&st.last_start_time);
@@ -1759,6 +1882,31 @@ impl AppController {
                 }
                 self.status = st;
                 self.sync_hero_metrics(ui);
+                self.schedule_status_poll_timer();
+            }
+            BackendEvent::StatusFailed {
+                provider,
+                generation,
+                error,
+            } => {
+                let slot = provider.to_index() as usize;
+                if self.status_in_flight_gen[slot] == Some(generation) {
+                    self.status_in_flight_gen[slot] = None;
+                }
+                if self.is_current_provider_event(provider, generation) {
+                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {error}"));
+                    self.schedule_status_poll_timer();
+                }
+            }
+            BackendEvent::StageEvent {
+                action_id,
+                id,
+                state,
+                text,
+            } => {
+                if self.is_active_action(action_id) {
+                    self.apply_stage_event(ui, &id, &state, &text);
+                }
             }
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
@@ -1999,11 +2147,24 @@ impl AppController {
                 logs_dirty |= self.append_log(line);
             }
             BackendEvent::ActionFinished {
+                action_id,
                 ok,
+                cancelled,
                 message,
                 error_hint,
+                error_recovery,
             } => {
+                // Ignore late ActionFinished events from previously cancelled actions
+                // so they cannot clobber `busy` or state for a newly started action.
+                if !self.is_active_action(action_id) {
+                    return logs_dirty;
+                }
+                self.active_action_id = None;
                 self.busy = false;
+                self.active_process = None;
+                if self.boot_wait_active {
+                    self.reset_boot_stepper(ui, false);
+                }
                 let state = ui.global::<AppState>();
                 let was_dep_install = state.get_dep_installing();
                 state.set_busy(false);
@@ -2012,17 +2173,44 @@ impl AppController {
                 state.set_dep_install_progress(0.0);
                 state.set_dep_install_percent(0);
                 state.set_dep_install_text(SharedString::default());
-                state.set_banner_ok(ok);
+                state.set_banner_ok(ok || cancelled);
                 state.set_banner_text(message.clone().into());
-                state.set_error_hint(error_hint.unwrap_or_default().into());
+                match (!ok && !cancelled).then_some(error_recovery).flatten() {
+                    Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
+                        let banner_msg = self.format_stockout_message(&exhausted_zones, error_hint);
+                        let ondemand_label = self.current_ondemand_button_label();
+                        state.set_error_hint(banner_msg.into());
+                        state.set_error_hint_is_stockout(true);
+                        state.set_error_hint_ondemand_label(ondemand_label.into());
+                    }
+                    None => {
+                        state.set_error_hint(if cancelled {
+                            SharedString::default()
+                        } else {
+                            error_hint.unwrap_or_default().into()
+                        });
+                        state.set_error_hint_is_stockout(false);
+                        state.set_error_hint_ondemand_label(SharedString::default());
+                    }
+                }
                 if was_dep_install {
                     self.show_toast(ui, ok, message.clone());
                 }
-                logs_dirty |=
-                    self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
-                backend::fetch_status(self.tx.clone(), self.provider);
+                let log_prefix = if cancelled {
+                    "[WARN]"
+                } else if ok {
+                    "[OK]"
+                } else {
+                    "[ERROR]"
+                };
+                logs_dirty |= self.append_log(format!("{log_prefix} {message}"));
+                self.request_status_poll();
                 backend::fetch_deps(self.tx.clone());
-                if ok && message.contains("Custom") {
+                if ok
+                    && (message.contains("Custom")
+                        || message.contains("Create")
+                        || message.contains("On-Demand"))
+                {
                     backend::fetch_config(self.tx.clone());
                 }
             }
@@ -2053,11 +2241,28 @@ impl AppController {
         self.session_timer.stop();
     }
 
+    fn allocate_action_id(&mut self) -> u64 {
+        self.next_action_id = self.next_action_id.wrapping_add(1);
+        if self.next_action_id == 0 {
+            self.next_action_id = 1;
+        }
+        self.next_action_id
+    }
+
+    pub(crate) fn is_active_action(&self, action_id: u64) -> bool {
+        self.active_action_id == Some(action_id)
+    }
+
+    pub(crate) fn is_current_provider_event(&self, provider: Provider, generation: u64) -> bool {
+        provider == self.provider && generation == self.provider_generation
+    }
+
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
         if self.provider == provider {
             return;
         }
         self.provider = provider;
+        self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
         self.push_ui_log(
             ui,
@@ -2075,6 +2280,7 @@ impl AppController {
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
+        self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -2085,6 +2291,7 @@ impl AppController {
         self.sync_multi_vm_and_inventory(ui);
         self.validate_safety_inputs(ui);
         self.refresh_all(ui);
+        self.schedule_status_poll_timer();
     }
 
     fn refresh_all(&mut self, ui: &AppWindow) {
@@ -2108,7 +2315,7 @@ impl AppController {
             )
             .into(),
         );
-        backend::fetch_status(self.tx.clone(), self.provider);
+        self.request_status_poll();
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone());
@@ -2117,6 +2324,202 @@ impl AppController {
                 backend::fetch_aws_discover(self.tx.clone());
             }
         }
+    }
+
+    fn request_status_poll(&mut self) {
+        if !self.backend_ok {
+            return;
+        }
+        let slot = self.provider.to_index() as usize;
+        if self.status_in_flight_gen[slot] == Some(self.provider_generation) {
+            return;
+        }
+        let gen = self.provider_generation;
+        self.status_in_flight_gen[slot] = Some(gen);
+        backend::fetch_status(self.tx.clone(), self.provider, gen);
+    }
+
+    /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
+    /// transitional states / unready running VMs, 30s in steady states).
+    /// Independent of the 100ms event loop so it continues working when #39
+    /// removes the 100ms polling timer.
+    fn schedule_status_poll_timer(&self) {
+        if !self.backend_ok {
+            self.status_poll_timer.stop();
+            return;
+        }
+        let Some(ctrl_weak) = self.self_weak.clone() else {
+            return;
+        };
+        let interval = status_poll_interval(self.boot_wait_active, &self.status);
+        self.status_poll_timer
+            .start(TimerMode::SingleShot, interval, move || {
+                if let Some(ctrl_rc) = ctrl_weak.upgrade() {
+                    let mut ctrl = ctrl_rc.borrow_mut();
+                    ctrl.request_status_poll();
+                    ctrl.schedule_status_poll_timer();
+                }
+            });
+    }
+
+    fn sync_boot_elapsed_timer(&self, active: bool) {
+        if !active {
+            self.boot_elapsed_timer.stop();
+            return;
+        }
+        let (Some(ctrl_weak), Some(ui_weak)) = (self.self_weak.clone(), self.ui_weak.clone())
+        else {
+            return;
+        };
+        self.boot_elapsed_timer
+            .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                if let (Some(ctrl_rc), Some(ui)) = (ctrl_weak.upgrade(), ui_weak.upgrade()) {
+                    let ctrl = ctrl_rc.borrow();
+                    if ctrl.boot_wait_active {
+                        ctrl.sync_boot_elapsed(&ui);
+                    }
+                }
+            });
+    }
+
+    fn reset_boot_stepper(&mut self, ui: &AppWindow, active: bool) {
+        self.boot_wait_active = active;
+        self.boot_wait_started_at = if active { Some(Instant::now()) } else { None };
+        let state = ui.global::<AppState>();
+        state.set_boot_wait_active(active);
+        state.set_boot_elapsed_text("00:00".into());
+        state.set_boot_step_1_state(if active { "running" } else { "pending" }.into());
+        state.set_boot_step_1_detail(if active { "Starting..." } else { "Waiting..." }.into());
+        state.set_boot_step_2_state("pending".into());
+        state.set_boot_step_2_title("IP Assigned".into());
+        state.set_boot_step_2_detail("Waiting...".into());
+        state.set_boot_step_3_state("pending".into());
+        state.set_boot_step_3_detail("Waiting...".into());
+        state.set_boot_step_4_state("pending".into());
+        state.set_boot_step_4_title("Waiting for Sunshine (47989)...".into());
+        state.set_boot_step_4_detail("Pending".into());
+        self.sync_boot_elapsed_timer(active);
+        self.schedule_status_poll_timer();
+    }
+
+    fn sync_boot_elapsed(&self, ui: &AppWindow) {
+        if let Some(started) = self.boot_wait_started_at {
+            let formatted = format_elapsed_mm_ss(started.elapsed());
+            ui.global::<AppState>()
+                .set_boot_elapsed_text(formatted.into());
+        }
+    }
+
+    fn apply_stage_event(&mut self, ui: &AppWindow, id: &str, step_state: &str, text: &str) {
+        let state = ui.global::<AppState>();
+        if !text.is_empty() {
+            state.set_banner_ok(true);
+            state.set_banner_text(text.into());
+        }
+        if !self.boot_wait_active {
+            return;
+        }
+        let is_ok = step_state.eq_ignore_ascii_case("ok");
+        match id {
+            "vm-start" | "gcp-start" | "aws-start" => {
+                if is_ok {
+                    state.set_boot_step_1_state("ok".into());
+                    state.set_boot_step_1_detail("Completed".into());
+                } else {
+                    state.set_boot_step_1_state("running".into());
+                    state.set_boot_step_1_detail("Starting VM...".into());
+                }
+            }
+            "ip-refresh" => {
+                if is_ok {
+                    state.set_boot_step_1_state("ok".into());
+                    state.set_boot_step_1_detail("Completed".into());
+                    state.set_boot_step_2_state("ok".into());
+                    state.set_boot_step_2_detail("Completed".into());
+                    if let Some(ip) = extract_parenthesized_value(text) {
+                        state.set_boot_step_2_title(format!("IP Assigned ({ip})").into());
+                        self.status.external_ip = ip.clone();
+                        state.set_vm_public_ip(ip.into());
+                    }
+                } else {
+                    state.set_boot_step_2_state("running".into());
+                    state.set_boot_step_2_detail("Fetching IP...".into());
+                }
+            }
+            "network-wait" => {
+                if is_ok {
+                    state.set_boot_step_2_state("ok".into());
+                    state.set_boot_step_3_state("ok".into());
+                    state.set_boot_step_3_detail("Connected".into());
+                    if text.to_ascii_lowercase().contains("tailscale") {
+                        if let Some(ts_ip) = extract_parenthesized_value(text) {
+                            self.status.tailscale_ip = ts_ip.clone();
+                            state.set_vm_tailscale_ip(ts_ip.into());
+                        }
+                    }
+                } else {
+                    state.set_boot_step_3_state("running".into());
+                    state.set_boot_step_3_detail("Connecting...".into());
+                }
+            }
+            "sunshine-probe" => {
+                if is_ok {
+                    state.set_boot_step_3_state("ok".into());
+                    state.set_boot_step_4_state("ok".into());
+                    state.set_boot_step_4_title("Sunshine Ready (47989)".into());
+                    state.set_boot_step_4_detail("Connected".into());
+                    self.status.sunshine_ready = true;
+                    state.set_sunshine_ready(true);
+                } else {
+                    state.set_boot_step_4_state("running".into());
+                    state.set_boot_step_4_title("Waiting for Sunshine (47989)...".into());
+                    state.set_boot_step_4_detail(
+                        "Auto-polling every 3s · Moonlight will launch automatically".into(),
+                    );
+                }
+            }
+            "moonlight" => {
+                state.set_boot_step_4_state("ok".into());
+                state.set_boot_step_4_title("Launching Moonlight...".into());
+                state.set_boot_step_4_detail("Stream starting".into());
+                self.status.sunshine_ready = true;
+                state.set_sunshine_ready(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_boot_wait_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        if DirtySections::from_state(&ui.global::<AppState>()).any() {
+            self.pending_action_boot_wait = true;
+            self.start_action(ui, args, label);
+            if self.pending_action.is_none() {
+                self.pending_action_boot_wait = false;
+            }
+            return;
+        }
+        self.reset_boot_stepper(ui, true);
+        self.start_action(ui, args, label);
+    }
+
+    fn cancel_wait(&mut self, ui: &AppWindow) {
+        // Disassociate the cancelled action immediately so its late ActionFinished
+        // cannot clear `busy` if the user starts a new action right away.
+        self.active_action_id = None;
+        if let Some(proc_handle) = self.active_process.take() {
+            proc_handle.cancel();
+        }
+        self.reset_boot_stepper(ui, false);
+        self.busy = false;
+        let state = ui.global::<AppState>();
+        state.set_busy(false);
+        state.set_banner_ok(true);
+        state.set_banner_text("Boot wait cancelled — refreshing VM status...".into());
+        self.push_ui_log(ui, "warn", "User cancelled Start & Play boot wait.");
+        self.request_status_poll();
     }
 
     fn config_key_section(key: &str) -> Option<ConfigSection> {
@@ -2162,7 +2565,6 @@ impl AppController {
             }
         }
     }
-
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
         if !self.backend_ok || self.busy || self.pending_action.is_some() {
             return;
@@ -2183,6 +2585,8 @@ impl AppController {
             }
             return;
         }
+        let action_id = self.allocate_action_id();
+        self.active_action_id = Some(action_id);
         self.busy = true;
         self.push_ui_log(
             ui,
@@ -2193,8 +2597,133 @@ impl AppController {
         state.set_busy(true);
         state.set_banner_ok(true);
         state.set_banner_text(format!("Running {label}...").into());
+        self.clear_error_hint(ui);
+        self.active_process = Some(backend::run_action(self.tx.clone(), action_id, args, label));
+    }
+
+    fn clear_error_hint(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
         state.set_error_hint(SharedString::default());
-        backend::run_action(self.tx.clone(), args, label);
+        state.set_error_hint_is_stockout(false);
+        state.set_error_hint_ondemand_label(SharedString::default());
+    }
+
+    fn current_ondemand_usd_per_hr(&self) -> f64 {
+        match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(disc) = &self.gcp_disc {
+                    let matched = disc
+                        .presets
+                        .iter()
+                        .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
+                        .or_else(|| disc.presets.iter().find(|p| p.machine_type == mt));
+                    if let Some(p) = matched {
+                        let (_, ondemand_usd) = if p.effective_built_in() {
+                            (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour)
+                        } else {
+                            self.attachable_preset_prices(p, self.selected_gpu_count.max(1.0))
+                        };
+                        return ondemand_usd;
+                    }
+                }
+                0.0
+            }
+            Provider::Aws => {
+                let mt = self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(disc) = &self.aws_disc {
+                    if let Some(p) = disc.presets.iter().find(|p| p.machine_type == mt) {
+                        return p.est_ondemand_usd_per_hour;
+                    }
+                }
+                0.0
+            }
+        }
+    }
+
+    fn current_ondemand_button_label(&self) -> String {
+        let usd = self.current_ondemand_usd_per_hr();
+        if usd <= 0.0 {
+            return "Launch On-Demand".to_string();
+        }
+        let rate = match self.currency {
+            Currency::Myr => format!("RM {:.2}/hr", usd * self.fx_rate()),
+            Currency::Usd => format!("${:.2}/hr", usd),
+        };
+        format!("Launch On-Demand ({rate})")
+    }
+
+    fn format_stockout_message(
+        &self,
+        exhausted_zones: &[String],
+        fallback_hint: Option<String>,
+    ) -> String {
+        let shape = match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    "selected GPU machine".to_string()
+                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                    mt.to_string()
+                } else {
+                    let short_gpu = gpu
+                        .strip_prefix("nvidia-tesla-")
+                        .or_else(|| gpu.strip_prefix("nvidia-"))
+                        .unwrap_or(gpu)
+                        .to_uppercase();
+                    format!("{mt} + {short_gpu}")
+                }
+            }
+            Provider::Aws => self
+                .config
+                .get("AWS_INSTANCE_TYPE")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("selected GPU instance")
+                .to_string(),
+        };
+
+        if !exhausted_zones.is_empty() {
+            let zones_str = match exhausted_zones.len() {
+                1 => exhausted_zones[0].clone(),
+                2 => format!("{} and {}", exhausted_zones[0], exhausted_zones[1]),
+                _ => format!(
+                    "{}, and {}",
+                    exhausted_zones[..exhausted_zones.len() - 1].join(", "),
+                    exhausted_zones[exhausted_zones.len() - 1]
+                ),
+            };
+            return format!("Spot capacity exhausted across {zones_str} for {shape}.");
+        }
+
+        if let Some(h) = fallback_hint {
+            if !h.trim().is_empty() {
+                return h;
+            }
+        }
+        format!("Spot capacity exhausted for {shape}.")
     }
 
     fn start_update(&mut self, ui: &AppWindow) {
@@ -3278,6 +3807,7 @@ impl AppController {
         state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
+        state.set_sunshine_ready(running && self.status.sunshine_ready);
         self.sync_session_timer(ui, true);
     }
 
@@ -5878,6 +6408,98 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn adaptive_poll_interval_fast_for_transitional_and_unready_running() {
+        let mut st = BoxStatus::default();
+        for state in ["PROVISIONING", "STAGING", "PENDING", "STARTING", "STOPPING"] {
+            st.state = state.into();
+            st.sunshine_ready = false;
+            assert_eq!(
+                status_poll_interval(false, &st),
+                Duration::from_secs(5),
+                "state {state} should use 5s fast polling"
+            );
+        }
+
+        // Running but Sunshine not ready yet -> 5s fast polling
+        st.state = "RUNNING".into();
+        st.sunshine_ready = false;
+        assert_eq!(status_poll_interval(false, &st), Duration::from_secs(5));
+
+        // Boot wait active -> 5s fast polling even if state is STOPPED
+        st.state = "STOPPED".into();
+        assert_eq!(status_poll_interval(true, &st), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn adaptive_poll_interval_steady_for_idle_and_ready() {
+        let mut st = BoxStatus::default();
+        for state in ["STOPPED", "TERMINATED", "NOT_FOUND", ""] {
+            st.state = state.into();
+            st.sunshine_ready = false;
+            assert_eq!(
+                status_poll_interval(false, &st),
+                Duration::from_secs(30),
+                "state {state} should use 30s steady polling"
+            );
+        }
+
+        // Running AND Sunshine ready -> 30s steady polling
+        st.state = "RUNNING".into();
+        st.sunshine_ready = true;
+        assert_eq!(status_poll_interval(false, &st), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn extract_parenthesized_ip_and_format_elapsed() {
+        assert_eq!(
+            extract_parenthesized_value("IP Assigned (54.169.42.18)"),
+            Some("54.169.42.18".into())
+        );
+        assert_eq!(
+            extract_parenthesized_value("Tailscale Online (100.88.14.9)"),
+            Some("100.88.14.9".into())
+        );
+        assert_eq!(extract_parenthesized_value("No parens"), None);
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(42)), "00:42");
+        assert_eq!(format_elapsed_mm_ss(Duration::from_secs(125)), "02:05");
+    }
+
+    #[test]
+    fn action_id_guards_against_late_cancelled_action_finished() {
+        let mut ctrl = AppController::new();
+        let first_id = ctrl.allocate_action_id();
+        ctrl.active_action_id = Some(first_id);
+        ctrl.busy = true;
+        assert!(ctrl.is_active_action(first_id));
+
+        // Simulate cancel_wait clearing active_action_id, followed immediately by a new action.
+        ctrl.active_action_id = None;
+        assert!(!ctrl.is_active_action(first_id));
+
+        let second_id = ctrl.allocate_action_id();
+        assert_ne!(first_id, second_id);
+        ctrl.active_action_id = Some(second_id);
+        assert!(!ctrl.is_active_action(first_id));
+        assert!(ctrl.is_active_action(second_id));
+    }
+
+    #[test]
+    fn provider_generation_rejects_stale_response_after_roundtrip_switch() {
+        let mut ctrl = AppController::new();
+        let initial_gen = ctrl.provider_generation;
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, initial_gen));
+
+        // Rapid GCP -> AWS -> GCP switch bumps generation twice.
+        ctrl.provider = Provider::Aws;
+        ctrl.provider_generation += 1;
+        ctrl.provider = Provider::Gcp;
+        ctrl.provider_generation += 1;
+
+        assert!(!ctrl.is_current_provider_event(Provider::Gcp, initial_gen));
+        assert!(ctrl.is_current_provider_event(Provider::Gcp, ctrl.provider_generation));
+    }
+
+    #[test]
     fn redact_secrets_masks_flags_env_vars_tokens_and_active_config() {
         let mut config = BTreeMap::new();
         config.insert("SUNSHINE_PASS".into(), "ActiveSunPass".into());
@@ -6038,17 +6660,22 @@ exit /b 0\r\n",
         let sec = rem % 60;
         let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
 
-        let _ = ctrl.tx.send(BackendEvent::StatusLoaded(BoxStatus {
-            exists: true,
-            state: "RUNNING".into(),
-            machine_type: "g2-standard-4".into(),
-            zone: "asia-southeast1-b".into(),
-            region: "asia-southeast1".into(),
-            external_ip: "34.1.2.3".into(),
-            tailscale_ip: String::new(),
-            est_hourly_usd: 0.40,
-            last_start_time: ts,
-        }));
+        let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
+            provider: Provider::Gcp,
+            generation: ctrl.provider_generation,
+            status: BoxStatus {
+                exists: true,
+                state: "RUNNING".into(),
+                machine_type: "g2-standard-4".into(),
+                zone: "asia-southeast1-b".into(),
+                region: "asia-southeast1".into(),
+                external_ip: "34.1.2.3".into(),
+                tailscale_ip: String::new(),
+                sunshine_ready: false,
+                est_hourly_usd: 0.40,
+                last_start_time: ts,
+            },
+        });
         ctrl.poll_events(&ui);
 
         let timer_text = ui.global::<AppState>().get_vm_session_timer().to_string();
