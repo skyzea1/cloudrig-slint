@@ -1,13 +1,12 @@
-use crate::state::{
-    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, DepStatus,
-    GcpDiscovery, NdjsonEvent, Provider, QuotaReport, SnapshotInfo,
-};
-use std::collections::BTreeMap;
+use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -15,39 +14,169 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
+const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Bounded timeout for short JSON query commands (status, discover, quota, config, etc.).
+const JSON_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn configured_action_timeout() -> Duration {
+    std::env::var("CLOUDRIG_ACTION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(ACTION_TIMEOUT)
+}
+
+/// Tracks an active backend CLI subprocess so the GUI can cancel a slow boot
+/// wait cleanly without leaving orphaned background processes.
+#[derive(Default)]
+pub struct ActiveProcess {
+    pid: Mutex<Option<u32>>,
+    cancelled: AtomicBool,
+}
+
+impl ActiveProcess {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.pid.lock() {
+            *guard = Some(pid);
+        }
+        if self.is_cancelled() {
+            kill_process_tree(pid);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.pid.lock() {
+            if let Some(pid) = *guard {
+                kill_process_tree(pid);
+            }
+        }
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
+
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
 fn hidden_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-#[cfg(all(windows, has_bundled_backend))]
-fn extract_embedded_backend() -> Option<PathBuf> {
-    if EMBEDDED_BACKEND.is_empty() {
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if bytes.is_empty() {
         return None;
     }
+    std::fs::create_dir_all(dir).ok()?;
+
+    let target_name = format!("cloudrig-{version}.exe");
+    let target = dir.join(&target_name);
+    let expected_len = bytes.len() as u64;
+
+    let is_size_matched = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.len() == expected_len)
+            .unwrap_or(false)
+    };
+
+    if !is_size_matched(&target) {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".cloudrig-{version}.exe.tmp.{}.{seq}",
+            std::process::id()
+        ));
+
+        let write_ok = std::fs::File::create(&tmp_path)
+            .and_then(|mut f| {
+                f.write_all(bytes)?;
+                f.flush()
+            })
+            .is_ok();
+        if !write_ok {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+
+        if std::fs::rename(&tmp_path, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            // Another GUI instance may have raced and extracted the exact same version.
+            if !is_size_matched(&target) {
+                return None;
+            }
+        }
+    }
+
+    // Best-effort pruning of older versioned binaries; ignore locked-file errors on Windows.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str() {
+                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    Some(target)
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn extract_embedded_backend() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("CloudRig").join("bin");
-    let _ = std::fs::create_dir_all(&dir);
-    let target = dir.join(format!("cloudrig-{}.exe", crate::APP_VERSION));
-    if !target.exists()
-        || std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0)
-            != EMBEDDED_BACKEND.len() as u64
-    {
-        if std::fs::write(&target, EMBEDDED_BACKEND).is_err() {
-            return None;
-        }
-    }
-    Some(target)
+    extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
 }
 
-pub fn find_backend() -> PathBuf {
+#[cfg(test)]
+static TEST_BACKEND_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub fn set_test_backend_override(path: Option<PathBuf>) {
+    *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
+}
+
+fn resolve_backend_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(if cfg!(windows) {
@@ -71,6 +200,15 @@ pub fn find_backend() -> PathBuf {
     })
 }
 
+pub fn find_backend() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+        return override_path;
+    }
+    BACKEND_PATH.get_or_init(resolve_backend_path).clone()
+}
+
+#[allow(dead_code)]
 pub fn backend_is_available() -> bool {
     let bin = find_backend();
     hidden_command(&bin)
@@ -82,7 +220,23 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
-
+pub fn check_backend_async(tx: Sender<BackendEvent>) {
+    thread::spawn(move || {
+        let bin = find_backend();
+        let bin_path = bin.display().to_string();
+        let available = hidden_command(&bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = tx.send(BackendEvent::BackendChecked {
+            available,
+            bin_path,
+        });
+    });
+}
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -91,7 +245,9 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("failed to launch clip.exe: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch clip.exe: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(text.as_bytes())
@@ -138,17 +294,101 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: true,
+                line_count,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::ClipboardCopied {
+                ok: false,
+                line_count,
+                error: Some(err),
+            });
+        }
+    });
+}
+
+pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '`' | ';'
+            )
+    }) {
+        return None;
+    }
+    Some(url)
+}
+
+#[cfg(windows)]
+mod win_shell {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn open_https_url(url: &str) -> bool {
+        let operation = to_wide_null("open");
+        let target = to_wide_null(url);
+        // SAFETY: `operation` and `target` are valid NUL-terminated UTF-16 buffers
+        // that remain alive for the duration of the `ShellExecuteW` call.
+        let result = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
+    }
+}
+
 pub fn open_url(url: &str) {
+    let Some(valid_url) = validate_https_url(url) else {
+        return;
+    };
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
+        let _ = win_shell::open_https_url(valid_url);
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(valid_url).spawn();
     }
 }
 
@@ -211,9 +451,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
             let l_unit = l_parts[l_parts.len() - 1];
             let r_val = r_parts[0];
             let r_unit = r_parts[1];
-            if let (Some(done), Some(total)) =
-                (parse_size_bytes(l_val, l_unit), parse_size_bytes(r_val, r_unit))
-            {
+            if let (Some(done), Some(total)) = (
+                parse_size_bytes(l_val, l_unit),
+                parse_size_bytes(r_val, r_unit),
+            ) {
                 if total > 0.0 {
                     let dl_pct = ((done / total) * 100.0).clamp(0.0, 100.0) as u32;
                     let mapped = 15u8.saturating_add(((dl_pct * 65) / 100) as u8);
@@ -228,7 +469,10 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
 
     // 3. Stage transitions
     if lower.contains("successfully installed") {
-        return Some((98u8.max(current_pct), format!("Verifying {tool_name} installation...")));
+        return Some((
+            98u8.max(current_pct),
+            format!("Verifying {tool_name} installation..."),
+        ));
     }
     if lower.contains("starting package install") || lower.contains("installing") {
         return Some((
@@ -237,13 +481,19 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
         ));
     }
     if lower.contains("successfully verified installer hash") || lower.contains("verifying") {
-        return Some((82u8.max(current_pct), format!("Verified {tool_name} installer hash...")));
+        return Some((
+            82u8.max(current_pct),
+            format!("Verified {tool_name} installer hash..."),
+        ));
     }
     if lower.contains("downloading ") {
         return Some((15u8.max(current_pct), format!("Downloading {tool_name}...")));
     }
     if lower.contains("found ") {
-        return Some((10u8.max(current_pct), format!("Found {tool_name}, preparing download...")));
+        return Some((
+            10u8.max(current_pct),
+            format!("Found {tool_name}, preparing download..."),
+        ));
     }
 
     None
@@ -251,6 +501,7 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
 
 pub fn run_winget_install(
     tx: Sender<BackendEvent>,
+    action_id: u64,
     winget_id: String,
     tool_name: String,
     force_reinstall: bool,
@@ -292,12 +543,15 @@ pub fn run_winget_install(
             Ok(c) => c,
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
+                    cancelled: false,
                     message: format!("Could not run winget: {e}"),
                     error_hint: Some(
                         "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
                             .to_string(),
                     ),
+                    error_recovery: None,
                 });
                 return;
             }
@@ -329,7 +583,9 @@ pub fn run_winget_install(
                             let raw_line: String = pending.drain(..=pos).collect();
                             let clean = strip_ansi_codes(&raw_line).trim().to_string();
                             if clean.is_empty()
-                                || clean.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░'))
+                                || clean.chars().all(|c| {
+                                    matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░')
+                                })
                             {
                                 continue;
                             }
@@ -382,18 +638,24 @@ pub fn run_winget_install(
                     stage: format!("Installed {tool_name}."),
                 });
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: true,
+                    cancelled: false,
                     message: format!("Installed {tool_name}. Refreshing tool check..."),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
             Ok(st) if st.success() && skipped_already_installed => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: true,
+                    cancelled: false,
                     message: format!(
                         "{tool_name} is already installed via winget. Refreshing tool check..."
                     ),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
             Ok(st) => {
@@ -408,18 +670,24 @@ pub fn run_winget_install(
                 };
                 let force_flag = if force_reinstall { " --force" } else { "" };
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
+                    cancelled: false,
                     message: format!("winget install for {tool_name} failed: {detail}"),
                     error_hint: Some(format!(
                         "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
                     )),
+                    error_recovery: None,
                 });
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
                     ok: false,
+                    cancelled: false,
                     message: format!("winget process wait error for {tool_name}: {e}"),
                     error_hint: None,
+                    error_recovery: None,
                 });
             }
         }
@@ -431,12 +699,18 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
         #[cfg(windows)]
         {
             let aws_cmd = [
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
-                std::env::var("ProgramFiles(x86)")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Amazon").join("AWSCLIV2").join("aws.exe")),
+                std::env::var("ProgramFiles").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
+                std::env::var("ProgramFiles(x86)").ok().map(|p| {
+                    PathBuf::from(p)
+                        .join("Amazon")
+                        .join("AWSCLIV2")
+                        .join("aws.exe")
+                }),
             ]
             .into_iter()
             .flatten()
@@ -455,48 +729,204 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     });
 }
 
-pub fn translate_error_hint(raw: &str) -> Option<String> {
+fn extract_exhausted_zones(raw: &str) -> Vec<String> {
+    let lower = raw.to_ascii_lowercase();
+    let Some(across_idx) = lower.find("across ") else {
+        return Vec::new();
+    };
+    let rest = &raw[across_idx + "across ".len()..];
+    let rest_lower = &lower[across_idx + "across ".len()..];
+    let end_idx = rest_lower
+        .find(" for ")
+        .or_else(|| rest_lower.find(" ("))
+        .unwrap_or(rest.len());
+    let zone_segment = rest[..end_idx].trim();
+    if zone_segment.is_empty() {
+        return Vec::new();
+    }
+    let normalized = zone_segment.replace(", and ", ", ").replace(" and ", ", ");
+    normalized
+        .split(',')
+        .map(|s| s.trim().trim_matches('.'))
+        .filter(|s| !s.is_empty() && s.contains('-'))
+        .map(String::from)
+        .collect()
+}
+
+pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
     let lower = raw.to_lowercase();
-    if lower.contains("zone_resource_pool_exhausted") || lower.contains("stockout") {
-        return Some(
-            "GCP Spot GPUs are temporarily out of stock in this zone. Switch to another zone (e.g. asia-southeast1-a / c or asia-east1-a) in Machine tab."
-                .to_string(),
+    let is_gcp_stockout = lower.contains("zone_resource_pool_exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("stockout");
+    let is_aws_stockout = lower.contains("insufficientinstancecapacity")
+        || lower.contains("insufficient instance capacity")
+        || lower.contains("insufficientcapacity")
+        || lower.contains("spotmaxpricetoolow");
+    let is_generic_stockout = lower.contains("spot capacity exhausted");
+
+    if is_gcp_stockout || is_aws_stockout || is_generic_stockout {
+        let exhausted_zones = extract_exhausted_zones(raw);
+        let hint = if !exhausted_zones.is_empty() {
+            format!(
+                "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
+                exhausted_zones.join(", ")
+            )
+        } else if is_aws_stockout {
+            "AWS Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        } else {
+            "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        };
+        return (
+            Some(hint),
+            Some(ErrorRecovery::SpotStockout { exhausted_zones }),
         );
     }
     if lower.contains("quota") || lower.contains("vcpu limit") {
-        return Some(
-            "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
-                .to_string(),
+        return (
+            Some(
+                "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("tailscale") && (lower.contains("auth") || lower.contains("key")) {
-        return Some(
-            "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
-                .to_string(),
+        return (
+            Some(
+                "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("moonlight") && lower.contains("not found") {
-        return Some(
-            "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
-                .to_string(),
+        return (
+            Some(
+                "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
+                    .to_string(),
+            ),
+            None,
         );
     }
+    if lower.contains("timed out after") || lower.contains("last completed stage") {
+        return (Some(raw.trim().to_string()), None);
+    }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
-        return Some(
-            "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
-                .to_string(),
+        return (
+            Some(
+                "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
+                    .to_string(),
+            ),
+            None,
         );
     }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
-        return Some(
-            "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
-                .to_string(),
+        return (
+            Some(
+                "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
+                    .to_string(),
+            ),
+            None,
         );
     }
-    None
+    (None, None)
 }
 
-/// Simplifies noisy Python/CLI tracebacks into a single concise diagnostic line.
+#[allow(dead_code)]
+pub fn translate_error_hint(raw: &str) -> Option<String> {
+    classify_error_hint(raw).0
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_json_error_summary(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let brace_idx = trimmed.find('{')?;
+    let prefix = trimmed[..brace_idx].trim().trim_end_matches(':').trim();
+    let json_part = trimmed[brace_idx..].trim();
+    let val: serde_json::Value = serde_json::from_str(json_part).ok()?;
+    let obj = val.as_object()?;
+
+    // Do not hijack valid NDJSON events that have a non-empty "t" field.
+    if obj
+        .get("t")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty())
+    {
+        return None;
+    }
+
+    let summary = if let Some(err_obj) = obj.get("error").and_then(|v| v.as_object()) {
+        let code = err_obj.get("code").and_then(|v| v.as_i64());
+        let status = err_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let first_err = err_obj
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_object());
+        let reason = first_err
+            .and_then(|e| e.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                first_err
+                    .and_then(|e| e.get("message"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+
+        let mut tags = Vec::new();
+        if let Some(c) = code {
+            tags.push(c.to_string());
+        }
+        if let Some(st) = status {
+            tags.push(st.to_string());
+        }
+        if let Some(r) = reason {
+            if status.is_none_or(|st| !st.eq_ignore_ascii_case(r)) {
+                tags.push(r.to_string());
+            }
+        }
+
+        match (tags.is_empty(), message) {
+            (false, Some(msg)) => format!("({}) {}", tags.join(" "), msg),
+            (false, None) => format!("({})", tags.join(" ")),
+            (true, Some(msg)) => msg,
+            (true, None) => collapse_whitespace(json_part),
+        }
+    } else if let Some(msg) = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("error").and_then(|v| v.as_str()))
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+    {
+        msg
+    } else {
+        collapse_whitespace(json_part)
+    };
+
+    if prefix.is_empty() {
+        Some(summary)
+    } else {
+        Some(format!("{prefix}: {summary}"))
+    }
+}
+
+/// Simplifies noisy Python/CLI tracebacks and multi-line JSON errors into a single concise diagnostic line.
 pub fn clean_log_message(raw: &str) -> String {
     if raw.contains("ModuleNotFoundError: No module named 'awscli'") {
         return "AWS CLI is broken (missing Python awscli module). Install AWS CLI v2 in Config -> Tools & Updates."
@@ -504,7 +934,12 @@ pub fn clean_log_message(raw: &str) -> String {
     }
     if let Some(idx) = raw.find("Traceback (most recent call last):") {
         let prefix = raw[..idx].trim().trim_end_matches(':');
-        let last = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let last = raw
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
         if !prefix.is_empty() && !last.is_empty() {
             return format!("{prefix}: {last}");
         }
@@ -512,11 +947,25 @@ pub fn clean_log_message(raw: &str) -> String {
             return last.to_string();
         }
     }
-    raw.lines().next().unwrap_or(raw).trim().to_string()
+    if let Some(json_summary) = extract_json_error_summary(raw) {
+        return json_summary;
+    }
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(raw.trim());
+    if first == "{" || first == "[" {
+        return collapse_whitespace(raw);
+    }
+    first.to_string()
 }
 
 /// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
 fn extract_clean_stderr(raw_stderr: &str) -> String {
+    if let Some(json_summary) = extract_json_error_summary(raw_stderr) {
+        return json_summary;
+    }
     let mut messages = Vec::new();
     for line in raw_stderr.lines() {
         let trimmed = line.trim();
@@ -524,10 +973,16 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
             continue;
         }
         if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
-            if !ev.text.is_empty() {
-                messages.push(clean_log_message(&ev.text));
+            if !ev.t.is_empty() {
+                if !ev.text.is_empty() {
+                    messages.push(clean_log_message(&ev.text));
+                }
+                continue;
             }
-        } else if !trimmed.starts_with('{') {
+        }
+        if let Some(json_summary) = extract_json_error_summary(trimmed) {
+            messages.push(json_summary);
+        } else {
             messages.push(clean_log_message(trimmed));
         }
     }
@@ -538,41 +993,175 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
     }
 }
 
-pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<String>) {
-    let label = label.into();
-    let bin = find_backend();
-    thread::spawn(move || {
+pub fn parse_ndjson_line(line: &str) -> Option<NdjsonEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<NdjsonEvent>(trimmed)
+        .ok()
+        .filter(|ev| !ev.t.is_empty())
+}
 
-        let mut cmd = hidden_command(&bin);
-        cmd.arg("--json")
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+enum WaitOutcome {
+    Exited(ExitStatus),
+    Cancelled,
+    TimedOut,
+    WaitError(std::io::Error),
+}
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    ok: false,
-                    message: format!("Failed to start backend: {e}"),
-                    error_hint: Some("Check that cloudrig.exe is available.".to_string()),
-                });
-                return;
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    cancel_handle: Option<&ActiveProcess>,
+) -> WaitOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return WaitOutcome::Exited(status),
+            Ok(None) => {
+                if cancel_handle.is_some_and(|h| h.is_cancelled()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WaitOutcome::Cancelled;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WaitOutcome::TimedOut;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(CHILD_WAIT_POLL_INTERVAL.min(remaining));
             }
-        };
+            Err(e) => return WaitOutcome::WaitError(e),
+        }
+    }
+}
 
-        let mut last_error_text = String::new();
-        if let Some(stderr) = child.stderr.take() {
+pub fn run_action(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    args: Vec<String>,
+    label: impl Into<String>,
+) -> Arc<ActiveProcess> {
+    let label = label.into();
+    let timeout = configured_action_timeout();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
+    thread::spawn(move || {
+        let bin = find_backend();
+        let mut cmd = hidden_command(&bin);
+        cmd.arg("--json").args(&args);
+        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+    });
+    proc_handle
+}
+
+#[cfg(all(test, unix))]
+fn run_action_with_command(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    cmd: Command,
+    label: impl Into<String>,
+    timeout: Duration,
+) -> Arc<ActiveProcess> {
+    let label = label.into();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
+    thread::spawn(move || {
+        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+    });
+    proc_handle
+}
+
+fn run_action_command_blocking(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
+    label: String,
+    timeout: Duration,
+    worker_handle: Arc<ActiveProcess>,
+) {
+    if worker_handle.is_cancelled() {
+        let _ = tx.send(BackendEvent::ActionFinished {
+            action_id,
+            ok: false,
+            cancelled: true,
+            message: format!("{label} cancelled."),
+            error_hint: None,
+            error_recovery: None,
+        });
+        return;
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!("Failed to start backend: {e}"),
+                error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+                error_recovery: None,
+            });
+            return;
+        }
+    };
+
+    worker_handle.set_pid(child.id());
+
+    // Drain stdout and stderr concurrently on dedicated helper threads so
+    // large output on either pipe can never deadlock on OS pipe buffers.
+    let stdout_tx = tx.clone();
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        })
+    });
+
+    let stderr_tx = tx.clone();
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut last_error_text = String::new();
+            let mut raw_non_ndjson = Vec::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
+                if let Some(ev) = parse_ndjson_line(trimmed) {
+                    if ev.t == "step" && !ev.id.is_empty() {
+                        let _ = stderr_tx.send(BackendEvent::StageEvent {
+                            action_id,
+                            id: ev.id.clone(),
+                            state: ev.state.clone(),
+                            text: ev.text.clone(),
+                        });
+                    }
                     if !ev.text.is_empty() {
+                        let clean = clean_log_message(&ev.text);
                         if ev.t == "error" {
-                            last_error_text = ev.text.clone();
+                            last_error_text = clean.clone();
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -583,55 +1172,150 @@ pub fn run_action(tx: Sender<BackendEvent>, args: Vec<String>, label: impl Into<
                         } else {
                             "[INFO]"
                         };
-                        let _ = tx.send(BackendEvent::LogLine(format!("{prefix} {}", ev.text)));
+                        let _ = stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {clean}")));
                     }
                 } else {
-                    last_error_text = trimmed.to_string();
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                    let clean = clean_log_message(trimmed);
+                    raw_non_ndjson.push(line);
+                    last_error_text = clean.clone();
+                    let _ = stderr_tx.send(BackendEvent::LogLine(clean));
                 }
             }
-        }
-
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let _ = tx.send(BackendEvent::LogLine(trimmed.to_string()));
+            if !raw_non_ndjson.is_empty() {
+                let joined = raw_non_ndjson.join("\n");
+                if let Some(json_summary) = extract_json_error_summary(&joined) {
+                    last_error_text = json_summary;
                 }
             }
-        }
-
-        let status = child.wait();
-        let ok = status.map(|s| s.success()).unwrap_or(false);
-
-        let hint = if ok {
-            None
-        } else {
-            translate_error_hint(&last_error_text)
-        };
-        let message = if ok {
-            format!("{label} completed.")
-        } else if !last_error_text.is_empty() {
-            format!("{label} failed: {last_error_text}")
-        } else {
-            format!("{label} failed.")
-        };
-
-        let _ = tx.send(BackendEvent::ActionFinished {
-            ok,
-            message,
-            error_hint: hint,
-        });
+            last_error_text
+        })
     });
+
+    match wait_child_with_timeout(&mut child, timeout, Some(&worker_handle)) {
+        WaitOutcome::Cancelled => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: true,
+                message: format!("{label} cancelled."),
+                error_hint: None,
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::TimedOut => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!("{label} timed out after {}.", format_timeout(timeout)),
+                error_hint: Some(format!(
+                    "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
+                    format_timeout(timeout)
+                )),
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::WaitError(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: worker_handle.is_cancelled(),
+                message: format!("{label} failed: {e}"),
+                error_hint: None,
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::Exited(status) => {
+            let cancelled = worker_handle.is_cancelled();
+            if cancelled {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: true,
+                    message: format!("{label} cancelled."),
+                    error_hint: None,
+                    error_recovery: None,
+                });
+                return;
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let ok = status.success();
+            let (hint, recovery) = if ok {
+                (None, None)
+            } else {
+                classify_error_hint(&last_error_text)
+            };
+            let message = if ok {
+                format!("{label} completed.")
+            } else if !last_error_text.is_empty() {
+                format!("{label} failed: {last_error_text}")
+            } else {
+                format!("{label} failed.")
+            };
+
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled: false,
+                message,
+                error_hint: hint,
+                error_recovery: recovery,
+            });
+        }
+    }
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    let out = hidden_command(&bin)
-        .args(args)
-        .output()
-        .map_err(|e| format!("spawn backend: {e}"))?;
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn backend: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    match wait_child_with_timeout(&mut child, timeout, None) {
+        WaitOutcome::Exited(status) => {
+            let stdout = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        WaitOutcome::TimedOut => Err(format!(
+            "backend command timed out after {}",
+            format_timeout(timeout)
+        )),
+        WaitOutcome::Cancelled => Err("backend command cancelled".to_string()),
+        WaitOutcome::WaitError(e) => Err(format!("wait backend: {e}")),
+    }
+}
+
+fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command(bin);
+    cmd.args(args);
+    let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() && stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -645,157 +1329,299 @@ fn run_json_cmd(args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider) {
-    thread::spawn(move || match run_json_cmd(&[provider.as_str(), "status", "--json"]) {
-        Ok(raw) => match serde_json::from_str::<BoxStatus>(&raw) {
-            Ok(st) => {
-                let _ = tx.send(BackendEvent::StatusLoaded(st));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse status JSON: {e}"
-                )));
-            }
-        },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
+fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+    let bin = find_backend();
+    run_json_cmd_with_bin(&bin, args)
 }
 
-pub fn fetch_gcp_discover(tx: Sender<BackendEvent>) {
-    thread::spawn(move || match run_json_cmd(&["gcp", "discover", "--json"]) {
-        Ok(raw) => match serde_json::from_str::<GcpDiscovery>(&raw) {
-            Ok(disc) => {
-                let _ = tx.send(BackendEvent::GcpDiscovered(disc));
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse GCP discovery JSON: {e}"
-                )));
-            }
-        },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
+enum JsonFetchErrorPolicy {
+    Error {
+        parse_prefix: &'static str,
+        cmd_prefix: &'static str,
+    },
+    Status {
+        provider: Provider,
+        generation: u64,
+    },
+    GcpDiscover {
+        generation: u64,
+    },
+    AwsDiscover {
+        generation: u64,
+    },
+    Quota {
+        provider: Provider,
+        generation: u64,
+    },
+    AwsSpend,
+    Bootstrap,
+    Latency,
+    Silent,
 }
 
-pub fn fetch_aws_discover(tx: Sender<BackendEvent>) {
-    thread::spawn(move || match run_json_cmd(&["aws", "discover", "--json"]) {
-        Ok(raw) => match serde_json::from_str::<AwsDiscovery>(&raw) {
-            Ok(disc) => {
-                let _ = tx.send(BackendEvent::AwsDiscovered(disc));
+fn dispatch_json_result<T, F>(
+    tx: &Sender<BackendEvent>,
+    result: Result<String, String>,
+    on_ok: F,
+    error_policy: JsonFetchErrorPolicy,
+) where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce(T) -> BackendEvent,
+{
+    match result {
+        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+            Ok(parsed) => {
+                let _ = tx.send(on_ok(parsed));
             }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] Could not parse AWS discovery JSON: {e}"
-                )));
-            }
-        },
-        Err(e) => {
-            let _ = tx.send(BackendEvent::LogLine(format!(
-                "[WARN] [BACKEND] {e}"
-            )));
-        }
-    });
-}
-
-pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider) {
-    thread::spawn(move || {
-        let _ = tx.send(BackendEvent::LogLine(format!(
-            "[INFO] Checking live {} GPU quotas...",
-            provider.short_label()
-        )));
-
-        match run_json_cmd(&[provider.as_str(), "quota", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<QuotaReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::QuotaLoaded(rep));
-                }
-                Err(e) => {
+            Err(e) => match error_policy {
+                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
                     let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse quota JSON: {e}"
+                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
                     )));
                 }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] Quota check: {e}"
-                )));
-            }
-        }
-    });
-}
-
-pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
-    thread::spawn(move || {
-        let _ = tx.send(BackendEvent::LogLine(
-            "[INFO] Fetching live AWS month-to-date spend...".to_string(),
-        ));
-
-        match run_json_cmd(&["aws", "spend", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<AwsSpendReport>(&raw) {
-                Ok(rep) => {
-                    let _ = tx.send(BackendEvent::AwsSpendLoaded(rep));
+                JsonFetchErrorPolicy::Status {
+                    provider,
+                    generation,
+                } => {
+                    let _ = tx.send(BackendEvent::StatusError {
+                        provider,
+                        generation,
+                        error: format!("Could not parse status JSON: {e}"),
+                    });
                 }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[WARN] Could not parse AWS spend JSON: {e}"
+                JsonFetchErrorPolicy::GcpDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::GcpDiscoverError {
+                        generation,
+                        error: format!("Could not parse GCP discovery JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::AwsDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::AwsDiscoverError {
+                        generation,
+                        error: format!("Could not parse AWS discovery JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::Quota {
+                    provider,
+                    generation,
+                } => {
+                    let _ = tx.send(BackendEvent::QuotaError {
+                        provider,
+                        generation,
+                        error: format!("Could not parse quota JSON: {e}"),
+                    });
+                }
+                JsonFetchErrorPolicy::AwsSpend => {
+                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
+                        "Could not parse AWS spend JSON: {e}"
                     )));
                 }
-            },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[WARN] [BACKEND] AWS spend check: {e}"
-                )));
-            }
-        }
-    });
-}
-
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, _provider: Provider) {
-    thread::spawn(move || {
-        match run_json_cmd(&["bootstrap-log", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<BootstrapStatus>(&raw) {
-                Ok(bs) => {
-                    let _ = tx.send(BackendEvent::BootstrapLoaded(bs));
-                }
-                Err(e) => {
+                JsonFetchErrorPolicy::Bootstrap => {
                     let _ = tx.send(BackendEvent::BootstrapError(format!(
                         "Could not parse bootstrap status: {e}"
                     )));
                 }
+                JsonFetchErrorPolicy::Latency => {
+                    let _ = tx.send(BackendEvent::LatencyError(format!(
+                        "Could not parse latency JSON: {e}"
+                    )));
+                }
+                JsonFetchErrorPolicy::Silent => {}
             },
-            Err(err) => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&err)));
+        },
+        Err(e) => match error_policy {
+            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
+                )));
             }
+            JsonFetchErrorPolicy::Status {
+                provider,
+                generation,
+            } => {
+                let _ = tx.send(BackendEvent::StatusError {
+                    provider,
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::GcpDiscover { generation } => {
+                let _ = tx.send(BackendEvent::GcpDiscoverError {
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::AwsDiscover { generation } => {
+                let _ = tx.send(BackendEvent::AwsDiscoverError {
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::Quota {
+                provider,
+                generation,
+            } => {
+                let _ = tx.send(BackendEvent::QuotaError {
+                    provider,
+                    generation,
+                    error: clean_log_message(&e),
+                });
+            }
+            JsonFetchErrorPolicy::AwsSpend => {
+                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
+            }
+            JsonFetchErrorPolicy::Bootstrap => {
+                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
+            }
+            JsonFetchErrorPolicy::Latency => {
+                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
+            }
+            JsonFetchErrorPolicy::Silent => {}
+        },
+    }
+}
+
+fn spawn_json_fetch<T, F, A>(
+    tx: Sender<BackendEvent>,
+    pre_log: Option<String>,
+    args: A,
+    on_ok: F,
+    error_policy: JsonFetchErrorPolicy,
+) where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce(T) -> BackendEvent + Send + 'static,
+    A: AsRef<[&'static str]> + Send + 'static,
+{
+    let bin = find_backend();
+    thread::spawn(move || {
+        if let Some(msg) = pre_log {
+            let _ = tx.send(BackendEvent::LogLine(msg));
         }
+        let result = run_json_cmd_with_bin(&bin, args.as_ref());
+        dispatch_json_result(&tx, result, on_ok, error_policy);
     });
 }
 
-pub fn fetch_snapshots(tx: Sender<BackendEvent>) {
+pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        [provider.as_str(), "status", "--json"],
+        move |status| BackendEvent::StatusLoaded {
+            provider,
+            generation,
+            status,
+        },
+        JsonFetchErrorPolicy::Status {
+            provider,
+            generation,
+        },
+    );
+}
+
+pub fn fetch_gcp_discover(tx: Sender<BackendEvent>, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["gcp", "discover", "--json"],
+        move |discovery| BackendEvent::GcpDiscovered {
+            generation,
+            discovery,
+        },
+        JsonFetchErrorPolicy::GcpDiscover { generation },
+    );
+}
+
+pub fn fetch_aws_discover(tx: Sender<BackendEvent>, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["aws", "discover", "--json"],
+        move |discovery| BackendEvent::AwsDiscovered {
+            generation,
+            discovery,
+        },
+        JsonFetchErrorPolicy::AwsDiscover { generation },
+    );
+}
+
+pub fn fetch_quota(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        Some(format!(
+            "[INFO] Checking live {} GPU quotas...",
+            provider.short_label()
+        )),
+        [provider.as_str(), "quota", "--json"],
+        move |report| BackendEvent::QuotaLoaded {
+            provider,
+            generation,
+            report,
+        },
+        JsonFetchErrorPolicy::Quota {
+            provider,
+            generation,
+        },
+    );
+}
+
+pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
+    spawn_json_fetch(
+        tx,
+        Some("[INFO] Fetching live AWS month-to-date spend...".to_string()),
+        ["aws", "spend", "--json"],
+        BackendEvent::AwsSpendLoaded,
+        JsonFetchErrorPolicy::AwsSpend,
+    );
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["bootstrap-log", "--json"],
+        BackendEvent::BootstrapLoaded,
+        JsonFetchErrorPolicy::Bootstrap,
+    );
+}
+
+pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
     thread::spawn(move || {
-        if let Ok(raw) = run_json_cmd(&["gcp", "snapshot", "list", "--json"]) {
-            if let Ok(snaps) = serde_json::from_str::<Vec<SnapshotInfo>>(&raw) {
-                let _ = tx.send(BackendEvent::SnapshotsLoaded(snaps));
-            }
+        let _ = tx.send(BackendEvent::LogLine(format!(
+            "[INFO] Measuring TCP latency across {} regions...",
+            provider.short_label()
+        )));
+
+        let mut owned_args: Vec<String> = vec![
+            "latency".to_string(),
+            "--provider".to_string(),
+            provider.as_str().to_string(),
+            "--json".to_string(),
+        ];
+        if !regions.is_empty() {
+            owned_args.push("--regions".to_string());
+            owned_args.push(regions.join(","));
         }
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+
+        let result = run_json_cmd(&arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
     });
 }
 
 pub fn fetch_deps(tx: Sender<BackendEvent>) {
-    thread::spawn(move || {
-        if let Ok(raw) = run_json_cmd(&["deps", "--json"]) {
-            if let Ok(deps) = serde_json::from_str::<Vec<DepStatus>>(&raw) {
-                let _ = tx.send(BackendEvent::DepsLoaded(deps));
-            }
-        }
-    });
+    spawn_json_fetch(
+        tx,
+        None,
+        ["deps", "--json"],
+        BackendEvent::DepsLoaded,
+        JsonFetchErrorPolicy::Silent,
+    );
 }
 
 pub fn fetch_config(tx: Sender<BackendEvent>) {
@@ -806,29 +1632,66 @@ pub fn fetch_config(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        match run_json_cmd(&["config", "list", "--json"]) {
-            Ok(raw) => match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-                Ok(map) => {
-                    let _ = tx.send(BackendEvent::ConfigLoaded(map));
-                }
-                Err(e) => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] Failed to parse config JSON: {e}"
-                    )));
-                }
+        let result = run_json_cmd(&["config", "list", "--json"]);
+        dispatch_json_result(
+            &tx,
+            result,
+            BackendEvent::ConfigLoaded,
+            JsonFetchErrorPolicy::Error {
+                parse_prefix: "Failed to parse config JSON",
+                cmd_prefix: "Failed to load config",
             },
-            Err(e) => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] Failed to load config: {e}"
-                )));
-            }
-        }
+        );
     });
 }
 
 fn is_secret_key(k: &str) -> bool {
     let up = k.to_ascii_uppercase();
     up.contains("KEY") || up.contains("TOKEN") || up.contains("PASS") || up.contains("SECRET")
+}
+
+fn config_set_stdin_args() -> &'static [&'static str] {
+    &["config", "set", "--json", "--stdin"]
+}
+
+fn encode_config_set_stdin(entries: &[(String, String)]) -> Result<String, String> {
+    let mut payload = String::new();
+    for (k, v) in entries {
+        if k.contains(['\r', '\n', '=']) {
+            return Err(format!("invalid config key: {k}"));
+        }
+        if v.contains(['\r', '\n']) {
+            return Err(format!(
+                "invalid config value for {k}: must not contain newlines"
+            ));
+        }
+        payload.push_str(k);
+        payload.push('=');
+        payload.push_str(v);
+        payload.push('\n');
+    }
+    Ok(payload)
+}
+
+fn run_config_set_stdin(
+    bin: &Path,
+    entries: &[(String, String)],
+) -> Result<std::process::Output, String> {
+    let payload = encode_config_set_stdin(entries)?;
+    let mut child = hidden_command(bin)
+        .args(config_set_stdin_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+        // Dropping `stdin` closes the pipe so the backend observes EOF.
+    }
+
+    child.wait_with_output().map_err(|e| format!("{e}"))
 }
 
 pub fn save_config_batch(
@@ -838,8 +1701,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
-    let bin = find_backend();
     thread::spawn(move || {
+        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -855,21 +1718,17 @@ pub fn save_config_batch(
             })
             .collect();
 
-        let mut args: Vec<String> = Vec::with_capacity(entries.len() + 3);
-        args.push("config".into());
-        args.push("set".into());
-        args.push("--json".into());
-        for (k, v) in &entries {
-            args.push(format!("{k}={v}"));
-        }
-
-        match hidden_command(&bin).args(&args).output() {
+        match run_config_set_stdin(&bin, &entries) {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let clean = extract_clean_stderr(&stderr);
                 if out.status.success() {
                     let detail = if clean.is_empty() {
-                        format!("Saved {} key(s) [{}]", entries.len(), key_summary.join(", "))
+                        format!(
+                            "Saved {} key(s) [{}]",
+                            entries.len(),
+                            key_summary.join(", ")
+                        )
                     } else {
                         format!("{clean} [{}]", key_summary.join(", "))
                     };
@@ -890,7 +1749,10 @@ pub fn save_config_batch(
                         section,
                         ok: false,
                         message: format!("Failed to save {section_label}: {reason}"),
-                        detail: format!("Save failed ({reason}) for keys: {}", key_summary.join(", ")),
+                        detail: format!(
+                            "Save failed ({reason}) for keys: {}",
+                            key_summary.join(", ")
+                        ),
                         refresh_cloud: false,
                     });
                 }
@@ -906,4 +1768,1027 @@ pub fn save_config_batch(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AwsDiscovery, BoxStatus, GcpDiscovery, QuotaReport};
+    use std::sync::mpsc;
+    #[test]
+    fn check_backend_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        check_backend_async(tx);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "check_backend_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected BackendChecked event");
+        match ev {
+            BackendEvent::BackendChecked { bin_path, .. } => {
+                assert!(!bin_path.is_empty(), "bin_path should be populated");
+            }
+            other => panic!("expected BackendChecked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_async_returns_non_blocking_and_emits_event() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        copy_text_to_clipboard_async(tx, "line1\nline2\n".to_string(), 2);
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "copy_text_to_clipboard_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ClipboardCopied event");
+        match ev {
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                assert_eq!(line_count, 2);
+                if ok {
+                    assert!(error.is_none());
+                } else {
+                    assert!(error.is_some());
+                }
+            }
+            other => panic!("expected ClipboardCopied, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn clean_log_message_parses_multiline_gce_error() {
+        let raw = r#"{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+    "errors": [
+      {
+        "message": "Required 'compute.instances.start' permission for 'projects/demo'",
+        "domain": "global",
+        "reason": "forbidden"
+      }
+    ],
+    "status": "PERMISSION_DENIED"
+  }
+}"#;
+        let cleaned = clean_log_message(raw);
+        assert_ne!(cleaned, "{");
+        assert!(
+            !cleaned.contains('\n'),
+            "expected single line, got: {cleaned}"
+        );
+        assert!(cleaned.contains("403"), "missing code: {cleaned}");
+        assert!(
+            cleaned.contains("PERMISSION_DENIED"),
+            "missing status: {cleaned}"
+        );
+        assert!(cleaned.contains("forbidden"), "missing reason: {cleaned}");
+        assert!(
+            cleaned.contains("compute.instances.start"),
+            "missing message: {cleaned}"
+        );
+    }
+
+    #[test]
+    fn extract_clean_stderr_handles_multiline_gce_json() {
+        let raw = r#"gcp API POST https://compute.googleapis.com/x failed (503): {
+  "error": {
+    "code": 503,
+    "message": "The zone 'asia-southeast1-b' does not have enough resources available.",
+    "errors": [
+      {
+        "reason": "ZONE_RESOURCE_POOL_EXHAUSTED",
+        "message": "The zone 'asia-southeast1-b' does not have enough resources available."
+      }
+    ]
+  }
+}"#;
+        let cleaned = extract_clean_stderr(raw);
+        assert_ne!(cleaned, "{");
+        assert!(!cleaned.contains('\n'));
+        assert!(cleaned.contains("503"));
+        assert!(cleaned.contains("ZONE_RESOURCE_POOL_EXHAUSTED"));
+        assert!(cleaned.contains("does not have enough resources available"));
+        assert!(translate_error_hint(&cleaned).is_some());
+    }
+
+    #[test]
+    fn fallback_gcp_quota_json_deserializes_cleanly() {
+        let raw = r#"{
+  "provider": "gcp",
+  "project": "demo-project",
+  "region": "asia-southeast1",
+  "all_ok": false,
+  "quotas": [
+    {
+      "metric": "GPUS_ALL_REGIONS",
+      "scope": "global",
+      "limit": 0,
+      "usage": 0,
+      "available": 0,
+      "ok": false,
+      "note": "Required >= 1 for any GPU VM in any region (live check unavailable)"
+    }
+  ],
+  "console_url": "https://console.cloud.google.com/iam-admin/quotas?project=demo-project",
+  "warnings": ["GCP_PROJECT is not set"]
+}"#;
+        let rep: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        assert!(!rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://console.cloud.google.com/iam-admin/quotas?project=demo-project"
+        );
+        assert_eq!(rep.quotas.len(), 1);
+        assert_eq!(rep.quotas[0].metric, "GPUS_ALL_REGIONS");
+        assert_eq!(rep.warnings, vec!["GCP_PROJECT is not set"]);
+    }
+
+    #[test]
+    fn fetch_helpers_emit_paired_error_events() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Err("offline".into()),
+            |status: BoxStatus| BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: 3,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Gcp,
+                generation: 3,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected StatusError"),
+            BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: 3,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Ok("not-json".into()),
+            |status: BoxStatus| BackendEvent::StatusLoaded {
+                provider: Provider::Aws,
+                generation: 4,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Aws,
+                generation: 4,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected StatusError on parse"),
+            BackendEvent::StatusError {
+                provider: Provider::Aws,
+                generation: 4,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("rate limited".into()),
+            |discovery: GcpDiscovery| BackendEvent::GcpDiscovered {
+                generation: 5,
+                discovery,
+            },
+            JsonFetchErrorPolicy::GcpDiscover { generation: 5 },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected GcpDiscoverError"),
+            BackendEvent::GcpDiscoverError { generation: 5, .. }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Ok("{bad".into()),
+            |discovery: AwsDiscovery| BackendEvent::AwsDiscovered {
+                generation: 6,
+                discovery,
+            },
+            JsonFetchErrorPolicy::AwsDiscover { generation: 6 },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected AwsDiscoverError"),
+            BackendEvent::AwsDiscoverError { generation: 6, .. }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("no creds".into()),
+            |report: QuotaReport| BackendEvent::QuotaLoaded {
+                provider: Provider::Gcp,
+                generation: 7,
+                report,
+            },
+            JsonFetchErrorPolicy::Quota {
+                provider: Provider::Gcp,
+                generation: 7,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected QuotaError"),
+            BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: 7,
+                ..
+            }
+        ));
+
+        dispatch_json_result(
+            &tx,
+            Err("access denied".into()),
+            BackendEvent::AwsSpendLoaded,
+            JsonFetchErrorPolicy::AwsSpend,
+        );
+        assert!(matches!(
+            rx.try_recv().expect("expected AwsSpendError"),
+            BackendEvent::AwsSpendError(_)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_over_128kib_stdout_while_stderr_open() {
+        let (tx, rx) = mpsc::channel();
+        // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
+        let script = r#"
+i=0
+chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+while [ "$i" -lt 2600 ]; do
+  printf '%s\n' "$chunk"
+  i=$((i + 1))
+done
+printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
+"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let _proc =
+            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("action should finish without deadlocking");
+        assert!(ok, "expected ok=true, got message: {message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_timeout_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
+                    finished = Some((ok, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, message) = finished.expect("timed out action should emit ActionFinished");
+        assert!(!ok);
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_cancel_kills_child_and_emits_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        let proc_handle =
+            run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
+
+        thread::sleep(Duration::from_millis(80));
+        proc_handle.cancel();
+
+        let started = Instant::now();
+        let mut finished = None;
+        while started.elapsed() < Duration::from_secs(3) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished {
+                    ok,
+                    cancelled,
+                    message,
+                    ..
+                }) => {
+                    finished = Some((ok, cancelled, message));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, cancelled, message) =
+            finished.expect("cancelled action should emit ActionFinished");
+        assert!(!ok);
+        assert!(cancelled);
+        assert!(
+            message.contains("cancelled"),
+            "expected cancelled message, got: {message}"
+        );
+    }
+
+    #[test]
+    fn dispatch_json_result_sends_parsed_event_on_valid_json() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok(r#"{"exists":true,"status":"RUNNING","zone":"us-central1-a"}"#.to_string()),
+            |status| BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: 1,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Gcp,
+                generation: 1,
+            },
+        );
+
+        match rx.try_recv().expect("expected StatusLoaded event") {
+            BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                status: st,
+            } => {
+                assert_eq!(provider, Provider::Gcp);
+                assert_eq!(generation, 1);
+                assert!(st.exists);
+                assert_eq!(st.state, "RUNNING");
+                assert_eq!(st.zone, "us-central1-a");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_status_policy_emits_status_error() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("not-json".to_string()),
+            |status| BackendEvent::StatusLoaded {
+                provider: Provider::Aws,
+                generation: 3,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Aws,
+                generation: 3,
+            },
+        );
+        match rx.try_recv().expect("expected parse StatusError event") {
+            BackendEvent::StatusError {
+                provider,
+                generation,
+                error,
+            } => {
+                assert_eq!(provider, Provider::Aws);
+                assert_eq!(generation, 3);
+                assert!(error.starts_with("Could not parse status JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_json_result(
+            &tx,
+            Err("auth expired".to_string()),
+            |status| BackendEvent::StatusLoaded {
+                provider: Provider::Aws,
+                generation: 3,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider: Provider::Aws,
+                generation: 3,
+            },
+        );
+        match rx.try_recv().expect("expected cmd StatusError event") {
+            BackendEvent::StatusError {
+                provider,
+                generation,
+                error,
+            } => {
+                assert_eq!(provider, Provider::Aws);
+                assert_eq!(generation, 3);
+                assert_eq!(error, "auth expired");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_silent_policy_drops_parse_and_cmd_errors() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("invalid".to_string()),
+            BackendEvent::DepsLoaded,
+            JsonFetchErrorPolicy::Silent,
+        );
+        dispatch_json_result(
+            &tx,
+            Err("command failed".to_string()),
+            BackendEvent::DepsLoaded,
+            JsonFetchErrorPolicy::Silent,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_bootstrap_policy_formats_parse_and_cleaned_cmd_errors() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("invalid".to_string()),
+            BackendEvent::BootstrapLoaded,
+            JsonFetchErrorPolicy::Bootstrap,
+        );
+        match rx.try_recv().expect("expected BootstrapError for parse") {
+            BackendEvent::BootstrapError(msg) => {
+                assert!(msg.starts_with("Could not parse bootstrap status: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let traceback = "ssh failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: boom\n";
+        dispatch_json_result(
+            &tx,
+            Err(traceback.to_string()),
+            BackendEvent::BootstrapLoaded,
+            JsonFetchErrorPolicy::Bootstrap,
+        );
+        match rx.try_recv().expect("expected BootstrapError for cmd") {
+            BackendEvent::BootstrapError(msg) => {
+                assert_eq!(msg, "ssh failed: RuntimeError: boom");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_error_policy_formats_config_error_logs() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("not-a-map".to_string()),
+            BackendEvent::ConfigLoaded,
+            JsonFetchErrorPolicy::Error {
+                parse_prefix: "Failed to parse config JSON",
+                cmd_prefix: "Failed to load config",
+            },
+        );
+        match rx.try_recv().expect("expected config parse error log") {
+            BackendEvent::LogLine(line) => {
+                assert!(line.starts_with("[ERROR] [BACKEND] Failed to parse config JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_json_result(
+            &tx,
+            Err("file missing".to_string()),
+            BackendEvent::ConfigLoaded,
+            JsonFetchErrorPolicy::Error {
+                parse_prefix: "Failed to parse config JSON",
+                cmd_prefix: "Failed to load config",
+            },
+        );
+        match rx.try_recv().expect("expected config load error log") {
+            BackendEvent::LogLine(line) => {
+                assert_eq!(
+                    line,
+                    "[ERROR] [BACKEND] Failed to load config: file missing"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_latency_policy_formats_parse_and_cleaned_cmd_errors() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("invalid".to_string()),
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
+        match rx.try_recv().expect("expected LatencyError for parse") {
+            BackendEvent::LatencyError(msg) => {
+                assert!(msg.starts_with("Could not parse latency JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let traceback = "probe failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: timeout\n";
+        dispatch_json_result(
+            &tx,
+            Err(traceback.to_string()),
+            BackendEvent::LatencyLoaded,
+            JsonFetchErrorPolicy::Latency,
+        );
+        match rx.try_recv().expect("expected LatencyError for cmd") {
+            BackendEvent::LatencyError(msg) => {
+                assert_eq!(msg, "probe failed: RuntimeError: timeout");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-backend-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn parse_ndjson_stage_event_with_id() {
+        let line = r#"{"t":"step","id":"ip-refresh","state":"ok","text":"IP Assigned (54.169.42.18)","ts":"2026-12-12T18:00:00Z"}"#;
+        let ev = parse_ndjson_line(line).expect("should parse valid NDJSON stage event");
+        assert_eq!(ev.t, "step");
+        assert_eq!(ev.id, "ip-refresh");
+        assert_eq!(ev.state, "ok");
+        assert_eq!(ev.text, "IP Assigned (54.169.42.18)");
+    }
+
+    #[test]
+    fn translate_timeout_error_preserves_last_completed_stage() {
+        let raw = "Timed out after 180s waiting for Sunshine on 100.88.14.9:47989 (last completed stage: Tailscale Online (100.88.14.9)).";
+        let hint = translate_error_hint(raw).expect("timeout error should produce hint");
+        assert!(hint.contains("last completed stage: Tailscale Online"));
+    }
+
+    #[test]
+    fn active_process_cancel_sets_flag() {
+        let handle = ActiveProcess::new();
+        assert!(!handle.is_cancelled());
+        handle.cancel();
+        assert!(handle.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        // Emit >128 KiB to stdout AND NDJSON to stderr so sequential reading would deadlock.
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
+        ]);
+        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+
+        let mut saw_stage = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::StageEvent {
+                        action_id,
+                        id,
+                        state,
+                        ..
+                    } => {
+                        if action_id == 7 && id == "vm-start" && state == "ok" {
+                            saw_stage = true;
+                        }
+                    }
+                    BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        ..
+                    } => {
+                        finished = Some((action_id, ok, cancelled));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_stage, "expected StageEvent from stderr");
+        assert_eq!(finished, Some((7, true, false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_enforces_bounded_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        let _handle =
+            run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ActionFinished on timeout");
+        match ev {
+            BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                ..
+            } => {
+                assert_eq!(action_id, 9);
+                assert!(!ok);
+                assert!(!cancelled);
+                assert!(
+                    message.contains("timed out"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_gcp_multi_zone_stockout_and_extracts_zones() {
+        let raw = "Spot capacity exhausted across asia-southeast1-a, asia-southeast1-b, and asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): pool exhausted";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.is_some());
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![
+                    "asia-southeast1-a".to_string(),
+                    "asia-southeast1-b".to_string(),
+                    "asia-southeast1-c".to_string(),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_aws_insufficient_instance_capacity() {
+        let raw = "Spot capacity exhausted across ap-southeast-1a and ap-southeast-1b for g4dn.xlarge (InsufficientInstanceCapacity): capacity unavailable";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.is_some());
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec!["ap-southeast-1a".to_string(), "ap-southeast-1b".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_raw_aws_capacity_error_without_zone_list() {
+        let raw = "An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.unwrap_or_default().contains("AWS Spot GPU capacity"));
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn non_stockout_quota_error_returns_no_stockout_recovery() {
+        let raw =
+            "Quota 'PREEMPTIBLE_NVIDIA_T4_GPUS' exceeded. Limit: 0.0 in region asia-southeast1.";
+        let (hint, recovery) = classify_error_hint(raw);
+        assert!(hint.unwrap_or_default().contains("GPU quota"));
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn config_set_args_never_contain_secrets() {
+        let args = config_set_stdin_args();
+        assert_eq!(args, &["config", "set", "--json", "--stdin"]);
+    }
+
+    #[test]
+    fn encode_config_set_stdin_formats_kv_and_rejects_newlines() {
+        let entries = vec![
+            ("GITHUB_TOKEN".to_string(), "ghp_secret_123".to_string()),
+            ("SUNSHINE_PASS".to_string(), "pass=with=equals".to_string()),
+            ("GCP_PROJECT".to_string(), "my-proj".to_string()),
+        ];
+        let payload = encode_config_set_stdin(&entries).expect("valid entries should encode");
+        assert_eq!(
+            payload,
+            "GITHUB_TOKEN=ghp_secret_123\nSUNSHINE_PASS=pass=with=equals\nGCP_PROJECT=my-proj\n"
+        );
+
+        let bad_val = vec![("GITHUB_TOKEN".to_string(), "line1\nEVIL=1".to_string())];
+        let err = encode_config_set_stdin(&bad_val).expect_err("newline in value must fail");
+        assert!(!err.contains("line1"), "error must not leak secret value");
+    }
+
+    #[test]
+    fn validate_https_url_accepts_legitimate_urls() {
+        for ok in [
+            "https://github.com/skyzea1/cloudrig-slint/releases",
+            "https://console.cloud.google.com/iam-admin/quotas?project=my-proj-123",
+            "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF",
+            "https://console.aws.amazon.com/billing/home#/",
+            "https://login.tailscale.com/admin/settings/keys",
+            "https://example.com:8443/path?a=1#frag",
+        ] {
+            assert_eq!(
+                validate_https_url(ok),
+                Some(ok),
+                "expected valid URL: {ok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_https_url_rejects_schemes_hosts_and_metacharacters() {
+        for bad in [
+            "",
+            "http://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https:///no-host",
+            "https://:443/path",
+            "https://user@example.com/path",
+            "https://example.com/has space",
+            " https://example.com",
+            "https://example.com\t",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+            "https://example.com/a\"b",
+            "https://example.com/a'b",
+            "https://example.com/a&calc",
+            "https://example.com/a|calc",
+            "https://example.com/a^calc",
+            "https://example.com/a%PATH%",
+            "https://example.com/a<b",
+            "https://example.com/a>b",
+            "https://example.com/a`calc`",
+            "https://example.com/a;calc",
+        ] {
+            assert_eq!(
+                validate_https_url(bad),
+                None,
+                "expected invalid URL to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_extraction_writes_target_and_prunes_stale_versions() {
+        let dir = make_temp_dir("extract");
+        let old_v1 = dir.join("cloudrig-v0.4.0.exe");
+        let old_v2 = dir.join("cloudrig-v0.4.9.exe");
+        let unrelated = dir.join("keep.txt");
+        std::fs::write(&old_v1, b"old1").unwrap();
+        std::fs::write(&old_v2, b"old2").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let payload = b"fake-cloudrig-binary-v0.5.0-payload";
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.5.0", payload).expect("extraction should succeed");
+        assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+
+        // Older versioned binaries pruned; unrelated file preserved; no temp files left behind
+        assert!(!old_v1.exists(), "old v0.4.0 binary should be pruned");
+        assert!(!old_v2.exists(), "old v0.4.9 binary should be pruned");
+        assert!(unrelated.exists(), "unrelated files should be preserved");
+
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            !remaining.iter().any(|n| n.contains(".tmp.")),
+            "no temp files should remain: {remaining:?}"
+        );
+
+        // Corrupt/truncate target and re-extract -> atomically replaced
+        std::fs::write(&extracted, b"short").unwrap();
+        let re_extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
+            .expect("re-extraction should replace size-mismatched file");
+        assert_eq!(std::fs::read(&re_extracted).unwrap(), payload);
+
+        // Empty payload returns None
+        assert!(extract_backend_to_dir(&dir, "v0.5.1", b"").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_extraction_succeeds_without_corruption() {
+        let dir = make_temp_dir("concurrent-extract");
+        let payload = vec![0x5Au8; 64 * 1024];
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = dir.clone();
+            let p = payload.clone();
+            handles.push(thread::spawn(move || {
+                extract_backend_to_dir(&d, "v0.5.0", &p)
+            }));
+        }
+
+        for h in handles {
+            let path = h.join().expect("thread panicked").expect("extract failed");
+            assert_eq!(path, dir.join("cloudrig-v0.5.0.exe"));
+            assert_eq!(std::fs::read(&path).unwrap().len(), payload.len());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_timeout_exceeds_json_cmd_timeout() {
+        assert!(ACTION_TIMEOUT > JSON_CMD_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_drains_large_stdout_and_stderr_without_deadlock() {
+        // Emit >256 KB to stdout (exceeding Linux 64 KB pipe buffer) before stderr closes,
+        // alongside NDJSON stderr lines. Sequential stderr-then-stdout draining would deadlock.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"
+            printf '{"t":"info","state":"ok","text":"starting job"}\n' >&2
+            yes "stdout-line-0123456789abcdef0123456789abcdef" | head -n 6000
+            printf '{"t":"warn","state":"","text":"almost done"}\n' >&2
+            "#,
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let _handle =
+            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(10));
+
+        let mut stdout_count = 0usize;
+        let mut saw_ok_ndjson = false;
+        let mut saw_warn_ndjson = false;
+        let mut finished = None;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::LogLine(line) => {
+                        if line == "stdout-line-0123456789abcdef0123456789abcdef" {
+                            stdout_count += 1;
+                        } else if line == "[OK] starting job" {
+                            saw_ok_ndjson = true;
+                        } else if line == "[WARN] almost done" {
+                            saw_warn_ndjson = true;
+                        }
+                    }
+                    BackendEvent::ActionFinished {
+                        ok,
+                        message,
+                        error_hint,
+                        ..
+                    } => {
+                        finished = Some((ok, message, error_hint));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "should finish quickly without pipe deadlock"
+        );
+
+        assert_eq!(stdout_count, 6000);
+        assert!(saw_ok_ndjson, "expected formatted NDJSON [OK] log line");
+        assert!(saw_warn_ndjson, "expected formatted NDJSON [WARN] log line");
+        let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted");
+        assert!(ok, "action should succeed: {message}");
+        assert_eq!(message, "Large output test completed.");
+        assert!(error_hint.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_terminates_stalled_subprocess_on_timeout() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let _handle =
+            run_action_with_command(tx, 102, cmd, "Stalled action", Duration::from_millis(200));
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ActionFinished must be emitted on timeout");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timed-out action took too long: {elapsed:?}"
+        );
+
+        let (ok, message, error_hint) = match ev {
+            BackendEvent::ActionFinished {
+                ok,
+                message,
+                error_hint,
+                ..
+            } => (ok, message, error_hint),
+            other => panic!("expected ActionFinished on timeout, got {other:?}"),
+        };
+        assert!(!ok, "timed-out action must report ok=false");
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+        assert!(error_hint.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_drains_large_output_and_enforces_timeout() {
+        // Large output succeeds without deadlock
+        let mut large_cmd = Command::new("/bin/sh");
+        large_cmd.args([
+            "-c",
+            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2",
+        ]);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10))
+            .expect("large output command should succeed");
+        assert!(out.status.success());
+        assert!(out.stdout.len() > 256 * 1024);
+        assert!(out.stderr.len() > 32 * 1024);
+
+        // Stalled command times out and is terminated
+        let mut slow_cmd = Command::new("sleep");
+        slow_cmd.arg("30");
+        let start = Instant::now();
+        let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
+            .expect_err("stalled command should time out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+    }
 }

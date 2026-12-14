@@ -5,7 +5,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
+
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
 // ScheduleInfo summarizes an existing GCP Instance Schedule resource policy.
@@ -30,25 +33,78 @@ func SchedulePolicyName(instanceName string) string {
 	return instanceName + "-daily-stop"
 }
 
-// EnsureDailyStopSchedule creates a native Google Compute Engine Instance
-// Schedule resource policy that forces a daily VM stop on Google's side even
-// if the VM OS hangs or loses network connectivity (zero extra cloud cost).
+type gceResourcePolicyResp struct {
+	Name                   string `json:"name"`
+	InstanceSchedulePolicy *struct {
+		TimeZone       string `json:"timeZone"`
+		VMStopSchedule *struct {
+			Schedule string `json:"schedule"`
+		} `json:"vmStopSchedule"`
+	} `json:"instanceSchedulePolicy"`
+}
+
+// EnsureDailyStopSchedule creates (or replaces if schedule/timezone drifted) a
+// native Google Compute Engine Instance Schedule resource policy that forces a
+// daily VM stop on Google's side even if the VM OS hangs or loses network
+// connectivity (zero extra cloud cost). It polls regional operations to DONE
+// before returning so callers can safely attach the policy immediately.
 func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) (string, error) {
-	if strings.TrimSpace(cronExpr) == "" {
+	cronExpr = strings.TrimSpace(cronExpr)
+	if cronExpr == "" {
 		return "", nil
 	}
+	if msg := config.ValidateCron(cronExpr); msg != "" {
+		return "", fmt.Errorf("invalid daily stop cron %q: %s", cronExpr, msg)
+	}
 	timeZone = cmp.Or(strings.TrimSpace(timeZone), "UTC")
+	if msg := config.ValidateTimezone(timeZone); msg != "" {
+		return "", fmt.Errorf("invalid timezone %q: %s", timeZone, msg)
+	}
 	region := c.EffectiveRegion()
+	if region == "" {
+		return "", fmt.Errorf("GCP region is required to ensure daily stop schedule")
+	}
 	policyName := SchedulePolicyName(instanceName)
-	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)
-
-	getURL := fmt.Sprintf("%s/%s", computeBaseURL, policyRef)
-	code, err := c.doJSON(ctx, http.MethodGet, getURL, nil, nil)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsResourcePolicy}}, "projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return "", err
 	}
-	if code == http.StatusOK {
-		return policyRef, nil
+	policyRef := fmt.Sprintf("projects/%s/regions/%s/resourcePolicies/%s", c.Project, region, policyName)
+
+	var existing gceResourcePolicyResp
+	_, err = c.doJSON(ctx, http.MethodGet, getURL, nil, &existing)
+	if err == nil {
+		existingCron := ""
+		existingTZ := ""
+		if existing.InstanceSchedulePolicy != nil {
+			existingTZ = strings.TrimSpace(existing.InstanceSchedulePolicy.TimeZone)
+			if existing.InstanceSchedulePolicy.VMStopSchedule != nil {
+				existingCron = strings.TrimSpace(existing.InstanceSchedulePolicy.VMStopSchedule.Schedule)
+			}
+		}
+		if existingCron == cronExpr && existingTZ == timeZone {
+			return policyRef, nil
+		}
+		// Existing policy differs in cron or timezone: detach (if attached), delete, and recreate.
+		if c.Zone != "" {
+			detachURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "removeResourcePolicies")
+			if err != nil {
+				return "", err
+			}
+			var detachOp gceOperation
+			if _, dErr := c.doJSON(ctx, http.MethodPost, detachURL, map[string]any{
+				"resourcePolicies": []string{policyRef},
+			}, &detachOp); dErr == nil && detachOp.Name != "" {
+				if err := c.waitOp(ctx, detachOp.Name); err != nil {
+					return "", fmt.Errorf("detach outdated schedule policy %s: %w", policyName, err)
+				}
+			}
+		}
+		if err := c.DeleteDailyStopSchedule(ctx, instanceName); err != nil {
+			return "", fmt.Errorf("replace outdated schedule policy %s: %w", policyName, err)
+		}
+	} else if !IsNotFound(err) {
+		return "", err
 	}
 
 	payload := map[string]any{
@@ -61,8 +117,15 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 			"timeZone": timeZone,
 		},
 	}
-	createURL := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies", computeBaseURL, c.Project, region)
-	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, nil); err != nil {
+	createURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies")
+	if err != nil {
+		return "", err
+	}
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodPost, createURL, payload, &op); err != nil {
+		return "", err
+	}
+	if err := c.waitRegionalOp(ctx, region, op.Name); err != nil {
 		return "", err
 	}
 	return policyRef, nil
@@ -72,22 +135,34 @@ func (c *Client) EnsureDailyStopSchedule(ctx context.Context, instanceName, cron
 // Missing policies (404) are treated as already deleted.
 func (c *Client) DeleteDailyStopSchedule(ctx context.Context, instanceName string) error {
 	region := c.EffectiveRegion()
+	if region == "" {
+		return fmt.Errorf("GCP region is required to delete daily stop schedule")
+	}
 	policyName := SchedulePolicyName(instanceName)
-	url := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies/%s", computeBaseURL, c.Project, region, policyName)
-	code, err := c.doJSON(ctx, http.MethodDelete, url, nil, nil)
+	reqURL, err := c.computeURL("projects", c.Project, "regions", region, "resourcePolicies", policyName)
 	if err != nil {
 		return err
 	}
-	if code == http.StatusNotFound {
-		return nil
+	var op gceOperation
+	if _, err := c.doJSON(ctx, http.MethodDelete, reqURL, nil, &op); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
+		return err
 	}
-	return nil
+	return c.waitRegionalOp(ctx, region, op.Name)
 }
 
 // ListResourcePolicies lists GCP Instance Schedule policies in the client's region.
 func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, error) {
 	region := c.EffectiveRegion()
-	url := fmt.Sprintf("%s/projects/%s/regions/%s/resourcePolicies", computeBaseURL, c.Project, region)
+	if region == "" {
+		return nil, fmt.Errorf("GCP region is required to list resource policies")
+	}
+	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsResourcePoliciesList}}, "projects", c.Project, "regions", region, "resourcePolicies")
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		Items []struct {
 			Name                   string `json:"name"`
@@ -99,7 +174,7 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 			} `json:"instanceSchedulePolicy"`
 		} `json:"items"`
 	}
-	if _, err := c.doJSON(ctx, http.MethodGet, url, nil, &resp); err != nil {
+	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &resp); err != nil {
 		return nil, err
 	}
 	out := make([]ScheduleInfo, 0, len(resp.Items))
@@ -124,17 +199,26 @@ func (c *Client) ListResourcePolicies(ctx context.Context) ([]ScheduleInfo, erro
 
 // AttachDailyStopSchedule attaches the cloud-side daily stop schedule to an existing VM.
 func (c *Client) AttachDailyStopSchedule(ctx context.Context, instanceName, cronExpr, timeZone string) error {
+	if err := validateGCPName("instance", instanceName); err != nil {
+		return err
+	}
+	_, found, err := c.resolveInstanceZone(ctx, instanceName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %s", instanceName, c.Project)
+	}
 	policyRef, err := c.EnsureDailyStopSchedule(ctx, instanceName, cronExpr, timeZone)
 	if err != nil || policyRef == "" {
 		return err
 	}
-	url := fmt.Sprintf("%s/projects/%s/zones/%s/instances/%s/addResourcePolicies", computeBaseURL, c.Project, c.Zone, instanceName)
+	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "addResourcePolicies")
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"resourcePolicies": []string{policyRef},
 	}
-	var op gceOperation
-	if _, err := c.doJSON(ctx, http.MethodPost, url, payload, &op); err != nil {
-		return err
-	}
-	return c.waitOp(ctx, op.Name)
+	return c.postAndWait(ctx, reqURL, payload, c.waitOp)
 }

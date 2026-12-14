@@ -70,13 +70,17 @@ export global AppState {
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
     in-out property <bool> busy: false;
+    in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;
+    in-out property <bool> testing-latency: false;
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
     in-out property <string> error-hint: "";
+    in-out property <bool> error-hint-is-stockout: false;
+    in-out property <string> error-hint-ondemand-label: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
@@ -114,6 +118,21 @@ export global AppState {
     in-out property <string> vm-session-timer: "Idle ($0.00)";
     in-out property <string> vm-public-ip: "";
     in-out property <string> vm-tailscale-ip: "";
+    in-out property <bool> sunshine-ready: false;
+
+    // Home — Live Boot Readiness Stepper
+    in-out property <bool> boot-wait-active: false;
+    in-out property <string> boot-elapsed-text: "00:00";
+    in-out property <string> boot-step-1-state: "pending";
+    in-out property <string> boot-step-1-detail: "Waiting...";
+    in-out property <string> boot-step-2-state: "pending";
+    in-out property <string> boot-step-2-title: "IP Assigned";
+    in-out property <string> boot-step-2-detail: "Waiting...";
+    in-out property <string> boot-step-3-state: "pending";
+    in-out property <string> boot-step-3-detail: "Waiting...";
+    in-out property <string> boot-step-4-state: "pending";
+    in-out property <string> boot-step-4-title: "Waiting for Sunshine (47989)...";
+    in-out property <string> boot-step-4-detail: "Pending";
 
     // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
     in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
@@ -149,6 +168,11 @@ export global AppState {
     in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
+    in-out property <bool> has-latency-report: false;
+    in-out property <string> fastest-region-label: "";
+    in-out property <string> selected-region-latency-text: "";
+    in-out property <string> selected-region-latency-tier: ""; // "good" | "warn" | "error" | ""
+    in-out property <bool> can-use-fastest-region: false;
     in-out property <[string]> zone-options: [];
     in-out property <int> selected-zone-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
@@ -167,6 +191,7 @@ export global AppState {
     in-out property <string> gcp-disk-gb: "60";
     in-out property <string> gcp-games-disk-gb: "100";
     in-out property <string> aws-disk-gb: "80";
+    in-out property <string> aws-games-disk-gb: "100";
 
     // Safety tab
     in-out property <bool> auto-stop-on-exit: true;
@@ -174,6 +199,13 @@ export global AppState {
     in-out property <string> game-max-session-hours: "6";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> aws-daily-stop-cron: "0 4 * * *";
+    in-out property <string> aws-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> safety-idle-error: "";
+    in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-cron-error: "";
+    in-out property <string> safety-timezone-error: "";
+    in-out property <bool> safety-has-errors: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -251,10 +283,13 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback retry-spot-create();
+    callback launch-on-demand();
     callback dismiss-toast();
 
     // Home actions
     callback start-and-play();
+    callback cancel-wait();
     callback stop-box();
     callback create-box();
     callback confirm-destroy-box(bool);
@@ -266,6 +301,8 @@ export global AppLogic {
     callback bake-gcp-image();
 
     // Machine actions
+    callback test-latency();
+    callback use-fastest-region();
     callback select-region(int);
     callback select-zone(int);
     callback select-gpu-filter(int);
@@ -276,6 +313,7 @@ export global AppLogic {
     callback select-disk-type(int);
     callback toggle-spot(bool);
     callback save-all-settings();
+    callback save-and-create-box();
     callback save-gcp-settings();
     callback save-aws-settings();
     callback save-windows-settings();
@@ -284,8 +322,9 @@ export global AppLogic {
 
     // Safety actions
     callback toggle-auto-stop(bool);
+    callback validate-safety-fields();
     callback save-safety-settings();
-    callback arm-gcp-daily-stop();
+    callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();
 

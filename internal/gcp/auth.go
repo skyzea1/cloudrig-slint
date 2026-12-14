@@ -19,6 +19,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
 const (
@@ -41,14 +43,6 @@ type tokenResponse struct {
 	ErrorDesc   string `json:"error_description"`
 }
 
-// AccessToken obtains a Google Cloud OAuth2 Bearer token either from a Service
-// Account JSON key file (pure Go RS256 JWT, zero external deps) or by falling
-// back to `gcloud auth print-access-token`.
-func AccessToken(ctx context.Context, credFile string) (string, error) {
-	tok, _, err := accessTokenWithExpiry(ctx, credFile)
-	return tok, err
-}
-
 func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.Time, error) {
 	if credFile == "" {
 		credFile = os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
@@ -64,7 +58,7 @@ func accessTokenWithExpiry(ctx context.Context, credFile string) (string, time.T
 }
 
 func tokenFromGcloud(ctx context.Context) (string, error) {
-	cmd := exec.CommandContext(ctx, "gcloud", "auth", "print-access-token")
+	cmd := exec.CommandContext(ctx, toolpath.Command("gcloud"), "auth", "print-access-token")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`: %w", err)

@@ -4,15 +4,19 @@ package config
 
 import (
 	"bufio"
+	"crypto/rand"
 	"fmt"
 	"maps"
+	"math/big"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 // Setting describes one configurable key in .env.
@@ -32,7 +36,7 @@ var Registry = []Setting{
 	{Key: "VM_OS_MODE", Kind: "choice", Default: "linux", Rule: "linux,windows", Label: "VM OS Mode", Group: "General", Note: "linux = automated Ubuntu 22.04 gaming VM; windows = Windows 11 Pro via bin456789/reinstall (DD raw image or official ISO from Linux, no Windows Server license fee) + gaming drivers."},
 	{Key: "WIN_DD_IMAGE_URL", Kind: "text", Default: "", Label: "Win 11 DD Image URL", Group: "General", Note: "Optional raw/vhd/gz/xz/zst Windows 11 Pro image URL for bin456789/reinstall Feature 2 (dd). Leave empty to auto-install official Windows 11 Pro ISO."},
 	{Key: "WIN_ISO_URL", Kind: "text", Default: "", Label: "Win 11 ISO URL", Group: "General", Note: "Optional custom Windows 11 Pro ISO URL for bin456789/reinstall. Leave empty to auto-fetch official en-us Windows 11 Pro ISO."},
-	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Defaults to SUNSHINE_PASS if empty."},
+	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Auto-generated on first Windows VM creation if empty."},
 	{Key: "GITHUB_TOKEN", Kind: "secret", Default: "", Label: "GitHub Token (Private Updates)", Group: "General", Note: "Optional read-only GitHub token (Contents: Read) for 1-click in-app updates from a private repo."},
 
 	// GCP settings (referenced from Cloudy Pad)
@@ -60,9 +64,12 @@ var Registry = []Setting{
 	{Key: "AWS_INSTANCE_TYPE", Kind: "text", Default: "g4dn.xlarge", Label: "AWS Instance Type", Group: "AWS", Note: "EC2 GPU instance type (e.g. g4dn.xlarge, g6.xlarge)."},
 	{Key: "AWS_CUSTOM_AMI", Kind: "text", Default: "", Label: "AWS Pre-Baked AMI", Group: "AWS", Note: "Optional pre-baked custom AMI ID (ami-...) for Windows mode (bypasses reinstall.sh DD/ISO when set)."},
 	{Key: "AWS_DISK_GB", Kind: "number", Default: "80", Rule: "40", Label: "AWS Disk (GB)", Group: "AWS", Note: "Root EBS volume size in GB."},
+	{Key: "AWS_GAMES_DISK_GB", Kind: "number", Default: "100", Rule: "0", Label: "AWS Games Disk (GB)", Group: "AWS", Note: "Separate persistent EBS volume for games (0 disables; survives VM destroy)."},
 	{Key: "AWS_DISK_TYPE", Kind: "choice", Default: "gp3", Rule: "gp3,gp2,io2", Label: "AWS Disk Type", Group: "AWS", Note: "gp3 (General Purpose SSD, recommended), gp2 (SSD), or io2 (Provisioned IOPS SSD)."},
 	{Key: "AWS_SPOT", Kind: "choice", Default: "1", Rule: "1,0", Label: "AWS Spot Instance", Group: "AWS", Note: "1 = Spot instance, 0 = On-Demand."},
 	{Key: "AWS_KEY_NAME", Kind: "text", Default: "", Label: "AWS EC2 Key Pair", Group: "AWS", Note: "Optional EC2 SSH key pair name."},
+	{Key: "AWS_DAILY_STOP_CRON", Kind: "text", Default: "0 4 * * *", Label: "AWS Cloud-Side Daily Stop", Group: "Guards", Note: "AWS EventBridge Scheduler cron for forced daily shutdown even if VM hangs (e.g. 0 4 * * *)."},
+	{Key: "AWS_TIMEZONE", Kind: "text", Default: "Asia/Kuala_Lumpur", Label: "AWS Schedule Timezone", Group: "Guards", Note: "IANA timezone for AWS daily stop schedule (e.g. Asia/Kuala_Lumpur, UTC)."},
 
 	// Own PC / Home Server (zero cloud cost)
 	{Key: "OWN_HOST", Kind: "text", Default: "", Label: "Own PC Host / Tailscale Name", Group: "Own PC", Note: "Tailscale hostname or LAN IP of your own PC running Sunshine (zero cloud cost)."},
@@ -72,7 +79,7 @@ var Registry = []Setting{
 	{Key: "TAILSCALE_AUTH_KEY", Kind: "secret", Default: "", Label: "Tailscale Auth Key", Group: "Streaming", Note: "Reusable or ephemeral Tailscale auth key so the cloud VM joins your tailnet automatically."},
 	{Key: "TAILSCALE_HOSTNAME", Kind: "text", Default: "cloudrig-box", Label: "Tailscale Hostname", Group: "Streaming", Note: "Hostname the cloud gaming VM advertises on your tailnet."},
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
-	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "cloudrig-pass", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI."},
+	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (e.g. 1920x1080)."},
 	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate."},
 	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
@@ -86,8 +93,9 @@ var Registry = []Setting{
 
 // Env holds resolved key/value configuration.
 type Env struct {
-	Path   string
-	Values map[string]string
+	Path       string
+	Values     map[string]string
+	LoadErrors map[string]string
 }
 
 // DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
@@ -143,7 +151,37 @@ func Load(path string) *Env {
 			vals[s.Key] = ov
 		}
 	}
-	return &Env{Path: path, Values: vals}
+	loadErrors := make(map[string]string)
+	for _, k := range slices.Sorted(maps.Keys(vals)) {
+		if msg := Validate(k, vals[k]); msg != "" {
+			loadErrors[k] = msg
+		}
+	}
+	return &Env{Path: path, Values: vals, LoadErrors: loadErrors}
+}
+
+// LoadValidated loads configuration and returns an error if any setting is invalid.
+func LoadValidated(path string) (*Env, error) {
+	env := Load(path)
+	if err := env.Validate(); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// Validate checks all settings in Env and returns an actionable error without
+// leaking secret values.
+func (e *Env) Validate() error {
+	var errs []string
+	for _, k := range slices.Sorted(maps.Keys(e.Values)) {
+		if msg := Validate(k, e.Values[k]); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", k, msg))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // Get returns a setting value or its default.
@@ -196,8 +234,8 @@ func (e *Env) Save() error {
 			return fmt.Errorf("invalid config key %q", k)
 		}
 		v := e.Values[k]
-		if strings.ContainsAny(v, "\r\n") {
-			return fmt.Errorf("invalid config value for %s: must not contain newlines", k)
+		if hasControlChar(v) {
+			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
 		fmt.Fprintf(&b, "%s=%s\n", k, v)
 	}
@@ -215,12 +253,9 @@ func (e *Env) Save() error {
 		}
 	}()
 
-	// os.File.Chmod is unsupported on Windows (returns syscall.EWINDOWS).
-	if runtime.GOOS != "windows" {
-		if err := tmp.Chmod(0o600); err != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("chmod temp config file: %w", err)
-		}
+	if err := restrictTempFile(tmp); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("restrict temp config file permissions: %w", err)
 	}
 	if _, err := tmp.WriteString(b.String()); err != nil {
 		_ = tmp.Close()
@@ -241,16 +276,73 @@ func (e *Env) Save() error {
 		if writeErr := os.WriteFile(e.Path, []byte(b.String()), 0o600); writeErr != nil {
 			return fmt.Errorf("replace config file %q: %w (direct write: %v)", e.Path, renameErr, writeErr)
 		}
+		if err := restrictFilePath(e.Path); err != nil {
+			return fmt.Errorf("restrict config file permissions %q: %w", e.Path, err)
+		}
 		_ = os.Remove(tmpPath)
 	}
 	cleanup = false
 	return nil
 }
 
-// Validate checks a value against Registry rules and rejects newline injection.
+// IsSecretKey reports whether key is registered as a secret setting in Registry.
+func IsSecretKey(key string) bool {
+	norm := strings.ToUpper(strings.TrimSpace(key))
+	for _, s := range Registry {
+		if s.Key == norm {
+			return s.Kind == "secret"
+		}
+	}
+	return false
+}
+
+var (
+	reAWSRegion       = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
+	reAWSInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
+	reAWSAMI          = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
+	reHostname        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+)
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidHostOrIP(host string) bool {
+	if host == "" || strings.HasPrefix(host, "-") || hasControlChar(host) {
+		return false
+	}
+	// Support bracketed IPv6 literals such as [::1] or [fd7a:115c:a1e0::1].
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		addr, err := netip.ParseAddr(inner)
+		return err == nil && addr.Is6()
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	return len(host) <= 253 && reHostname.MatchString(host)
+}
+
+// Validate checks a value against Registry rules and rejects newline/control-character
+// injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
+// and malformed identifiers/hostnames without echoing secret values.
 func Validate(key, value string) string {
 	if strings.ContainsAny(value, "\r\n") {
 		return "must not contain newlines"
+	}
+	if hasControlChar(value) {
+		return "must not contain control characters"
+	}
+	switch key {
+	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
+		return ValidateCron(value)
+	case "GCP_TIMEZONE", "AWS_TIMEZONE":
+		return ValidateTimezone(value)
 	}
 	for _, s := range Registry {
 		if s.Key != key {
@@ -274,7 +366,258 @@ func Validate(key, value string) string {
 			}
 			return fmt.Sprintf("must be one of: %s", s.Rule)
 		}
-		return ""
+		return validateKeySpecific(key, value)
 	}
 	return ""
+}
+
+func validateKeySpecific(key, value string) string {
+	if value == "" {
+		return ""
+	}
+	switch key {
+	case "AWS_REGION":
+		if strings.HasPrefix(value, "-") || !reAWSRegion.MatchString(value) {
+			return "must be a valid AWS region (e.g. ap-southeast-1)"
+		}
+	case "AWS_INSTANCE_TYPE":
+		if strings.HasPrefix(value, "-") || !reAWSInstanceType.MatchString(value) {
+			return "must be a valid EC2 instance type (e.g. g4dn.xlarge)"
+		}
+	case "AWS_CUSTOM_AMI":
+		if strings.HasPrefix(value, "-") || !reAWSAMI.MatchString(value) {
+			return "must be a valid AWS AMI ID (e.g. ami-0123456789abcdef0)"
+		}
+	case "AWS_KEY_NAME", "AWS_INSTANCE_NAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if len(value) > 255 {
+			return "must be at most 255 characters"
+		}
+	case "OWN_HOST", "TAILSCALE_HOSTNAME":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if !isValidHostOrIP(value) {
+			return "must be a valid hostname or IP address"
+		}
+	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
+		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
+			return ""
+		}
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if strings.ContainsAny(value, `/\?#`) || strings.Contains(value, "..") {
+			return "must not contain '/', '\\', '..', '?', or '#'"
+		}
+	case "GCP_MACHINE_TYPE", "GCP_GPU_TYPE", "GCP_CUSTOM_IMAGE":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+	}
+	return ""
+}
+
+// ValidateCron validates a strict 5-field standard cron expression:
+// minute (0-59) hour (0-23) day-of-month (1-31) month (1-12) day-of-week (0-7).
+func ValidateCron(expr string) string {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return "must be a 5-field cron expression (minute hour day month weekday, e.g. 0 4 * * *)"
+	}
+	type fieldSpec struct {
+		name     string
+		min, max int
+	}
+	specs := [5]fieldSpec{
+		{name: "minute", min: 0, max: 59},
+		{name: "hour", min: 0, max: 23},
+		{name: "day-of-month", min: 1, max: 31},
+		{name: "month", min: 1, max: 12},
+		{name: "day-of-week", min: 0, max: 7},
+	}
+	for i, field := range fields {
+		if msg := validateCronField(field, specs[i].min, specs[i].max); msg != "" {
+			return fmt.Sprintf("invalid %s field %q: %s", specs[i].name, field, msg)
+		}
+	}
+	return ""
+}
+
+func validateCronField(field string, minVal, maxVal int) string {
+	parts := strings.Split(field, ",")
+	for _, part := range parts {
+		if part == "" {
+			return "empty list item"
+		}
+		base := part
+		if idx := strings.IndexByte(part, '/'); idx >= 0 {
+			if strings.Count(part, "/") > 1 {
+				return "multiple step operators"
+			}
+			stepStr := part[idx+1:]
+			step, err := strconv.Atoi(stepStr)
+			if err != nil || step < 1 {
+				return "step must be a positive integer"
+			}
+			base = part[:idx]
+		}
+		if base == "*" {
+			continue
+		}
+		if strings.Contains(base, "-") {
+			if strings.Count(base, "-") > 1 {
+				return "invalid range"
+			}
+			loStr, hiStr, _ := strings.Cut(base, "-")
+			lo, err1 := strconv.Atoi(loStr)
+			hi, err2 := strconv.Atoi(hiStr)
+			if err1 != nil || err2 != nil {
+				return fmt.Sprintf("range bounds must be integers (%d-%d)", minVal, maxVal)
+			}
+			if lo < minVal || hi > maxVal || lo > hi {
+				return fmt.Sprintf("range must be within %d-%d with start <= end", minVal, maxVal)
+			}
+			continue
+		}
+		n, err := strconv.Atoi(base)
+		if err != nil {
+			return fmt.Sprintf("must be *, range, or integer %d-%d", minVal, maxVal)
+		}
+		if n < minVal || n > maxVal {
+			return fmt.Sprintf("must be between %d and %d", minVal, maxVal)
+		}
+	}
+	return ""
+}
+
+// ValidateTimezone validates a non-empty IANA timezone name using time.LoadLocation.
+func ValidateTimezone(tz string) string {
+	trimmed := strings.TrimSpace(tz)
+	if trimmed == "" {
+		return "must be a valid IANA timezone (e.g. UTC, Asia/Kuala_Lumpur)"
+	}
+	if strings.EqualFold(trimmed, "Local") {
+		return "must be an explicit IANA timezone (not Local)"
+	}
+	if _, err := time.LoadLocation(trimmed); err != nil {
+		return fmt.Sprintf("unknown IANA timezone %q (e.g. UTC, Asia/Kuala_Lumpur)", trimmed)
+	}
+	return ""
+}
+
+const (
+	defaultGeneratedPasswordLength = 24
+	pwUpper                        = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+	pwLower                        = "abcdefghijkmnopqrstuvwxyz"
+	pwDigits                       = "23456789"
+	pwSymbols                      = "!@#%+=_-"
+	pwAll                          = pwUpper + pwLower + pwDigits + pwSymbols
+)
+
+var legacyDefaultPasswords = []string{
+	"cloudrig-pass",
+	"CloudRig2026!",
+}
+
+// IsLegacyDefaultPassword reports whether pass matches a retired hardcoded default password.
+func IsLegacyDefaultPassword(pass string) bool {
+	trimmed := strings.TrimSpace(pass)
+	for _, legacy := range legacyDefaultPasswords {
+		if strings.EqualFold(trimmed, legacy) {
+			return true
+		}
+	}
+	return false
+}
+
+func randCharFrom(alphabet string) (byte, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+	if err != nil {
+		return 0, fmt.Errorf("generate random password character: %w", err)
+	}
+	return alphabet[n.Int64()], nil
+}
+
+// GeneratePassword returns a cryptographically random password containing
+// uppercase, lowercase, digits, and shell/PowerShell-safe symbols.
+func GeneratePassword(length int) (string, error) {
+	if length < 16 {
+		length = defaultGeneratedPasswordLength
+	}
+	buf := make([]byte, length)
+	required := []string{pwUpper, pwLower, pwDigits, pwSymbols}
+	for i, alphabet := range required {
+		ch, err := randCharFrom(alphabet)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	for i := len(required); i < length; i++ {
+		ch, err := randCharFrom(pwAll)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	// Fisher-Yates shuffle using crypto/rand
+	for i := len(buf) - 1; i > 0; i-- {
+		j, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", fmt.Errorf("shuffle generated password: %w", err)
+		}
+		buf[i], buf[j.Int64()] = buf[j.Int64()], buf[i]
+	}
+	return string(buf), nil
+}
+
+// EnsureProvisioningCredentials validates that SUNSHINE_PASS (and WIN_PASSWORD
+// when needWinPassword is true) are not legacy defaults, auto-generating strong
+// random passwords via crypto/rand and saving them to .env when empty.
+func (e *Env) EnsureProvisioningCredentials(needWinPassword bool) error {
+	if e == nil {
+		return fmt.Errorf("config env is nil")
+	}
+	if e.Values == nil {
+		e.Values = make(map[string]string)
+	}
+
+	sunPass := strings.TrimSpace(e.Values["SUNSHINE_PASS"])
+	if IsLegacyDefaultPassword(sunPass) {
+		return fmt.Errorf("SUNSHINE_PASS uses an insecure legacy default password; set a strong password or clear SUNSHINE_PASS in .env to auto-generate one")
+	}
+
+	winPass := strings.TrimSpace(e.Values["WIN_PASSWORD"])
+	if winPass != "" && IsLegacyDefaultPassword(winPass) {
+		return fmt.Errorf("WIN_PASSWORD uses an insecure legacy default password; set a strong password or clear WIN_PASSWORD in .env to auto-generate one")
+	}
+
+	changed := false
+	if sunPass == "" {
+		gen, err := GeneratePassword(defaultGeneratedPasswordLength)
+		if err != nil {
+			return fmt.Errorf("generate SUNSHINE_PASS: %w", err)
+		}
+		e.Values["SUNSHINE_PASS"] = gen
+		changed = true
+	}
+
+	if needWinPassword && winPass == "" {
+		gen, err := GeneratePassword(defaultGeneratedPasswordLength)
+		if err != nil {
+			return fmt.Errorf("generate WIN_PASSWORD: %w", err)
+		}
+		e.Values["WIN_PASSWORD"] = gen
+		changed = true
+	}
+
+	if changed && strings.TrimSpace(e.Path) != "" {
+		if err := e.Save(); err != nil {
+			return fmt.Errorf("save generated credentials to %s: %w", e.Path, err)
+		}
+	}
+	return nil
 }
