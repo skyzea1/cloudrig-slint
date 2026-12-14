@@ -497,4 +497,100 @@ export component SafetyTab inherits VerticalLayout {
             }
         }
     }
+
+    // Cloud Resource Inventory Card (Relocated from HomeTab — Non-deleted disks, snapshots, firewalls, schedules)
+    Card {
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                Text {
+                    text: "Cloud Resource Inventory (Non-Deleted)";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-subhead;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                StatusPill {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
+                }
+            }
+
+            Text {
+                text: "Use top-bar Sync Cloud to refresh";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+        }
+
+        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+            text: "Syncing \{AppState.provider-short} disks, snapshots, firewalls, and schedules...";
+            color: Theme.accent-sky;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.resource-inventory.length == 0 : Text {
+            text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        for item in AppState.resource-inventory : Rectangle {
+            background: Theme.bg-input;
+            border-color: item.warn ? Theme.accent-amber : Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 8px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: item.kind;
+                        accent: Theme.accent-sky;
+                        bg: Theme.accent-sky-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: item.name;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.detail;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                StatusPill {
+                    text: item.status;
+                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
+                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                }
+            }
+        }
+    }
 }
