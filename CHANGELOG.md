@@ -2,6 +2,14 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.3) — 2026-12-14
+- **Dynamic Per-Session Display Matching via Sunshine & Moonlight (`#63` — Wave 4B):**
+  - Added strict display validation and sanitization (`ParseResolution`, `SanitizeResolution`, `SanitizeFPS` in `internal/config/config.go` and `.env.example`), allowing `GAME_RES=auto` or any `<width>x<height>` within `640x480`–`7680x4320` and `GAME_FPS` within `24`–`240` while keeping existing defaults (`1920x1080`, `60`) backward compatible.
+  - Updated `stream.LaunchMoonlightWithContext` (`internal/stream/moonlight.go`) to pass `--resolution <width>x<height>` for arbitrary 16:9, 16:10, 21:9, and custom resolutions, added primary local monitor detection (`internal/stream/display*.go` via Win32 `EnumDisplaySettingsW` on Windows and `xrandr --current` on Unix), and resolved `GAME_RES=auto` via `resolveLaunchDisplay` (`cmd/cloudrig/main.go`).
+  - Added **Auto (Match Client)** at index `0` in the Resolution selector (`gui/ui/tabs/config_tab.slint`, `gui/ui/types.slint`, `gui/src/controller.rs`) and formatted `auto` cleanly in the Home VM specification summary.
+  - Upgraded Linux VM provisioning (`lib/bootstrap.sh`, `internal/gcp/client.go`) with a `5120x2160` minimum virtual framebuffer, `30.0–240.0` Hz refresh range, `AllowNonEdidModes`, and `/usr/local/bin/cloudrig-display-switch.sh` registered in Sunshine `global_prep_cmd` to dynamically switch `DFP-0` via `cvt` + `xrandr` on stream start and restore the fallback mode on stream end; gzipped Linux EC2 user-data (`fileb://` via `gzipUserData` in `internal/aws/client.go`) for ample headroom under EC2's 16,384-byte limit.
+  - Updated Windows VM bootstrap (`buildVDDSettingsPayload` in `internal/gcp/client.go`) to seed `C:\VirtualDisplayDriver\vdd_settings.xml` (and legacy `C:\IddSampleDriver\option.txt` if present) with 16:9, 16:10, and 21:9 resolutions up to 240 Hz plus any custom `GAME_RES`/`GAME_FPS`, and enabled `dd_configuration_option = ensure_only_display`, `dd_resolution_option = auto`, and `dd_refresh_rate_option = auto` in Windows `sunshine.conf`.
+
 ## [v0.9.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.2) — 2026-12-14
 - **Split GUI Busy Lanes, Post-Save Sequencing & Quick-Toggle Action Guards (`#62` — Completes Wave 4A 100%):**
   - Replaced shared `AppController.busy` / `saving_settings` flags with independent operation lanes (`action_in_flight`, `saving_config_count`, `dep_installing`, `post_save_action`) and exposed `AppState.saving-config` alongside `AppState.busy` in `gui/src/controller.rs`, `gui/ui/types.slint`, and `gui/ui/app.slint`, updating the top status indicator and `Working...` badge while preventing `SettingsSaved` or latency results from clearing an active action lock or overwriting its status banner.
