@@ -78,6 +78,8 @@ export global AppState {
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
     in-out property <string> error-hint: "";
+    in-out property <bool> error-hint-is-stockout: false;
+    in-out property <string> error-hint-ondemand-label: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
@@ -115,6 +117,21 @@ export global AppState {
     in-out property <string> vm-session-timer: "Idle ($0.00)";
     in-out property <string> vm-public-ip: "";
     in-out property <string> vm-tailscale-ip: "";
+    in-out property <bool> sunshine-ready: false;
+
+    // Home — Live Boot Readiness Stepper
+    in-out property <bool> boot-wait-active: false;
+    in-out property <string> boot-elapsed-text: "00:00";
+    in-out property <string> boot-step-1-state: "pending";
+    in-out property <string> boot-step-1-detail: "Waiting...";
+    in-out property <string> boot-step-2-state: "pending";
+    in-out property <string> boot-step-2-title: "IP Assigned";
+    in-out property <string> boot-step-2-detail: "Waiting...";
+    in-out property <string> boot-step-3-state: "pending";
+    in-out property <string> boot-step-3-detail: "Waiting...";
+    in-out property <string> boot-step-4-state: "pending";
+    in-out property <string> boot-step-4-title: "Waiting for Sunshine (47989)...";
+    in-out property <string> boot-step-4-detail: "Pending";
 
     // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
     in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
@@ -269,10 +286,13 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback retry-spot-create();
+    callback launch-on-demand();
     callback dismiss-toast();
 
     // Home actions
     callback start-and-play();
+    callback cancel-wait();
     callback stop-box();
     callback create-box();
     callback confirm-destroy-box(bool);

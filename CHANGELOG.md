@@ -2,6 +2,24 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.0) — 2026-12-14
+- **CLI Boot-Wait Loop, Structured NDJSON Stage Progress & Adaptive GUI Polling (`#74` — Completes Wave 3C & All of Wave 3 100%):**
+  - Added `cmd/cloudrig/boot_wait.go` (`refreshPostStartIP`, `waitForStreamingReady`, `populateStreamingReadiness`, `BOOT_WAIT_TIMEOUT_SEC` defaulting to `180s`) and wired `cmd/cloudrig/open.go` (`runOpenSession`) to emit structured NDJSON stage events (`vm-start`, `ip-refresh`, `network-wait`, `sunshine-probe`, `moonlight`) while polling post-start public IP, Tailscale peer resolution, and Sunshine TCP `47989` every `3s`, naming the last completed stage on timeout and preserving detached Layer 1 auto-stop.
+  - Added `aws.WaitUntilRunning`, `aws.WaitUntilRunningByID`, `aws.GetStatusByID`, and `aws.StartInstanceByID` (`internal/aws/client.go`) with explicit multi-VM `--name`/`--zone`/`--instance-id` targeting (`parseTargetFlags`) across GCP and AWS `status`, `start`, and `open`, and populated live `tailscale_ip` and `sunshine_ready` on `RUNNING` VMs in both `gcp.InstanceStatus` and `aws.InstanceStatus`.
+  - Added NDJSON `BackendEvent::StageEvent` parsing, monotonic `action_id` + `ActiveProcess` process-tree cancellation (`taskkill /T /F` on Windows, `kill -TERM` on Unix), `CLOUDRIG_ACTION_TIMEOUT_SECS` override, and provider-generation-guarded `StatusLoaded`/`StatusFailed` in `gui/src/backend.rs` and `gui/src/state.rs`.
+  - Added a live 4-step Home tab boot readiness stepper (`VM Started`, `IP Assigned`, `Tailscale Online`, `Waiting for Sunshine (47989)...`), `● BOOTING · MM:SS` / `● ONLINE READY` + `Sunshine: Checking...` / `Sunshine: Online` hero pills, `Launching...` / `Cancel Wait` controls, timeout recovery buttons (`Check Bootstrap` / `Stop VM`), and dedicated adaptive `slint::Timer` background status polling (`5s` during transitional/unready states, `30s` steady-state, at most one in-flight request per provider) in `gui/src/controller.rs` and `gui/ui/tabs/home_tab.slint`.
+  - Replaced POSIX shell shims in `internal/stream/moonlight_test.go` with a cross-platform `TestMain` self-reexec helper so Moonlight exit classification tests execute on Windows CI runners.
+- **Version Rollover:**
+  - Automated semantic minor rollover from `v0.8.9` → `v0.9.0`.
+
+## [v0.8.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.9) — 2026-12-14
+- **Automatic Multi-Zone Spot Fallback & Inline GUI Stockout Recovery (`#67` — Completes Wave 3B 100%):**
+  - Added intra-region GCP multi-zone Spot fallback (`ResolveCandidateZones`, `CreateInstanceWithOptions`, `IsStockoutError` in `internal/gcp/client.go` and `internal/gcp/disk.go`), prioritizing any zone with an existing persistent games disk, then the configured preferred zone, then remaining live eligible zones; cleans up newly created empty games disks in failed zones while warning before falling back away from an existing disk, persists the winning concrete zone to `GCP_ZONE` in `.env`, and never silently switches from Spot to Standard.
+  - Added `ResolveInstanceZone` and `ResolveDiskZone` across GCP `stop`, `destroy`, `disk`, `snapshot create`, and `watchdog` so `GCP_ZONE=Any` works cleanly across lifecycle commands.
+  - Added AWS pre-launch duplicate EC2 protection (`GetStatus` guard) and automatic multi-AZ Spot fallback (`listEligibleAvailabilityZones`, `IsCapacityError`, `CreateInstanceWithOptions` in `internal/aws/client.go`) while preserving existing persistent games EBS volume AZ placement from `#71`.
+  - Added one-shot `--on-demand` override flags to `cloudrig gcp init|create` and `cloudrig aws init|create` (`cmd/cloudrig/main.go`) without mutating `GCP_SPOT` / `AWS_SPOT` in `.env`.
+  - Extended `gui/src/backend.rs` (`classify_error_hint`, `ErrorRecovery::SpotStockout`), `gui/src/controller.rs`, `gui/ui/components.slint` (`CalloutBanner`), and `gui/ui/tabs/home_tab.slint` with an inline stockout recovery banner listing exhausted zones alongside one-click **Retry Spot**, **Launch On-Demand (\<rate\>)** (backed by live GCP & AWS On-Demand pricing), and **Dismiss** actions.
+
 ## [v0.8.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.8.8) — 2026-12-14
 - **AWS Windows, Persistent Storage, Console/SSH Logs & Live On-Demand Pricing Parity (`#71` — Wave 3B):**
   - Updated `BuildWindowsBootstrapScript` (`internal/gcp/client.go`) to bring offline/read-only secondary disks online for AWS NVMe EBS volumes, alongside verified AWS Windows 11 Pro first-boot handoff (`SetupComplete.cmd` + `CLOUDRIG_BOOTSTRAP_B64`) and IMDSv2/IMDSv1 user-data retrieval.
