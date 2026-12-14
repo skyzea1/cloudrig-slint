@@ -50,12 +50,57 @@ export component StatusPill inherits Rectangle {
     }
 }
 
+component FocusRing inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> radius: Theme.radius-sm;
+
+    visible: root.active;
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    border-radius: root.radius;
+    border-width: 2px;
+    border-color: Theme.focus-ring;
+    background: transparent;
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: max(0px, root.radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+}
+
 export component ActionButton inherits Rectangle {
     in property <string> text;
+    in property <string> accessible-name: root.text;
     in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+
+    forward-focus: fs;
+
+    public function focus-button() {
+        if (root.enabled) {
+            fs.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
@@ -96,6 +141,24 @@ export component ActionButton inherits Rectangle {
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
+
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
@@ -110,6 +173,7 @@ export component ActionButton inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: !root.enabled ? Theme.text-muted : root.label-col;
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
@@ -167,7 +231,22 @@ export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
     in property <bool> active: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+
+    forward-focus: fs;
+
+    public function focus-nav() {
+        fs.focus();
+    }
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-description: root.badge;
+    accessible-checked: root.active;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     height: 38px;
     vertical-stretch: 0;
@@ -175,6 +254,23 @@ export component NavItem inherits Rectangle {
     background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
 
     animate background { duration: 150ms; easing: ease-out; }
+
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus;
+        radius: root.border-radius;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -185,7 +281,6 @@ export component NavItem inherits Rectangle {
         padding-left: 0px;
         padding-right: 12px;
         spacing: 10px;
-        alignment: start;
 
         // Active accent bar on the left edge
         Rectangle {
@@ -197,6 +292,7 @@ export component NavItem inherits Rectangle {
         }
 
         Text {
+            accessible-role: none;
             text: root.label;
             color: root.active ? Theme.text-primary : Theme.text-muted;
             font-size: Theme.font-body;
@@ -205,7 +301,28 @@ export component NavItem inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        if root.badge != "" : Text {
+        if root.badge == "!" : Rectangle {
+            width: 18px;
+            height: 18px;
+            y: 10px;
+            border-radius: 9px;
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+
+            Text {
+                accessible-role: none;
+                text: "!";
+                color: Theme.accent-amber;
+                font-size: Theme.font-xs;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.badge != "" && root.badge != "!" : Text {
+            accessible-role: none;
             text: root.badge;
             color: Theme.accent-sky;
             font-size: Theme.font-xs;
