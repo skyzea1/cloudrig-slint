@@ -105,8 +105,8 @@ func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
 		`runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"`,
 		`IDLE_LIMIT='${IDLE_MIN}'`,
 		`MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'`,
-		`Virtual     ${GAME_RES_W} ${GAME_RES_H}`,
-		`Modes      "${GAME_RES}"`,
+		`Virtual     ${VIRTUAL_W} ${VIRTUAL_H}`,
+		`Modes      ${XORG_MODES}`,
 		`touch "$READY_FILE"`,
 	}
 	for _, snippet := range requiredSnippets {
@@ -1375,6 +1375,139 @@ func TestCreateInstancePreSetZoneUsesTargetedAcceleratorLookup(t *testing.T) {
 	}
 }
 
+func TestBuildStartupScriptDisplayMatching(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"GAME_RES":           "auto",
+			"GAME_FPS":           "120",
+		},
+	}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+	wantSubstrings := []string{
+		`export CLOUDRIG_GAME_RES='1920x1080'`,
+		`export CLOUDRIG_GAME_FPS='120'`,
+		`options nvidia-drm modeset=0`,
+		`VertRefresh     30.0 - 240.0`,
+		`VIRTUAL_W=5120`,
+		`VIRTUAL_H=2160`,
+		`global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]`,
+		`SUNSHINE_CLIENT_WIDTH`,
+		`SUNSHINE_CLIENT_HEIGHT`,
+		`SUNSHINE_CLIENT_FPS`,
+	}
+	for _, s := range wantSubstrings {
+		if !strings.Contains(script, s) {
+			t.Errorf("BuildStartupScript missing expected substring %q", s)
+		}
+	}
+
+	if strings.Contains(script, "\r") {
+		t.Errorf("BuildStartupScript must emit Unix LF line endings without CR bytes")
+	}
+
+	// Verify command injection payloads in GAME_RES / GAME_FPS are sanitized.
+	evilEnv := &config.Env{
+		Values: map[string]string{
+			"GAME_RES": "1920x1080; whoami",
+			"GAME_FPS": "60; id",
+		},
+	}
+	evilScript, err := BuildStartupScript(evilEnv)
+	if err != nil {
+		t.Fatalf("BuildStartupScript(evil) failed: %v", err)
+	}
+	if strings.Contains(evilScript, "whoami") || strings.Contains(evilScript, "60; id") {
+		t.Fatalf("unsanitized injection leaked into startup script")
+	}
+	if !strings.Contains(evilScript, `export CLOUDRIG_GAME_RES='1920x1080'`) || !strings.Contains(evilScript, `export CLOUDRIG_GAME_FPS='60'`) {
+		t.Fatalf("expected sanitized fallback values in startup script")
+	}
+}
+
+func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"GAME_RES": "2880x1800",
+			"GAME_FPS": "75",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	wantSubstrings := []string{
+		`https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe`,
+		`<g_refresh_rate>240</g_refresh_rate>`,
+		`<g_refresh_rate>75</g_refresh_rate>`,
+		`<width>1920</width><height>1200</height>`,
+		`<width>3440</width><height>1440</height>`,
+		`<width>2880</width><height>1800</height>`,
+		`dd_configuration_option = ensure_only_display`,
+		`dd_resolution_option = auto`,
+		`dd_refresh_rate_option = auto`,
+	}
+	for _, s := range wantSubstrings {
+		if !strings.Contains(script, s) {
+			t.Errorf("BuildWindowsBootstrapScript missing expected substring %q", s)
+		}
+	}
+	if strings.Contains(script, "/releases/latest/download/Virtual.Display.Driver") {
+		t.Errorf("BuildWindowsBootstrapScript still uses broken /releases/latest/download/ URL")
+	}
+	if strings.Contains(script, "24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe") {
+		t.Errorf("BuildWindowsBootstrapScript still uses removed 24.12.24 .exe installer URL")
+	}
+}
+
+func TestDoJSONParsesMultilineGCEError(t *testing.T) {
+	prettyErr := `{
+  "error": {
+    "code": 403,
+    "message": "Required 'compute.instances.start' permission for 'projects/demo/zones/asia-southeast1-b/instances/box'",
+    "errors": [
+      {
+        "message": "Required 'compute.instances.start' permission for 'projects/demo/zones/asia-southeast1-b/instances/box'",
+        "domain": "global",
+        "reason": "forbidden"
+      }
+    ],
+    "status": "PERMISSION_DENIED"
+  }
+}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(prettyErr))
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		Project: "demo",
+		Zone:    "asia-southeast1-b",
+		HTTP:    srv.Client(),
+		BaseURL: srv.URL,
+	}
+	c.setToken("test-token", time.Now().Add(time.Hour))
+
+	code, err := c.doJSON(context.Background(), http.MethodPost, srv.URL+"/start", nil, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("status code = %d, want 403", code)
+	}
+	if err == nil {
+		t.Fatalf("expected error for 403 response")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "\n") {
+		t.Fatalf("expected single-line error, got:\n%s", msg)
+	}
+	for _, want := range []string{"403", "PERMISSION_DENIED", "forbidden", "compute.instances.start"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected error %q to contain %q", msg, want)
+		}
+	}
+}
+
 type fakeGCPOpts struct {
 	zones            []string
 	supportedZones   map[string]bool
@@ -1958,6 +2091,17 @@ func TestEnsureDailyStopScheduleRecreatesOnDrift(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected call %q in sequence:\n%s", want, joined)
 		}
+	}
+}
+
+func TestFormatGCEAPIErrorNonJSON(t *testing.T) {
+	err := formatGCEAPIError(http.MethodGet, "https://compute.googleapis.com/x", 503, []byte("service\n  temporarily\n\tunavailable"))
+	msg := err.Error()
+	if strings.Contains(msg, "\n") {
+		t.Fatalf("expected single-line error, got %q", msg)
+	}
+	if !strings.Contains(msg, "503") || !strings.Contains(msg, "service temporarily unavailable") {
+		t.Fatalf("unexpected formatted error: %q", msg)
 	}
 }
 

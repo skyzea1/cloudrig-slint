@@ -113,9 +113,13 @@ type APIError struct {
 	URL        string
 	StatusCode int
 	Body       string
+	formatted  string
 }
 
 func (e *APIError) Error() string {
+	if e.formatted != "" {
+		return e.formatted
+	}
 	return fmt.Sprintf("gcp API %s %s failed (%d): %s", e.Method, e.URL, e.StatusCode, e.Body)
 }
 
@@ -338,12 +342,7 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 		if err != nil {
 			return resp.StatusCode, fmt.Errorf("read GCP API %s %s response: %w", method, rawURL, err)
 		}
-		return resp.StatusCode, &APIError{
-			Method:     method,
-			URL:        rawURL,
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(raw)),
-		}
+		return resp.StatusCode, formatGCEAPIError(method, rawURL, resp.StatusCode, raw)
 	}
 	if out != nil {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGCPResponseBytes)).Decode(out); err != nil && !errors.Is(err, io.EOF) {
@@ -353,6 +352,73 @@ func (c *Client) doJSON(ctx context.Context, method, rawURL string, reqBody any,
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGCPResponseBytes))
 	}
 	return resp.StatusCode, nil
+}
+
+type gceAPIErrorResp struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+		Errors  []struct {
+			Message string `json:"message"`
+			Domain  string `json:"domain"`
+			Reason  string `json:"reason"`
+		} `json:"errors"`
+	} `json:"error"`
+}
+
+func formatGCEAPIError(method, url string, statusCode int, raw []byte) error {
+	apiErr := &APIError{
+		Method:     method,
+		URL:        url,
+		StatusCode: statusCode,
+		Body:       strings.TrimSpace(string(raw)),
+	}
+	var parsed gceAPIErrorResp
+	if len(raw) > 0 && json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil {
+		code := parsed.Error.Code
+		if code == 0 {
+			code = statusCode
+		}
+		var tags []string
+		if s := strings.TrimSpace(parsed.Error.Status); s != "" {
+			tags = append(tags, s)
+		}
+		if len(parsed.Error.Errors) > 0 {
+			if r := strings.TrimSpace(parsed.Error.Errors[0].Reason); r != "" && !strings.EqualFold(r, parsed.Error.Status) {
+				tags = append(tags, r)
+			}
+		}
+		msg := strings.TrimSpace(parsed.Error.Message)
+		if msg == "" && len(parsed.Error.Errors) > 0 {
+			msg = strings.TrimSpace(parsed.Error.Errors[0].Message)
+		}
+		msg = strings.Join(strings.Fields(msg), " ")
+		if len(tags) > 0 && msg != "" {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s): %s", method, url, code, strings.Join(tags, "/"), msg)
+			return apiErr
+		}
+		if len(tags) > 0 {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s)", method, url, code, strings.Join(tags, "/"))
+			return apiErr
+		}
+		if msg != "" {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, code, msg)
+			return apiErr
+		}
+	}
+
+	condensed := strings.Join(strings.Fields(string(raw)), " ")
+	const maxLen = 400
+	if len(condensed) > maxLen {
+		condensed = condensed[:maxLen] + "..."
+	}
+	if condensed == "" {
+		apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d)", method, url, statusCode)
+		return apiErr
+	}
+	apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, statusCode, condensed)
+	return apiErr
 }
 
 type gceOperation struct {
@@ -782,6 +848,8 @@ func BuildStartupScript(env *config.Env) (string, error) {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
 	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	fallbackRes := config.SanitizeResolution(env.Get("GAME_RES"), "1920x1080")
+	fallbackFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 60)
 	header := fmt.Sprintf(`#!/usr/bin/env bash
 export CLOUDRIG_TS_AUTH_KEY=%s
 export CLOUDRIG_TS_HOSTNAME=%s
@@ -790,6 +858,7 @@ export CLOUDRIG_MAX_SESSION_HOURS=%s
 export CLOUDRIG_SUNSHINE_USER=%s
 export CLOUDRIG_SUNSHINE_PASS=%s
 export CLOUDRIG_GAME_RES=%s
+export CLOUDRIG_GAME_FPS=%s
 `,
 		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
 		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
@@ -797,9 +866,11 @@ export CLOUDRIG_GAME_RES=%s
 		shellSingleQuote(env.Get("GAME_MAX_SESSION_HOURS")),
 		shellSingleQuote(env.Get("SUNSHINE_USER")),
 		shellSingleQuote(env.Get("SUNSHINE_PASS")),
-		shellSingleQuote(env.Get("GAME_RES")),
+		shellSingleQuote(fallbackRes),
+		shellSingleQuote(strconv.Itoa(fallbackFPS)),
 	)
-	return header + "\n" + string(raw), nil
+	body := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	return header + "\n" + body, nil
 }
 
 func escapePowerShellSingleQuoted(s string) string {
@@ -1282,6 +1353,97 @@ func BuildWindowsBootScript(env *config.Env) string {
 	return b.String()
 }
 
+type vddResolution struct {
+	Width  int
+	Height int
+}
+
+// buildVDDSettingsPayload returns sanitized vdd_settings.xml and legacy option.txt
+// contents seeded with standard 16:9, 16:10, and 21:9 resolutions up to 240 Hz
+// plus any validated custom GAME_RES / GAME_FPS configured by the user.
+func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
+	resolutions := []vddResolution{
+		// 16:9
+		{1280, 720},
+		{1920, 1080},
+		{2560, 1440},
+		{3840, 2160},
+		// 16:10
+		{1280, 800},
+		{1440, 900},
+		{1680, 1050},
+		{1920, 1200},
+		{2560, 1600},
+		// 21:9 ultrawide
+		{2560, 1080},
+		{3440, 1440},
+		{3840, 1600},
+		{5120, 2160},
+	}
+	if w, h, ok := config.ParseResolution(strings.TrimSpace(env.Get("GAME_RES"))); ok {
+		exists := false
+		for _, r := range resolutions {
+			if r.Width == w && r.Height == h {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			resolutions = append(resolutions, vddResolution{w, h})
+		}
+	}
+
+	rates := []int{60, 90, 120, 144, 165, 240}
+	if customFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 0); customFPS > 0 {
+		exists := false
+		for _, r := range rates {
+			if r == customFPS {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			rates = append(rates, customFPS)
+		}
+	}
+
+	var xb strings.Builder
+	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+	xb.WriteString("<vdd_settings>\n")
+	xb.WriteString("  <monitors><count>1</count></monitors>\n")
+	xb.WriteString("  <gpu><friendlyname>default</friendlyname></gpu>\n")
+	xb.WriteString("  <global>\n")
+	for _, hz := range rates {
+		fmt.Fprintf(&xb, "    <g_refresh_rate>%d</g_refresh_rate>\n", hz)
+	}
+	xb.WriteString("  </global>\n")
+	xb.WriteString("  <resolutions>\n")
+	for _, r := range resolutions {
+		fmt.Fprintf(&xb, "    <resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>\n", r.Width, r.Height)
+	}
+	xb.WriteString("  </resolutions>\n")
+	xb.WriteString("  <options>\n")
+	xb.WriteString("    <CustomEdid>false</CustomEdid>\n")
+	xb.WriteString("    <PreventSpoof>false</PreventSpoof>\n")
+	xb.WriteString("    <EdidCeaOverride>false</EdidCeaOverride>\n")
+	xb.WriteString("    <HardwareCursor>true</HardwareCursor>\n")
+	xb.WriteString("    <SDR10bit>false</SDR10bit>\n")
+	xb.WriteString("    <HDRPlus>false</HDRPlus>\n")
+	xb.WriteString("    <logging>false</logging>\n")
+	xb.WriteString("    <debuglogging>false</debuglogging>\n")
+	xb.WriteString("  </options>\n")
+	xb.WriteString("</vdd_settings>\n")
+
+	var ob strings.Builder
+	ob.WriteString("1\n")
+	for _, r := range resolutions {
+		for _, hz := range rates {
+			fmt.Fprintf(&ob, "%d, %d, %d\n", r.Width, r.Height, hz)
+		}
+	}
+	return xb.String(), ob.String()
+}
+
 // BuildWindowsBootstrapScript returns a complete automated PowerShell gaming
 // bootstrap script for Windows 11 Pro cloud VMs:
 //   - High Performance power plan (disables sleep/monitor timeout/hibernation)
@@ -1356,6 +1518,8 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  $script:LastExitCode = 0\n")
 	b.WriteString("}\n\n")
 
+	vddXML, vddOptionTxt := buildVDDSettingsPayload(env)
+
 	b.WriteString("try {\n")
 	b.WriteString("  Remove-Item -Path 'C:\\cloudrig-failed' -Force -ErrorAction SilentlyContinue\n")
 	b.WriteString("  $tmpDir = 'C:\\Windows\\Temp\\cloudrig'\n")
@@ -1387,11 +1551,23 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'nvidia-driver' -FilePath $nvExe -ArgumentList '-s -noreboot'\n")
 	b.WriteString("  }\n")
 
-	b.WriteString("  # 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine)\n")
-	b.WriteString("  if (-not (Test-Path 'C:\\IddSampleDriver')) {\n")
+	b.WriteString("  # 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine) & seed resolutions\n")
+	b.WriteString("  if (-not (Test-Path 'C:\\VirtualDisplayDriver') -and -not (Test-Path 'C:\\IddSampleDriver')) {\n")
 	b.WriteString("    $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
 	b.WriteString("    Invoke-CloudRigDownload -Step 'virtual-display-driver' -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe' -OutFile $vddExe\n")
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n")
+	b.WriteString("  }\n")
+	b.WriteString("  $script:CurrentStep = 'virtual-display-driver-config'\n")
+	b.WriteString("  New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver' | Out-Null\n")
+	b.WriteString("  $vddXml = @'\n")
+	b.WriteString(vddXML)
+	b.WriteString("'@\n")
+	b.WriteString("  Set-Content -Path 'C:\\VirtualDisplayDriver\\vdd_settings.xml' -Value $vddXml -Encoding UTF8\n")
+	b.WriteString("  if (Test-Path 'C:\\IddSampleDriver') {\n")
+	b.WriteString("    $vddOpt = @'\n")
+	b.WriteString(vddOptionTxt)
+	b.WriteString("'@\n")
+	b.WriteString("    Set-Content -Path 'C:\\IddSampleDriver\\option.txt' -Value $vddOpt -Encoding Ascii\n")
 	b.WriteString("  }\n")
 
 	b.WriteString("  # 5. Install Gaming Runtimes (Visual C++ 2015-2022 x64 & DirectX)\n")
@@ -1453,7 +1629,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  $sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA') -Encoding Ascii\n")
+	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))

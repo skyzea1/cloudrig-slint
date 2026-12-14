@@ -67,6 +67,10 @@ impl Currency {
 pub struct BoxStatus {
     #[serde(default)]
     pub exists: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub instance_id: String,
     #[serde(default, alias = "status")]
     pub state: String,
     #[serde(default)]
@@ -447,7 +451,7 @@ pub enum BackendEvent {
         generation: u64,
         status: BoxStatus,
     },
-    StatusFailed {
+    StatusError {
         provider: Provider,
         generation: u64,
         error: String,
@@ -461,10 +465,34 @@ pub enum BackendEvent {
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
-    GcpDiscovered(GcpDiscovery),
-    AwsDiscovered(AwsDiscovery),
-    QuotaLoaded(QuotaReport),
+    GcpDiscovered {
+        generation: u64,
+        discovery: GcpDiscovery,
+    },
+    GcpDiscoverError {
+        generation: u64,
+        error: String,
+    },
+    AwsDiscovered {
+        generation: u64,
+        discovery: AwsDiscovery,
+    },
+    AwsDiscoverError {
+        generation: u64,
+        error: String,
+    },
+    QuotaLoaded {
+        provider: Provider,
+        generation: u64,
+        report: QuotaReport,
+    },
+    QuotaError {
+        provider: Provider,
+        generation: u64,
+        error: String,
+    },
     AwsSpendLoaded(AwsSpendReport),
+    AwsSpendError(String),
     LatencyLoaded(LatencyReport),
     LatencyError(String),
     UpdateChecked(UpdateInfo),

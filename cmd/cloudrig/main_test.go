@@ -12,8 +12,154 @@ import (
 	"testing"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
+	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
+
+func TestParseTargetFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want targetFlags
+	}{
+		{
+			name: "empty args preserve default behavior",
+			args: nil,
+			want: targetFlags{},
+		},
+		{
+			name: "gcp name and zone",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "asia-southeast1-b"},
+			want: targetFlags{
+				Name: "cloudrig-dev-l4",
+				Zone: "asia-southeast1-b",
+			},
+		},
+		{
+			name: "gcp image create with name zone and image-name",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked"},
+			want: targetFlags{
+				Name:      "cloudrig-dev-l4",
+				Zone:      "us-central1-a",
+				ImageName: "win11-baked",
+			},
+		},
+		{
+			name: "aws instance id and include disks",
+			args: []string{"--include-disks", "--instance-id", "i-0123456789abcdef0"},
+			want: targetFlags{
+				InstanceID: "i-0123456789abcdef0",
+				IncludeAll: true,
+			},
+		},
+		{
+			name: "trims surrounding whitespace",
+			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-abc  "},
+			want: targetFlags{
+				Name:       "vm-2",
+				Zone:       "asia-east1-a",
+				InstanceID: "i-abc",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseTargetFlags(tc.args)
+			if got != tc.want {
+				t.Fatalf("parseTargetFlags(%v) = %+v, want %+v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveLaunchDisplay(t *testing.T) {
+	t.Run("auto uses detected monitor resolution and refresh rate", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "60",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		})
+		if res != "3440x1440" || fps != 144 {
+			t.Fatalf("got %s@%d, want 3440x1440@144", res, fps)
+		}
+	})
+
+	t.Run("auto falls back cleanly when detection fails", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "120",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{}, false
+		})
+		if res != "1920x1080" || fps != 120 {
+			t.Fatalf("got %s@%d, want 1920x1080@120", res, fps)
+		}
+	})
+
+	t.Run("explicit custom resolution keeps configured FPS", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "1920x1200",
+			"GAME_FPS": "90",
+		}}
+		called := false
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			called = true
+			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 60}, true
+		})
+		if called {
+			t.Fatalf("expected detect not to be called for explicit GAME_RES")
+		}
+		if res != "1920x1200" || fps != 90 {
+			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
+		}
+	})
+}
+
+func TestBuildFallbackGCPQuotaReport(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_PROJECT": "demo-project",
+			"GCP_ZONE":    "asia-southeast1-b",
+		},
+	}
+	rep := buildFallbackGCPQuotaReport(env, "missing credentials")
+
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("marshal fallback QuotaReport: %v", err)
+	}
+
+	var decoded gcp.QuotaReport
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal fallback QuotaReport: %v", err)
+	}
+	if decoded.Provider != "gcp" {
+		t.Fatalf("provider = %q, want gcp", decoded.Provider)
+	}
+	if decoded.AllOK {
+		t.Fatalf("all_ok = true, want false")
+	}
+	if decoded.Project != "demo-project" || decoded.Region != "asia-southeast1" {
+		t.Fatalf("unexpected project/region: %+v", decoded)
+	}
+	if len(decoded.Quotas) != 3 {
+		t.Fatalf("len(quotas) = %d, want 3", len(decoded.Quotas))
+	}
+	if decoded.Quotas[0].Metric != "GPUS_ALL_REGIONS" || decoded.Quotas[0].Scope != "global" {
+		t.Fatalf("unexpected first quota item: %+v", decoded.Quotas[0])
+	}
+	if decoded.Quotas[1].Scope != "asia-southeast1" {
+		t.Fatalf("unexpected regional scope: %+v", decoded.Quotas[1])
+	}
+	if len(decoded.Warnings) != 1 || decoded.Warnings[0] != "missing credentials" {
+		t.Fatalf("unexpected warnings: %+v", decoded.Warnings)
+	}
+}
 
 func TestExtractSerialBootstrapLinesAWSConsole(t *testing.T) {
 	raw := strings.Join([]string{
