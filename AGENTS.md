@@ -5,7 +5,7 @@ This guide defines the canonical local verification commands and guardrails for 
 ## Repository Layout
 
 - **Go CLI Backend (Go 1.27+, repository root `go.mod`):** `cmd/cloudrig/`, `internal/`, `lib/`, `embed.go`
-- **Rust + Slint GUI (`gui/Cargo.toml`):** `gui/src/`, `gui/ui/`, `gui/build.rs`
+- **Rust + Slint GUI (`gui/Cargo.toml`, `gui/Cargo.lock`):** `gui/src/`, `gui/ui/`, `gui/build.rs`
 - **Windows Packaging:** `packaging/cloudrig.iss`
 - **CI Release Workflow:** `.github/workflows/windows-build.yml`
 
@@ -37,27 +37,52 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
 
 ### Rust + Slint GUI (`gui/` Crate)
 
+`gui/` is a binary crate (`cloudrig-gui`) with a committed `gui/Cargo.lock` so CI and local builds resolve identical dependency versions and keep `Swatinem/rust-cache@v2` cache keys stable.
+
 - **Check formatting** (fix with `cargo fmt --manifest-path gui/Cargo.toml`):
   ```sh
   cargo fmt --manifest-path gui/Cargo.toml --check
   ```
-- **Lint with Clippy in strict mode (warnings denied):**
+- **Lint with Clippy in strict mode (warnings denied, locked):**
   ```sh
-  cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+  cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
   ```
-- **Run unit tests (matches CI):**
+- **Run unit tests (matches CI, locked):**
   ```sh
-  cargo test --manifest-path gui/Cargo.toml
+  cargo test --manifest-path gui/Cargo.toml --locked
   ```
-- **Build release GUI binary (matches CI; requires `gui/assets/cloudrig.exe` to bundle CLI):**
+- **Verify lockfile sync without compiling** (useful on non-Windows hosts or for quick manifest checks):
+  ```sh
+  cargo metadata --manifest-path gui/Cargo.toml --locked --format-version 1 > /dev/null
+  ```
+- **Build release GUI binary (matches CI, locked; requires `gui/assets/cloudrig.exe` to bundle CLI):**
   ```powershell
   Set-Location gui
-  cargo build --release
+  cargo build --release --locked
   ```
   Or from the repository root:
   ```sh
-  cargo build --manifest-path gui/Cargo.toml --release
+  cargo build --manifest-path gui/Cargo.toml --release --locked
   ```
+- **Refreshing `gui/Cargo.lock` after manifest edits:**
+  Whenever you add, remove, or change dependencies in `gui/Cargo.toml`:
+  1. Update the lockfile from inside `gui/` (or with `--manifest-path gui/Cargo.toml`):
+     ```sh
+     cd gui
+     cargo generate-lockfile
+     ```
+     Or, to update an existing lockfile without regenerating all versions:
+     ```sh
+     cd gui
+     cargo update
+     ```
+     (Use `cargo update -p <crate>` to update a single dependency.)
+  2. Verify the lockfile is in sync:
+     ```sh
+     cd gui
+     cargo metadata --locked --format-version 1 > /dev/null
+     ```
+  3. Commit the updated `gui/Cargo.lock` alongside `gui/Cargo.toml`. CI runs Cargo with `--locked` and will fail fast if `gui/Cargo.lock` is out of date.
 
 ### Pre-Commit Hooks (Lefthook)
 
@@ -85,6 +110,18 @@ Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by s
   ```sh
   lefthook run pre-commit --all-files
   ```
+
+## Release Documentation Workflow (Permanent)
+
+Every push to `main` cuts an automated versioned Windows release (with patch/minor rollover at `9`, e.g., `v0.7.9` → `v0.8.0`). Before merging any release or wave PR into `main`, always complete these documentation updates:
+
+1. **Update `CHANGELOG.md` (Required for every release):**
+   - Add a dated top entry matching the upcoming release tag (`## [vX.Y.Z](https://github.com/skyzea1/cloudrig-slint/releases/tag/vX.Y.Z) — YYYY-MM-DD`) summarizing all new features, security fixes, refactors, and CI/build changes included in the release.
+   - Never delete or rewrite historical entries.
+2. **Update `README.md` (Whenever needed):**
+   - Update `README.md` whenever a release adds or changes CLI commands, GUI tabs/features, security/updater behavior, architecture packages, or toolchain requirements (e.g., Go/Rust versions or build steps).
+3. **Keep `AGENTS.md` aligned:**
+   - Update verification commands or guardrails here whenever `.github/workflows/windows-build.yml` or `lefthook.yml` checks change.
 
 ## Guardrails
 

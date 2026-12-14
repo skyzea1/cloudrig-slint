@@ -229,6 +229,7 @@ export component MachineTab inherits VerticalLayout {
                     height: 34px;
                     placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro ISO)";
                     text <=> AppState.win-dd-image-url;
+                    edited => { AppState.windows-dirty = true; }
                 }
             }
 
@@ -292,10 +293,20 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.gcp-games-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.gcp-games-disk-gb;
+                edited => { AppState.gcp-dirty = true; }
+            }
 
             Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
@@ -312,7 +323,22 @@ export component MachineTab inherits VerticalLayout {
                 vertical-alignment: center;
                 width: 110px;
             }
-            LineEdit { width: 84px; height: 34px; text <=> AppState.aws-disk-gb; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
+
+            Text { text: "Persistent Games EBS (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-games-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
+
+            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
 
         // Wizard Step Footer
@@ -508,6 +534,12 @@ export component MachineTab inherits VerticalLayout {
             HorizontalLayout {
                 spacing: Theme.space-sm;
                 ActionButton {
+                    text: AppState.testing-latency ? "Testing..." : "Test Latency";
+                    compact: true;
+                    enabled: !AppState.testing-latency && AppState.backend-ok;
+                    clicked => { AppLogic.test-latency(); }
+                }
+                ActionButton {
                     text: "Refresh Catalog";
                     compact: true;
                     enabled: !AppState.busy && AppState.backend-ok;
@@ -534,11 +566,25 @@ export component MachineTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: 4px;
                 horizontal-stretch: 1;
-                Text {
-                    text: AppState.provider-index == 0 ? "Region *" : "AWS Region *";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-xs;
-                    font-weight: 600;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-xs;
+                    Text {
+                        text: AppState.provider-index == 0 ? "Region *" : "AWS Region *";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    if AppState.testing-latency : Text {
+                        text: "Probing regions...";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                    }
+                    if !AppState.testing-latency && AppState.has-latency-report : Text {
+                        text: "Sorted by lowest latency";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                    }
                 }
                 ComboBox {
                     height: 36px;
@@ -551,17 +597,98 @@ export component MachineTab inherits VerticalLayout {
             if AppState.provider-index == 0 : VerticalLayout {
                 spacing: 4px;
                 horizontal-stretch: 1;
-                Text {
-                    text: "Zone *";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-xs;
-                    font-weight: 600;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-xs;
+                    Text {
+                        text: "Zone *";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Auto-selects best availability";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                    }
                 }
                 ComboBox {
                     height: 36px;
                     model: AppState.zone-options;
                     current-index <=> AppState.selected-zone-index;
                     selected => { AppLogic.select-zone(self.current-index); }
+                }
+            }
+        }
+
+        // Slim Recessed Latency Recommendation & Status Strip
+        if AppState.testing-latency || AppState.has-latency-report : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                if AppState.testing-latency : HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: "Testing...";
+                            accent: Theme.accent-sky;
+                            bg: Theme.accent-sky-soft;
+                        }
+                    }
+                    Text {
+                        text: "Measuring TCP round-trip latency across \{AppState.provider-short} regions...";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if !AppState.testing-latency && AppState.has-latency-report : HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    if AppState.fastest-region-label != "" : VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: AppState.fastest-region-label;
+                            accent: Theme.accent-green;
+                            bg: Theme.accent-green-soft;
+                        }
+                    }
+
+                    if AppState.selected-region-latency-text != "" : VerticalLayout {
+                        alignment: center;
+                        StatusPill {
+                            text: AppState.selected-region-latency-text;
+                            accent: AppState.selected-region-latency-tier == "good" ? Theme.accent-green
+                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber
+                                : Theme.accent-red;
+                            bg: AppState.selected-region-latency-tier == "good" ? Theme.accent-green-soft
+                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber-soft
+                                : Theme.accent-red-soft;
+                        }
+                    }
+                }
+
+                if !AppState.testing-latency && AppState.can-use-fastest-region : ActionButton {
+                    text: "Use Fastest Region";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { AppLogic.use-fastest-region(); }
                 }
             }
         }
@@ -681,7 +808,7 @@ export component MachineTab inherits VerticalLayout {
             label: "\{AppState.provider-short} GPU Catalog";
             description: AppState.provider-index == 0
                 ? "Columns: Machine, GPU / Specs, Spot / hr, On-Demand, Source, Action"
-                : "Columns: Instance, GPU / Specs, Spot / hr, Source, Action";
+                : "Columns: Instance, GPU / Specs, Spot / hr, On-Demand, Source, Action";
             row-count: AppState.gpu-presets.length;
 
             // Header row
@@ -691,7 +818,7 @@ export component MachineTab inherits VerticalLayout {
                 Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 155px; accessible-role: none; }
                 Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
                 Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; accessible-role: none; }
-                if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; accessible-role: none; }
+                Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; accessible-role: none; }
                 Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 64px; accessible-role: none; }
                 Text { text: ""; width: 86px; accessible-role: none; }
             }
@@ -704,9 +831,7 @@ export component MachineTab inherits VerticalLayout {
                 row-label: AppState.provider-index == 0
                     ? "Machine: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}"
                     : "Instance: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}";
-                row-description: AppState.provider-index == 0
-                    ? "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Source: \{preset.source-label}, Status: \{preset.selected ? "Selected" : "Available"}"
-                    : "Spot / hr: \{preset.spot-price}, Source: \{preset.source-label}, Status: \{preset.selected ? "Selected" : "Available"}";
+                row-description: "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Source: \{preset.source-label}, Status: \{preset.selected ? "Selected" : "Available"}";
 
                 Text {
                     text: preset.machine-type;
@@ -733,7 +858,7 @@ export component MachineTab inherits VerticalLayout {
                     width: 88px;
                     vertical-alignment: center;
                 }
-                if AppState.provider-index == 0 : Text {
+                Text {
                     text: preset.ondemand-price;
                     color: Theme.text-muted;
                     font-size: Theme.font-sm;
@@ -860,7 +985,6 @@ export component MachineTab inherits VerticalLayout {
                     variant: "success";
                     enabled: !AppState.busy && AppState.backend-ok;
                     clicked => {
-                        AppLogic.save-all-settings();
                         AppState.active-tab = 0;
                         AppLogic.create-box();
                     }

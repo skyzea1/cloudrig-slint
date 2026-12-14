@@ -210,12 +210,18 @@ pub struct GcpSettings {
     pub network_tier_index: i32,
     pub custom_image: String,
     pub vws_gpu: bool,
+    pub disk_gb: String,
+    pub games_disk_gb: String,
+    pub disk_type_index: i32,
 }
 
 #[derive(Debug, Clone)]
 pub struct AwsSettings {
     pub instance_name: String,
     pub custom_ami: String,
+    pub disk_gb: String,
+    pub games_disk_gb: String,
+    pub disk_type_index: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +255,8 @@ pub struct SafetySettings {
     pub max_session_hours: String,
     pub gcp_daily_stop_cron: String,
     pub gcp_timezone: String,
+    pub aws_daily_stop_cron: String,
+    pub aws_timezone: String,
 }
 
 #[derive(Debug, Clone)]
@@ -256,12 +264,7 @@ pub struct AllSettings {
     pub provider: Provider,
     pub gcp: GcpSettings,
     pub gcp_gpu_count: String,
-    pub gcp_disk_gb: String,
-    pub gcp_games_disk_gb: String,
-    pub gcp_disk_type_index: i32,
     pub aws: AwsSettings,
-    pub aws_disk_gb: String,
-    pub aws_disk_type_index: i32,
     pub use_spot: bool,
     pub vm_os_mode_index: i32,
     pub windows: WindowsSettings,
@@ -273,7 +276,10 @@ pub struct AllSettings {
 
 pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
     vec![
-        ("GCP_CREDENTIALS_FILE".into(), s.credentials_file.trim().into()),
+        (
+            "GCP_CREDENTIALS_FILE".into(),
+            s.credentials_file.trim().into(),
+        ),
         ("GCP_PROJECT".into(), s.project.trim().into()),
         ("GCP_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         (
@@ -282,6 +288,12 @@ pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
         ),
         ("GCP_CUSTOM_IMAGE".into(), s.custom_image.trim().into()),
         ("GCP_VWS_GPU".into(), bool_to_env(s.vws_gpu).into()),
+        ("GCP_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("GCP_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
+        (
+            "GCP_DISK_TYPE".into(),
+            gcp_disk_type_to_env(s.disk_type_index).into(),
+        ),
     ]
 }
 
@@ -289,6 +301,12 @@ pub fn serialize_aws_settings(s: &AwsSettings) -> Vec<(String, String)> {
     vec![
         ("AWS_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         ("AWS_CUSTOM_AMI".into(), s.custom_ami.trim().into()),
+        ("AWS_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("AWS_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
+        (
+            "AWS_DISK_TYPE".into(),
+            aws_disk_type_to_env(s.disk_type_index).into(),
+        ),
     ]
 }
 
@@ -308,11 +326,20 @@ pub fn serialize_own_pc_settings(s: &OwnPcSettings) -> Vec<(String, String)> {
 
 pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, String)> {
     vec![
-        ("TAILSCALE_AUTH_KEY".into(), s.tailscale_auth_key.trim().into()),
-        ("TAILSCALE_HOSTNAME".into(), s.tailscale_hostname.trim().into()),
+        (
+            "TAILSCALE_AUTH_KEY".into(),
+            s.tailscale_auth_key.trim().into(),
+        ),
+        (
+            "TAILSCALE_HOSTNAME".into(),
+            s.tailscale_hostname.trim().into(),
+        ),
         ("GAME_RES".into(), s.game_res.trim().into()),
         ("GAME_FPS".into(), s.game_fps.trim().into()),
-        ("GAME_BITRATE_KBPS".into(), s.game_bitrate_kbps.trim().into()),
+        (
+            "GAME_BITRATE_KBPS".into(),
+            s.game_bitrate_kbps.trim().into(),
+        ),
         (
             "GAME_DISPLAY_MODE".into(),
             game_display_mode_to_env(s.display_mode_index).into(),
@@ -321,13 +348,17 @@ pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, Strin
             "GAME_VIDEO_CODEC".into(),
             game_video_codec_to_env(s.video_codec_index).into(),
         ),
-        ("GAME_PERF_OVERLAY".into(), bool_to_env(s.perf_overlay).into()),
+        (
+            "GAME_PERF_OVERLAY".into(),
+            bool_to_env(s.perf_overlay).into(),
+        ),
     ]
 }
 
 pub fn serialize_safety_settings(
     s: &SafetySettings,
     include_gcp_schedule: bool,
+    include_aws_schedule: bool,
 ) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = vec![
         (
@@ -341,32 +372,30 @@ pub fn serialize_safety_settings(
         ),
     ];
     if include_gcp_schedule {
-        entries.push(("GCP_DAILY_STOP_CRON".into(), s.gcp_daily_stop_cron.trim().into()));
+        entries.push((
+            "GCP_DAILY_STOP_CRON".into(),
+            s.gcp_daily_stop_cron.trim().into(),
+        ));
         entries.push(("GCP_TIMEZONE".into(), s.gcp_timezone.trim().into()));
+    }
+    if include_aws_schedule {
+        entries.push((
+            "AWS_DAILY_STOP_CRON".into(),
+            s.aws_daily_stop_cron.trim().into(),
+        ));
+        entries.push(("AWS_TIMEZONE".into(), s.aws_timezone.trim().into()));
     }
     entries
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(34);
+    let mut entries = Vec::with_capacity(37);
     entries.extend(serialize_gcp_settings(&s.gcp));
-    entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
-    entries.push(("GCP_DISK_GB".into(), s.gcp_disk_gb.trim().into()));
-    entries.push(("GCP_GAMES_DISK_GB".into(), s.gcp_games_disk_gb.trim().into()));
-    entries.push((
-        "GCP_DISK_TYPE".into(),
-        gcp_disk_type_to_env(s.gcp_disk_type_index).into(),
-    ));
+    if s.provider == Provider::Gcp {
+        entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
+    }
     entries.extend(serialize_aws_settings(&s.aws));
-    entries.push(("AWS_DISK_GB".into(), s.aws_disk_gb.trim().into()));
-    entries.push((
-        "AWS_DISK_TYPE".into(),
-        aws_disk_type_to_env(s.aws_disk_type_index).into(),
-    ));
-    entries.push((
-        spot_key(s.provider).into(),
-        bool_to_env(s.use_spot).into(),
-    ));
+    entries.push((spot_key(s.provider).into(), bool_to_env(s.use_spot).into()));
     entries.push((
         "VM_OS_MODE".into(),
         vm_os_mode_to_env(s.vm_os_mode_index).into(),
@@ -374,7 +403,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
     entries.extend(serialize_windows_settings(&s.windows));
     entries.extend(serialize_own_pc_settings(&s.own_pc));
     entries.extend(serialize_streaming_settings(&s.streaming));
-    entries.extend(serialize_safety_settings(&s.safety, true));
+    entries.extend(serialize_safety_settings(&s.safety, true, true));
     entries.push(("GITHUB_TOKEN".into(), s.github_token.clone()));
     entries
 }
@@ -415,7 +444,10 @@ mod tests {
         assert_eq!(disk_rate_and_label(Provider::Gcp, 0), (0.10, "pd-balanced"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 1), (0.17, "pd-ssd"));
         assert_eq!(disk_rate_and_label(Provider::Gcp, 2), (0.04, "pd-standard"));
-        assert_eq!(disk_rate_and_label(Provider::Gcp, 42), (0.10, "pd-balanced"));
+        assert_eq!(
+            disk_rate_and_label(Provider::Gcp, 42),
+            (0.10, "pd-balanced")
+        );
 
         assert_eq!(disk_rate_and_label(Provider::Aws, 0), (0.08, "gp3"));
         assert_eq!(disk_rate_and_label(Provider::Aws, 1), (0.10, "gp2"));
@@ -511,6 +543,9 @@ mod tests {
             network_tier_index: 1,
             custom_image: " img-1 ".into(),
             vws_gpu: true,
+            disk_gb: " 80 ".into(),
+            games_disk_gb: " 200 ".into(),
+            disk_type_index: 1,
         });
         assert_eq!(
             gcp,
@@ -521,18 +556,27 @@ mod tests {
                 ("GCP_NETWORK_TIER".into(), "PREMIUM".into()),
                 ("GCP_CUSTOM_IMAGE".into(), "img-1".into()),
                 ("GCP_VWS_GPU".into(), "1".into()),
+                ("GCP_DISK_GB".into(), "80".into()),
+                ("GCP_GAMES_DISK_GB".into(), "200".into()),
+                ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
             ]
         );
 
         let aws = serialize_aws_settings(&AwsSettings {
             instance_name: " aws-rig ".into(),
             custom_ami: " ami-123 ".into(),
+            disk_gb: " 120 ".into(),
+            games_disk_gb: " 100 ".into(),
+            disk_type_index: 2,
         });
         assert_eq!(
             aws,
             vec![
                 ("AWS_INSTANCE_NAME".into(), "aws-rig".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-123".into()),
+                ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
+                ("AWS_DISK_TYPE".into(), "io2".into()),
             ]
         );
 
@@ -543,7 +587,10 @@ mod tests {
         assert_eq!(
             win,
             vec![
-                ("WIN_DD_IMAGE_URL".into(), "https://example.com/win.img".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.img".into()
+                ),
                 ("WIN_PASSWORD".into(), "secret".into()),
             ]
         );
@@ -590,9 +637,11 @@ mod tests {
             max_session_hours: " 4 ".into(),
             gcp_daily_stop_cron: " 0 3 * * * ".into(),
             gcp_timezone: " UTC ".into(),
+            aws_daily_stop_cron: " 30 5 * * * ".into(),
+            aws_timezone: " America/New_York ".into(),
         };
         assert_eq!(
-            serialize_safety_settings(&safety_input, false),
+            serialize_safety_settings(&safety_input, false, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
@@ -600,7 +649,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            serialize_safety_settings(&safety_input, true),
+            serialize_safety_settings(&safety_input, true, false),
             vec![
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
@@ -609,11 +658,21 @@ mod tests {
                 ("GCP_TIMEZONE".into(), "UTC".into()),
             ]
         );
+        assert_eq!(
+            serialize_safety_settings(&safety_input, false, true),
+            vec![
+                ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
+                ("GAME_IDLE_MIN".into(), "20".into()),
+                ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "30 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "America/New_York".into()),
+            ]
+        );
     }
 
     #[test]
     fn serialize_all_composes_sections_machine_and_token_entries() {
-        let all = AllSettings {
+        let mut all = AllSettings {
             provider: Provider::Aws,
             gcp: GcpSettings {
                 credentials_file: " key.json ".into(),
@@ -622,17 +681,18 @@ mod tests {
                 network_tier_index: 0,
                 custom_image: "".into(),
                 vws_gpu: false,
+                disk_gb: " 60 ".into(),
+                games_disk_gb: " 100 ".into(),
+                disk_type_index: 1,
             },
             gcp_gpu_count: "1".into(),
-            gcp_disk_gb: " 60 ".into(),
-            gcp_games_disk_gb: " 100 ".into(),
-            gcp_disk_type_index: 1,
             aws: AwsSettings {
                 instance_name: " aws-box ".into(),
                 custom_ami: " ami-abc ".into(),
+                disk_gb: " 80 ".into(),
+                games_disk_gb: " 100 ".into(),
+                disk_type_index: 2,
             },
-            aws_disk_gb: " 80 ".into(),
-            aws_disk_type_index: 2,
             use_spot: true,
             vm_os_mode_index: 1,
             windows: WindowsSettings {
@@ -659,6 +719,8 @@ mod tests {
                 max_session_hours: " 6 ".into(),
                 gcp_daily_stop_cron: " 0 4 * * * ".into(),
                 gcp_timezone: " Asia/Kuala_Lumpur ".into(),
+                aws_daily_stop_cron: " 0 5 * * * ".into(),
+                aws_timezone: " UTC ".into(),
             },
             github_token: "ghp_clean".into(),
         };
@@ -673,13 +735,13 @@ mod tests {
                 ("GCP_NETWORK_TIER".into(), "STANDARD".into()),
                 ("GCP_CUSTOM_IMAGE".into(), "".into()),
                 ("GCP_VWS_GPU".into(), "0".into()),
-                ("GCP_GPU_COUNT".into(), "1".into()),
                 ("GCP_DISK_GB".into(), "60".into()),
                 ("GCP_GAMES_DISK_GB".into(), "100".into()),
                 ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
                 ("AWS_INSTANCE_NAME".into(), "aws-box".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-abc".into()),
                 ("AWS_DISK_GB".into(), "80".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
                 ("AWS_SPOT".into(), "1".into()),
                 ("VM_OS_MODE".into(), "windows".into()),
@@ -700,8 +762,16 @@ mod tests {
                 ("GAME_MAX_SESSION_HOURS".into(), "6".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 4 * * *".into()),
                 ("GCP_TIMEZONE".into(), "Asia/Kuala_Lumpur".into()),
+                ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),
+                ("AWS_TIMEZONE".into(), "UTC".into()),
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
             ]
         );
+
+        all.provider = Provider::Gcp;
+        all.gcp_gpu_count = " 2 ".into();
+        let gcp_entries = serialize_all_settings(&all);
+        assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
+        assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
     }
 }

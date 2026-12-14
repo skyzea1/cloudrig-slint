@@ -73,6 +73,7 @@ export global AppState {
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;
+    in-out property <bool> testing-latency: false;
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
     in-out property <bool> setup-incomplete: false;
@@ -149,6 +150,11 @@ export global AppState {
     in-out property <bool> machine-show-all: false;
     in-out property <[string]> region-options: [];
     in-out property <int> selected-region-index: 0;
+    in-out property <bool> has-latency-report: false;
+    in-out property <string> fastest-region-label: "";
+    in-out property <string> selected-region-latency-text: "";
+    in-out property <string> selected-region-latency-tier: ""; // "good" | "warn" | "error" | ""
+    in-out property <bool> can-use-fastest-region: false;
     in-out property <[string]> zone-options: [];
     in-out property <int> selected-zone-index: 0;
     in-out property <int> gpu-filter-index: 0; // 0=All, 1=NVIDIA, 2=Google / Other
@@ -167,6 +173,7 @@ export global AppState {
     in-out property <string> gcp-disk-gb: "60";
     in-out property <string> gcp-games-disk-gb: "100";
     in-out property <string> aws-disk-gb: "80";
+    in-out property <string> aws-games-disk-gb: "100";
 
     // Safety tab
     in-out property <bool> auto-stop-on-exit: true;
@@ -174,6 +181,13 @@ export global AppState {
     in-out property <string> game-max-session-hours: "6";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> aws-daily-stop-cron: "0 4 * * *";
+    in-out property <string> aws-timezone: "Asia/Kuala_Lumpur";
+    in-out property <string> safety-idle-error: "";
+    in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-cron-error: "";
+    in-out property <string> safety-timezone-error: "";
+    in-out property <bool> safety-has-errors: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -266,6 +280,8 @@ export global AppLogic {
     callback bake-gcp-image();
 
     // Machine actions
+    callback test-latency();
+    callback use-fastest-region();
     callback select-region(int);
     callback select-zone(int);
     callback select-gpu-filter(int);
@@ -284,8 +300,9 @@ export global AppLogic {
 
     // Safety actions
     callback toggle-auto-stop(bool);
+    callback validate-safety-fields();
     callback save-safety-settings();
-    callback arm-gcp-daily-stop();
+    callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();
 

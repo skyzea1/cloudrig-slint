@@ -81,6 +81,8 @@ pub struct BoxStatus {
     pub tailscale_ip: String,
     #[serde(default)]
     pub est_hourly_usd: f64,
+    #[serde(default)]
+    pub last_start_time: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -103,7 +105,11 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
-    #[serde(default, alias = "lines", deserialize_with = "deserialize_null_default")]
+    #[serde(
+        default,
+        alias = "lines",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub last_lines: Vec<String>,
 }
 
@@ -264,6 +270,8 @@ pub struct AwsPreset {
     #[serde(default)]
     pub est_spot_usd_per_hour: f64,
     #[serde(default)]
+    pub est_ondemand_usd_per_hour: f64,
+    #[serde(default)]
     pub live_price: bool,
 }
 
@@ -350,14 +358,47 @@ pub struct AwsSpendReport {
     pub console_url: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RegionLatency {
+    #[serde(default)]
+    pub region: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub median_ms: i32,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LatencyReport {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub recommended_region: String,
+    #[serde(default)]
+    pub recommended_ms: i32,
+    #[serde(default)]
+    pub duration_ms: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub regions: Vec<RegionLatency>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
     pub release_notes: String,
+    pub asset_name: String,
     pub asset_api_url: String,
     pub asset_size: u64,
+    pub checksums_api_url: String,
+    pub signature_api_url: String,
     pub private_hint: Option<String>,
     pub error: Option<String>,
 }
@@ -374,6 +415,15 @@ pub struct NdjsonEvent {
 
 #[derive(Debug)]
 pub enum BackendEvent {
+    BackendChecked {
+        available: bool,
+        bin_path: String,
+    },
+    ClipboardCopied {
+        ok: bool,
+        line_count: usize,
+        error: Option<String>,
+    },
     ConfigLoaded(BTreeMap<String, String>),
     ConfigPathLoaded(String),
     SettingsSaved {
@@ -387,11 +437,12 @@ pub enum BackendEvent {
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
-    SnapshotsLoaded(Vec<SnapshotInfo>),
     GcpDiscovered(GcpDiscovery),
     AwsDiscovered(AwsDiscovery),
     QuotaLoaded(QuotaReport),
     AwsSpendLoaded(AwsSpendReport),
+    LatencyLoaded(LatencyReport),
+    LatencyError(String),
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
@@ -420,6 +471,23 @@ pub enum BackendEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aws_preset_deserializes_ondemand_and_spot_rates() {
+        let json = r#"{
+            "machine_type": "g4dn.xlarge",
+            "gpu_label": "NVIDIA T4 (16 GB VRAM, 4 vCPU / 16 GB)",
+            "gpu_count": 1,
+            "est_spot_usd_per_hour": 0.22,
+            "est_ondemand_usd_per_hour": 0.74,
+            "live_price": true
+        }"#;
+        let preset: AwsPreset = serde_json::from_str(json).expect("valid AwsPreset JSON");
+        assert_eq!(preset.machine_type, "g4dn.xlarge");
+        assert!((preset.est_spot_usd_per_hour - 0.22).abs() < 1e-6);
+        assert!((preset.est_ondemand_usd_per_hour - 0.74).abs() < 1e-6);
+        assert!(preset.live_price);
+    }
 
     #[test]
     fn deserializes_shared_aws_discovery_fixture() {
@@ -493,7 +561,8 @@ mod tests {
 
     #[test]
     fn deserializes_null_slices_as_empty_vecs() {
-        let raw = r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
+        let raw =
+            r#"{"regions":null,"presets":null,"instances":null,"disks":null,"warnings":null}"#;
         let disc: AwsDiscovery =
             serde_json::from_str(raw).expect("null slices should default to empty vecs");
         assert!(disc.regions.is_empty());
@@ -555,7 +624,8 @@ mod tests {
             ]
         }"#;
 
-        let report: QuotaReport = serde_json::from_str(raw).expect("QuotaReport should deserialize");
+        let report: QuotaReport =
+            serde_json::from_str(raw).expect("QuotaReport should deserialize");
         assert!(report.all_ok);
         assert_eq!(
             report.console_url,

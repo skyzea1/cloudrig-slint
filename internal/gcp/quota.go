@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -43,14 +44,17 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 		Provider:   "gcp",
 		Project:    c.Project,
 		Region:     region,
-		ConsoleURL: fmt.Sprintf("https://console.cloud.google.com/iam-admin/quotas?project=%s", c.Project),
+		ConsoleURL: fmt.Sprintf("https://console.cloud.google.com/iam-admin/quotas?project=%s", url.QueryEscape(c.Project)),
 	}
 
 	globalOK := false
 	regionalOK := false
 
 	// 1. Global project quota: GPUS_ALL_REGIONS
-	projURL := fmt.Sprintf("%s/projects/%s", c.baseURL(), c.Project)
+	projURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsQuotas}}, "projects", c.Project)
+	if err != nil {
+		return nil, fmt.Errorf("fetch global project quotas: %w", err)
+	}
 	var projResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}
@@ -91,11 +95,13 @@ func (c *Client) CheckGPUQuotas(ctx context.Context) (*QuotaReport, error) {
 	}
 
 	// 2. Regional GPU quotas
-	regURL := fmt.Sprintf("%s/projects/%s/regions/%s", c.baseURL(), c.Project, region)
+	regURL, regURLErr := c.computeURLWithQuery(url.Values{"fields": {fieldsQuotas}}, "projects", c.Project, "regions", region)
 	var regResp struct {
 		Quotas []gceQuotaEntry `json:"quotas"`
 	}
-	if _, err := c.doJSON(ctx, http.MethodGet, regURL, nil, &regResp); err != nil {
+	if regURLErr != nil {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("regional quotas (%s): %v", region, regURLErr))
+	} else if _, err := c.doJSON(ctx, http.MethodGet, regURL, nil, &regResp); err != nil {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("regional quotas (%s): %v", region, err))
 	} else {
 		wanted := map[string]string{

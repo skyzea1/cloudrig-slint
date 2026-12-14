@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -105,6 +106,321 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	}
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_example123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_example123", got)
+	}
+	if got := reloaded.Get("AWS_GAMES_DISK_GB"); got != "100" {
+		t.Fatalf("AWS_GAMES_DISK_GB default = %q, want 100", got)
+	}
+	if msg := Validate("AWS_GAMES_DISK_GB", "0"); msg != "" {
+		t.Fatalf("expected AWS_GAMES_DISK_GB=0 valid, got %q", msg)
+	}
+	if msg := Validate("AWS_GAMES_DISK_GB", "-10"); msg == "" {
+		t.Fatalf("expected negative AWS_GAMES_DISK_GB rejected")
+	}
+}
+
+func TestValidateCronAndTimezone(t *testing.T) {
+	validCrons := []string{
+		"0 4 * * *",
+		"30 23 * * 0-5",
+		"*/15 2-4 1,15 * 7",
+		"0 0 1 1 *",
+		"5/10 12 * 1-12/2 1,3,5",
+	}
+	for _, c := range validCrons {
+		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg != "" {
+			t.Errorf("expected GCP_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+		if msg := Validate("AWS_DAILY_STOP_CRON", c); msg != "" {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+	}
+
+	invalidCrons := []string{
+		"",
+		"   ",
+		"0 4 * *",
+		"0 4 * * * *",
+		"60 4 * * *",
+		"0 24 * * *",
+		"0 4 0 * *",
+		"0 4 32 * *",
+		"0 4 * 0 *",
+		"0 4 * 13 *",
+		"0 4 * * 8",
+		"*/0 4 * * *",
+		"0 10-5 * * *",
+		"0 4, * * *",
+		"0 4 * * MON",
+		"@daily",
+	}
+	for _, c := range invalidCrons {
+		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg == "" {
+			t.Errorf("expected GCP_DAILY_STOP_CRON=%q rejected", c)
+		}
+		if msg := Validate("AWS_DAILY_STOP_CRON", c); msg == "" {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q rejected", c)
+		}
+	}
+
+	validTZs := []string{
+		"UTC",
+		"Asia/Kuala_Lumpur",
+		"America/New_York",
+		"Europe/London",
+		"Etc/UTC",
+	}
+	for _, tz := range validTZs {
+		if msg := Validate("GCP_TIMEZONE", tz); msg != "" {
+			t.Errorf("expected GCP_TIMEZONE=%q valid, got %q", tz, msg)
+		}
+		if msg := Validate("AWS_TIMEZONE", tz); msg != "" {
+			t.Errorf("expected AWS_TIMEZONE=%q valid, got %q", tz, msg)
+		}
+	}
+
+	invalidTZs := []string{
+		"",
+		"   ",
+		"Local",
+		"local",
+		"Mars/Olympus_Mons",
+		"Not/A_Zone",
+		"GMT+8",
+	}
+	for _, tz := range invalidTZs {
+		if msg := Validate("GCP_TIMEZONE", tz); msg == "" {
+			t.Errorf("expected GCP_TIMEZONE=%q rejected", tz)
+		}
+		if msg := Validate("AWS_TIMEZONE", tz); msg == "" {
+			t.Errorf("expected AWS_TIMEZONE=%q rejected", tz)
+		}
+	}
+}
+
+func TestEmptyEnvHasNoDefaultSunshinePass(t *testing.T) {
+	emptyEnv := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(emptyEnv, []byte(""), 0o600); err != nil {
+		t.Fatalf("write empty .env: %v", err)
+	}
+	env := Load(emptyEnv)
+	if got := env.Get("SUNSHINE_PASS"); got != "" {
+		t.Fatalf("expected empty SUNSHINE_PASS, got %q", got)
+	}
+	if got := env.Get("WIN_PASSWORD"); got != "" {
+		t.Fatalf("expected empty WIN_PASSWORD, got %q", got)
+	}
+}
+
+func TestGeneratePasswordAndEnsureCredentials(t *testing.T) {
+	p1, err := GeneratePassword(24)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	p2, err := GeneratePassword(24)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	if len(p1) != 24 || p1 == p2 {
+		t.Fatalf("expected unique 24-char passwords, got %q and %q", p1, p2)
+	}
+	if strings.ContainsAny(p1, "'\"`$\r\n\\ ") {
+		t.Fatalf("generated password contains unsafe shell/PowerShell characters: %q", p1)
+	}
+
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+	if err := env.EnsureProvisioningCredentials(true); err != nil {
+		t.Fatalf("EnsureProvisioningCredentials(true): %v", err)
+	}
+	sunPass := env.Get("SUNSHINE_PASS")
+	winPass := env.Get("WIN_PASSWORD")
+	if len(sunPass) < 16 || len(winPass) < 16 || sunPass == winPass {
+		t.Fatalf("expected distinct strong passwords, got sun=%q win=%q", sunPass, winPass)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(envPath)
+		if err != nil {
+			t.Fatalf("stat saved .env: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("expected .env mode 0600, got %o", mode)
+		}
+	}
+
+	// Reloading preserves generated credentials without regenerating.
+	reloaded := Load(envPath)
+	if err := reloaded.EnsureProvisioningCredentials(true); err != nil {
+		t.Fatalf("EnsureProvisioningCredentials on reloaded env: %v", err)
+	}
+	if reloaded.Get("SUNSHINE_PASS") != sunPass || reloaded.Get("WIN_PASSWORD") != winPass {
+		t.Fatalf("expected existing strong passwords to be preserved")
+	}
+
+	// Legacy defaults must be rejected.
+	for _, bad := range []string{"cloudrig-pass", "CloudRig2026!", "CLOUDRIG-PASS"} {
+		badEnv := &Env{Values: map[string]string{"SUNSHINE_PASS": bad}}
+		if err := badEnv.EnsureProvisioningCredentials(false); err == nil {
+			t.Fatalf("expected legacy SUNSHINE_PASS %q to be rejected", bad)
+		}
+		badWin := &Env{Values: map[string]string{"SUNSHINE_PASS": sunPass, "WIN_PASSWORD": bad}}
+		if err := badWin.EnsureProvisioningCredentials(true); err == nil {
+			t.Fatalf("expected legacy WIN_PASSWORD %q to be rejected", bad)
+		}
+	}
+}
+
+func TestIsSecretKey(t *testing.T) {
+	for _, k := range []string{"WIN_PASSWORD", "GITHUB_TOKEN", "TAILSCALE_AUTH_KEY", "SUNSHINE_PASS", "github_token", " sunshine_pass "} {
+		if !IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = true", k)
+		}
+	}
+	for _, k := range []string{"GCP_PROJECT", "SUNSHINE_USER", "TAILSCALE_HOSTNAME", "UNKNOWN_KEY", ""} {
+		if IsSecretKey(k) {
+			t.Fatalf("expected IsSecretKey(%q) = false", k)
+		}
+	}
+}
+
+func TestValidateIdentifiersHostnamesAndControlChars(t *testing.T) {
+	validCases := [][2]string{
+		{"AWS_REGION", "ap-southeast-1"},
+		{"AWS_REGION", "us-gov-west-1"},
+		{"AWS_INSTANCE_TYPE", "g4dn.xlarge"},
+		{"AWS_INSTANCE_TYPE", "g6e.2xlarge"},
+		{"AWS_CUSTOM_AMI", "ami-0123456789abcdef0"},
+		{"AWS_CUSTOM_AMI", "ami-1234abcd"},
+		{"AWS_CUSTOM_AMI", ""},
+		{"AWS_DISK_TYPE", "gp3"},
+		{"AWS_DISK_TYPE", "gp2"},
+		{"AWS_DISK_TYPE", "io2"},
+		{"AWS_INSTANCE_NAME", "cloudrig-box"},
+		{"AWS_INSTANCE_NAME", "My Gaming PC"},
+		{"AWS_KEY_NAME", "my-key_pair.pem"},
+		{"OWN_HOST", "home-rig"},
+		{"OWN_HOST", "cloudrig-box.tailnet.ts.net"},
+		{"OWN_HOST", "192.168.1.42"},
+		{"OWN_HOST", "100.64.0.5"},
+		{"OWN_HOST", "::1"},
+		{"OWN_HOST", "[::1]"},
+		{"OWN_HOST", "fd7a:115c:a1e0::1"},
+		{"TAILSCALE_HOSTNAME", "cloudrig-box"},
+	}
+	for _, tc := range validCases {
+		if msg := Validate(tc[0], tc[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", tc[0], tc[1], msg)
+		}
+	}
+
+	invalidCases := [][2]string{
+		{"AWS_DISK_TYPE", `gp3","SnapshotId":"snap-test`},
+		{"AWS_REGION", "--endpoint-url"},
+		{"AWS_REGION", "US-EAST-1"},
+		{"AWS_INSTANCE_TYPE", "--dry-run"},
+		{"AWS_INSTANCE_TYPE", "g4dn"},
+		{"AWS_CUSTOM_AMI", "--image-id"},
+		{"AWS_CUSTOM_AMI", "ami-not-hex!"},
+		{"AWS_KEY_NAME", "--key"},
+		{"AWS_INSTANCE_NAME", "--dry-run"},
+		{"AWS_INSTANCE_NAME", "bad\x00name"},
+		{"OWN_HOST", "--help"},
+		{"OWN_HOST", "-4"},
+		{"OWN_HOST", "host with spaces"},
+		{"OWN_HOST", "host;id"},
+		{"TAILSCALE_HOSTNAME", "--help"},
+		{"GCP_PROJECT", "--project"},
+		{"AWS_DISK_GB", "not-a-number"},
+		{"AWS_DISK_GB", "10"},
+		{"SUNSHINE_PASS", "super-secret\x07bell"},
+	}
+	for _, tc := range invalidCases {
+		if msg := Validate(tc[0], tc[1]); msg == "" {
+			t.Errorf("Validate(%q, %q) = empty, want error", tc[0], tc[1])
+		}
+	}
+}
+
+func TestValidateGCPIdentifiers(t *testing.T) {
+	// Acceptance criteria check
+	if msg := Validate("GCP_INSTANCE_NAME", "../../zones/us-central1-a/instances/target-vm"); msg == "" {
+		t.Fatalf("expected traversal in GCP_INSTANCE_NAME to be rejected")
+	}
+
+	keys := []string{"GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME"}
+	badVals := []string{
+		"../../zones/us-central1-a/instances/target-vm",
+		"foo/bar",
+		`foo\bar`,
+		"a..b",
+		"foo?bar=1",
+		"foo#frag",
+	}
+	for _, k := range keys {
+		for _, v := range badVals {
+			if msg := Validate(k, v); msg == "" {
+				t.Errorf("Validate(%q, %q) = empty, want validation error", k, v)
+			}
+		}
+		// Empty values allowed
+		if msg := Validate(k, ""); msg != "" {
+			t.Errorf("Validate(%q, \"\") = %q, want empty", k, msg)
+		}
+	}
+
+	// Valid values including "any" for GCP_ZONE and legacy domain project ID
+	validCases := [][2]string{
+		{"GCP_PROJECT", "demo-proj"},
+		{"GCP_PROJECT", "example.com:demo-proj"},
+		{"GCP_REGION", "us-central1"},
+		{"GCP_ZONE", "us-central1-a"},
+		{"GCP_ZONE", "any"},
+		{"GCP_ZONE", "Any"},
+		{"GCP_INSTANCE_NAME", "cloudrig-box"},
+	}
+	for _, kv := range validCases {
+		if msg := Validate(kv[0], kv[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", kv[0], kv[1], msg)
+		}
+	}
+}
+
+func TestLoadEnforcesValidationFromFileAndEnv(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	content := "AWS_DISK_TYPE=gp3\",\"SnapshotId\":\"snap-test\n" +
+		"AWS_DISK_GB=10\n" +
+		"OWN_HOST=--help\n" +
+		"SUNSHINE_PASS=top-secret-val\x07\n"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	env, err := LoadValidated(tmp)
+	if err == nil {
+		t.Fatalf("expected LoadValidated to fail on invalid .env")
+	}
+	for _, key := range []string{"AWS_DISK_TYPE", "AWS_DISK_GB", "OWN_HOST", "SUNSHINE_PASS"} {
+		if _, ok := env.LoadErrors[key]; !ok {
+			t.Errorf("expected LoadErrors to include %s, got %v", key, env.LoadErrors)
+		}
+	}
+	if strings.Contains(err.Error(), "top-secret-val") {
+		t.Fatalf("validation error leaked secret value: %v", err)
+	}
+
+	// Environment variable override with invalid choice/number must also be rejected.
+	cleanEnv := filepath.Join(t.TempDir(), ".env")
+	t.Setenv("AWS_DISK_TYPE", "invalid-disk")
+	t.Setenv("GAME_FPS", "abc")
+	env2, err2 := LoadValidated(cleanEnv)
+	if err2 == nil {
+		t.Fatalf("expected LoadValidated to fail on invalid env overrides")
+	}
+	if _, ok := env2.LoadErrors["AWS_DISK_TYPE"]; !ok {
+		t.Errorf("expected LoadErrors to include AWS_DISK_TYPE")
+	}
+	if _, ok := env2.LoadErrors["GAME_FPS"]; !ok {
+		t.Errorf("expected LoadErrors to include GAME_FPS")
 	}
 }
 

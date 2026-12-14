@@ -78,42 +78,141 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 84px;
+                    height: 34px;
+                    text <=> AppState.game-idle-min;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
 
                 Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 84px;
+                    height: 34px;
+                    text <=> AppState.game-max-session-hours;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+            }
+            if AppState.safety-idle-error != "" : Text {
+                text: AppState.safety-idle-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-max-session-error != "" : Text {
+                text: AppState.safety-max-session-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 
-        if AppState.provider-index == 0 : Divider { }
+        Divider { }
 
-        // Layer 3 (GCP-only)
-        if AppState.provider-index == 0 : VerticalLayout {
+        // Layer 3 (GCP Instance Schedule & AWS EventBridge Scheduler)
+        VerticalLayout {
             spacing: 8px;
             alignment: start;
 
             Text {
-                text: "Layer 3 — Cloud-Side Daily Forced Stop (GCP Instance Schedule)";
+                text: AppState.provider-index == 0
+                    ? "Layer 3 — Cloud-Side Daily Forced Stop (GCP Instance Schedule)"
+                    : "Layer 3 — Cloud-Side Daily Forced Stop (AWS EventBridge Scheduler)";
                 color: Theme.text-primary;
                 font-size: Theme.font-body;
                 font-weight: 700;
             }
-            HorizontalLayout {
+            Text {
+                text: AppState.provider-index == 0
+                    ? "Creates a regional GCP Compute Instance Schedule resource policy and attaches it to your VM."
+                    : "Creates an Amazon EventBridge Scheduler rule targeting ec2:stopInstances with a least-privilege IAM role.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.provider-index == 0 : HorizontalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
                 Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 120px; height: 34px; text <=> AppState.gcp-daily-stop-cron; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 120px;
+                    height: 34px;
+                    text <=> AppState.gcp-daily-stop-cron;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
 
                 Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 170px; height: 34px; text <=> AppState.gcp-timezone; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 170px;
+                    height: 34px;
+                    text <=> AppState.gcp-timezone;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
 
                 ActionButton {
                     text: "Arm GCP Daily Stop";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.arm-gcp-daily-stop(); }
+                    enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                    clicked => { AppLogic.arm-daily-stop(); }
                 }
+            }
+            if AppState.provider-index == 1 : HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit {
+                    width: 120px;
+                    height: 34px;
+                    text <=> AppState.aws-daily-stop-cron;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+
+                Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+                LineEdit {
+                    width: 170px;
+                    height: 34px;
+                    text <=> AppState.aws-timezone;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+
+                ActionButton {
+                    text: "Arm AWS Daily Stop";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                    clicked => { AppLogic.arm-daily-stop(); }
+                }
+            }
+            if AppState.safety-cron-error != "" : Text {
+                text: AppState.safety-cron-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-timezone-error != "" : Text {
+                text: AppState.safety-timezone-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 
@@ -122,7 +221,7 @@ export component SafetyTab inherits VerticalLayout {
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !AppState.safety-has-errors;
                 clicked => { AppLogic.save-safety-settings(); }
             }
         }
