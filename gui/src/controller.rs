@@ -2613,6 +2613,7 @@ impl AppController {
             instance_name: state.get_aws_instance_name().to_string(),
             custom_ami: state.get_aws_windows_ami().to_string(),
             disk_gb: state.get_aws_disk_gb().to_string(),
+            games_disk_gb: state.get_aws_games_disk_gb().to_string(),
             disk_type_index: state.get_aws_disk_type_index(),
         }
     }
@@ -2875,6 +2876,7 @@ impl AppController {
             state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
             state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
             state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+            state.set_aws_games_disk_gb(get("AWS_GAMES_DISK_GB", "100").into());
             state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
                 "AWS_DISK_TYPE",
                 "gp3",
@@ -3678,7 +3680,11 @@ impl AppController {
                             gpu_type: SharedString::default(),
                             gpu_label: label.into(),
                             spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
-                            ondemand_price: "—".into(),
+                            ondemand_price: if p.est_ondemand_usd_per_hour > 0.0 {
+                                self.format_rate(p.est_ondemand_usd_per_hour).into()
+                            } else {
+                                "—".into()
+                            },
                             source_label: if p.live_price { "LIVE" } else { "—" }.into(),
                             live_price: p.live_price,
                             selected: p.machine_type == active_mt,
@@ -3794,7 +3800,15 @@ impl AppController {
                     format!("{boot} GB Boot + {games} GB Games ({disk_type_lbl})")
                 }
             }
-            Provider::Aws => format!("{} GB Root EBS ({disk_type_lbl})", state.get_aws_disk_gb()),
+            Provider::Aws => {
+                let root = state.get_aws_disk_gb();
+                let games = state.get_aws_games_disk_gb();
+                if games.trim() == "0" || games.trim().is_empty() {
+                    format!("{root} GB Root EBS ({disk_type_lbl})")
+                } else {
+                    format!("{root} GB Root EBS + {games} GB Games ({disk_type_lbl})")
+                }
+            }
         };
 
         let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
@@ -4077,7 +4091,15 @@ impl AppController {
                     .unwrap_or(100.0);
                 os_gb + games_gb
             }
-            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
+            Provider::Aws => {
+                let root_gb: f64 = state.get_aws_disk_gb().trim().parse().unwrap_or(80.0);
+                let games_gb: f64 = state
+                    .get_aws_games_disk_gb()
+                    .trim()
+                    .parse()
+                    .unwrap_or(100.0);
+                root_gb + games_gb
+            }
         };
         let (disk_rate_usd, disk_type_lbl) = self.disk_rate_and_label(ui);
         let monthly_disk_usd = total_disk_gb * disk_rate_usd;
@@ -4954,7 +4976,11 @@ pub(crate) fn estimate_vm_hourly_usd(
         Provider::Aws => {
             if let Some(disc) = aws_disc {
                 if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
-                    return if spot { p.est_spot_usd_per_hour } else { 0.0 };
+                    return if spot {
+                        p.est_spot_usd_per_hour
+                    } else {
+                        p.est_ondemand_usd_per_hour
+                    };
                 }
             }
             0.0
@@ -6437,6 +6463,7 @@ exit /b 0\r\n",
                         gpu_label: "NVIDIA A10G".into(),
                         gpu_count: 1,
                         est_spot_usd_per_hour: 0.4,
+                        est_ondemand_usd_per_hour: 1.0,
                         live_price: true,
                     },
                     AwsPreset {
@@ -6444,6 +6471,7 @@ exit /b 0\r\n",
                         gpu_label: "NVIDIA A10G".into(),
                         gpu_count: 4,
                         est_spot_usd_per_hour: 1.6,
+                        est_ondemand_usd_per_hour: 4.0,
                         live_price: true,
                     },
                 ],
