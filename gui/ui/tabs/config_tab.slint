@@ -1,30 +1,7 @@
-import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar } from "../components.slint";
-
-component SettingLabel inherits VerticalLayout {
-    in property <string> title;
-    in property <string> hint;
-
-    width: 220px;
-    spacing: 2px;
-    alignment: center;
-
-    Text {
-        text: root.title;
-        color: Theme.text-primary;
-        font-size: Theme.font-sm;
-        font-weight: 600;
-        wrap: word-wrap;
-    }
-    Text {
-        text: root.hint;
-        color: Theme.text-muted;
-        font-size: Theme.font-xs;
-        wrap: word-wrap;
-    }
-}
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -107,69 +84,77 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
+            VerticalLayout {
                 spacing: Theme.space-md;
 
-                Row {
-                    SettingLabel {
-                        title: "Service Account JSON";
-                        hint: "GCP key file with Compute Admin role (avoids needing gcloud CLI).";
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            placeholder-text: "C:\\path\\to\\service-account.json";
-                            text <=> AppState.gcp-credentials-file;
-                            edited => { AppState.gcp-dirty = true; }
-                        }
-                        ActionButton {
-                            text: "Browse...";
-                            compact: true;
-                            clicked => { AppLogic.browse-gcp-credentials(); }
-                        }
+                LabeledLineEdit {
+                    label: "Service Account JSON";
+                    hint: "GCP key file with Compute Admin role (avoids needing gcloud CLI).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "C:\\path\\to\\service-account.json";
+                    text <=> AppState.gcp-credentials-file;
+                    edited => { AppState.gcp-dirty = true; }
+
+                    ActionButton {
+                        text: "Browse...";
+                        compact: true;
+                        clicked => { AppLogic.browse-gcp-credentials(); }
                     }
                 }
-                Row {
-                    SettingLabel {
-                        title: "GCP Project ID";
-                        hint: "Target Google Cloud project with Compute Engine API enabled.";
-                    }
-                    LineEdit { height: 34px; placeholder-text: "my-gcp-project-id"; text <=> AppState.gcp-project; edited => { AppState.gcp-dirty = true; } }
+                LabeledLineEdit {
+                    label: "GCP Project ID";
+                    hint: "Target Google Cloud project with Compute Engine API enabled.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "my-gcp-project-id";
+                    text <=> AppState.gcp-project;
+                    edited => { AppState.gcp-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Instance Name";
-                        hint: "VM name created and managed by CloudRig in GCP.";
-                    }
-                    LineEdit { height: 34px; text <=> AppState.gcp-instance-name; edited => { AppState.gcp-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Instance Name";
+                    hint: "VM name created and managed by CloudRig in GCP.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    text <=> AppState.gcp-instance-name;
+                    edited => { AppState.gcp-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Network Tier";
-                        hint: "STANDARD includes 200 GiB/mo free egress; PREMIUM lowers latency.";
-                    }
-                    ComboBox {
-                        height: 34px;
-                        model: ["STANDARD (200 GiB/mo free)", "PREMIUM (Low latency)"];
-                        current-index <=> AppState.gcp-network-tier-index;
-                        selected => { AppState.gcp-dirty = true; }
-                    }
+                LabeledComboBox {
+                    label: "Network Tier";
+                    hint: "STANDARD includes 200 GiB/mo free egress; PREMIUM lowers latency.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: ["STANDARD (200 GiB/mo free)", "PREMIUM (Low latency)"];
+                    current-index <=> AppState.gcp-network-tier-index;
+                    selected => { AppState.gcp-dirty = true; }
                 }
-                if AppState.vm-os-mode-index == 1 : Row {
-                    SettingLabel {
-                        title: "Windows Custom Image";
-                        hint: "Optional pre-baked GCP image; leave blank for automated setup.";
-                    }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)"; text <=> AppState.gcp-custom-image; edited => { AppState.gcp-dirty = true; } }
+                if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
+                    label: "Windows Custom Image";
+                    hint: "Optional pre-baked GCP image; leave blank for automated setup.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)";
+                    text <=> AppState.gcp-custom-image;
+                    edited => { AppState.gcp-dirty = true; }
                 }
-                if AppState.vm-os-mode-index == 1 : Row {
-                    SettingLabel {
-                        title: "NVIDIA vWS (GRID)";
-                        hint: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
+                if AppState.vm-os-mode-index == 1 : HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    VerticalLayout {
+                        width: 220px;
+                        spacing: 2px;
+                        alignment: center;
+                        Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                        Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
                     }
-                    CheckBox { height: 28px; text: "Enable vWS GPU license"; checked <=> AppState.gcp-vws-gpu; toggled => { AppState.gcp-dirty = true; } }
+                    CheckBox {
+                        height: 28px;
+                        text: "Enable vWS GPU license";
+                        accessible-description: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
+                        checked <=> AppState.gcp-vws-gpu;
+                        toggled => { AppState.gcp-dirty = true; }
+                    }
                 }
             }
             Rectangle { height: 2px; }
@@ -209,22 +194,25 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
+            VerticalLayout {
                 spacing: Theme.space-md;
 
-                Row {
-                    SettingLabel {
-                        title: "EC2 Instance Name";
-                        hint: "Name tag used to find and manage your EC2 gaming VM.";
-                    }
-                    LineEdit { height: 34px; text <=> AppState.aws-instance-name; edited => { AppState.aws-dirty = true; } }
+                LabeledLineEdit {
+                    label: "EC2 Instance Name";
+                    hint: "Name tag used to find and manage your EC2 gaming VM.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    text <=> AppState.aws-instance-name;
+                    edited => { AppState.aws-dirty = true; }
                 }
-                if AppState.vm-os-mode-index == 1 : Row {
-                    SettingLabel {
-                        title: "Windows Custom AMI";
-                        hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
-                    }
-                    LineEdit { height: 34px; placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)"; text <=> AppState.aws-windows-ami; edited => { AppState.aws-dirty = true; } }
+                if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
+                    label: "Windows Custom AMI";
+                    hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)";
+                    text <=> AppState.aws-windows-ami;
+                    edited => { AppState.aws-dirty = true; }
                 }
             }
 
@@ -274,41 +262,32 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
+            VerticalLayout {
                 spacing: Theme.space-md;
 
-                Row {
-                    SettingLabel {
-                        title: "Custom Windows Image URL (optional)";
-                        hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
-                    }
-                    LineEdit {
-                        height: 34px;
-                        placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
-                        text <=> AppState.win-dd-image-url;
-                        edited => { AppState.windows-dirty = true; }
-                    }
+                LabeledLineEdit {
+                    label: "Custom Windows Image URL (optional)";
+                    hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
+                    text <=> AppState.win-dd-image-url;
+                    edited => { AppState.windows-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Windows Admin Password";
-                        hint: "Windows Administrator login password (defaults to your Sunshine password).";
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            placeholder-text: "Defaults to your Sunshine password if empty";
-                            input-type: AppState.show-win-password ? InputType.text : InputType.password;
-                            text <=> AppState.win-password;
-                            edited => { AppState.windows-dirty = true; }
-                        }
-                        ActionButton {
-                            text: AppState.show-win-password ? "Hide" : "Show";
-                            compact: true;
-                            clicked => { AppState.show-win-password = !AppState.show-win-password; }
-                        }
+                LabeledLineEdit {
+                    label: "Windows Admin Password";
+                    hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Defaults to your Sunshine password if empty";
+                    input-type: AppState.show-win-password ? InputType.text : InputType.password;
+                    text <=> AppState.win-password;
+                    edited => { AppState.windows-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-win-password ? "Hide" : "Show";
+                        compact: true;
+                        clicked => { AppState.show-win-password = !AppState.show-win-password; }
                     }
                 }
             }
@@ -348,22 +327,26 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
+            VerticalLayout {
                 spacing: Theme.space-md;
 
-                Row {
-                    SettingLabel {
-                        title: "Own PC Host / IP";
-                        hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
-                    }
-                    LineEdit { height: 34px; placeholder-text: "192.168.1.50 or my-pc.ts.net"; text <=> AppState.own-host; edited => { AppState.own-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Own PC Host / IP";
+                    hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "192.168.1.50 or my-pc.ts.net";
+                    text <=> AppState.own-host;
+                    edited => { AppState.own-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Wake-on-LAN MAC";
-                        hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
-                    }
-                    LineEdit { height: 34px; placeholder-text: "AA:BB:CC:DD:EE:FF (optional)"; text <=> AppState.own-mac; edited => { AppState.own-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Wake-on-LAN MAC";
+                    hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                    text <=> AppState.own-mac;
+                    edited => { AppState.own-dirty = true; }
                 }
             }
         }
@@ -402,163 +385,155 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
+            VerticalLayout {
                 spacing: Theme.space-md;
 
-                Row {
-                    SettingLabel {
-                        title: "Tailscale Auth Key";
-                        hint: "Reusable auth key so your cloud VM joins your tailnet automatically.";
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            placeholder-text: "tskey-auth-...";
-                            input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
-                            text <=> AppState.tailscale-auth-key;
-                            edited => { AppState.streaming-dirty = true; }
-                        }
-                        ActionButton {
-                            text: AppState.show-tailscale-key ? "Hide" : "Show";
-                            compact: true;
-                            clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
-                        }
+                LabeledLineEdit {
+                    label: "Tailscale Auth Key";
+                    hint: "Reusable auth key so your cloud VM joins your tailnet automatically.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "tskey-auth-...";
+                    input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                    text <=> AppState.tailscale-auth-key;
+                    edited => { AppState.streaming-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-tailscale-key ? "Hide" : "Show";
+                        compact: true;
+                        clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
                     }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Tailscale Hostname";
-                        hint: "Device name your cloud VM advertises on your Tailscale network.";
-                    }
-                    LineEdit { height: 34px; text <=> AppState.tailscale-hostname; edited => { AppState.streaming-dirty = true; } }
+                LabeledLineEdit {
+                    label: "Tailscale Hostname";
+                    hint: "Device name your cloud VM advertises on your Tailscale network.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    text <=> AppState.tailscale-hostname;
+                    edited => { AppState.streaming-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Resolution";
-                        hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            model: [
-                                "Auto (Match Client)",
-                                "1280x720 (720p HD)",
-                                "1920x1080 (1080p Full HD)",
-                                "2560x1440 (1440p QHD)",
-                                "3840x2160 (4K UHD)",
-                                "2560x1080 (Ultrawide 21:9)",
-                                "3440x1440 (UWQHD 21:9)",
-                                "Custom"
-                            ];
-                            current-index <=> AppState.game-res-index;
-                            selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
-                        }
-                        if AppState.game-res-index == 7 : LineEdit {
-                            width: 150px;
-                            height: 34px;
-                            placeholder-text: "e.g. 1920x1200";
-                            text <=> AppState.game-res;
-                            edited => { AppState.streaming-dirty = true; }
-                        }
+                LabeledComboBox {
+                    label: "Resolution";
+                    hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: [
+                        "Auto (Match Client)",
+                        "1280x720 (720p HD)",
+                        "1920x1080 (1080p Full HD)",
+                        "2560x1440 (1440p QHD)",
+                        "3840x2160 (4K UHD)",
+                        "2560x1080 (Ultrawide 21:9)",
+                        "3440x1440 (UWQHD 21:9)",
+                        "Custom"
+                    ];
+                    current-index <=> AppState.game-res-index;
+                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
+
+                    if AppState.game-res-index == 7 : LabeledLineEdit {
+                        label: "Custom Resolution";
+                        hide-visual-label: true;
+                        hint: "Custom stream resolution in WIDTHxHEIGHT format, e.g. 1920x1200.";
+                        show-hint: false;
+                        input-width: 150px;
+                        placeholder-text: "e.g. 1920x1200";
+                        text <=> AppState.game-res;
+                        edited => { AppState.streaming-dirty = true; }
                     }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Frame Rate (FPS)";
-                        hint: "Target stream frame rate; match your monitor refresh rate.";
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
-                            current-index <=> AppState.game-fps-index;
-                            selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
-                        }
-                        if AppState.game-fps-index == 5 : LineEdit {
-                            width: 110px;
-                            height: 34px;
-                            placeholder-text: "e.g. 75";
-                            text <=> AppState.game-fps;
-                            edited => { AppState.streaming-dirty = true; }
-                        }
+                LabeledComboBox {
+                    label: "Frame Rate (FPS)";
+                    hint: "Target stream frame rate; match your monitor refresh rate.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
+                    current-index <=> AppState.game-fps-index;
+                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
+
+                    if AppState.game-fps-index == 5 : LabeledLineEdit {
+                        label: "Custom Frame Rate (FPS)";
+                        hide-visual-label: true;
+                        hint: "Custom target stream frame rate in frames per second, e.g. 75.";
+                        show-hint: false;
+                        input-width: 110px;
+                        placeholder-text: "e.g. 75";
+                        text <=> AppState.game-fps;
+                        edited => { AppState.streaming-dirty = true; }
                     }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Bitrate (Mbps / kbps)";
-                        hint: "Higher = sharper video; 15-20 Mbps balances quality & egress cost.";
+                LabeledComboBox {
+                    label: "Bitrate (Mbps / kbps)";
+                    hint: "Higher = sharper video; 15-20 Mbps balances quality & egress cost.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: [
+                        "5 Mbps (5000 kbps)",
+                        "10 Mbps (10000 kbps)",
+                        "15 Mbps (15000 kbps)",
+                        "20 Mbps (20000 kbps)",
+                        "30 Mbps (30000 kbps)",
+                        "50 Mbps (50000 kbps)",
+                        "80 Mbps (80000 kbps)",
+                        "100 Mbps (100000 kbps)",
+                        "150 Mbps (150000 kbps)",
+                        "Custom"
+                    ];
+                    current-index <=> AppState.game-bitrate-index;
+                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-bitrate(self.current-index); }
+
+                    if AppState.game-bitrate-index == 9 : LabeledLineEdit {
+                        label: "Custom Bitrate (kbps)";
+                        hide-visual-label: true;
+                        hint: "Custom video stream bitrate in kbps, e.g. 25000.";
+                        show-hint: false;
+                        input-width: 120px;
+                        placeholder-text: "kbps (e.g. 25000)";
+                        text <=> AppState.game-bitrate-kbps;
+                        edited => { AppState.streaming-dirty = true; }
                     }
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            height: 34px;
-                            model: [
-                                "5 Mbps (5000 kbps)",
-                                "10 Mbps (10000 kbps)",
-                                "15 Mbps (15000 kbps)",
-                                "20 Mbps (20000 kbps)",
-                                "30 Mbps (30000 kbps)",
-                                "50 Mbps (50000 kbps)",
-                                "80 Mbps (80000 kbps)",
-                                "100 Mbps (100000 kbps)",
-                                "150 Mbps (150000 kbps)",
-                                "Custom"
-                            ];
-                            current-index <=> AppState.game-bitrate-index;
-                            selected => { AppState.streaming-dirty = true; AppLogic.select-game-bitrate(self.current-index); }
-                        }
-                        if AppState.game-bitrate-index == 9 : LineEdit {
-                            width: 120px;
-                            height: 34px;
-                            placeholder-text: "kbps (e.g. 25000)";
-                            text <=> AppState.game-bitrate-kbps;
-                            edited => { AppState.streaming-dirty = true; }
-                        }
-                        if AppState.game-bitrate-index == 9 : Text {
-                            text: AppState.game-bitrate-mbps-label;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            vertical-alignment: center;
-                        }
+                    if AppState.game-bitrate-index == 9 : Text {
+                        text: AppState.game-bitrate-mbps-label;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
                     }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Display Mode";
-                        hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
-                    }
-                    ComboBox {
-                        height: 34px;
-                        model: ["fullscreen", "borderless", "windowed"];
-                        current-index <=> AppState.display-mode-index;
-                        selected => { AppState.streaming-dirty = true; }
-                    }
+                LabeledComboBox {
+                    label: "Display Mode";
+                    hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: ["fullscreen", "borderless", "windowed"];
+                    current-index <=> AppState.display-mode-index;
+                    selected => { AppState.streaming-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Video Codec";
-                        hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
-                    }
-                    ComboBox {
-                        height: 34px;
-                        model: ["auto", "H.264", "HEVC", "AV1"];
-                        current-index <=> AppState.video-codec-index;
-                        selected => { AppState.streaming-dirty = true; }
-                    }
+                LabeledComboBox {
+                    label: "Video Codec";
+                    hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    model: ["auto", "H.264", "HEVC", "AV1"];
+                    current-index <=> AppState.video-codec-index;
+                    selected => { AppState.streaming-dirty = true; }
                 }
-                Row {
-                    SettingLabel {
-                        title: "Performance Overlay";
-                        hint: "Displays live decode latency, FPS, and packet loss in Moonlight.";
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    VerticalLayout {
+                        width: 220px;
+                        spacing: 2px;
+                        alignment: center;
+                        Text { text: "Performance Overlay"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                        Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
                     }
-                    CheckBox { height: 28px; text: "Show FPS / latency / packet-loss HUD"; checked <=> AppState.game-perf-overlay; toggled => { AppState.streaming-dirty = true; } }
+                    CheckBox {
+                        height: 28px;
+                        text: "Show FPS / latency / packet-loss HUD";
+                        accessible-description: "Displays live decode latency, FPS, and packet loss in Moonlight.";
+                        checked <=> AppState.game-perf-overlay;
+                        toggled => { AppState.streaming-dirty = true; }
+                    }
                 }
             }
         }
@@ -607,16 +582,16 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                LineEdit {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    placeholder-text: "github_pat_... or ghp_...";
-                    input-type: AppState.show-github-token ? InputType.text : InputType.password;
-                    text <=> AppState.github-token;
-                    edited => { AppState.github-dirty = true; }
-                }
+            LabeledLineEdit {
+                label: "GitHub Token";
+                hide-visual-label: true;
+                hint: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
+                show-hint: false;
+                placeholder-text: "github_pat_... or ghp_...";
+                input-type: AppState.show-github-token ? InputType.text : InputType.password;
+                text <=> AppState.github-token;
+                edited => { AppState.github-dirty = true; }
+
                 ActionButton {
                     text: AppState.show-github-token ? "Hide" : "Show";
                     compact: true;
@@ -659,20 +634,14 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            GridLayout {
-                spacing: Theme.space-sm;
-                Row {
-                    SettingLabel {
-                        title: "Success Toast Auto-Dismiss";
-                        hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
-                    }
-                    ComboBox {
-                        height: 34px;
-                        model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
-                        current-index <=> AppState.toast-timeout-index;
-                        selected => { AppLogic.select-toast-timeout(AppState.toast-timeout-index); }
-                    }
-                }
+            LabeledComboBox {
+                label: "Success Toast Auto-Dismiss";
+                hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
+                current-index <=> AppState.toast-timeout-index;
+                selected => { AppLogic.select-toast-timeout(AppState.toast-timeout-index); }
             }
         }
     }

@@ -1,7 +1,6 @@
-import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -235,16 +234,16 @@ export component SetupTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            LineEdit {
-                horizontal-stretch: 1;
-                height: 34px;
-                placeholder-text: "tskey-auth-...";
-                input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
-                text <=> AppState.tailscale-auth-key;
-                edited => { AppState.streaming-dirty = true; }
-            }
+        LabeledLineEdit {
+            label: "Tailscale Auth Key";
+            hide-visual-label: true;
+            hint: "Reusable Tailscale auth key from your Tailscale admin console.";
+            show-hint: false;
+            placeholder-text: "tskey-auth-...";
+            input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+            text <=> AppState.tailscale-auth-key;
+            edited => { AppState.streaming-dirty = true; }
+
             ActionButton {
                 text: AppState.show-tailscale-key ? "Hide" : "Show";
                 compact: true;

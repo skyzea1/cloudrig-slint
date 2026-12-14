@@ -1,7 +1,7 @@
-import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -245,26 +245,15 @@ export component MachineTab inherits VerticalLayout {
         if AppState.vm-os-mode-index == 1 : VerticalLayout {
             spacing: 6px;
 
-            HorizontalLayout {
-                spacing: Theme.space-md;
-                alignment: start;
-
-                Text {
-                    text: "Custom Image URL:";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    width: 146px;
-                }
-
-                LineEdit {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
-                    text <=> AppState.win-dd-image-url;
-                    edited => { AppState.windows-dirty = true; }
-                }
+            LabeledLineEdit {
+                label: "Custom Image URL:";
+                accessible-name-override: "Custom Image URL";
+                hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
+                show-hint: false;
+                label-width: 146px;
+                placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
+                text <=> AppState.win-dd-image-url;
+                edited => { AppState.windows-dirty = true; }
             }
 
             Text {
@@ -276,36 +265,30 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // Storage Tier Selector (maps to provider disk SKUs in .env)
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
+        if AppState.provider-index == 0 : LabeledComboBox {
+            label: "Storage Tier:";
+            accessible-name-override: "Storage Tier";
+            hint: "Choose the GCP persistent disk tier for your gaming VM.";
+            show-hint: false;
+            label-width: 110px;
+            input-width: 360px;
+            enabled: !AppState.busy && AppState.backend-ok;
+            model: AppState.gcp-disk-type-options;
+            current-index <=> AppState.gcp-disk-type-index;
+            selected => { AppLogic.select-disk-type(self.current-index); }
+        }
 
-            Text {
-                text: "Storage Tier:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-
-            if AppState.provider-index == 0 : ComboBox {
-                width: 360px;
-                height: 34px;
-                enabled: !AppState.busy && AppState.backend-ok;
-                model: AppState.gcp-disk-type-options;
-                current-index <=> AppState.gcp-disk-type-index;
-                selected => { AppLogic.select-disk-type(self.current-index); }
-            }
-
-            if AppState.provider-index == 1 : ComboBox {
-                width: 360px;
-                height: 34px;
-                enabled: !AppState.busy && AppState.backend-ok;
-                model: AppState.aws-disk-type-options;
-                current-index <=> AppState.aws-disk-type-index;
-                selected => { AppLogic.select-disk-type(self.current-index); }
-            }
+        if AppState.provider-index == 1 : LabeledComboBox {
+            label: "Storage Tier:";
+            accessible-name-override: "Storage Tier";
+            hint: "Choose the AWS EBS volume tier for your gaming VM.";
+            show-hint: false;
+            label-width: 110px;
+            input-width: 360px;
+            enabled: !AppState.busy && AppState.backend-ok;
+            model: AppState.aws-disk-type-options;
+            current-index <=> AppState.aws-disk-type-index;
+            selected => { AppLogic.select-disk-type(self.current-index); }
         }
 
         // Disk Capacity Inputs
@@ -313,60 +296,60 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            Text {
-                text: "Boot Disk (GB):";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Boot Disk (GB):";
+                accessible-name-override: "Boot Disk (GB)";
+                hint: "Boot disk size in gigabytes.";
+                show-hint: false;
+                label-width: 110px;
+                input-width: 84px;
                 text <=> AppState.gcp-disk-gb;
                 edited => { AppState.gcp-dirty = true; }
             }
 
-            Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Persistent Games Disk (GB):";
+                accessible-name-override: "Persistent Games Disk (GB)";
+                hint: "Separate persistent games disk size in gigabytes, or 0 for a single disk.";
+                show-hint: false;
+                label-font-weight: 400;
+                row-spacing: Theme.space-sm;
+                input-width: 84px;
                 text <=> AppState.gcp-games-disk-gb;
                 edited => { AppState.gcp-dirty = true; }
-            }
 
-            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+            }
         }
 
         if AppState.provider-index == 1 : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            Text {
-                text: "Root EBS (GB):";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Root EBS (GB):";
+                accessible-name-override: "Root EBS (GB)";
+                hint: "Root AWS EBS volume size in gigabytes.";
+                show-hint: false;
+                label-width: 110px;
+                input-width: 84px;
                 text <=> AppState.aws-disk-gb;
                 edited => { AppState.aws-dirty = true; }
             }
 
-            Text { text: "Persistent Games EBS (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Persistent Games EBS (GB):";
+                accessible-name-override: "Persistent Games EBS (GB)";
+                hint: "Separate persistent AWS EBS games volume size in gigabytes, or 0 for a single disk.";
+                show-hint: false;
+                label-font-weight: 400;
+                row-spacing: Theme.space-sm;
+                input-width: 84px;
                 text <=> AppState.aws-games-disk-gb;
                 edited => { AppState.aws-dirty = true; }
-            }
 
-            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+            }
         }
 
         // Wizard Step Footer
@@ -599,61 +582,33 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            VerticalLayout {
-                spacing: 4px;
+            LabeledComboBox {
+                stacked: true;
                 horizontal-stretch: 1;
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Theme.space-xs;
-                    Text {
-                        text: AppState.provider-index == 0 ? "Region *" : "AWS Region *";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    if AppState.testing-latency : Text {
-                        text: "Probing regions...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                    }
-                    if !AppState.testing-latency && AppState.has-latency-report : Text {
-                        text: "Sorted by lowest latency";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                    }
-                }
-                ComboBox {
-                    height: 36px;
-                    model: AppState.region-options;
-                    current-index <=> AppState.selected-region-index;
-                    selected => { AppLogic.select-region(self.current-index); }
-                }
+                label: AppState.provider-index == 0 ? "Region" : "AWS Region";
+                required: true;
+                hint: "Cloud region where your gaming VM will be created.";
+                show-hint: false;
+                label-trailing: AppState.testing-latency ? "Probing regions..." : (AppState.has-latency-report ? "Sorted by lowest latency" : "");
+                label-trailing-color: AppState.testing-latency ? Theme.accent-sky : Theme.text-muted;
+                input-height: 36px;
+                model: AppState.region-options;
+                current-index <=> AppState.selected-region-index;
+                selected => { AppLogic.select-region(self.current-index); }
             }
 
-            if AppState.provider-index == 0 : VerticalLayout {
-                spacing: 4px;
+            if AppState.provider-index == 0 : LabeledComboBox {
+                stacked: true;
                 horizontal-stretch: 1;
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Theme.space-xs;
-                    Text {
-                        text: "Zone *";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Auto-selects best availability";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                    }
-                }
-                ComboBox {
-                    height: 36px;
-                    model: AppState.zone-options;
-                    current-index <=> AppState.selected-zone-index;
-                    selected => { AppLogic.select-zone(self.current-index); }
-                }
+                label: "Zone";
+                required: true;
+                hint: "Availability zone within the selected region. Auto-selects best availability.";
+                show-hint: false;
+                label-trailing: "Auto-selects best availability";
+                input-height: 36px;
+                model: AppState.zone-options;
+                current-index <=> AppState.selected-zone-index;
+                selected => { AppLogic.select-zone(self.current-index); }
             }
         }
 
@@ -738,38 +693,28 @@ export component MachineTab inherits VerticalLayout {
                 spacing: Theme.space-md;
                 horizontal-stretch: 1;
 
-                VerticalLayout {
-                    spacing: 4px;
+                LabeledComboBox {
+                    stacked: true;
                     horizontal-stretch: 2;
-                    Text {
-                        text: "GPU type";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    ComboBox {
-                        height: 36px;
-                        model: AppState.gpu-type-options;
-                        current-index <=> AppState.selected-gpu-type-index;
-                        selected => { AppLogic.select-gpu-type(self.current-index); }
-                    }
+                    label: "GPU type";
+                    hint: "GPU accelerator family for your cloud gaming VM.";
+                    show-hint: false;
+                    input-height: 36px;
+                    model: AppState.gpu-type-options;
+                    current-index <=> AppState.selected-gpu-type-index;
+                    selected => { AppLogic.select-gpu-type(self.current-index); }
                 }
 
-                if AppState.provider-index == 0 : VerticalLayout {
-                    spacing: 4px;
+                if AppState.provider-index == 0 : LabeledComboBox {
+                    stacked: true;
                     horizontal-stretch: 1;
-                    Text {
-                        text: "Number of GPUs";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    ComboBox {
-                        height: 36px;
-                        model: AppState.gpu-count-options;
-                        current-index <=> AppState.selected-gpu-count-index;
-                        selected => { AppLogic.select-gpu-count(self.current-index); }
-                    }
+                    label: "Number of GPUs";
+                    hint: "Number of GPU accelerators attached to the VM.";
+                    show-hint: false;
+                    input-height: 36px;
+                    model: AppState.gpu-count-options;
+                    current-index <=> AppState.selected-gpu-count-index;
+                    selected => { AppLogic.select-gpu-count(self.current-index); }
                 }
             }
 
