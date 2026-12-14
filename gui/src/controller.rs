@@ -145,6 +145,25 @@ where
         .expect("failed to spawn backend-event-relay thread")
 }
 
+const PRESET_TIMEZONES: &[&str] = &[
+    "Asia/Kuala_Lumpur",
+    "Asia/Singapore",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Hong_Kong",
+    "Asia/Bangkok",
+    "Asia/Jakarta",
+    "Asia/Kolkata",
+    "Australia/Sydney",
+    "Europe/London",
+    "Europe/Berlin",
+    "America/New_York",
+    "America/Chicago",
+    "America/Los_Angeles",
+    "UTC",
+];
+const CUSTOM_TIMEZONE_INDEX: i32 = 15;
+
 #[derive(Debug, Clone)]
 struct ActiveVmTarget {
     name: String,
@@ -165,6 +184,13 @@ enum PostSaveAction {
 struct PendingAction {
     args: Vec<String>,
     label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingNav {
+    Tab(i32),
+    ConfigSection(i32),
+    Provider(Provider),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,6 +511,7 @@ pub struct AppController {
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
+    pending_nav: Option<PendingNav>,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
@@ -559,6 +586,7 @@ impl AppController {
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
+            pending_nav: None,
             self_weak: None,
             tx,
             rx: Some(rx),
@@ -599,11 +627,13 @@ impl AppController {
                 updater::read_github_token(),
             );
 
+            ctrl.update_setup_incomplete(ui);
             ctrl.sync_region_model(ui);
             ctrl.sync_disk_type_options(ui);
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
+            ctrl.sync_safety_schedule_preview(ui);
         }
 
         Self::bind_callbacks(ui, &controller);
@@ -642,6 +672,82 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut()
                         .select_provider(&ui, Provider::from_index(idx));
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_request_tab_switch(move |tab| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().request_tab_switch(&ui, tab);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_request_config_section(move |section| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().request_config_section(&ui, section);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_discard_unsaved_changes(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().discard_unsaved_changes(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_save(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
+                    if c.backend_ok {
+                        c.save_all_settings(&ui);
+                    } else {
+                        c.pending_nav = None;
+                        c.show_toast(
+                            &ui,
+                            false,
+                            "Backend binary unavailable — cannot save changes.",
+                        );
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_discard(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
+                    c.discard_unsaved_changes(&ui);
+                    c.execute_pending_nav(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_unsaved_modal_cancel(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.pending_nav = None;
+                    ui.global::<AppState>().set_unsaved_modal_open(false);
                 }
             });
         }
@@ -929,7 +1035,7 @@ impl AppController {
                             "Moonlight PIN Pairing",
                         );
                     } else {
-                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
+                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
                         let state = ui.global::<AppState>();
                         state.set_banner_ok(false);
                         state.set_banner_text(msg.into());
@@ -1092,9 +1198,14 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let val = settings::vm_os_mode_to_env(idx);
+                    let os_label = if idx == 1 {
+                        "Windows 11 Pro (Automated Setup)"
+                    } else {
+                        "Linux (Ubuntu 22.04 + Steam)"
+                    };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
-                    c.push_ui_log(&ui, "ui", format!("VM OS mode changed to {val}"));
+                    c.push_ui_log(&ui, "ui", format!("Operating system set to {os_label}"));
                     c.sync_vm_specs(&ui);
                     c.save_entries(
                         &ui,
@@ -1115,18 +1226,19 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let key = settings::disk_type_key(c.provider);
                     let val = settings::disk_type_to_env(c.provider, idx);
+                    let tier_label = settings::disk_display_label(c.provider, idx);
                     match c.provider {
                         Provider::Gcp => ui.global::<AppState>().set_gcp_disk_type_index(idx),
                         Provider::Aws => ui.global::<AppState>().set_aws_disk_type_index(idx),
                     }
                     c.config.insert(key.into(), val.into());
-                    c.push_ui_log(&ui, "ui", format!("Disk type changed: {key}={val}"));
+                    c.push_ui_log(&ui, "ui", format!("Storage tier changed to {tier_label}"));
                     c.sync_vm_specs(&ui);
                     c.sync_cost_estimator(&ui);
                     c.save_entries(
                         &ui,
                         "machine",
-                        "Disk Type",
+                        "Storage Tier",
                         vec![(key.into(), val.into())],
                         false,
                     );
@@ -1237,6 +1349,98 @@ impl AppController {
         }
 
         // Safety actions
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_daily_stop_time(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let hour = idx.clamp(0, 23);
+                    let cron = format!("0 {hour} * * *");
+                    let state = ui.global::<AppState>();
+                    state.set_daily_stop_time_index(hour);
+                    let c = ctrl.borrow();
+                    match c.provider {
+                        Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                        Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_daily_stop_timezone(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_daily_stop_timezone_index(idx);
+                    let c = ctrl.borrow();
+                    if let Some(&tz) = PRESET_TIMEZONES.get(idx as usize) {
+                        match c.provider {
+                            Provider::Gcp => state.set_gcp_timezone(tz.into()),
+                            Provider::Aws => state.set_aws_timezone(tz.into()),
+                        }
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_toggle_custom_cron(move |enabled| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_use_custom_cron(enabled);
+                    let c = ctrl.borrow();
+                    if !enabled {
+                        let (raw_cron, raw_tz) = match c.provider {
+                            Provider::Gcp => (
+                                state.get_gcp_daily_stop_cron().to_string(),
+                                state.get_gcp_timezone().to_string(),
+                            ),
+                            Provider::Aws => (
+                                state.get_aws_daily_stop_cron().to_string(),
+                                state.get_aws_timezone().to_string(),
+                            ),
+                        };
+                        if let Some(hour) = parse_standard_daily_hour(&raw_cron) {
+                            state.set_daily_stop_time_index(hour);
+                        } else {
+                            let hour = state.get_daily_stop_time_index().clamp(0, 23);
+                            let cron = format!("0 {hour} * * *");
+                            match c.provider {
+                                Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                                Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                            }
+                        }
+                        state.set_daily_stop_timezone_index(timezone_index_from_iana(&raw_tz));
+                    }
+                    state.set_safety_dirty(true);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_update_schedule_preview(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
@@ -1401,7 +1605,6 @@ impl AppController {
         // Config & Wizard actions
         {
             let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
             logic.on_browse_gcp_credentials(move || {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("GCP Service Account JSON", &["json"])
@@ -1410,21 +1613,17 @@ impl AppController {
                     if let Some(ui) = weak.upgrade() {
                         let path_str = path.display().to_string();
                         let state = ui.global::<AppState>();
-                        state.set_gcp_credentials_file(path_str.clone().into());
-                        let mut c = ctrl.borrow_mut();
-                        c.config
-                            .insert("GCP_CREDENTIALS_FILE".into(), path_str.clone());
+                        state.set_gcp_credentials_file(path_str.into());
                         if let Ok(raw) = std::fs::read_to_string(&path) {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                                 if let Some(pid) = v.get("project_id").and_then(|x| x.as_str()) {
                                     if state.get_gcp_project().trim().is_empty() {
                                         state.set_gcp_project(pid.into());
-                                        c.config.insert("GCP_PROJECT".into(), pid.into());
                                     }
                                 }
                             }
                         }
-                        c.save_gcp_settings(&ui);
+                        state.set_gcp_dirty(true);
                     }
                 }
             });
@@ -1467,6 +1666,8 @@ impl AppController {
                             &ui,
                             format!("[WARN] Could not save GitHub token to .env: {err}"),
                         );
+                    } else {
+                        state.set_github_dirty(false);
                     }
                     state.set_update_status_level("info".into());
                     state.set_update_status_text(
@@ -1885,29 +2086,47 @@ impl AppController {
                         "aws" => state.set_aws_dirty(false),
                         "windows" => state.set_windows_dirty(false),
                         "own" => state.set_own_dirty(false),
-                        "streaming" => state.set_streaming_dirty(false),
-                        "safety" => state.set_safety_dirty(false),
-                        "all" => {
-                            state.set_gcp_dirty(false);
-                            state.set_aws_dirty(false);
-                            state.set_windows_dirty(false);
-                            state.set_own_dirty(false);
+                        "streaming" => {
                             state.set_streaming_dirty(false);
-                            state.set_safety_dirty(false);
+                            let saved_ts = self
+                                .config
+                                .get("TAILSCALE_AUTH_KEY")
+                                .map(|s| s.trim())
+                                .unwrap_or("");
+                            state.set_saved_tailscale_auth_key(saved_ts.into());
+                        }
+                        "safety" => state.set_safety_dirty(false),
+                        "github" => state.set_github_dirty(false),
+                        "all" => {
+                            self.clear_all_dirty_flags(ui);
+                            let saved_ts = self
+                                .config
+                                .get("TAILSCALE_AUTH_KEY")
+                                .map(|s| s.trim())
+                                .unwrap_or("");
+                            state.set_saved_tailscale_auth_key(saved_ts.into());
                         }
                         _ => {}
                     }
                     state.set_last_saved_section(section.clone().into());
-                } else if section == "all"
-                    && self.post_save_action == PostSaveAction::CreateOrStartBox
-                {
-                    self.post_save_action = PostSaveAction::None;
+                    self.update_setup_incomplete(ui);
+                } else {
+                    self.pending_nav = None;
+                    if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
+                    {
+                        self.post_save_action = PostSaveAction::None;
+                    }
                 }
                 self.show_toast(ui, ok, message.clone());
                 logs_dirty |= self.append_log(format!(
                     "{} [CONFIG] {detail}",
                     if ok { "[OK]" } else { "[ERROR]" }
                 ));
+                let had_pending_nav =
+                    ok && self.saving_config_count == 0 && self.pending_nav.is_some();
+                if had_pending_nav {
+                    self.execute_pending_nav(ui);
+                }
                 let post_action = if self.saving_config_count == 0 {
                     std::mem::replace(&mut self.post_save_action, PostSaveAction::None)
                 } else {
@@ -1934,7 +2153,11 @@ impl AppController {
                             logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
                         }
                     }
-                } else if self.pending_action.is_none() && self.saving_config_count == 0 && ok {
+                } else if self.pending_action.is_none()
+                    && self.saving_config_count == 0
+                    && ok
+                    && !had_pending_nav
+                {
                     match post_action {
                         PostSaveAction::CreateOrStartBox => {
                             self.create_or_start_box(ui);
@@ -2113,6 +2336,7 @@ impl AppController {
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
                 }
                 self.aws_disc = Some(disc);
+                self.update_setup_incomplete(ui);
                 self.discovery_synced = true;
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
@@ -2442,6 +2666,77 @@ impl AppController {
         self.session_timer.stop();
     }
 
+    fn clear_all_dirty_flags(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_gcp_dirty(false);
+        state.set_aws_dirty(false);
+        state.set_windows_dirty(false);
+        state.set_own_dirty(false);
+        state.set_streaming_dirty(false);
+        state.set_safety_dirty(false);
+        state.set_github_dirty(false);
+    }
+
+    fn request_tab_switch(&mut self, ui: &AppWindow, target_tab: i32) {
+        let state = ui.global::<AppState>();
+        if state.get_active_tab() == target_tab {
+            return;
+        }
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::Tab(target_tab));
+            state.set_unsaved_modal_message(
+                "You have unsaved configuration changes. Save them before switching tabs, or discard your edits?".into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        state.set_active_tab(target_tab);
+    }
+
+    fn request_config_section(&mut self, ui: &AppWindow, target_section: i32) {
+        let state = ui.global::<AppState>();
+        if state.get_config_section() == target_section {
+            return;
+        }
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::ConfigSection(target_section));
+            state.set_unsaved_modal_message(
+                "You have unsaved configuration changes. Save them before switching Config sections, or discard your edits?".into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        state.set_config_section(target_section);
+    }
+
+    fn discard_unsaved_changes(&mut self, ui: &AppWindow) {
+        self.clear_all_dirty_flags(ui);
+        self.push_config_to_ui(ui);
+        self.update_setup_incomplete(ui);
+        self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
+        self.sync_safety_schedule_controls(ui);
+        self.show_toast(ui, true, "Unsaved changes discarded.");
+        self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
+    }
+
+    fn execute_pending_nav(&mut self, ui: &AppWindow) {
+        let Some(nav) = self.pending_nav.take() else {
+            return;
+        };
+        match nav {
+            PendingNav::Tab(tab) => {
+                ui.global::<AppState>().set_active_tab(tab);
+            }
+            PendingNav::ConfigSection(section) => {
+                ui.global::<AppState>().set_config_section(section);
+            }
+            PendingNav::Provider(provider) => {
+                self.apply_provider_switch(ui, provider);
+            }
+        }
+    }
+
     fn is_action_busy(&self) -> bool {
         self.action_in_flight || self.dep_installing
     }
@@ -2522,6 +2817,26 @@ impl AppController {
         }
     }
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
+        if self.provider == provider {
+            return;
+        }
+        let state = ui.global::<AppState>();
+        if state.get_has_unsaved_changes() {
+            self.pending_nav = Some(PendingNav::Provider(provider));
+            state.set_unsaved_modal_message(
+                format!(
+                    "You have unsaved configuration changes. Save them before switching to {} Spot GPU, or discard your edits?",
+                    provider.short_label()
+                )
+                .into(),
+            );
+            state.set_unsaved_modal_open(true);
+            return;
+        }
+        self.apply_provider_switch(ui, provider);
+    }
+
+    fn apply_provider_switch(&mut self, ui: &AppWindow, provider: Provider) {
         if !self.switch_provider_state(provider) {
             return;
         }
@@ -2550,7 +2865,7 @@ impl AppController {
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
-        self.validate_safety_inputs(ui);
+        self.sync_safety_schedule_controls(ui);
         self.refresh_all(ui);
         self.schedule_status_poll_timer();
     }
@@ -2886,7 +3201,7 @@ impl AppController {
             );
             return;
         }
-        if DirtySections::from_state(&ui.global::<AppState>()).any() {
+        if ui.global::<AppState>().get_has_unsaved_changes() {
             self.pending_action = Some(PendingAction {
                 args,
                 label: label.to_string(),
@@ -3484,16 +3799,30 @@ impl AppController {
                         .insert("GCP_GPU_COUNT".into(), formatted.clone());
                     entries.push(("GCP_GPU_COUNT".into(), formatted));
                 }
-                entries.push(("GCP_MACHINE_TYPE".into(), machine_type));
-                entries.push(("GCP_GPU_TYPE".into(), gpu_type));
+                entries.push(("GCP_MACHINE_TYPE".into(), machine_type.clone()));
+                entries.push(("GCP_GPU_TYPE".into(), gpu_type.clone()));
             }
             Provider::Aws => {
                 self.config
                     .insert("AWS_INSTANCE_TYPE".into(), machine_type.clone());
-                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type));
+                entries.push(("AWS_INSTANCE_TYPE".into(), machine_type.clone()));
             }
         }
-        self.push_ui_log(ui, "ui", format!("Selected machine preset: {entries:?}"));
+        let log_msg = match self.provider {
+            Provider::Gcp => {
+                let gpu_clean = gpu_type.trim();
+                if gpu_clean.is_empty() {
+                    format!("Selected machine: {machine_type}")
+                } else if Self::gpu_count_eq(self.selected_gpu_count, 1.0) {
+                    format!("Selected machine: {machine_type} ({gpu_clean})")
+                } else {
+                    let cnt = Self::format_gpu_count(self.selected_gpu_count);
+                    format!("Selected machine: {machine_type} ({cnt}x {gpu_clean})")
+                }
+            }
+            Provider::Aws => format!("Selected instance: {machine_type}"),
+        };
+        self.push_ui_log(ui, "ui", log_msg);
         self.sync_gpu_presets(ui);
         self.sync_hero_metrics(ui);
         self.sync_vm_specs(ui);
@@ -3870,8 +4199,10 @@ impl AppController {
             state.set_own_mac(get("OWN_MAC", "").into());
         }
 
+        let saved_ts_key = get("TAILSCALE_AUTH_KEY", "");
+        state.set_saved_tailscale_auth_key(saved_ts_key.clone().into());
         if !dirty.streaming {
-            state.set_tailscale_auth_key(get("TAILSCALE_AUTH_KEY", "").into());
+            state.set_tailscale_auth_key(saved_ts_key.into());
             state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
             let res_val = get("GAME_RES", "1920x1080");
             state.set_game_res(res_val.clone().into());
@@ -3910,11 +4241,17 @@ impl AppController {
             state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
             state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
-            self.validate_safety_inputs(ui);
+            self.sync_safety_schedule_controls(ui);
         }
-        let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
-        if !gh.is_empty() {
-            state.set_github_token(gh.into());
+        if !state.get_github_dirty() {
+            let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
+            if !gh.is_empty() {
+                state.set_github_token(gh.into());
+            } else if self.config.contains_key("GITHUB_TOKEN") {
+                state.set_github_token(SharedString::default());
+            } else {
+                state.set_github_token(updater::read_github_token().into());
+            }
         }
     }
 
@@ -4182,13 +4519,56 @@ impl AppController {
         settings::is_spot_enabled(self.provider, &self.config)
     }
 
+    fn sync_safety_schedule_controls(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (cron_val, tz_val) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+            ),
+        };
+        if let Some(hour) = parse_standard_daily_hour(&cron_val) {
+            state.set_use_custom_cron(false);
+            state.set_daily_stop_time_index(hour);
+        } else {
+            state.set_use_custom_cron(true);
+        }
+        state.set_daily_stop_timezone_index(timezone_index_from_iana(&tz_val));
+        self.sync_safety_schedule_preview(ui);
+        self.validate_safety_inputs(ui);
+    }
+
+    fn sync_safety_schedule_preview(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (cron, tz, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let preview =
+            format_schedule_preview_for_provider(&cron, &tz, self.provider.short_label(), is_aws);
+        state.set_schedule_preview(preview.into());
+    }
+
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
         let state = ui.global::<AppState>();
         let idx = match self.provider {
             Provider::Gcp => state.get_gcp_disk_type_index(),
             Provider::Aws => state.get_aws_disk_type_index(),
         };
-        settings::disk_rate_and_label(self.provider, idx)
+        let (rate, _) = settings::disk_rate_and_label(self.provider, idx);
+        (rate, settings::disk_display_label(self.provider, idx))
     }
 
     fn estimate_vm_hourly_usd(&self, machine_type: &str, gpu_type: &str, spot: bool) -> f64 {
@@ -4964,9 +5344,9 @@ impl AppController {
         let os_text = if is_win {
             let dd_url = state.get_win_dd_image_url().trim().to_string();
             let reinstall_label = if dd_url.is_empty() {
-                "Windows 11 Pro (reinstall.sh ISO + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Automated Setup + Gaming Drivers)".to_string()
             } else {
-                "Windows 11 Pro (reinstall.sh DD + Gaming Drivers)".to_string()
+                "Windows 11 Pro (Custom Image + Gaming Drivers)".to_string()
             };
             match self.provider {
                 Provider::Gcp => {
@@ -5637,8 +6017,11 @@ impl AppController {
                 }
             })
             .collect();
-        ui.global::<AppState>()
-            .set_dep_rows(ModelRc::new(VecModel::from(rows)));
+        let (all_ready, status_text) = compute_deps_readiness(&self.deps);
+        let state = ui.global::<AppState>();
+        state.set_dep_rows(ModelRc::new(VecModel::from(rows)));
+        state.set_deps_all_ready(all_ready);
+        state.set_deps_status_text(status_text.into());
     }
 
     fn format_release_notes(raw: &str) -> String {
@@ -5724,9 +6107,29 @@ impl AppController {
                         .map(|s| s.trim().is_empty())
                         .unwrap_or(true)
             }
-            Provider::Aws => false,
+            Provider::Aws => !self.has_aws_credentials(),
         };
         ui.global::<AppState>().set_setup_incomplete(incomplete);
+    }
+
+    fn has_aws_credentials(&self) -> bool {
+        if self.status.exists {
+            return true;
+        }
+        if let Some(disc) = &self.aws_disc {
+            let has_auth_warn = disc.warnings.iter().any(|w| {
+                let low = w.to_ascii_lowercase();
+                low.contains("credential")
+                    || low.contains("unable to locate")
+                    || low.contains("no credentials")
+                    || low.contains("auth")
+                    || low.contains("access key")
+            });
+            if !has_auth_warn && (!disc.instances.is_empty() || !disc.disks.is_empty()) {
+                return true;
+            }
+        }
+        detect_aws_credentials(&self.config)
     }
 
     fn utc_hms() -> String {
@@ -6150,15 +6553,15 @@ fn format_gb_rate_value(currency: Currency, fx: f64, usd_per_gb: f64) -> String 
 fn gcp_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
     vec![
         format!(
-            "Balanced Persistent Disk (pd-balanced · {})",
+            "Balanced SSD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.10)
         ),
         format!(
-            "SSD Persistent Disk (pd-ssd · {})",
+            "Fast Performance SSD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.17)
         ),
         format!(
-            "Standard Persistent Disk (pd-standard · {})",
+            "Budget HDD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.04)
         ),
     ]
@@ -6167,18 +6570,227 @@ fn gcp_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
 fn aws_disk_type_options_for(currency: Currency, fx: f64) -> Vec<String> {
     vec![
         format!(
-            "General Purpose SSD (gp3 · {})",
+            "General Purpose SSD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.08)
         ),
         format!(
-            "General Purpose SSD (gp2 · {})",
+            "Standard SSD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.10)
         ),
         format!(
-            "Provisioned IOPS SSD (io2 · {})",
+            "High-Speed IOPS SSD ({}/mo)",
             format_gb_rate_value(currency, fx, 0.125)
         ),
     ]
+}
+
+fn parse_standard_daily_hour(cron: &str) -> Option<i32> {
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let min: u32 = parts[0].parse().ok()?;
+    let hour: i32 = parts[1].parse().ok()?;
+    if min == 0 && (0..=23).contains(&hour) && parts[2] == "*" && parts[3] == "*" && parts[4] == "*"
+    {
+        Some(hour)
+    } else {
+        None
+    }
+}
+
+fn timezone_index_from_iana(tz: &str) -> i32 {
+    let trimmed = tz.trim();
+    PRESET_TIMEZONES
+        .iter()
+        .position(|&p| p.eq_ignore_ascii_case(trimmed))
+        .map(|i| i as i32)
+        .unwrap_or(CUSTOM_TIMEZONE_INDEX)
+}
+
+fn format_12h_time(hour: i32, minute: u32) -> String {
+    let h24 = hour.rem_euclid(24);
+    let (h12, meridiem) = match h24 {
+        0 => (12, "AM"),
+        1..=11 => (h24, "AM"),
+        12 => (12, "PM"),
+        _ => (h24 - 12, "PM"),
+    };
+    format!("{h12}:{minute:02} {meridiem}")
+}
+
+fn format_schedule_preview_for_provider(
+    cron: &str,
+    tz: &str,
+    provider_label: &str,
+    is_aws: bool,
+) -> String {
+    let tz_clean = tz.trim();
+    let tz_display = if tz_clean.is_empty() {
+        "timezone not set"
+    } else {
+        tz_clean
+    };
+    let trimmed = cron.trim();
+    if validation::validate_cron(trimmed, is_aws).is_some() {
+        return "Schedule preview: Enter a valid 5-field cron expression (e.g. 0 4 * * *).".into();
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if let (Ok(min), Ok(hour)) = (parts[0].parse::<u32>(), parts[1].parse::<i32>()) {
+        if parts[2] == "*"
+            && parts[3] == "*"
+            && parts[4] == "*"
+            && min <= 59
+            && (0..=23).contains(&hour)
+        {
+            let t = format_12h_time(hour, min);
+            return format!(
+                "Schedule preview: Stops your {provider_label} VM every day at {t} ({tz_display})."
+            );
+        }
+    }
+    format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
+}
+
+#[cfg(test)]
+fn format_schedule_preview(cron: &str, tz: &str) -> String {
+    format_schedule_preview_for_provider(cron, tz, "GCP", false)
+}
+
+pub(crate) fn compute_deps_readiness(deps: &[DepStatus]) -> (bool, String) {
+    if deps.is_empty() {
+        return (false, "Checking...".to_string());
+    }
+    let required: Vec<&DepStatus> = deps
+        .iter()
+        .filter(|d| {
+            let name = d.name.to_ascii_lowercase();
+            name == "moonlight" || name == "tailscale"
+        })
+        .collect();
+    let check_set: Vec<&DepStatus> = if required.is_empty() {
+        deps.iter().collect()
+    } else {
+        required
+    };
+    let total = check_set.len();
+    let broken_count = check_set.iter().filter(|d| d.broken).count();
+    let ready_count = check_set
+        .iter()
+        .filter(|d| d.installed && !d.broken)
+        .count();
+
+    if ready_count == total {
+        (true, format!("✓ {ready_count}/{total} Ready"))
+    } else if broken_count > 0 {
+        (
+            false,
+            format!("{ready_count}/{total} Ready · Repair Needed"),
+        )
+    } else {
+        (false, format!("{ready_count}/{total} Required Installed"))
+    }
+}
+
+pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool {
+    let env_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+    let env_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
+    let shared_creds = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".aws").join("credentials"))
+        });
+    let shared_cfg = std::env::var("AWS_CONFIG_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".aws").join("config"))
+        });
+    has_aws_credentials_in(
+        config,
+        env_key.as_deref(),
+        env_secret.as_deref(),
+        shared_creds.as_deref(),
+        shared_cfg.as_deref(),
+    )
+}
+
+pub(crate) fn has_aws_credentials_in(
+    config: &BTreeMap<String, String>,
+    env_key: Option<&str>,
+    env_secret: Option<&str>,
+    credentials_path: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+) -> bool {
+    let cfg_key = config
+        .get("AWS_ACCESS_KEY_ID")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let cfg_secret = config
+        .get("AWS_SECRET_ACCESS_KEY")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if !cfg_key.is_empty() && !cfg_secret.is_empty() {
+        return true;
+    }
+    if env_key.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        && env_secret.map(|s| !s.trim().is_empty()).unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(path) = credentials_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let has_key = content.lines().any(|line| {
+                let l = line.trim();
+                if l.starts_with('#') || l.starts_with(';') {
+                    return false;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    (key == "aws_access_key_id" || key == "credential_process")
+                        && !v.trim().is_empty()
+                } else {
+                    false
+                }
+            });
+            if has_key {
+                return true;
+            }
+        }
+    }
+    if let Some(path) = config_path {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let has_sso_or_proc = content.lines().any(|line| {
+                let l = line.trim();
+                if l.starts_with('#') || l.starts_with(';') {
+                    return false;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    (key == "sso_start_url"
+                        || key == "credential_process"
+                        || key == "role_arn"
+                        || key == "aws_access_key_id")
+                        && !v.trim().is_empty()
+                } else {
+                    false
+                }
+            });
+            if has_sso_or_proc {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parses an RFC 3339 timestamp (e.g. `2026-12-12T18:15:30Z`,
@@ -7056,14 +7668,30 @@ exit /b 0\r\n",
     #[test]
     fn disk_type_options_update_with_currency_and_strip_rm_in_usd() {
         let gcp_usd = gcp_disk_type_options_for(Currency::Usd, 4.45);
-        assert_eq!(gcp_usd.len(), 3);
-        assert!(gcp_usd[0].contains("$0.10/GB"));
-        assert!(gcp_usd.iter().all(|s| !s.contains("RM ")));
+        assert_eq!(
+            gcp_usd,
+            vec![
+                "Balanced SSD ($0.10/GB/mo)",
+                "Fast Performance SSD ($0.17/GB/mo)",
+                "Budget HDD ($0.04/GB/mo)",
+            ]
+        );
+        assert!(gcp_usd
+            .iter()
+            .all(|s| !s.contains("RM ") && !s.contains("pd-")));
 
         let aws_usd = aws_disk_type_options_for(Currency::Usd, 4.45);
-        assert_eq!(aws_usd.len(), 3);
-        assert!(aws_usd[2].contains("$0.125/GB"));
-        assert!(aws_usd.iter().all(|s| !s.contains("RM ")));
+        assert_eq!(
+            aws_usd,
+            vec![
+                "General Purpose SSD ($0.08/GB/mo)",
+                "Standard SSD ($0.10/GB/mo)",
+                "High-Speed IOPS SSD ($0.125/GB/mo)",
+            ]
+        );
+        assert!(aws_usd
+            .iter()
+            .all(|s| !s.contains("RM ") && !s.contains("gp3")));
 
         let gcp_myr = gcp_disk_type_options_for(Currency::Myr, 4.45);
         assert!(gcp_myr.iter().all(|s| s.contains("RM ")));
@@ -7144,8 +7772,8 @@ exit /b 0\r\n",
             assert_eq!(aws_opts.row_count(), 3);
             assert!(aws_opts.row_data(2).unwrap().contains("$0.125/GB"));
 
-            // 2. Verify LogsTab clear confirmation & undo restore
-            state.set_active_tab(5);
+            // 2. Verify LogsTab (tab 6) clear confirmation & undo restore
+            state.set_active_tab(6);
             let before_count = state.get_log_total_count();
             assert!(before_count >= 20);
             state.set_confirm_clear_logs(true);
@@ -7171,6 +7799,272 @@ exit /b 0\r\n",
                 !state.get_confirm_destroy_open(),
                 "Pressing Escape must close Confirm Delete Cloud VM modal"
             );
+        });
+    }
+
+    #[test]
+    fn parses_standard_hourly_daily_cron() {
+        assert_eq!(parse_standard_daily_hour("0 4 * * *"), Some(4));
+        assert_eq!(parse_standard_daily_hour("0 0 * * *"), Some(0));
+        assert_eq!(parse_standard_daily_hour("0 23 * * *"), Some(23));
+        assert_eq!(parse_standard_daily_hour("30 4 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("0 4 * * 1-5"), None);
+        assert_eq!(parse_standard_daily_hour("0 24 * * *"), None);
+        assert_eq!(parse_standard_daily_hour("invalid"), None);
+    }
+
+    #[test]
+    fn maps_preset_and_custom_timezones() {
+        assert_eq!(timezone_index_from_iana("Asia/Kuala_Lumpur"), 0);
+        assert_eq!(timezone_index_from_iana("UTC"), 14);
+        assert_eq!(timezone_index_from_iana("America/New_York"), 11);
+        assert_eq!(
+            timezone_index_from_iana("Europe/Paris"),
+            CUSTOM_TIMEZONE_INDEX
+        );
+    }
+
+    #[test]
+    fn formats_schedule_preview_for_standard_and_custom_cron() {
+        assert_eq!(
+            format_schedule_preview("0 4 * * *", "Asia/Kuala_Lumpur"),
+            "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur)."
+        );
+        assert_eq!(
+            format_schedule_preview("30 22 * * *", "America/Los_Angeles"),
+            "Schedule preview: Stops your GCP VM every day at 10:30 PM (America/Los_Angeles)."
+        );
+        assert_eq!(
+            format_schedule_preview("0 3 * * 1-5", "UTC"),
+            "Schedule preview: Custom schedule (0 3 * * 1-5) in UTC."
+        );
+        assert!(format_schedule_preview("bad", "UTC").contains("valid 5-field cron"));
+    }
+
+    #[test]
+    fn validates_cron_and_timezone_inputs() {
+        assert!(validation::validate_cron("0 4 * * *", false).is_none());
+        assert!(validation::validate_cron("15 2 * * 1-5", false).is_none());
+        assert!(validation::validate_cron("0 4 * * *", true).is_none());
+        assert!(validation::validate_cron("0 4 * *", false).is_some());
+        assert!(validation::validate_cron("60 4 * * *", false).is_some());
+        assert!(validation::validate_cron("0 25 * * *", false).is_some());
+        assert!(validation::validate_cron("0 4 * * MON;rm", false).is_some());
+
+        assert!(validation::validate_timezone("Asia/Kuala_Lumpur").is_none());
+        assert!(validation::validate_timezone("UTC").is_none());
+        assert!(validation::validate_timezone("America/Argentina/Buenos_Aires").is_none());
+        assert!(validation::validate_timezone("").is_some());
+        assert!(validation::validate_timezone("Kuala Lumpur").is_some());
+        assert!(validation::validate_timezone("PST").is_some());
+    }
+
+    #[test]
+    fn aws_credentials_missing_returns_false() {
+        let cfg = BTreeMap::new();
+        assert!(!has_aws_credentials_in(&cfg, None, None, None, None));
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            Some("AKIAONLYKEY"),
+            None,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn aws_credentials_env_or_config_returns_true() {
+        let mut cfg = BTreeMap::new();
+        assert!(has_aws_credentials_in(
+            &cfg,
+            Some("AKIA123456"),
+            Some("secret123"),
+            None,
+            None
+        ));
+        cfg.insert("AWS_ACCESS_KEY_ID".into(), "AKIA999".into());
+        cfg.insert("AWS_SECRET_ACCESS_KEY".into(), "sec999".into());
+        assert!(has_aws_credentials_in(&cfg, None, None, None, None));
+    }
+
+    #[test]
+    fn aws_credentials_file_detection() {
+        let cfg = BTreeMap::new();
+        let tmp = std::env::temp_dir().join("cloudrig_test_aws_creds");
+        std::fs::write(
+            &tmp,
+            "[default]\naws_access_key_id = AKIATEST\naws_secret_access_key = SECRET\n",
+        )
+        .unwrap();
+        assert!(has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+
+        std::fs::write(&tmp, "[default]\n# commented out\naws_access_key_id =\n").unwrap();
+        assert!(!has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn deps_readiness_computes_required_tools() {
+        assert_eq!(
+            compute_deps_readiness(&[]),
+            (false, "Checking...".to_string())
+        );
+
+        let deps = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "aws".into(),
+                installed: false,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&deps),
+            (true, "✓ 2/2 Ready".to_string())
+        );
+
+        let missing = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: false,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&missing),
+            (false, "1/2 Required Installed".to_string())
+        );
+
+        let broken = vec![
+            DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: true,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "Tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&broken),
+            (false, "1/2 Ready · Repair Needed".to_string())
+        );
+    }
+
+    #[test]
+    fn dirty_state_navigation_guard_and_provider_switch_flows() {
+        run_on_slint_thread(|ui| {
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl);
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            assert!(!state.get_has_unsaved_changes());
+            logic.invoke_request_tab_switch(5); // Config tab
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Simulate editing a GitHub token -> github-dirty & has-unsaved-changes
+            state.set_github_dirty(true);
+            assert!(state.get_has_unsaved_changes());
+
+            // Attempt tab switch -> blocked by modal
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Cancel -> stays on Config
+            logic.invoke_unsaved_modal_cancel();
+            assert!(!state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+
+            // Attempt config section switch -> blocked by modal
+            logic.invoke_request_config_section(1);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_config_section(), 0);
+            logic.invoke_unsaved_modal_cancel();
+
+            // Attempt provider switch -> blocked by modal
+            logic.invoke_select_provider(1);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_provider_index(), 0);
+
+            // Discard -> clears dirty flags & completes provider switch to AWS
+            logic.invoke_unsaved_modal_discard();
+            assert!(!state.get_unsaved_modal_open());
+            assert!(!state.get_has_unsaved_changes());
+            assert_eq!(state.get_provider_index(), 1);
+            assert!(state.get_setup_incomplete());
+        });
+    }
+
+    #[test]
+    fn unsaved_changes_modal_keyboard_trap_escape_and_activation() {
+        run_on_slint_thread(|ui| {
+            use slint::platform::{Key, WindowEvent};
+
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl);
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+
+            let press = |key: Key| {
+                let text: SharedString = key.into();
+                win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                win.dispatch_event(WindowEvent::KeyReleased { text });
+            };
+
+            // Open Config tab, dirty a field, and trigger Unsaved Changes modal
+            logic.invoke_request_tab_switch(5);
+            state.set_gcp_dirty(true);
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+
+            // Escape dismisses modal without switching tabs or clearing dirty flag
+            press(Key::Escape);
+            assert!(!state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+            assert!(state.get_gcp_dirty());
+
+            // Re-open modal -> initial focus is on Cancel; Backtab wraps to Save Changes,
+            // then Backtab moves to Discard, then Return activates Discard
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+            press(Key::Backtab); // Cancel -> Save Changes
+            press(Key::Backtab); // Save Changes -> Discard
+            press(Key::Tab); // Discard -> Save Changes
+            press(Key::Tab); // Save Changes -> Cancel
+            press(Key::Tab); // Cancel -> Discard
+            press(Key::Return);
+            assert!(!state.get_unsaved_modal_open());
+            assert!(!state.get_gcp_dirty());
+            assert_eq!(state.get_active_tab(), 0);
         });
     }
 

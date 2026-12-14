@@ -62,8 +62,8 @@ export struct ResourceRow {
 export global AppState {
     // App meta & navigation
     in-out property <string> app-version: "v0.5.6";
-    in-out property <int> active-tab: 0;          // 0=Home, 1=Machine, 2=Safety, 3=Spending, 4=Config, 5=Logs
-    in-out property <int> config-section: 0;      // 0=Settings, 1=Setup Wizard, 2=Tools & Updates
+    in-out property <int> active-tab: 0;          // 0=Home, 1=Setup, 2=Machine, 3=Safety, 4=Spending, 5=Config, 6=Logs
+    in-out property <int> config-section: 0;      // 0=Cloud & Streaming, 1=Tools & Updates
     in-out property <int> provider-index: 0;      // 0=GCP, 1=AWS
     in-out property <int> currency-index: 0;      // 0=MYR (RM), 1=USD ($)
 
@@ -92,6 +92,17 @@ export global AppState {
     in-out property <bool> own-dirty: false;
     in-out property <bool> streaming-dirty: false;
     in-out property <bool> safety-dirty: false;
+    in-out property <bool> github-dirty: false;
+    out property <bool> has-unsaved-changes: root.gcp-dirty || root.aws-dirty || root.windows-dirty || root.own-dirty || root.streaming-dirty || root.safety-dirty || root.github-dirty;
+
+    // Unsaved changes navigation guard modal
+    in-out property <bool> unsaved-modal-open: false;
+    in-out property <string> unsaved-modal-message: "You have unsaved configuration changes. Save them before leaving, or discard your edits?";
+
+    // Setup tab readiness state
+    in-out property <string> saved-tailscale-auth-key: "";
+    in-out property <bool> deps-all-ready: false;
+    in-out property <string> deps-status-text: "Checking...";
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
@@ -144,7 +155,7 @@ export global AppState {
     // Home — Pre-launch VM Spec Summary, Multi-VM & Resource Inventory
     in-out property <string> spec-os-text: "Linux (Ubuntu 22.04 + Steam)";
     in-out property <string> spec-machine-text: "Sync required";
-    in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games (pd-balanced)";
+    in-out property <string> spec-storage-text: "60 GB Boot + 100 GB Games (Balanced SSD)";
     in-out property <string> spec-stream-text: "STANDARD · 1920x1080 @ 60 FPS · 20 Mbps";
     in-out property <int> active-vm-count: 0;
     in-out property <[ActiveVmRow]> active-vms: [];
@@ -190,21 +201,21 @@ export global AppState {
     in-out property <[string]> gpu-count-options: [];
     in-out property <int> selected-gpu-count-index: -1;
     in-out property <[GpuPresetRow]> gpu-presets: [];
-    in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (reinstall.sh)
+    in-out property <int> vm-os-mode-index: 0; // 0=Linux, 1=Windows 11 Pro (Automated Setup)
     in-out property <string> win-dd-image-url: "";
     in-out property <string> win-password: "";
     in-out property <bool> show-win-password: false;
     in-out property <int> gcp-disk-type-index: 0; // 0=pd-balanced, 1=pd-ssd, 2=pd-standard
     in-out property <int> aws-disk-type-index: 0; // 0=gp3, 1=gp2, 2=io2
     in-out property <[string]> gcp-disk-type-options: [
-        "Balanced Persistent Disk (pd-balanced · RM 0.45/GB)",
-        "SSD Persistent Disk (pd-ssd · RM 0.76/GB)",
-        "Standard Persistent Disk (pd-standard · RM 0.18/GB)"
+        "Balanced SSD (RM 0.45/GB/mo)",
+        "Fast Performance SSD (RM 0.76/GB/mo)",
+        "Budget HDD (RM 0.18/GB/mo)"
     ];
     in-out property <[string]> aws-disk-type-options: [
-        "General Purpose SSD (gp3 · RM 0.36/GB)",
-        "General Purpose SSD (gp2 · RM 0.45/GB)",
-        "Provisioned IOPS SSD (io2 · RM 0.56/GB)"
+        "General Purpose SSD (RM 0.36/GB/mo)",
+        "Standard SSD (RM 0.45/GB/mo)",
+        "High-Speed IOPS SSD (RM 0.56/GB/mo)"
     ];
     in-out property <bool> use-spot: true;
     in-out property <string> gcp-disk-gb: "60";
@@ -220,6 +231,10 @@ export global AppState {
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
     in-out property <string> aws-daily-stop-cron: "0 4 * * *";
     in-out property <string> aws-timezone: "Asia/Kuala_Lumpur";
+    in-out property <int> daily-stop-time-index: 4;
+    in-out property <int> daily-stop-timezone-index: 0;
+    in-out property <bool> use-custom-cron: false;
+    in-out property <string> schedule-preview: "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur).";
     in-out property <string> safety-idle-error: "";
     in-out property <string> safety-max-session-error: "";
     in-out property <string> safety-cron-error: "";
@@ -239,7 +254,7 @@ export global AppState {
     in-out property <string> monthly-compute-text: "RM 30.80";
     in-out property <string> monthly-compute-sub: "RM 0.71/hr Spot";
     in-out property <string> monthly-disk-text: "RM 56.96";
-    in-out property <string> monthly-disk-sub: "160 GB pd-balanced";
+    in-out property <string> monthly-disk-sub: "160 GB Balanced SSD";
     in-out property <string> monthly-egress-text: "RM 0.00";
     in-out property <bool> monthly-egress-free: true;
     in-out property <string> monthly-egress-sub: "9.0 GB/hr (389 GB/mo @ 20 Mbps)";
@@ -297,6 +312,12 @@ export global AppState {
 export global AppLogic {
     callback select-provider(int);
     callback select-currency(int);
+    callback request-tab-switch(int);
+    callback request-config-section(int);
+    callback discard-unsaved-changes();
+    callback unsaved-modal-save();
+    callback unsaved-modal-discard();
+    callback unsaved-modal-cancel();
     callback sync-cloud();
     callback start-update();
     callback check-updates();
@@ -341,6 +362,10 @@ export global AppLogic {
 
     // Safety actions
     callback toggle-auto-stop(bool);
+    callback select-daily-stop-time(int);
+    callback select-daily-stop-timezone(int);
+    callback toggle-custom-cron(bool);
+    callback update-schedule-preview();
     callback validate-safety-fields();
     callback save-safety-settings();
     callback arm-daily-stop();
