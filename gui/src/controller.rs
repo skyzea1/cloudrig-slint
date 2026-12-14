@@ -9,6 +9,7 @@ use crate::state::{
     GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
+use crate::validation;
 use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
@@ -502,7 +503,6 @@ impl AppController {
                 backend::fetch_deps(ctrl.tx.clone());
                 backend::fetch_status(ctrl.tx.clone(), ctrl.provider);
                 backend::fetch_gcp_discover(ctrl.tx.clone());
-                backend::fetch_snapshots(ctrl.tx.clone());
             }
 
             updater::check_for_updates(
@@ -1105,11 +1105,17 @@ impl AppController {
             logic.on_select_daily_stop_time(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let hour = idx.clamp(0, 23);
+                    let cron = format!("0 {hour} * * *");
                     let state = ui.global::<AppState>();
-                    state.set_gcp_daily_stop_time_index(hour);
-                    state.set_gcp_daily_stop_cron(format!("0 {hour} * * *").into());
+                    state.set_daily_stop_time_index(hour);
+                    let c = ctrl.borrow();
+                    match c.provider {
+                        Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                        Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                    }
                     state.set_safety_dirty(true);
-                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
                 }
             });
         }
@@ -1117,15 +1123,20 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_select_gcp_timezone(move |idx| {
+            logic.on_select_daily_stop_timezone(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let state = ui.global::<AppState>();
-                    state.set_gcp_timezone_index(idx);
+                    state.set_daily_stop_timezone_index(idx);
+                    let c = ctrl.borrow();
                     if let Some(&tz) = PRESET_TIMEZONES.get(idx as usize) {
-                        state.set_gcp_timezone(tz.into());
+                        match c.provider {
+                            Provider::Gcp => state.set_gcp_timezone(tz.into()),
+                            Provider::Aws => state.set_aws_timezone(tz.into()),
+                        }
                     }
                     state.set_safety_dirty(true);
-                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
                 }
             });
         }
@@ -1136,20 +1147,34 @@ impl AppController {
             logic.on_toggle_custom_cron(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let state = ui.global::<AppState>();
-                    state.set_gcp_use_custom_cron(enabled);
+                    state.set_use_custom_cron(enabled);
+                    let c = ctrl.borrow();
                     if !enabled {
-                        let raw_cron = state.get_gcp_daily_stop_cron().to_string();
+                        let (raw_cron, raw_tz) = match c.provider {
+                            Provider::Gcp => (
+                                state.get_gcp_daily_stop_cron().to_string(),
+                                state.get_gcp_timezone().to_string(),
+                            ),
+                            Provider::Aws => (
+                                state.get_aws_daily_stop_cron().to_string(),
+                                state.get_aws_timezone().to_string(),
+                            ),
+                        };
                         if let Some(hour) = parse_standard_daily_hour(&raw_cron) {
-                            state.set_gcp_daily_stop_time_index(hour);
+                            state.set_daily_stop_time_index(hour);
                         } else {
-                            let hour = state.get_gcp_daily_stop_time_index().clamp(0, 23);
-                            state.set_gcp_daily_stop_cron(format!("0 {hour} * * *").into());
+                            let hour = state.get_daily_stop_time_index().clamp(0, 23);
+                            let cron = format!("0 {hour} * * *");
+                            match c.provider {
+                                Provider::Gcp => state.set_gcp_daily_stop_cron(cron.into()),
+                                Provider::Aws => state.set_aws_daily_stop_cron(cron.into()),
+                            }
                         }
-                        let raw_tz = state.get_gcp_timezone().to_string();
-                        state.set_gcp_timezone_index(timezone_index_from_iana(&raw_tz));
+                        state.set_daily_stop_timezone_index(timezone_index_from_iana(&raw_tz));
                     }
                     state.set_safety_dirty(true);
-                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
                 }
             });
         }
@@ -1159,7 +1184,19 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_update_schedule_preview(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow().sync_safety_schedule_preview(&ui);
+                    let c = ctrl.borrow();
+                    c.sync_safety_schedule_preview(&ui);
+                    c.validate_safety_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_safety_fields(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().validate_safety_inputs(&ui);
                 }
             });
         }
@@ -1197,13 +1234,9 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
-            logic.on_arm_gcp_daily_stop(move || {
+            logic.on_arm_daily_stop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "watchdog".into()],
-                        "Arm GCP Daily Stop",
-                    );
+                    ctrl.borrow_mut().arm_daily_stop(&ui);
                 }
             });
         }
@@ -1406,7 +1439,6 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.save_all_settings(&ui);
-                    c.refresh_all(&ui);
                 }
             });
         }
@@ -1783,19 +1815,12 @@ impl AppController {
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
-            BackendEvent::SnapshotsLoaded(snaps) => {
-                self.snapshots = snaps;
-                self.sync_storage_models(ui);
-                self.sync_multi_vm_and_inventory(ui);
-            }
             BackendEvent::GcpDiscovered(disc) => {
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
                 }
-                if !disc.snapshots.is_empty() {
-                    self.snapshots = disc.snapshots.clone();
-                }
+                self.snapshots = disc.snapshots.clone();
                 self.gcp_disc = Some(disc);
                 self.sync_region_model(ui);
                 self.sync_gpu_presets(ui);
@@ -2071,6 +2096,7 @@ impl AppController {
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
+        self.sync_safety_schedule_controls(ui);
         self.refresh_all(ui);
     }
 
@@ -2099,7 +2125,6 @@ impl AppController {
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone());
-                backend::fetch_snapshots(self.tx.clone());
             }
             Provider::Aws => {
                 backend::fetch_aws_discover(self.tx.clone());
@@ -2131,7 +2156,9 @@ impl AppController {
             | "GAME_IDLE_MIN"
             | "GAME_MAX_SESSION_HOURS"
             | "GCP_DAILY_STOP_CRON"
-            | "GCP_TIMEZONE" => Some(ConfigSection::Safety),
+            | "GCP_TIMEZONE"
+            | "AWS_DAILY_STOP_CRON"
+            | "AWS_TIMEZONE" => Some(ConfigSection::Safety),
             _ => None,
         }
     }
@@ -2756,6 +2783,8 @@ impl AppController {
             max_session_hours: state.get_game_max_session_hours().to_string(),
             gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
             gcp_timezone: state.get_gcp_timezone().to_string(),
+            aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
+            aws_timezone: state.get_aws_timezone().to_string(),
         }
     }
 
@@ -2817,30 +2846,83 @@ impl AppController {
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
-    fn save_safety_settings(&mut self, ui: &AppWindow) {
+    fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
         let state = ui.global::<AppState>();
-        if self.provider == Provider::Gcp {
-            let cron = state.get_gcp_daily_stop_cron().trim().to_string();
-            let tz = state.get_gcp_timezone().trim().to_string();
-            if let Err(err) = validate_cron_expr(&cron) {
-                state.set_banner_ok(false);
-                state.set_banner_text(err.clone().into());
-                self.show_toast(ui, false, err);
-                return;
-            }
-            if let Err(err) = validate_iana_timezone(&tz) {
-                state.set_banner_ok(false);
-                state.set_banner_text(err.clone().into());
-                self.show_toast(ui, false, err);
-                return;
-            }
-        }
-        let entries = settings::serialize_safety_settings(
+        let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
+        let max_err = validation::validate_max_session_hours(&state.get_game_max_session_hours());
+        let (cron_val, tz_val, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let cron_err = validation::validate_cron(&cron_val, is_aws);
+        let tz_err = validation::validate_timezone(&tz_val);
+
+        let has_errors =
+            idle_err.is_some() || max_err.is_some() || cron_err.is_some() || tz_err.is_some();
+        state.set_safety_idle_error(idle_err.unwrap_or_default().into());
+        state.set_safety_max_session_error(max_err.unwrap_or_default().into());
+        state.set_safety_cron_error(cron_err.unwrap_or_default().into());
+        state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
+        state.set_safety_has_errors(has_errors);
+        !has_errors
+    }
+
+    fn collect_safety_entries(&self, ui: &AppWindow) -> Vec<(String, String)> {
+        let state = ui.global::<AppState>();
+        settings::serialize_safety_settings(
             &Self::safety_settings_from_state(&state),
             self.provider == Provider::Gcp,
-        );
+            self.provider == Provider::Aws,
+        )
+    }
+
+    fn save_safety_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        let entries = self.collect_safety_entries(ui);
         self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
+    }
+
+    fn arm_daily_stop(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before arming the daily stop schedule.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        if !self.backend_ok || self.busy || self.pending_action.is_some() {
+            return;
+        }
+        let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
+        let label = format!("Arm {} Daily Stop", self.provider.short_label());
+        let entries = self.collect_safety_entries(ui);
+        let state = ui.global::<AppState>();
+        let has_unsaved_diff = state.get_safety_dirty()
+            || entries
+                .iter()
+                .any(|(k, v)| self.config.get(k).map(|s| s.trim()) != Some(v.as_str()));
+
+        if has_unsaved_diff {
+            state.set_safety_dirty(true);
+        }
+        self.start_action(ui, args, &label);
     }
 
     fn save_all_settings(&mut self, ui: &AppWindow) {
@@ -2848,23 +2930,15 @@ impl AppController {
     }
 
     fn save_all_settings_with_refresh(&mut self, ui: &AppWindow, refresh_cloud: bool) {
-        let state = ui.global::<AppState>();
-        if self.provider == Provider::Gcp {
-            let gcp_cron = state.get_gcp_daily_stop_cron().trim().to_string();
-            let gcp_tz = state.get_gcp_timezone().trim().to_string();
-            if let Err(err) = validate_cron_expr(&gcp_cron) {
-                state.set_banner_ok(false);
-                state.set_banner_text(err.clone().into());
-                self.show_toast(ui, false, err);
-                return;
-            }
-            if let Err(err) = validate_iana_timezone(&gcp_tz) {
-                state.set_banner_ok(false);
-                state.set_banner_text(err.clone().into());
-                self.show_toast(ui, false, err);
-                return;
-            }
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before saving.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
         }
+        let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
             provider: self.provider,
@@ -2994,18 +3068,11 @@ impl AppController {
             ));
             state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
             state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
-            let cron_val = get("GCP_DAILY_STOP_CRON", "0 4 * * *");
-            let tz_val = get("GCP_TIMEZONE", "Asia/Kuala_Lumpur");
-            state.set_gcp_daily_stop_cron(cron_val.clone().into());
-            state.set_gcp_timezone(tz_val.clone().into());
-            if let Some(hour) = parse_standard_daily_hour(&cron_val) {
-                state.set_gcp_use_custom_cron(false);
-                state.set_gcp_daily_stop_time_index(hour);
-            } else {
-                state.set_gcp_use_custom_cron(true);
-            }
-            state.set_gcp_timezone_index(timezone_index_from_iana(&tz_val));
-            self.sync_safety_schedule_preview(ui);
+            state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
+            state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
+            self.sync_safety_schedule_controls(ui);
         }
         let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
         if !gh.is_empty() {
@@ -3062,12 +3129,46 @@ impl AppController {
         settings::is_spot_enabled(self.provider, &self.config)
     }
 
+    fn sync_safety_schedule_controls(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (cron_val, tz_val) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+            ),
+        };
+        if let Some(hour) = parse_standard_daily_hour(&cron_val) {
+            state.set_use_custom_cron(false);
+            state.set_daily_stop_time_index(hour);
+        } else {
+            state.set_use_custom_cron(true);
+        }
+        state.set_daily_stop_timezone_index(timezone_index_from_iana(&tz_val));
+        self.sync_safety_schedule_preview(ui);
+        self.validate_safety_inputs(ui);
+    }
+
     fn sync_safety_schedule_preview(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let cron = state.get_gcp_daily_stop_cron().to_string();
-        let tz = state.get_gcp_timezone().to_string();
-        let preview = format_schedule_preview(&cron, &tz);
-        state.set_gcp_schedule_preview(preview.into());
+        let (cron, tz, is_aws) = match self.provider {
+            Provider::Gcp => (
+                state.get_gcp_daily_stop_cron().to_string(),
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+            Provider::Aws => (
+                state.get_aws_daily_stop_cron().to_string(),
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+        };
+        let preview =
+            format_schedule_preview_for_provider(&cron, &tz, self.provider.short_label(), is_aws);
+        state.set_schedule_preview(preview.into());
     }
 
     fn disk_rate_and_label(&self, ui: &AppWindow) -> (f64, &'static str) {
@@ -4914,58 +5015,12 @@ fn format_12h_time(hour: i32, minute: u32) -> String {
     format!("{h12}:{minute:02} {meridiem}")
 }
 
-fn validate_cron_expr(cron: &str) -> Result<(), String> {
-    let trimmed = cron.trim();
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() != 5 {
-        return Err(
-            "Invalid daily stop schedule: enter a 5-field cron expression (e.g. \"0 4 * * *\")."
-                .into(),
-        );
-    }
-    for part in &parts {
-        if part.is_empty()
-            || !part
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '*' | '/' | '-' | ','))
-        {
-            return Err(
-                "Invalid daily stop schedule: use numbers and *, /, -, , only (e.g. \"0 4 * * *\")."
-                    .into(),
-            );
-        }
-    }
-    if let Ok(m) = parts[0].parse::<u32>() {
-        if m > 59 {
-            return Err("Invalid daily stop schedule: minute must be between 0 and 59.".into());
-        }
-    }
-    if let Ok(h) = parts[1].parse::<u32>() {
-        if h > 23 {
-            return Err("Invalid daily stop schedule: hour must be between 0 and 23.".into());
-        }
-    }
-    Ok(())
-}
-
-fn validate_iana_timezone(tz: &str) -> Result<(), String> {
-    let trimmed = tz.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_whitespace)
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
-        || (!trimmed.eq_ignore_ascii_case("UTC") && !trimmed.contains('/'))
-    {
-        return Err(
-            "Invalid timezone: pick a timezone or enter an IANA name like \"Asia/Kuala_Lumpur\"."
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn format_schedule_preview(cron: &str, tz: &str) -> String {
+fn format_schedule_preview_for_provider(
+    cron: &str,
+    tz: &str,
+    provider_label: &str,
+    is_aws: bool,
+) -> String {
     let tz_clean = tz.trim();
     let tz_display = if tz_clean.is_empty() {
         "timezone not set"
@@ -4973,7 +5028,7 @@ fn format_schedule_preview(cron: &str, tz: &str) -> String {
         tz_clean
     };
     let trimmed = cron.trim();
-    if validate_cron_expr(trimmed).is_err() {
+    if validation::validate_cron(trimmed, is_aws).is_some() {
         return "Schedule preview: Enter a valid 5-field cron expression (e.g. 0 4 * * *).".into();
     }
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -4985,10 +5040,17 @@ fn format_schedule_preview(cron: &str, tz: &str) -> String {
             && (0..=23).contains(&hour)
         {
             let t = format_12h_time(hour, min);
-            return format!("Schedule preview: Stops your GCP VM every day at {t} ({tz_display}).");
+            return format!(
+                "Schedule preview: Stops your {provider_label} VM every day at {t} ({tz_display})."
+            );
         }
     }
     format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
+}
+
+#[cfg(test)]
+fn format_schedule_preview(cron: &str, tz: &str) -> String {
+    format_schedule_preview_for_provider(cron, tz, "GCP", false)
 }
 
 /// Parses an RFC 3339 timestamp (e.g. `2026-12-12T18:15:30Z`,
@@ -5158,9 +5220,11 @@ mod tests {
     use std::fs;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TestPlatform;
 
@@ -5207,6 +5271,403 @@ mod tests {
         let mut ctrl = AppController::new();
         ctrl.backend_ok = true;
         ctrl
+    }
+
+    struct FakeBackend {
+        dir: PathBuf,
+        slots_dir: PathBuf,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "cloudrig-gui-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            let slots_dir = dir.join("slots");
+            std::fs::create_dir_all(&slots_dir).expect("create temp slots dir");
+
+            #[cfg(unix)]
+            let script_path = {
+                use std::os::unix::fs::PermissionsExt;
+                let p = dir.join("cloudrig");
+                let script = format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "cloudrig test"
+    exit 0
+fi
+if [ ! -d "{slots}" ]; then
+    exit 0
+fi
+n=0
+while [ "$n" -lt 500 ]; do
+    n=$((n + 1))
+    slot="{slots}/s$n"
+    if mkdir "$slot" 2>/dev/null; then
+        printf '%s\n' "$*" > "$slot/cmd.tmp"
+        mv "$slot/cmd.tmp" "$slot/cmd.txt"
+        break
+    fi
+done
+if [ "$1" = "gcp" ] && [ "$2" = "status" ]; then
+    echo '{{"state":"STOPPED"}}'
+    exit 0
+fi
+if [ "$1" = "gcp" ] && [ "$2" = "discover" ]; then
+    echo '{{"zones":[],"presets":[],"instances":[],"disks":[],"snapshots":[]}}'
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "set" ]; then
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "path" ]; then
+    echo ".env"
+    exit 0
+fi
+if [ "$1" = "config" ] && [ "$2" = "list" ]; then
+    echo '{{}}'
+    exit 0
+fi
+if [ "$1" = "deps" ]; then
+    echo '[]'
+    exit 0
+fi
+exit 0
+"#,
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend script");
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).expect("chmod fake backend");
+                p
+            };
+
+            #[cfg(windows)]
+            let script_path = {
+                let p = dir.join("cloudrig.cmd");
+                let script = format!(
+                    "@echo off\r\n\
+if \"%1\"==\"--version\" (echo cloudrig test & exit /b 0)\r\n\
+if not exist \"{slots}\" exit /b 0\r\n\
+set /a _n=0\r\n\
+:pick_slot\r\n\
+set /a _n+=1\r\n\
+mkdir \"{slots}\\s%_n%\" 2>nul\r\n\
+if not errorlevel 1 goto got_slot\r\n\
+if %_n% LSS 500 goto pick_slot\r\n\
+exit /b 0\r\n\
+:got_slot\r\n\
+>\"{slots}\\s%_n%\\cmd.tmp\" echo %*\r\n\
+move /y \"{slots}\\s%_n%\\cmd.tmp\" \"{slots}\\s%_n%\\cmd.txt\" >nul\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"status\" (echo {{\"state\":\"STOPPED\"}} & exit /b 0)\r\n\
+if \"%1\"==\"gcp\" if \"%2\"==\"discover\" (echo {{\"zones\":[],\"presets\":[],\"instances\":[],\"disks\":[],\"snapshots\":[]}} & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"set\" (exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"path\" (echo .env & exit /b 0)\r\n\
+if \"%1\"==\"config\" if \"%2\"==\"list\" (echo {{}} & exit /b 0)\r\n\
+if \"%1\"==\"deps\" (echo [] & exit /b 0)\r\n\
+exit /b 0\r\n",
+                    slots = slots_dir.display()
+                );
+                std::fs::write(&p, script).expect("write fake backend cmd");
+                p
+            };
+
+            backend::set_test_backend_override(Some(script_path));
+            Self { dir, slots_dir }
+        }
+
+        fn clear_log(&self) {
+            if let Ok(entries) = std::fs::read_dir(&self.slots_dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        fn invocations(&self) -> Vec<String> {
+            let mut entries: Vec<(u64, PathBuf)> = std::fs::read_dir(&self.slots_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    let idx = s.strip_prefix('s')?.parse::<u64>().ok()?;
+                    Some((idx, entry.path().join("cmd.txt")))
+                })
+                .collect();
+            entries.sort_by_key(|(idx, _)| *idx);
+            entries
+                .into_iter()
+                .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+
+        fn wait_for_invocations(&self, expected: usize, timeout: Duration) -> Vec<String> {
+            let start = Instant::now();
+            loop {
+                let list = self.invocations();
+                if list.len() >= expected || start.elapsed() >= timeout {
+                    return list;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+
+    impl Drop for FakeBackend {
+        fn drop(&mut self) {
+            backend::set_test_backend_override(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn gcp_discovered_replaces_snapshots_unconditionally_on_empty_list() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+
+            let initial_disc = GcpDiscovery {
+                snapshots: vec![SnapshotInfo {
+                    name: "snap-old".into(),
+                    disk_size_gb: "100".into(),
+                    status: "READY".into(),
+                    created_at: "2026-01-01".into(),
+                }],
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(initial_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(ctrl.snapshots.len(), 1);
+            assert_eq!(state.get_snapshot_rows().row_count(), 1);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                1
+            );
+
+            let empty_disc = GcpDiscovery {
+                snapshots: Vec::new(),
+                ..Default::default()
+            };
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered(empty_disc))
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                ctrl.snapshots.is_empty(),
+                "empty GcpDiscovery.snapshots should clear stale snapshots"
+            );
+            assert_eq!(state.get_snapshot_rows().row_count(), 0);
+            assert_eq!(
+                state
+                    .get_resource_inventory()
+                    .iter()
+                    .filter(|r| r.kind.as_str() == "Snapshot")
+                    .count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn gcp_refresh_all_spawns_two_subprocesses_and_no_snapshot_list() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok, "fake backend should be detected");
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            ctrl.refresh_all(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            // Brief settle window to ensure no redundant 3rd subprocess is spawned
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "GCP refresh_all should spawn exactly 2 subprocesses (status + discover), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(
+                !cmds.iter().any(|c| c.contains("snapshot")),
+                "GCP refresh_all must not spawn gcp snapshot list, got: {cmds:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn settings_saved_gates_single_refresh_wave() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let mut ctrl = AppController::new();
+            assert!(ctrl.backend_ok);
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            // Failed save must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: false,
+                    message: "Failed to save".into(),
+                    detail: "exit status 1".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "failed SettingsSaved must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=false must not trigger cloud refresh
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "windows".into(),
+                    ok: true,
+                    message: "Saved".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: false,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fake.invocations().is_empty(),
+                "SettingsSaved with refresh_cloud=false must not trigger refresh_all"
+            );
+
+            // Successful save with refresh_cloud=true triggers exactly one refresh wave (2 subprocesses)
+            ctrl.tx
+                .send(BackendEvent::SettingsSaved {
+                    section: "all".into(),
+                    ok: true,
+                    message: "All settings saved to .env".into(),
+                    detail: "Saved".into(),
+                    refresh_cloud: true,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            let _ = fake.wait_for_invocations(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let cmds = fake.invocations();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                cmds.len(),
+                2,
+                "SettingsSaved(ok=true, refresh_cloud=true) should trigger 1 refresh wave (2 subprocesses), got: {cmds:?}"
+            );
+            assert!(cmds.iter().any(|c| c == "gcp status --json"));
+            assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+            assert!(!cmds.iter().any(|c| c.contains("snapshot")));
+        });
+    }
+
+    #[test]
+    fn save_and_sync_cloud_runs_single_sync_wave_after_save() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let ctrl = Rc::new(RefCell::new(AppController::new()));
+            assert!(ctrl.borrow().backend_ok);
+            ctrl.borrow_mut().provider = Provider::Gcp;
+            AppController::bind_callbacks(&ui, &ctrl);
+            fake.clear_log();
+
+            // Trigger the wizard's Save & Sync Cloud callback
+            ui.global::<AppLogic>().invoke_save_and_sync_cloud();
+
+            // Wait for the async `config set --json ...` subprocess to run
+            let pre_poll_cmds = fake.wait_for_invocations(1, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(150));
+            let pre_poll_cmds = if fake.invocations().len() > pre_poll_cmds.len() {
+                fake.invocations()
+            } else {
+                pre_poll_cmds
+            };
+
+            assert_eq!(
+                pre_poll_cmds.len(),
+                1,
+                "on_save_and_sync_cloud must not start a pre-save sync wave before SettingsSaved, got: {pre_poll_cmds:?}"
+            );
+            assert!(
+                pre_poll_cmds[0].starts_with("config set --json"),
+                "expected config set command, got: {:?}",
+                pre_poll_cmds[0]
+            );
+
+            // Now poll events so SettingsSaved triggers the single post-save refresh_all wave
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if fake.invocations().len() >= 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_cmds = fake.invocations();
+            assert_eq!(
+                all_cmds.len(),
+                3,
+                "Save & Sync Cloud should run 1 config set + 1 sync wave (status + discover), got: {all_cmds:?}"
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| c.starts_with("config set --json"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp status --json")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                all_cmds
+                    .iter()
+                    .filter(|c| *c == "gcp discover --json")
+                    .count(),
+                1
+            );
+            assert!(
+                !all_cmds.iter().any(|c| c.contains("snapshot")),
+                "Save & Sync Cloud must not spawn gcp snapshot list, got: {all_cmds:?}"
+            );
+        });
     }
 
     fn fixed_ts() -> String {
@@ -5291,19 +5752,20 @@ mod tests {
 
     #[test]
     fn validates_cron_and_timezone_inputs() {
-        assert!(validate_cron_expr("0 4 * * *").is_ok());
-        assert!(validate_cron_expr("15 2 * * 1-5").is_ok());
-        assert!(validate_cron_expr("0 4 * *").is_err());
-        assert!(validate_cron_expr("60 4 * * *").is_err());
-        assert!(validate_cron_expr("0 25 * * *").is_err());
-        assert!(validate_cron_expr("0 4 * * MON;rm").is_err());
+        assert!(validation::validate_cron("0 4 * * *", false).is_none());
+        assert!(validation::validate_cron("15 2 * * 1-5", false).is_none());
+        assert!(validation::validate_cron("0 4 * * *", true).is_none());
+        assert!(validation::validate_cron("0 4 * *", false).is_some());
+        assert!(validation::validate_cron("60 4 * * *", false).is_some());
+        assert!(validation::validate_cron("0 25 * * *", false).is_some());
+        assert!(validation::validate_cron("0 4 * * MON;rm", false).is_some());
 
-        assert!(validate_iana_timezone("Asia/Kuala_Lumpur").is_ok());
-        assert!(validate_iana_timezone("UTC").is_ok());
-        assert!(validate_iana_timezone("America/Argentina/Buenos_Aires").is_ok());
-        assert!(validate_iana_timezone("").is_err());
-        assert!(validate_iana_timezone("Kuala Lumpur").is_err());
-        assert!(validate_iana_timezone("PST").is_err());
+        assert!(validation::validate_timezone("Asia/Kuala_Lumpur").is_none());
+        assert!(validation::validate_timezone("UTC").is_none());
+        assert!(validation::validate_timezone("America/Argentina/Buenos_Aires").is_none());
+        assert!(validation::validate_timezone("").is_some());
+        assert!(validation::validate_timezone("Kuala Lumpur").is_some());
+        assert!(validation::validate_timezone("PST").is_some());
     }
 
     #[test]
@@ -6526,6 +6988,62 @@ mod tests {
                 Some("120")
             );
             assert!(ctrl_rc.borrow().busy);
+        });
+    }
+
+    #[test]
+    fn arm_daily_stop_uses_pending_action_pipeline() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Invalid cron must fail validation without queuing pending_action
+            state.set_gcp_daily_stop_cron("bad cron".into());
+            ctrl.arm_daily_stop(&ui);
+            assert!(ctrl.pending_action.is_none());
+            assert!(!ctrl.busy);
+            assert!(state.get_safety_has_errors());
+
+            // Valid dirty safety settings queue save-then-act via pending_action
+            state.set_gcp_daily_stop_cron("30 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            state.set_safety_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.arm_daily_stop(&ui);
+            ctrl.rx = Some(rx);
+
+            assert!(ctrl.busy);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "watchdog".into()],
+                    label: "Arm GCP Daily Stop".into(),
+                })
+            );
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
+
+            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.pending_action.is_none());
+            assert!(!state.get_safety_dirty());
+            assert!(ctrl.busy);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Arm GCP Daily Stop..."
+            );
         });
     }
 }

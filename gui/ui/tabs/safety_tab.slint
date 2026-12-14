@@ -79,17 +79,45 @@ export component SafetyTab inherits VerticalLayout {
                 alignment: start;
 
                 Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-idle-min; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 84px;
+                    height: 34px;
+                    text <=> AppState.game-idle-min;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
 
                 Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit { width: 84px; height: 34px; text <=> AppState.game-max-session-hours; edited => { AppState.safety-dirty = true; } }
+                LineEdit {
+                    width: 84px;
+                    height: 34px;
+                    text <=> AppState.game-max-session-hours;
+                    edited => {
+                        AppState.safety-dirty = true;
+                        AppLogic.validate-safety-fields();
+                    }
+                }
+            }
+            if AppState.safety-idle-error != "" : Text {
+                text: AppState.safety-idle-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-max-session-error != "" : Text {
+                text: AppState.safety-max-session-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 
-        if AppState.provider-index == 0 : Divider { }
+        Divider { }
 
-        // Layer 3 (GCP-only)
-        if AppState.provider-index == 0 : VerticalLayout {
+        // Layer 3 (GCP & AWS Cloud-Side Daily Forced Stop)
+        VerticalLayout {
             spacing: 10px;
             alignment: start;
 
@@ -99,8 +127,16 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-body;
                 font-weight: 700;
             }
+            Text {
+                text: AppState.provider-index == 0
+                    ? "Automatically stops your GCP VM at the scheduled time every day, even if your PC is off."
+                    : "Automatically stops your AWS VM at the scheduled time every day using AWS cloud scheduling, even if your PC is off.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
 
-            if !AppState.gcp-use-custom-cron : VerticalLayout {
+            if !AppState.use-custom-cron : VerticalLayout {
                 spacing: 8px;
 
                 HorizontalLayout {
@@ -126,7 +162,7 @@ export component SafetyTab inherits VerticalLayout {
                                 "04:00 PM", "05:00 PM", "06:00 PM", "07:00 PM",
                                 "08:00 PM", "09:00 PM", "10:00 PM", "11:00 PM"
                             ];
-                            current-index <=> AppState.gcp-daily-stop-time-index;
+                            current-index <=> AppState.daily-stop-time-index;
                             selected => { AppLogic.select-daily-stop-time(self.current-index); }
                         }
                     }
@@ -160,8 +196,8 @@ export component SafetyTab inherits VerticalLayout {
                                 "UTC (UTC+0)",
                                 "Custom timezone..."
                             ];
-                            current-index <=> AppState.gcp-timezone-index;
-                            selected => { AppLogic.select-gcp-timezone(self.current-index); }
+                            current-index <=> AppState.daily-stop-timezone-index;
+                            selected => { AppLogic.select-daily-stop-timezone(self.current-index); }
                         }
                     }
 
@@ -171,13 +207,13 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
-                            clicked => { AppLogic.arm-gcp-daily-stop(); }
+                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
                 }
 
-                if AppState.gcp-timezone-index == 15 : HorizontalLayout {
+                if AppState.daily-stop-timezone-index == 15 : HorizontalLayout {
                     spacing: Theme.space-sm;
                     alignment: start;
 
@@ -187,7 +223,7 @@ export component SafetyTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         vertical-alignment: center;
                     }
-                    LineEdit {
+                    if AppState.provider-index == 0 : LineEdit {
                         width: 220px;
                         height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
@@ -197,10 +233,20 @@ export component SafetyTab inherits VerticalLayout {
                             AppLogic.update-schedule-preview();
                         }
                     }
+                    if AppState.provider-index == 1 : LineEdit {
+                        width: 220px;
+                        height: 32px;
+                        placeholder-text: "e.g. Europe/Paris";
+                        text <=> AppState.aws-timezone;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
+                        }
+                    }
                 }
             }
 
-            if AppState.gcp-use-custom-cron : VerticalLayout {
+            if AppState.use-custom-cron : VerticalLayout {
                 spacing: 6px;
 
                 HorizontalLayout {
@@ -216,10 +262,19 @@ export component SafetyTab inherits VerticalLayout {
                             font-size: Theme.font-xs;
                             font-weight: 600;
                         }
-                        LineEdit {
+                        if AppState.provider-index == 0 : LineEdit {
                             height: 34px;
                             placeholder-text: "0 4 * * *";
                             text <=> AppState.gcp-daily-stop-cron;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                        if AppState.provider-index == 1 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "0 4 * * *";
+                            text <=> AppState.aws-daily-stop-cron;
                             edited => {
                                 AppState.safety-dirty = true;
                                 AppLogic.update-schedule-preview();
@@ -236,10 +291,19 @@ export component SafetyTab inherits VerticalLayout {
                             font-size: Theme.font-xs;
                             font-weight: 600;
                         }
-                        LineEdit {
+                        if AppState.provider-index == 0 : LineEdit {
                             height: 34px;
                             placeholder-text: "Asia/Kuala_Lumpur";
                             text <=> AppState.gcp-timezone;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                        if AppState.provider-index == 1 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "Asia/Kuala_Lumpur";
+                            text <=> AppState.aws-timezone;
                             edited => {
                                 AppState.safety-dirty = true;
                                 AppLogic.update-schedule-preview();
@@ -253,8 +317,8 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
-                            clicked => { AppLogic.arm-gcp-daily-stop(); }
+                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
                 }
@@ -282,7 +346,7 @@ export component SafetyTab inherits VerticalLayout {
                     padding-bottom: 8px;
 
                     Text {
-                        text: AppState.gcp-schedule-preview;
+                        text: AppState.schedule-preview;
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
@@ -295,8 +359,20 @@ export component SafetyTab inherits VerticalLayout {
             CheckBox {
                 height: 26px;
                 text: "Use custom cron schedule (advanced)";
-                checked <=> AppState.gcp-use-custom-cron;
+                checked <=> AppState.use-custom-cron;
                 toggled => { AppLogic.toggle-custom-cron(self.checked); }
+            }
+            if AppState.safety-cron-error != "" : Text {
+                text: AppState.safety-cron-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+            if AppState.safety-timezone-error != "" : Text {
+                text: AppState.safety-timezone-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 
@@ -305,7 +381,7 @@ export component SafetyTab inherits VerticalLayout {
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !AppState.safety-has-errors;
                 clicked => { AppLogic.save-safety-settings(); }
             }
         }

@@ -180,10 +180,17 @@ export global AppState {
     in-out property <string> game-max-session-hours: "6";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
-    in-out property <int> gcp-daily-stop-time-index: 4;
-    in-out property <int> gcp-timezone-index: 0;
-    in-out property <bool> gcp-use-custom-cron: false;
-    in-out property <string> gcp-schedule-preview: "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur).";
+    in-out property <string> aws-daily-stop-cron: "0 4 * * *";
+    in-out property <string> aws-timezone: "Asia/Kuala_Lumpur";
+    in-out property <int> daily-stop-time-index: 4;
+    in-out property <int> daily-stop-timezone-index: 0;
+    in-out property <bool> use-custom-cron: false;
+    in-out property <string> schedule-preview: "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur).";
+    in-out property <string> safety-idle-error: "";
+    in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-cron-error: "";
+    in-out property <string> safety-timezone-error: "";
+    in-out property <bool> safety-has-errors: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -297,11 +304,12 @@ export global AppLogic {
     // Safety actions
     callback toggle-auto-stop(bool);
     callback select-daily-stop-time(int);
-    callback select-gcp-timezone(int);
+    callback select-daily-stop-timezone(int);
     callback toggle-custom-cron(bool);
     callback update-schedule-preview();
+    callback validate-safety-fields();
     callback save-safety-settings();
-    callback arm-gcp-daily-stop();
+    callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();
 
