@@ -6955,6 +6955,9 @@ pub(crate) fn estimate_vm_hourly_usd(
 }
 
 #[cfg(test)]
+pub(crate) use tests::run_on_slint_thread;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::{AwsPreset, GcpPreset};
@@ -7019,7 +7022,7 @@ mod tests {
         }
     }
 
-    fn run_on_slint_thread<F>(f: F)
+    pub(crate) fn run_on_slint_thread<F>(f: F)
     where
         F: FnOnce(AppWindow) + Send + 'static,
     {
