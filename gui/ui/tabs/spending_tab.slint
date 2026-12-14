@@ -1,7 +1,7 @@
 import { ComboBox, Slider } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, ActionButton, MetricTile } from "../components.slint";
+import { Card, SectionHeading, StatusPill, ActionButton, MetricTile } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -103,6 +103,177 @@ export component SpendingTab inherits VerticalLayout {
             color: Theme.text-muted;
             font-size: Theme.font-xs;
             wrap: word-wrap;
+        }
+    }
+
+    // Multi-VM Tracker Card (Relocated from HomeTab — Selectable VMs + Per-VM Cost Estimation)
+    Card {
+        accessible-title: "Cloud VMs (\{AppState.provider-short})";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                SectionHeading {
+                    text: "Cloud VMs (\{AppState.provider-short})";
+                    level: 3;
+                }
+                StatusPill {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} Running";
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
+                        : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
+                        : (AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input);
+                }
+            }
+
+            Text {
+                text: "Use top-bar Sync Cloud to refresh";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+        }
+
+        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+            text: "Syncing \{AppState.provider-short} cloud VMs...";
+            color: Theme.accent-sky;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length == 0 : Text {
+            text: "No cloud VMs found in your \{AppState.provider-short} account. Create a VM from Home or click Sync Cloud in the top bar.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        for vm in AppState.active-vms : Rectangle {
+            background: vm.selected ? Theme.accent-sky-soft : Theme.bg-input;
+            border-color: vm.selected ? Theme.accent-sky : (vm.running ? Theme.accent-green : Theme.border-subtle);
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: vm.status;
+                        accent: vm.running ? Theme.accent-green : Theme.accent-amber;
+                        bg: vm.running ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "\{vm.name}  (\{vm.machine-type})";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: end;
+
+                    Text {
+                        text: vm.hourly-rate;
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    if vm.selected : StatusPill {
+                        text: "Active Target";
+                        accent: Theme.accent-sky;
+                        bg: Theme.bg-card;
+                    }
+                    if !vm.selected : ActionButton {
+                        text: "Manage";
+                        compact: true;
+                        clicked => { AppLogic.select-active-vm(vm.name); }
+                    }
+
+                    if vm.running : ActionButton {
+                        text: "Stop";
+                        variant: "danger";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
+                    }
+                }
+            }
+        }
+
+        // Selected VM Pricing Estimation Panel
+        if AppState.selected-vm-name != "" : Rectangle {
+            background: Theme.bg-card-alt;
+            border-color: Theme.accent-sky;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Selected VM Cost Estimate — \{AppState.selected-vm-name}";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: AppState.selected-vm-summary;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    MetricTile {
+                        label: "HOURLY RATE";
+                        value: AppState.selected-vm-hourly-text;
+                        value-color: Theme.accent-sky;
+                    }
+                    MetricTile {
+                        label: "CURRENT USAGE";
+                        value: AppState.selected-vm-usage-note;
+                    }
+                    MetricTile {
+                        label: "EST. MONTHLY TOTAL";
+                        value: AppState.selected-vm-monthly-text;
+                        subtext: AppState.monthly-hours-label;
+                        value-color: Theme.accent-green;
+                    }
+                }
+            }
         }
     }
 

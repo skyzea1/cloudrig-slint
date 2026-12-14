@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton } from "../components.slint";
@@ -43,6 +43,7 @@ export component SafetyTab inherits VerticalLayout {
             CheckBox {
                 height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
+                enabled: !AppState.busy && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
@@ -115,92 +116,251 @@ export component SafetyTab inherits VerticalLayout {
 
         Divider { }
 
-        // Layer 3 (GCP Instance Schedule & AWS EventBridge Scheduler)
+        // Layer 3 (GCP & AWS Cloud-Side Daily Forced Stop)
         VerticalLayout {
-            spacing: 8px;
+            spacing: 10px;
             alignment: start;
 
             Text {
-                text: AppState.provider-index == 0
-                    ? "Layer 3 — Cloud-Side Daily Forced Stop (GCP Instance Schedule)"
-                    : "Layer 3 — Cloud-Side Daily Forced Stop (AWS EventBridge Scheduler)";
+                text: "Layer 3 — Daily Forced Stop (Cloud Safety Net)";
                 color: Theme.text-primary;
                 font-size: Theme.font-body;
                 font-weight: 700;
             }
             Text {
                 text: AppState.provider-index == 0
-                    ? "Creates a regional GCP Compute Instance Schedule resource policy and attaches it to your VM."
-                    : "Creates an Amazon EventBridge Scheduler rule targeting ec2:stopInstances with a least-privilege IAM role.";
+                    ? "Automatically stops your GCP VM at the scheduled time every day, even if your PC is off."
+                    : "Automatically stops your AWS VM at the scheduled time every day using AWS cloud scheduling, even if your PC is off.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
-            if AppState.provider-index == 0 : HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: start;
 
-                Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 120px;
-                    height: 34px;
-                    text <=> AppState.gcp-daily-stop-cron;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
+            if !AppState.use-custom-cron : VerticalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        width: 168px;
+                        Text {
+                            text: "Daily Stop Time";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            height: 34px;
+                            model: [
+                                "12:00 AM", "01:00 AM", "02:00 AM", "03:00 AM",
+                                "04:00 AM", "05:00 AM", "06:00 AM", "07:00 AM",
+                                "08:00 AM", "09:00 AM", "10:00 AM", "11:00 AM",
+                                "12:00 PM", "01:00 PM", "02:00 PM", "03:00 PM",
+                                "04:00 PM", "05:00 PM", "06:00 PM", "07:00 PM",
+                                "08:00 PM", "09:00 PM", "10:00 PM", "11:00 PM"
+                            ];
+                            current-index <=> AppState.daily-stop-time-index;
+                            selected => { AppLogic.select-daily-stop-time(self.current-index); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Timezone";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            height: 34px;
+                            model: [
+                                "Asia/Kuala_Lumpur (UTC+8)",
+                                "Asia/Singapore (UTC+8)",
+                                "Asia/Tokyo (UTC+9)",
+                                "Asia/Seoul (UTC+9)",
+                                "Asia/Hong_Kong (UTC+8)",
+                                "Asia/Bangkok (UTC+7)",
+                                "Asia/Jakarta (UTC+7)",
+                                "Asia/Kolkata (UTC+5:30)",
+                                "Australia/Sydney (UTC+10/+11)",
+                                "Europe/London (UTC+0/+1)",
+                                "Europe/Berlin (UTC+1/+2)",
+                                "America/New_York (UTC-5/-4)",
+                                "America/Chicago (UTC-6/-5)",
+                                "America/Los_Angeles (UTC-8/-7)",
+                                "UTC (UTC+0)",
+                                "Custom timezone..."
+                            ];
+                            current-index <=> AppState.daily-stop-timezone-index;
+                            selected => { AppLogic.select-daily-stop-timezone(self.current-index); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: end;
+                        ActionButton {
+                            text: "Arm Daily Stop";
+                            height: 34px;
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            clicked => { AppLogic.arm-daily-stop(); }
+                        }
                     }
                 }
 
-                Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 170px;
-                    height: 34px;
-                    text <=> AppState.gcp-timezone;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
-                    }
-                }
+                if AppState.daily-stop-timezone-index == 15 : HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
 
-                ActionButton {
-                    text: "Arm GCP Daily Stop";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
-                    clicked => { AppLogic.arm-daily-stop(); }
+                    Text {
+                        text: "Custom IANA Timezone:";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                    }
+                    if AppState.provider-index == 0 : LineEdit {
+                        width: 220px;
+                        height: 32px;
+                        placeholder-text: "e.g. Europe/Paris";
+                        text <=> AppState.gcp-timezone;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
+                        }
+                    }
+                    if AppState.provider-index == 1 : LineEdit {
+                        width: 220px;
+                        height: 32px;
+                        placeholder-text: "e.g. Europe/Paris";
+                        text <=> AppState.aws-timezone;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
+                        }
+                    }
                 }
             }
-            if AppState.provider-index == 1 : HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: start;
 
-                Text { text: "Daily Stop Cron:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 120px;
-                    height: 34px;
-                    text <=> AppState.aws-daily-stop-cron;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
+            if AppState.use-custom-cron : VerticalLayout {
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        width: 170px;
+                        Text {
+                            text: "Cron Expression";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        if AppState.provider-index == 0 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "0 4 * * *";
+                            text <=> AppState.gcp-daily-stop-cron;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                        if AppState.provider-index == 1 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "0 4 * * *";
+                            text <=> AppState.aws-daily-stop-cron;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "IANA Timezone";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        if AppState.provider-index == 0 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "Asia/Kuala_Lumpur";
+                            text <=> AppState.gcp-timezone;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                        if AppState.provider-index == 1 : LineEdit {
+                            height: 34px;
+                            placeholder-text: "Asia/Kuala_Lumpur";
+                            text <=> AppState.aws-timezone;
+                            edited => {
+                                AppState.safety-dirty = true;
+                                AppLogic.update-schedule-preview();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: end;
+                        ActionButton {
+                            text: "Arm Daily Stop";
+                            height: 34px;
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            clicked => { AppLogic.arm-daily-stop(); }
+                        }
                     }
                 }
 
-                Text { text: "Timezone:"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 170px;
-                    height: 34px;
-                    text <=> AppState.aws-timezone;
-                    edited => {
-                        AppState.safety-dirty = true;
-                        AppLogic.validate-safety-fields();
+                Text {
+                    text: "Format: 5-field cron (minute hour day month weekday), e.g. \"0 4 * * *\" for 4:00 AM daily, with an IANA timezone like \"Asia/Kuala_Lumpur\".";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Live Plain-English Schedule Preview Banner
+            Rectangle {
+                background: Theme.accent-sky-soft;
+                border-color: Theme.accent-sky;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+
+                    Text {
+                        text: AppState.schedule-preview;
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
                     }
                 }
+            }
 
-                ActionButton {
-                    text: "Arm AWS Daily Stop";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
-                    clicked => { AppLogic.arm-daily-stop(); }
-                }
+            CheckBox {
+                height: 26px;
+                text: "Use custom cron schedule (advanced)";
+                checked <=> AppState.use-custom-cron;
+                toggled => { AppLogic.toggle-custom-cron(self.checked); }
             }
             if AppState.safety-cron-error != "" : Text {
                 text: AppState.safety-cron-error;
@@ -325,6 +485,101 @@ export component SafetyTab inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                }
+            }
+        }
+    }
+
+    // Cloud Resource Inventory Card (Relocated from HomeTab — Non-deleted disks, snapshots, firewalls, schedules)
+    Card {
+        accessible-title: "Cloud Resource Inventory (Non-Deleted)";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                SectionHeading {
+                    text: "Cloud Resource Inventory (Non-Deleted)";
+                    level: 3;
+                }
+                StatusPill {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
+                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
+                }
+            }
+
+            Text {
+                text: "Use top-bar Sync Cloud to refresh";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
+        }
+
+        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+            text: "Syncing \{AppState.provider-short} disks, snapshots, firewalls, and schedules...";
+            color: Theme.accent-sky;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.resource-inventory.length == 0 : Text {
+            text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        for item in AppState.resource-inventory : Rectangle {
+            background: Theme.bg-input;
+            border-color: item.warn ? Theme.accent-amber : Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 8px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: item.kind;
+                        accent: Theme.accent-sky;
+                        bg: Theme.accent-sky-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: item.name;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.detail;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                StatusPill {
+                    text: item.status;
+                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
+                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
                 }
             }
         }

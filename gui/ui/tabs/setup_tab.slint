@@ -1,0 +1,285 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, AppLogic } from "../types.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton } from "../components.slint";
+
+export component SetupTab inherits VerticalLayout {
+    spacing: Theme.space-md;
+    alignment: start;
+
+    // Step 1 — Install Local Tools (with embedded Windows dependency checklist & live readiness pill)
+    Card {
+        accessible-title: "Step 1 — Install Local Tools";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                SectionHeading {
+                    text: "Step 1 — Install Local Tools";
+                    level: 3;
+                }
+                StatusPill {
+                    text: AppState.deps-status-text;
+                    accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                }
+            }
+
+            ActionButton {
+                text: "Recheck";
+                compact: true;
+                enabled: AppState.backend-ok && !AppState.dep-installing;
+                clicked => { AppLogic.recheck-deps(); }
+            }
+        }
+
+        Text {
+            text: "Moonlight and Tailscale are required on your PC. Install or repair missing tools directly below without leaving Setup.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.dep-installing : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "\{AppState.dep-install-percent}%";
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+            }
+
+            Rectangle {
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                clip: true;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: 100%;
+                    width: parent.width * AppState.dep-install-progress;
+                    border-radius: 4px;
+                    background: Theme.accent-sky;
+                }
+            }
+        }
+
+        DataTable {
+            label: "Windows Dependencies";
+            description: "Columns: Tool, Status, Location / Notes, Action";
+            row-count: AppState.dep-rows.length;
+
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 8px;
+                Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
+                Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
+            }
+
+            if AppState.dep-rows.length == 0 : Text {
+                text: "Checking installed local tools...";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+
+            for d[idx] in AppState.dep-rows : DataTableRow {
+                row-index: idx;
+                row-label: "Tool: \{d.name}, Status: \{d.broken ? "Broken" : d.installed ? "Installed" : "Missing"}";
+                row-description: "Location / Notes: \{d.detail}, Action: \{(!d.installed || d.broken) && d.winget-id != "" ? (d.broken ? "Reinstall" : "Install (winget)") : "None"}";
+
+                Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
+                HorizontalLayout {
+                    width: 90px;
+                    alignment: start;
+                    StatusPill {
+                        text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
+                        accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
+                        bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
+                }
+                Text {
+                    text: d.detail;
+                    color: d.broken ? Theme.accent-red : Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    width: 130px;
+                    alignment: end;
+                    if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
+                        text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                            ? "Installing... \{AppState.dep-install-percent}%"
+                            : (d.broken ? "Reinstall" : "Install (winget)");
+                        variant: d.broken ? "primary" : "secondary";
+                        compact: true;
+                        enabled: !AppState.busy && !AppState.dep-installing;
+                        clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2 — Connect Cloud Account
+    Card {
+        accessible-title: "Step 2 — Connect Cloud Account (\{AppState.provider-short})";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            SectionHeading {
+                text: "Step 2 — Connect Cloud Account (\{AppState.provider-short})";
+                level: 3;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                if AppState.provider-index == 0 && AppState.gcp-dirty : StatusPill {
+                    text: "● Unsaved";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                StatusPill {
+                    text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
+                    accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
+                    bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                }
+            }
+        }
+
+        if AppState.provider-index == 0 : VerticalLayout {
+            spacing: Theme.space-sm;
+            Text {
+                text: "Select your GCP Service Account JSON key (Compute Admin role). Project ID will be detected automatically; click Save & Sync Cloud below to persist.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+                ActionButton {
+                    text: "Browse GCP Service Account JSON...";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { AppLogic.browse-gcp-credentials(); }
+                }
+                if AppState.gcp-credentials-file != "" : Text {
+                    text: AppState.gcp-credentials-file;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
+        if AppState.provider-index == 1 : VerticalLayout {
+            spacing: Theme.space-sm;
+            Text {
+                text: "Configure your AWS IAM access key via AWS CLI (~/.aws/credentials or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY):";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    text: "Run `aws configure`";
+                    variant: "primary";
+                    compact: true;
+                    clicked => { AppLogic.run-aws-configure(); }
+                }
+            }
+        }
+    }
+
+    // Step 3 — Paste Tailscale Auth Key
+    Card {
+        accessible-title: "Step 3 — Paste Tailscale Auth Key";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-sm;
+
+            SectionHeading {
+                text: "Step 3 — Paste Tailscale Auth Key";
+                level: 3;
+            }
+
+            StatusPill {
+                text: AppState.tailscale-auth-key != AppState.saved-tailscale-auth-key ? "Unsaved"
+                    : AppState.saved-tailscale-auth-key != "" ? "✓ Saved"
+                    : "Missing";
+                accent: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
+                    ? Theme.accent-green
+                    : Theme.accent-amber;
+                bg: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
+                    ? Theme.accent-green-soft
+                    : Theme.accent-amber-soft;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            LineEdit {
+                horizontal-stretch: 1;
+                height: 34px;
+                placeholder-text: "tskey-auth-...";
+                input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                text <=> AppState.tailscale-auth-key;
+                edited => { AppState.streaming-dirty = true; }
+            }
+            ActionButton {
+                text: AppState.show-tailscale-key ? "Hide" : "Show";
+                compact: true;
+                clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
+            }
+            ActionButton {
+                text: "Open Tailscale Keys Page";
+                compact: true;
+                clicked => { AppLogic.open-tailscale-keys(); }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.space-sm;
+            ActionButton {
+                text: "Save & Sync Cloud";
+                variant: "success";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.save-and-sync-cloud(); }
+            }
+            if AppState.has-unsaved-changes : ActionButton {
+                text: "Discard";
+                variant: "secondary";
+                enabled: !AppState.busy;
+                clicked => { AppLogic.discard-unsaved-changes(); }
+            }
+        }
+    }
+}

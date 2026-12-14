@@ -118,6 +118,82 @@ func TestSetBatchAndRepeatedSave(t *testing.T) {
 	}
 }
 
+func TestValidateGameResAndFPS(t *testing.T) {
+	validRes := []string{
+		"auto",
+		"AUTO",
+		"640x480",
+		"1280x720",
+		"1920x1080",
+		"1920x1200",
+		"2560x1080",
+		"2560x1440",
+		"3440x1440",
+		"3840x2160",
+		"7680x4320",
+	}
+	for _, r := range validRes {
+		if msg := Validate("GAME_RES", r); msg != "" {
+			t.Errorf("expected GAME_RES=%q valid, got %q", r, msg)
+		}
+	}
+
+	invalidRes := []string{
+		"",
+		"1080p",
+		"auto ",
+		"1920x",
+		"x1080",
+		"639x480",
+		"640x479",
+		"7681x4320",
+		"7680x4321",
+		"0x0",
+		"-1920x1080",
+		"+1920x1080",
+		"01920x1080",
+		"1920x1080; id",
+		"1920x1080\nEVIL=1",
+		"1920 x 1080",
+		"3440x1440x60",
+	}
+	for _, r := range invalidRes {
+		if msg := Validate("GAME_RES", r); msg == "" {
+			t.Errorf("expected GAME_RES=%q rejected, got empty message", r)
+		}
+	}
+
+	validFPS := []string{"24", "30", "60", "90", "120", "144", "165", "240"}
+	for _, f := range validFPS {
+		if msg := Validate("GAME_FPS", f); msg != "" {
+			t.Errorf("expected GAME_FPS=%q valid, got %q", f, msg)
+		}
+	}
+
+	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "60.5", "60; id"}
+	for _, f := range invalidFPS {
+		if msg := Validate("GAME_FPS", f); msg == "" {
+			t.Errorf("expected GAME_FPS=%q rejected, got empty message", f)
+		}
+	}
+
+	if got := SanitizeResolution("auto", "1920x1080"); got != "1920x1080" {
+		t.Errorf("SanitizeResolution(auto) = %q, want 1920x1080", got)
+	}
+	if got := SanitizeResolution("3440X1440", "1920x1080"); got != "3440x1440" {
+		t.Errorf("SanitizeResolution(3440X1440) = %q, want 3440x1440", got)
+	}
+	if got := SanitizeResolution("1920x1080; rm -rf /", "1920x1080"); got != "1920x1080" {
+		t.Errorf("SanitizeResolution(injection) = %q, want 1920x1080", got)
+	}
+	if got := SanitizeFPS("120", 60); got != 120 {
+		t.Errorf("SanitizeFPS(120) = %d, want 120", got)
+	}
+	if got := SanitizeFPS("300", 60); got != 60 {
+		t.Errorf("SanitizeFPS(300) = %d, want 60", got)
+	}
+}
+
 func TestValidateCronAndTimezone(t *testing.T) {
 	validCrons := []string{
 		"0 4 * * *",

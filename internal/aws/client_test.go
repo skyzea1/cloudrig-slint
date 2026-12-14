@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"regexp"
@@ -21,6 +22,337 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 )
+
+func mockDescribePayload(instanceID, state, publicIP string) []byte {
+	payload := map[string]any{
+		"Reservations": []any{
+			map[string]any{
+				"Instances": []any{
+					map[string]any{
+						"InstanceId":        instanceID,
+						"InstanceType":      "g4dn.xlarge",
+						"PublicIpAddress":   publicIP,
+						"InstanceLifecycle": "spot",
+						"State":             map[string]any{"Name": state},
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
+func testStartAWSEnv(t *testing.T) *config.Env {
+	t.Helper()
+	env := config.Load(t.TempDir() + "/.env")
+	_ = env.Set("AWS_REGION", "ap-southeast-1")
+	_ = env.Set("AWS_INSTANCE_NAME", "cloudrig-box")
+	return env
+}
+
+func TestStartInstanceWaitsForRunning(t *testing.T) {
+	origRunner := runAWSFunc
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		runAWSFunc = origRunner
+		startPollDelay = origDelay
+	})
+	startPollDelay = 5 * time.Millisecond
+
+	states := []struct {
+		state string
+		ip    string
+	}{
+		{"stopped", ""},
+		{"pending", ""},
+		{"pending", ""},
+		{"running", "54.169.42.18"},
+	}
+	describeCalls := 0
+	startCalls := 0
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[1] == "start-instances" {
+			startCalls++
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			idx := describeCalls
+			if idx >= len(states) {
+				idx = len(states) - 1
+			}
+			describeCalls++
+			return mockDescribePayload("i-0123456789abcdef0", states[idx].state, states[idx].ip), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-spot-price-history" {
+			return []byte(`{"SpotPriceHistory":[]}`), nil
+		}
+		t.Fatalf("unexpected aws args: %v", args)
+		return nil, nil
+	}
+
+	env := testStartAWSEnv(t)
+	if err := StartInstance(context.Background(), env); err != nil {
+		t.Fatalf("StartInstance() returned error: %v", err)
+	}
+	if startCalls != 1 {
+		t.Fatalf("expected 1 start-instances call, got %d", startCalls)
+	}
+	if describeCalls != 4 {
+		t.Fatalf("expected 4 describe-instances calls (1 initial + 3 polls), got %d", describeCalls)
+	}
+}
+
+func TestWaitUntilRunningHonorsContextCancel(t *testing.T) {
+	origRunner := runAWSFunc
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		runAWSFunc = origRunner
+		startPollDelay = origDelay
+	})
+	startPollDelay = 50 * time.Millisecond
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		return mockDescribePayload("i-0123456789abcdef0", "pending", ""), nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	env := testStartAWSEnv(t)
+	_, err := WaitUntilRunning(ctx, env)
+	if err == nil {
+		t.Fatal("expected error on context deadline, got nil")
+	}
+	if !strings.Contains(err.Error(), "timed out waiting for AWS instance") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestWaitUntilRunningFailsOnTerminated(t *testing.T) {
+	origRunner := runAWSFunc
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		runAWSFunc = origRunner
+		startPollDelay = origDelay
+	})
+	startPollDelay = 5 * time.Millisecond
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		return mockDescribePayload("i-0123456789abcdef0", "terminated", ""), nil
+	}
+
+	env := testStartAWSEnv(t)
+	_, err := WaitUntilRunning(context.Background(), env)
+	if err == nil {
+		t.Fatal("expected error for terminated instance, got nil")
+	}
+	if !strings.Contains(err.Error(), "TERMINATED") {
+		t.Fatalf("expected TERMINATED in error, got: %v", err)
+	}
+}
+
+func TestStartInstanceByIDWaitsForRunningAndReadsNameTag(t *testing.T) {
+	origRunner := runAWSFunc
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		runAWSFunc = origRunner
+		startPollDelay = origDelay
+	})
+	startPollDelay = 5 * time.Millisecond
+
+	describeCalls := 0
+	startCalls := 0
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[1] == "start-instances" {
+			startCalls++
+			return []byte(`{}`), nil
+		}
+		if len(args) >= 2 && args[1] == "describe-instances" {
+			describeCalls++
+			state := "pending"
+			ip := ""
+			if describeCalls >= 2 {
+				state = "running"
+				ip = "54.169.99.10"
+			}
+			payload := map[string]any{
+				"Reservations": []any{
+					map[string]any{
+						"Instances": []any{
+							map[string]any{
+								"InstanceId":        "i-0123456789abcdef1",
+								"InstanceType":      "g4dn.xlarge",
+								"PublicIpAddress":   ip,
+								"InstanceLifecycle": "spot",
+								"State":             map[string]any{"Name": state},
+								"Tags":              []any{map[string]any{"Key": "Name", "Value": "cloudrig-dev"}},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(payload)
+			return b, nil
+		}
+		if len(args) >= 2 && args[1] == "describe-spot-price-history" {
+			return []byte(`{"SpotPriceHistory":[]}`), nil
+		}
+		t.Fatalf("unexpected aws args: %v", args)
+		return nil, nil
+	}
+
+	if err := StartInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef1"); err != nil {
+		t.Fatalf("StartInstanceByID() error: %v", err)
+	}
+	if startCalls != 1 || describeCalls != 2 {
+		t.Fatalf("expected 1 start + 2 describe calls, got start=%d describe=%d", startCalls, describeCalls)
+	}
+
+	st, err := GetStatusByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef1")
+	if err != nil {
+		t.Fatalf("GetStatusByID() error: %v", err)
+	}
+	if st.Name != "cloudrig-dev" || st.ExternalIP != "54.169.99.10" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+}
+
+func testSpotFallbackAWSEnv() *config.Env {
+	return &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+			"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+			"AWS_DISK_GB":       "80",
+			"AWS_GAMES_DISK_GB": "0",
+			"AWS_DISK_TYPE":     "gp3",
+			"AWS_SPOT":          "1",
+			"VM_OS_MODE":        "linux",
+		},
+	}
+}
+
+func TestCreateInstanceRejectsDuplicate(t *testing.T) {
+	orig := runAWSFunc
+	defer func() { runAWSFunc = orig }()
+
+	runInstancesCalled := false
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-123456","InstanceType":"g4dn.xlarge","InstanceLifecycle":"spot","State":{"Name":"stopped"}}]}]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
+			runInstancesCalled = true
+		}
+		return nil, fmt.Errorf("unexpected aws call: %v", args)
+	}
+
+	err := CreateInstance(context.Background(), testSpotFallbackAWSEnv())
+	if err == nil {
+		t.Fatalf("expected error when instance already exists")
+	}
+	if !strings.Contains(err.Error(), "already exists") || !strings.Contains(err.Error(), "i-123456") {
+		t.Fatalf("expected clear duplicate error, got: %v", err)
+	}
+	if runInstancesCalled {
+		t.Fatalf("run-instances must not be called when an instance already exists")
+	}
+}
+
+func TestCreateInstanceMultiAZFallback(t *testing.T) {
+	orig := runAWSFunc
+	defer func() { runAWSFunc = orig }()
+
+	var attemptedAZs []string
+	var sawSpotMarket bool
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
+			return []byte("ami-0123456789abcdef0\n"), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1b"},{"Location":"ap-southeast-1a"}]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
+			if slices.Contains(args, "--instance-market-options") {
+				sawSpotMarket = true
+			}
+			az := ""
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--placement" {
+					var placement ec2Placement
+					if err := json.Unmarshal([]byte(args[i+1]), &placement); err != nil {
+						t.Fatalf("expected JSON --placement, got %q: %v", args[i+1], err)
+					}
+					az = placement.AvailabilityZone
+				}
+			}
+			attemptedAZs = append(attemptedAZs, az)
+			if az == "ap-southeast-1a" {
+				return nil, fmt.Errorf("An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: We currently do not have sufficient g4dn.xlarge capacity in ap-southeast-1a")
+			}
+			return []byte(`{"Instances":[{"InstanceId":"i-new"}]}`), nil
+		}
+		return nil, fmt.Errorf("unexpected aws call: %v", args)
+	}
+
+	if err := CreateInstance(context.Background(), testSpotFallbackAWSEnv()); err != nil {
+		t.Fatalf("CreateInstance failed: %v", err)
+	}
+	if !sawSpotMarket {
+		t.Fatalf("expected --instance-market-options for Spot launch")
+	}
+	if len(attemptedAZs) != 2 || attemptedAZs[0] != "ap-southeast-1a" || attemptedAZs[1] != "ap-southeast-1b" {
+		t.Fatalf("expected fallback from ap-southeast-1a to ap-southeast-1b, got %v", attemptedAZs)
+	}
+}
+
+func TestCreateInstanceAllAZsExhaustedAndForceOnDemand(t *testing.T) {
+	orig := runAWSFunc
+	defer func() { runAWSFunc = orig }()
+
+	var sawSpotFlagInOnDemand bool
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
+			return []byte("ami-0123456789abcdef0\n"), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"},{"Location":"ap-southeast-1b"}]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
+			if slices.Contains(args, "--instance-market-options") {
+				return nil, fmt.Errorf("InsufficientInstanceCapacity: no spot capacity")
+			}
+			sawSpotFlagInOnDemand = false
+			return []byte(`{"Instances":[{"InstanceId":"i-ondemand"}]}`), nil
+		}
+		return nil, fmt.Errorf("unexpected aws call: %v", args)
+	}
+
+	// Spot launch fails across all AZs without silently switching to On-Demand.
+	err := CreateInstance(context.Background(), testSpotFallbackAWSEnv())
+	if err == nil {
+		t.Fatalf("expected error when all AZs exhausted")
+	}
+	if !IsCapacityError(err) || !strings.Contains(err.Error(), "ap-southeast-1a") || !strings.Contains(err.Error(), "ap-southeast-1b") {
+		t.Fatalf("expected exhausted AZs in error, got: %v", err)
+	}
+
+	// Explicit ForceOnDemand omits --instance-market-options and succeeds.
+	if err := CreateInstanceWithOptions(context.Background(), testSpotFallbackAWSEnv(), CreateOptions{ForceOnDemand: true}); err != nil {
+		t.Fatalf("CreateInstanceWithOptions(ForceOnDemand) failed: %v", err)
+	}
+	if sawSpotFlagInOnDemand {
+		t.Fatalf("ForceOnDemand must not pass --instance-market-options")
+	}
+}
 
 func TestCreateInstanceRejectsLegacyDefaultCredentials(t *testing.T) {
 	linuxEnv := &config.Env{
@@ -172,6 +504,12 @@ func TestCreateInstanceWindowsCustomAMIUserData(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotUserData string
 			stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+					return []byte(`{"Reservations":[]}`), nil
+				}
+				if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+					return []byte(`{"InstanceTypeOfferings":[{"Location":"us-east-1a"}]}`), nil
+				}
 				udArg, ok := findArgValue(args, "--user-data")
 				if !ok {
 					t.Fatalf("expected --user-data argument in aws args: %v", args)
@@ -404,6 +742,10 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
 		key := strings.Join(args[:2], " ")
 		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
+		case "ec2 describe-instance-type-offerings":
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1b"}]}`), nil
 		case "ssm get-parameter":
 			return []byte("ami-0123456789abcdef0\n"), nil
 		case "ec2 describe-volumes":
@@ -536,6 +878,8 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
 		key := strings.Join(args[:2], " ")
 		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
 		case "ssm get-parameter":
 			return []byte("ami-0123456789abcdef0\n"), nil
 		case "ec2 describe-volumes":
@@ -813,11 +1157,13 @@ func TestDiscoverOnDemandPricingCacheAndGracefulDegradation(t *testing.T) {
 
 func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...string) ([]byte, error)) {
 	t.Helper()
-	stubExecAWS(t, fn)
-
+	origFn := runAWSFunc
+	origStartPoll := startWaitInterval
 	origTimeout := volumeDetachTimeout
 	origPoll := volumeDetachPollInterval
 
+	runAWSFunc = fn
+	startWaitInterval = 5 * time.Millisecond
 	volumeDetachTimeout = 40 * time.Millisecond
 	volumeDetachPollInterval = 5 * time.Millisecond
 
@@ -826,6 +1172,8 @@ func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...s
 	terminatedVolumesMu.Unlock()
 
 	t.Cleanup(func() {
+		runAWSFunc = origFn
+		startWaitInterval = origStartPoll
 		volumeDetachTimeout = origTimeout
 		volumeDetachPollInterval = origPoll
 		terminatedVolumesMu.Lock()
@@ -850,6 +1198,213 @@ func testAWSEnv(overrides map[string]string) *config.Env {
 		vals[k] = v
 	}
 	return &config.Env{Values: vals}
+}
+
+func TestParseDescribeInstancesStatusUsesNameTag(t *testing.T) {
+	raw := []byte(`{
+		"Reservations": [{
+			"Instances": [{
+				"InstanceId": "i-0abc123def456",
+				"InstanceType": "g4dn.xlarge",
+				"PublicIpAddress": "54.169.10.20",
+				"InstanceLifecycle": "spot",
+				"SpotInstanceRequestId": "sir-98765432",
+				"State": {"Name": "running"},
+				"Tags": [
+					{"Key": "ManagedBy", "Value": "cloudrig-slint"},
+					{"Key": "Name", "Value": "cloudrig-secondary"}
+				],
+				"BlockDeviceMappings": [
+					{"Ebs": {"VolumeId": "vol-11111111"}},
+					{"Ebs": {"VolumeId": "vol-22222222"}},
+					{"Ebs": {"VolumeId": "vol-11111111"}}
+				]
+			}]
+		}]
+	}`)
+
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-0abc123def456", "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
+	}
+	if !st.Exists {
+		t.Fatalf("expected Exists=true")
+	}
+	if st.InstanceID != "i-0abc123def456" {
+		t.Fatalf("InstanceID = %q, want i-0abc123def456", st.InstanceID)
+	}
+	if st.SpotInstanceRequestID != "sir-98765432" {
+		t.Fatalf("SpotInstanceRequestID = %q, want sir-98765432", st.SpotInstanceRequestID)
+	}
+	if !slices.Equal(st.VolumeIDs, []string{"vol-11111111", "vol-22222222"}) {
+		t.Fatalf("VolumeIDs = %v, want [vol-11111111 vol-22222222]", st.VolumeIDs)
+	}
+	if st.Name != "cloudrig-secondary" {
+		t.Fatalf("Name = %q, want cloudrig-secondary", st.Name)
+	}
+	if st.Status != "RUNNING" {
+		t.Fatalf("Status = %q, want RUNNING", st.Status)
+	}
+	if !st.Spot {
+		t.Fatalf("expected Spot=true")
+	}
+}
+
+func TestParseDescribeInstancesStatusEmptyReturnsNotFound(t *testing.T) {
+	raw := []byte(`{"Reservations": []}`)
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-missing", "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
+	}
+	if st.Exists {
+		t.Fatalf("expected Exists=false")
+	}
+	if st.Status != "NOT_FOUND" {
+		t.Fatalf("Status = %q, want NOT_FOUND", st.Status)
+	}
+	if st.Name != "i-missing" {
+		t.Fatalf("Name = %q, want i-missing", st.Name)
+	}
+}
+
+func TestStartInstanceByIDWaitsUntilRunning(t *testing.T) {
+	polls := 0
+	var order []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "start-instances":
+			if !slices.Contains(args, "i-0123456789abcdef1") {
+				t.Fatalf("expected i-0123456789abcdef1 in start-instances args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-instances":
+			polls++
+			if polls < 2 {
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef1","State":{"Name":"pending"}}]}]}`), nil
+			}
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef1","PublicIpAddress":"54.169.42.18","State":{"Name":"running"}}]}]}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := StartInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef1"); err != nil {
+		t.Fatalf("StartInstanceByID() error: %v", err)
+	}
+	if polls != 2 {
+		t.Fatalf("expected 2 describe-instances polls, got %d", polls)
+	}
+	wantOrder := []string{
+		"ec2 start-instances",
+		"ec2 describe-instances",
+		"ec2 describe-instances",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order = %v, want %v", order, wantOrder)
+	}
+}
+
+func TestDeleteInstanceByIDSpotCancelsBeforeTerminateAndTracksVolumes(t *testing.T) {
+	var order []string
+	var deletedVols []string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef2",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spotbyid",
+						"State": {"Name": "running"},
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-0123456789abcdef2"}}]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			if !slices.Contains(args, "sir-spotbyid") {
+				t.Fatalf("expected sir-spotbyid in cancel args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			if !slices.Contains(args, "i-0123456789abcdef2") {
+				t.Fatalf("expected i-0123456789abcdef2 in terminate args, got %v", args)
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","State":"available"}]}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			return []byte(`{"Volumes":[]}`), nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			deletedVols = append(deletedVols, args[slices.Index(args, "--volume-id")+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef2", false); err != nil {
+		t.Fatalf("DeleteInstanceByID() error: %v", err)
+	}
+	wantOrder := []string{
+		"ec2 describe-instances",
+		"ec2 cancel-spot-instance-requests",
+		"ec2 terminate-instances",
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("command order = %v, want %v", order, wantOrder)
+	}
+
+	n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(nil))
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 1 || !slices.Equal(deletedVols, []string{"vol-0123456789abcdef2"}) {
+		t.Fatalf("deleted = %d (%v), want 1 ([vol-0123456789abcdef2])", n, deletedVols)
+	}
+}
+
+func TestDeleteInstanceByIDSpotCancelFailureSkipsTerminate(t *testing.T) {
+	calledTerminate := false
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef3",
+						"InstanceLifecycle": "spot",
+						"SpotInstanceRequestId": "sir-spotfail",
+						"State": {"Name": "running"}
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "cancel-spot-instance-requests":
+			return nil, errors.New("AccessDenied")
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			calledTerminate = true
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef3", false)
+	if err == nil || !strings.Contains(err.Error(), "sir-spotfail") {
+		t.Fatalf("expected cancel error mentioning sir-spotfail, got: %v", err)
+	}
+	if calledTerminate {
+		t.Fatal("terminate-instances must not be called when cancel-spot-instance-requests fails")
+	}
 }
 
 func makeTestEnv(overrides map[string]string) *config.Env {
@@ -936,13 +1491,16 @@ func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
 	if err := CreateInstance(context.Background(), env); err != nil {
 		t.Fatalf("CreateInstance() error: %v", err)
 	}
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 AWS call, got %d", len(calls))
+	var runArgs []string
+	for _, call := range calls {
+		if len(call.args) >= 2 && call.args[0] == "ec2" && call.args[1] == "run-instances" {
+			runArgs = call.args
+		}
 	}
-	args := calls[0].args
-	if len(args) < 2 || args[0] != "ec2" || args[1] != "run-instances" {
-		t.Fatalf("expected ec2 run-instances, got %v", args)
+	if runArgs == nil {
+		t.Fatalf("expected ec2 run-instances call, got %+v", calls)
 	}
+	args := runArgs
 
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
@@ -977,10 +1535,16 @@ func TestCreateInstanceTagSpecificationsOnDemand(t *testing.T) {
 	if err := CreateInstance(context.Background(), env); err != nil {
 		t.Fatalf("CreateInstance() error: %v", err)
 	}
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 AWS call, got %d", len(calls))
+	var runArgs []string
+	for _, call := range calls {
+		if len(call.args) >= 2 && call.args[0] == "ec2" && call.args[1] == "run-instances" {
+			runArgs = call.args
+		}
 	}
-	args := calls[0].args
+	if runArgs == nil {
+		t.Fatalf("expected ec2 run-instances call, got %+v", calls)
+	}
+	args := runArgs
 
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
@@ -1519,7 +2083,7 @@ func TestGetStatusOffline(t *testing.T) {
 	})
 
 	t.Run("not found when reservations empty", func(t *testing.T) {
-		withMockAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		stubAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 			return []byte(`{"Reservations": []}`), nil
 		})
 		st, err := GetStatus(context.Background(), env)
@@ -1532,7 +2096,7 @@ func TestGetStatusOffline(t *testing.T) {
 	})
 
 	t.Run("propagates CLI error", func(t *testing.T) {
-		withMockAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		stubAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 			return nil, errors.New("credentials expired")
 		})
 		if _, err := GetStatus(context.Background(), env); err == nil {
@@ -1542,6 +2106,12 @@ func TestGetStatusOffline(t *testing.T) {
 }
 
 func TestLifecycleHelpersOffline(t *testing.T) {
+	origDelay := startPollDelay
+	t.Cleanup(func() {
+		startPollDelay = origDelay
+	})
+	startPollDelay = 5 * time.Millisecond
+
 	env := &config.Env{
 		Values: map[string]string{
 			"AWS_REGION":        "ap-southeast-1",
@@ -1551,7 +2121,7 @@ func TestLifecycleHelpersOffline(t *testing.T) {
 
 	var calls []string
 	started := false
-	withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	stubAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		calls = append(calls, strings.Join(args, " "))
 		if len(args) >= 2 && args[1] == "start-instances" {
 			started = true
@@ -1594,16 +2164,20 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 		overrides      map[string]string
 		wantSSM        bool
 		wantAMI        string
+		wantScheme     string
+		wantGzip       bool
 		wantScriptFunc func(t *testing.T, env *config.Env) string
 		wantPrefix     string
 	}{
 		{
-			name: "linux mode passes raw startup script via file://",
+			name: "linux mode passes gzipped startup script via fileb://",
 			overrides: map[string]string{
 				"VM_OS_MODE": "linux",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "fileb://",
+			wantGzip:   true,
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := gcp.BuildStartupScript(env)
@@ -1620,8 +2194,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "file://",
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := buildWindowsUserData(env, "")
@@ -1638,8 +2213,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "ami-0fedcba9876543210",
 			},
-			wantSSM: false,
-			wantAMI: "ami-0fedcba9876543210",
+			wantSSM:    false,
+			wantAMI:    "ami-0fedcba9876543210",
+			wantScheme: "file://",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
 				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			},
@@ -1656,13 +2232,19 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				ssmCalls    int
 				runCalls    int
 				tmpFilePath string
-				gotContent  string
+				gotRawBytes []byte
 				gotAMI      string
 			)
 
 			stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
 				if region != "us-east-1" {
 					t.Errorf("region = %q, want us-east-1", region)
+				}
+				if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+					return []byte(`{"Reservations":[]}`), nil
+				}
+				if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+					return []byte(`{"InstanceTypeOfferings":[]}`), nil
 				}
 				if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
 					ssmCalls++
@@ -1675,8 +2257,8 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if !ok {
 						t.Fatalf("missing --user-data argument in %v", args)
 					}
-					if !strings.HasPrefix(udArg, "file://") {
-						t.Fatalf("--user-data = %q, want file:// prefix", udArg)
+					if !strings.HasPrefix(udArg, tc.wantScheme) {
+						t.Fatalf("--user-data = %q, want %s prefix", udArg, tc.wantScheme)
 					}
 					// Ensure secrets do not appear in CLI arguments.
 					joined := strings.Join(args, " ")
@@ -1684,7 +2266,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 						t.Fatalf("secrets leaked into AWS CLI arguments: %s", joined)
 					}
 
-					tmpFilePath = strings.TrimPrefix(udArg, "file://")
+					tmpFilePath = strings.TrimPrefix(udArg, tc.wantScheme)
 					if runtime.GOOS != "windows" {
 						info, err := os.Stat(tmpFilePath)
 						if err != nil {
@@ -1698,7 +2280,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read temp user-data file %q: %v", tmpFilePath, err)
 					}
-					gotContent = string(raw)
+					gotRawBytes = raw
 					return []byte(`{"Instances":[{"InstanceId":"i-12345"}]}`), nil
 				}
 				t.Fatalf("unexpected runAWS call: %v", args)
@@ -1721,14 +2303,40 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			if gotAMI != tc.wantAMI {
 				t.Fatalf("--image-id = %q, want %q", gotAMI, tc.wantAMI)
 			}
+			if len(gotRawBytes) > maxUserDataBytes {
+				t.Fatalf("user-data payload is %d bytes, exceeds max %d", len(gotRawBytes), maxUserDataBytes)
+			}
+
+			var gotContent string
+			if tc.wantGzip {
+				if len(gotRawBytes) < 2 || gotRawBytes[0] != 0x1f || gotRawBytes[1] != 0x8b {
+					t.Fatalf("expected gzip header (0x1f 0x8b), got %x", gotRawBytes[:min(2, len(gotRawBytes))])
+				}
+				if len(gotRawBytes) >= len(wantScript) {
+					t.Fatalf("expected gzipped user-data (%d bytes) to be smaller than raw script (%d bytes)", len(gotRawBytes), len(wantScript))
+				}
+				gr, err := gzip.NewReader(bytes.NewReader(gotRawBytes))
+				if err != nil {
+					t.Fatalf("gzip.NewReader: %v", err)
+				}
+				unpacked, err := io.ReadAll(gr)
+				if err != nil {
+					_ = gr.Close()
+					t.Fatalf("decompress gzipped user-data: %v", err)
+				}
+				if err := gr.Close(); err != nil {
+					t.Fatalf("close gzip reader: %v", err)
+				}
+				gotContent = string(unpacked)
+			} else {
+				gotContent = string(gotRawBytes)
+			}
+
 			if !strings.HasPrefix(gotContent, tc.wantPrefix) {
 				t.Fatalf("user-data content does not start with raw prefix %q: got %q", tc.wantPrefix, gotContent[:min(40, len(gotContent))])
 			}
 			if gotContent != wantScript {
 				t.Fatalf("user-data content mismatch (got %d bytes, want %d bytes)", len(gotContent), len(wantScript))
-			}
-			if len(gotContent) > maxUserDataBytes {
-				t.Fatalf("user-data content is %d bytes, exceeds max %d", len(gotContent), maxUserDataBytes)
 			}
 
 			if _, err := os.Stat(tmpFilePath); !errors.Is(err, os.ErrNotExist) {
@@ -1771,6 +2379,12 @@ func TestCreateInstanceRemovesTempFileOnRunAWSError(t *testing.T) {
 
 	var tmpFilePath string
 	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return []byte(`{"Reservations":[]}`), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+			return []byte(`{"InstanceTypeOfferings":[]}`), nil
+		}
 		udArg, ok := findArgValue(args, "--user-data")
 		if !ok {
 			t.Fatalf("missing --user-data argument")

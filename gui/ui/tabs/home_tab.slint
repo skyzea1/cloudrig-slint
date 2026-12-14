@@ -1,7 +1,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
+import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,24 +9,83 @@ export component HomeTab inherits VerticalLayout {
 
     if AppState.setup-incomplete : CalloutBanner {
         message: "Finish setup to get started: add your cloud credentials and Tailscale Auth Key.";
-        action-label: "Open Setup Wizard";
+        action-label: "Open Setup";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
         action-clicked => {
-            AppState.active-tab = 4;
-            AppState.config-section = 1;
+            AppLogic.request-tab-switch(1);
         }
     }
 
-    if AppState.error-hint != "" : CalloutBanner {
-        message: "Tip: \{AppState.error-hint}";
+    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
+        message: AppState.error-hint;
+        secondary-action-label: "Retry Spot";
+        primary-action-label: AppState.error-hint-ondemand-label;
         action-label: "Dismiss";
+        action-ghost: true;
+        actions-enabled: !AppState.busy && AppState.backend-ok;
+        show-alert-icon: true;
         accent: Theme.accent-red;
+        text-color: #FFDAD6;
         bg: Theme.accent-red-soft;
+        secondary-action-clicked => { AppLogic.retry-spot-create(); }
+        primary-action-clicked => { AppLogic.launch-on-demand(); }
         action-clicked => { AppLogic.dismiss-error-hint(); }
     }
 
-    // Hero VM Status Card
+    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.accent-red-soft;
+        border-color: Theme.accent-red;
+        border-width: 1px;
+        border-radius: Theme.radius-md;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            Text {
+                text: "Tip: \{AppState.error-hint}";
+                color: Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                if AppState.vm-running : ActionButton {
+                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                    clicked => { AppLogic.check-bootstrap(); }
+                }
+
+                if AppState.vm-running : ActionButton {
+                    text: "Stop VM";
+                    variant: "danger";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.stop-box(); }
+                }
+
+                ActionButton {
+                    text: "Dismiss";
+                    variant: "secondary";
+                    compact: true;
+                    clicked => { AppLogic.dismiss-error-hint(); }
+                }
+            }
+        }
+    }
+
+    // Card 1: Hero Cloud Rig Launchpad
     Card {
         accessible-title: "\{AppState.provider-short} Cloud Rig";
 
@@ -43,15 +102,61 @@ export component HomeTab inherits VerticalLayout {
                     level: 2;
                 }
 
+                if AppState.active-target-name != "" : Rectangle {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
+                    border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        alignment: center;
+
+                        Text {
+                            text: AppState.active-target-location != ""
+                                ? "Managing: \{AppState.active-target-name} (\{AppState.active-target-location}) · \{AppState.active-target-source}"
+                                : "Managing: \{AppState.active-target-name} · \{AppState.active-target-source}";
+                            color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
                 StatusPill {
-                    text: AppState.vm-state;
-                    accent: AppState.vm-running ? Theme.accent-green
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
+                        ? AppState.vm-state
+                        : AppState.boot-wait-active
+                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                            : (AppState.vm-running && AppState.sunshine-ready)
+                                ? "● ONLINE READY"
+                                : AppState.vm-state;
+                    accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
+                        : AppState.boot-wait-active ? Theme.accent-sky
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
+                        : AppState.vm-running ? Theme.accent-sky
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
-                    bg: AppState.vm-running ? Theme.accent-green-soft
+                    bg: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky-soft
+                        : AppState.boot-wait-active ? Theme.accent-sky-soft
+                        : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
+                        : AppState.vm-running ? Theme.accent-sky-soft
                         : (AppState.vm-state == "STOPPED" || AppState.vm-state == "TERMINATED" || AppState.vm-state == "SETUP NEEDED") ? Theme.accent-amber-soft
                         : Theme.bg-input;
+                }
+
+                if AppState.boot-wait-active || AppState.vm-running : StatusPill {
+                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
+                    bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
                 }
             }
 
@@ -59,6 +164,28 @@ export component HomeTab inherits VerticalLayout {
                 text: AppState.auto-stop-on-exit ? "Auto-Stop on Exit: ON" : "Auto-Stop on Exit: OFF";
                 accent: AppState.auto-stop-on-exit ? Theme.accent-green : Theme.accent-amber;
                 bg: AppState.auto-stop-on-exit ? Theme.accent-green-soft : Theme.accent-amber-soft;
+            }
+        }
+
+        // Compact Active-VM Target Switcher (keeps target switching on HomeTab even when Multi-VM Tracker is relocated)
+        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length > 0 : HorizontalLayout {
+            spacing: Theme.space-xs;
+            alignment: start;
+
+            Text {
+                text: "Target VM:";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            for vm in AppState.active-vms : ActionButton {
+                text: vm.selected ? "● \{vm.name}" : vm.name;
+                variant: vm.selected ? "primary" : "secondary";
+                compact: true;
+                enabled: !vm.selected && !AppState.busy;
+                clicked => { AppLogic.select-active-vm(vm.name); }
             }
         }
 
@@ -81,13 +208,173 @@ export component HomeTab inherits VerticalLayout {
             }
             MetricTile {
                 label: "SESSION TIMER";
-                value: AppState.vm-session-timer;
-                value-color: AppState.vm-running ? Theme.accent-green : Theme.text-muted;
+                value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.vm-running ? Theme.accent-green
+                    : Theme.text-muted;
             }
         }
 
-        // Pre-Launch VM Specification Summary (OS & Storage on top, GPU/Hardware & Stream below)
-        Rectangle {
+        // Embedded Horizontal 4-Step Boot Readiness Stepper (visible while Start & Play is booting/waiting)
+        if AppState.boot-wait-active : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                // Step 1: VM Started
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-1-state == "ok" ? "✓"
+                            : AppState.boot-step-1-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-1-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-1-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "VM Started";
+                            color: AppState.boot-step-1-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-1-detail;
+                            color: AppState.boot-step-1-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 2: IP Assigned
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-2-state == "ok" ? "✓"
+                            : AppState.boot-step-2-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-2-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-2-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: AppState.boot-step-2-title;
+                            color: AppState.boot-step-2-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-2-detail;
+                            color: AppState.boot-step-2-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 3: Tailscale Online
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-3-state == "ok" ? "✓"
+                            : AppState.boot-step-3-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-3-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-3-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Tailscale Online";
+                            color: AppState.boot-step-3-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-3-detail;
+                            color: AppState.boot-step-3-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 4: Sunshine Ready (47989)
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: AppState.boot-step-4-state == "ok" ? "✓"
+                            : AppState.boot-step-4-state == "running" ? "↻" : "○";
+                        color: AppState.boot-step-4-state == "ok" ? Theme.accent-green
+                            : AppState.boot-step-4-state == "running" ? Theme.accent-sky
+                            : Theme.text-muted;
+                        font-size: Theme.font-subhead;
+                        font-weight: 700;
+                        vertical-alignment: top;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: AppState.boot-step-4-title;
+                            color: AppState.boot-step-4-state == "running" ? Theme.accent-sky : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: AppState.boot-step-4-detail;
+                            color: AppState.boot-step-4-state == "ok" ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact Inset Box: VM Configuration Summary
+        if !AppState.boot-wait-active : Rectangle {
             background: Theme.bg-input;
             border-color: Theme.border-subtle;
             border-width: 1px;
@@ -95,13 +382,13 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
+                padding: 12px;
+                spacing: 8px;
 
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "VM CONFIGURATION SUMMARY (VERIFY BEFORE LAUNCH)";
+                        text: "VM CONFIGURATION SUMMARY";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         font-weight: 700;
@@ -109,27 +396,36 @@ export component HomeTab inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     ActionButton {
-                        text: "Configure VM Wizard";
+                        text: "Configure VM";
                         compact: true;
                         clicked => {
                             AppState.machine-wizard-step = 0;
-                            AppState.active-tab = 1;
+                            AppLogic.request-tab-switch(2);
                         }
                     }
                 }
 
-                // Top Row: OS & Storage (including Disk Type)
                 HorizontalLayout {
                     spacing: Theme.space-lg;
-                    Text { text: "OS: \{AppState.spec-os-text}"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
-                    Text { text: "Storage: \{AppState.spec-storage-text}"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
-                }
 
-                // Bottom Row: GPU / Hardware & Stream
-                HorizontalLayout {
-                    spacing: Theme.space-lg;
-                    Text { text: "GPU / Machine: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; horizontal-stretch: 1; wrap: word-wrap; }
-                    Text { text: "Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-xs; horizontal-stretch: 1; wrap: word-wrap; }
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                        Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                        Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                        Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+                    }
                 }
             }
         }
@@ -151,135 +447,221 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // Primary Action Bar
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
+        Divider { }
 
-            ActionButton {
-                text: "Start & Play";
-                variant: "success";
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.start-and-play(); }
+        // Disambiguated Hero Action Bar (two rows to prevent horizontal overflow at 920px; no duplicate Refresh button)
+        VerticalLayout {
+            spacing: Theme.space-sm;
+
+            // Row 1: Primary launch & lifecycle controls
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                if AppState.boot-wait-active : VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Launching...";
+                        variant: "primary";
+                        enabled: false;
+                    }
+                }
+                if AppState.boot-wait-active : VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Cancel Wait";
+                        variant: "secondary";
+                        enabled: true;
+                        clicked => { AppLogic.cancel-wait(); }
+                    }
+                }
+                if !AppState.boot-wait-active : VerticalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    ActionButton {
+                        text: "Start & Play";
+                        variant: "success";
+                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        clicked => { AppLogic.start-and-play(); }
+                    }
+                    Text {
+                        text: "Starts VM and opens Moonlight";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if !AppState.boot-wait-active : VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
+                        variant: "secondary";
+                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
+                        clicked => { AppLogic.create-box(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Stop VM";
+                        variant: "secondary";
+                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
+                        clicked => { AppLogic.stop-box(); }
+                    }
+                }
             }
-            ActionButton {
-                text: "Stop VM";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok && AppState.vm-running;
-                clicked => { AppLogic.stop-box(); }
-            }
-            ActionButton {
-                text: AppState.vm-missing ? "Create Cloud VM" : "Start VM";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok && (AppState.vm-missing || !AppState.vm-running);
-                clicked => { AppLogic.create-box(); }
-            }
-            if AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
-                text: "Save Custom Image";
-                variant: "secondary";
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.bake-gcp-image(); }
-            }
-            ActionButton {
-                text: "Delete VM";
-                variant: "danger";
-                enabled: !AppState.busy && AppState.backend-ok && !AppState.vm-missing;
-                clicked => { AppState.confirm-destroy-open = true; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ActionButton {
-                text: "Refresh";
-                variant: "secondary";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.sync-cloud(); }
+
+            // Row 2: Secondary management actions
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
+                    text: "Save Custom Image";
+                    variant: "secondary";
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                    clicked => { AppLogic.bake-gcp-image(); }
+                }
+
+                ActionButton {
+                    text: "Delete VM";
+                    variant: "danger";
+                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
+                    clicked => { AppState.confirm-destroy-open = true; }
+                }
             }
         }
     }
 
-    // Own PC / Home Server Zero-Cloud-Cost Card
+    // Card 2: Compact Companion Card — Quick Launch & Pairing
     Card {
-        accessible-title: "Own PC / Home Server";
+        accessible-title: "Quick Launch & Pairing";
 
+        SectionHeading {
+            text: "Quick Launch & Pairing";
+            level: 3;
+        }
+
+        // Top Row: Own PC / Home Server
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                SectionHeading {
-                    text: "Own PC / Home Server";
-                    level: 3;
+                alignment: start;
+
+                Text {
+                    text: "Own PC / Home Server ($0.00/hr)";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    vertical-alignment: center;
                 }
-                StatusPill {
-                    text: "$0.00/hr — Local / Tailscale";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
+
+                Rectangle {
+                    background: Theme.bg-input;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+                    height: 26px;
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: AppState.own-host != "" ? AppState.own-host : "Not configured";
+                            color: AppState.own-host != "" ? Theme.text-secondary : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
 
-            if AppState.own-host == "" : ActionButton {
-                text: "Configure Own PC";
-                compact: true;
-                clicked => {
-                    AppState.active-tab = 4;
-                    AppState.config-section = 0;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                if AppState.own-host != "" : ActionButton {
+                    text: "Play Own PC";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.play-own-pc(); }
                 }
-            }
-        }
-
-        if AppState.own-host == "" : Text {
-            text: "Stream directly from your own home gaming PC over LAN or Tailscale with zero cloud charges.";
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-
-        if AppState.own-host != "" : HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-
-            Text {
-                text: "Target Host: \{AppState.own-host}";
-                color: Theme.text-secondary;
-                font-size: Theme.font-body;
-                vertical-alignment: center;
-            }
-            ActionButton {
-                text: "Play Own PC";
-                variant: "primary";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.play-own-pc(); }
-            }
-            ActionButton {
-                text: "Edit";
-                compact: true;
-                clicked => {
-                    AppState.active-tab = 4;
-                    AppState.config-section = 0;
+                ActionButton {
+                    text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
+                    compact: true;
+                    clicked => {
+                        AppState.config-section = 0;
+                        AppLogic.request-tab-switch(5);
+                    }
                 }
             }
         }
-    }
 
-    // Moonlight PIN Pairing & Bootstrap Progress Card
-    Card {
-        accessible-title: "Moonlight Pairing & VM Bootstrap";
+        Divider { }
 
+        // Bottom Section: Moonlight Pairing & Bootstrap
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            SectionHeading {
-                text: "Moonlight Pairing & VM Bootstrap";
-                level: 3;
+            Text {
+                text: "Moonlight Pairing";
+                color: Theme.text-primary;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                vertical-alignment: center;
             }
 
             if AppState.bootstrap-ready : StatusPill {
                 text: "Bootstrap Ready";
                 accent: Theme.accent-green;
                 bg: Theme.accent-green-soft;
+            }
+        }
+
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+
+                Text {
+                    text: "How to pair Moonlight:";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "1. Start your cloud VM and wait until Bootstrap Ready appears above.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "2. Open Moonlight on your PC and click your CloudRig host to view its 4-digit PIN.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "3. Type the 4-digit PIN below and click Pair Moonlight.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                }
             }
         }
 
@@ -302,7 +684,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             ActionButton {
-                text: "Pair Sunshine";
+                text: "Pair Moonlight";
                 variant: "primary";
                 compact: true;
                 enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
@@ -332,318 +714,6 @@ export component HomeTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     font-family: "Consolas";
                     wrap: word-wrap;
-                }
-            }
-        }
-    }
-
-    // Recent Activity Card
-    Card {
-        accessible-title: "Recent Activity";
-
-        HorizontalLayout {
-            alignment: space-between;
-
-            SectionHeading {
-                text: "Recent Activity";
-                level: 3;
-            }
-
-            ActionButton {
-                text: "View Full Logs";
-                variant: "secondary";
-                compact: true;
-                clicked => { AppState.active-tab = 5; }
-            }
-        }
-
-        Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-
-                if AppState.recent-logs.length == 0 : Text {
-                    text: "No activity yet — click Sync Cloud or Start & Play to begin.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-family: "Consolas";
-                }
-
-                for row in AppState.recent-logs : Text {
-                    text: row.text;
-                    color: row.level == "error" ? Theme.accent-red
-                        : row.level == "ok" ? Theme.accent-green
-                        : row.level == "warn" ? Theme.accent-amber
-                        : Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-family: "Consolas";
-                    wrap: word-wrap;
-                    horizontal-stretch: 1;
-                }
-            }
-        }
-    }
-
-    // Multi-VM Tracker Card (Selectable VMs + Live Per-VM Pricing Estimation)
-    Card {
-        accessible-title: "Cloud VMs (\{AppState.provider-short})";
-
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                SectionHeading {
-                    text: "Cloud VMs (\{AppState.provider-short})";
-                    level: 3;
-                }
-                StatusPill {
-                    text: "\{AppState.active-vm-count} Running";
-                    accent: AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted;
-                    bg: AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input;
-                }
-            }
-
-            ActionButton {
-                text: "Refresh VMs";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.sync-cloud(); }
-            }
-        }
-
-        if AppState.active-vms.length == 0 : Text {
-            text: "No cloud VMs found in your \{AppState.provider-short} account. Click Create Cloud VM above or Sync Cloud to refresh.";
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-
-        for vm in AppState.active-vms : Rectangle {
-            background: vm.selected ? Theme.accent-sky-soft : Theme.bg-input;
-            border-color: vm.selected ? Theme.accent-sky : (vm.running ? Theme.accent-green : Theme.border-subtle);
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
-
-            HorizontalLayout {
-                padding: 10px;
-                spacing: Theme.space-sm;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: Theme.space-sm;
-                    horizontal-stretch: 1;
-
-                    StatusPill {
-                        text: vm.status;
-                        accent: vm.running ? Theme.accent-green : Theme.accent-amber;
-                        bg: vm.running ? Theme.accent-green-soft : Theme.accent-amber-soft;
-                    }
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: "\{vm.name}  (\{vm.machine-type})";
-                            color: Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            overflow: elide;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: Theme.space-sm;
-                    alignment: end;
-
-                    Text {
-                        text: vm.hourly-rate;
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-
-                    if vm.selected : StatusPill {
-                        text: "Selected";
-                        accent: Theme.accent-sky;
-                        bg: Theme.bg-card;
-                    }
-                    if !vm.selected : ActionButton {
-                        text: "Estimate";
-                        compact: true;
-                        clicked => { AppLogic.select-active-vm(vm.name); }
-                    }
-
-                    if vm.running : ActionButton {
-                        text: "Stop";
-                        variant: "danger";
-                        compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
-                    }
-                }
-            }
-        }
-
-        // Selected VM Pricing Estimation Panel
-        if AppState.selected-vm-name != "" : Rectangle {
-            background: Theme.bg-card-alt;
-            border-color: Theme.accent-sky;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
-
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Theme.space-sm;
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: "Selected VM Cost Estimate — \{AppState.selected-vm-name}";
-                            color: Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: AppState.selected-vm-summary;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    ActionButton {
-                        text: "Full Estimator";
-                        variant: "primary";
-                        compact: true;
-                        clicked => { AppState.active-tab = 3; }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: Theme.space-sm;
-
-                    MetricTile {
-                        label: "HOURLY RATE";
-                        value: AppState.selected-vm-hourly-text;
-                        value-color: Theme.accent-sky;
-                    }
-                    MetricTile {
-                        label: "CURRENT USAGE";
-                        value: AppState.selected-vm-usage-note;
-                    }
-                    MetricTile {
-                        label: "EST. MONTHLY TOTAL";
-                        value: AppState.selected-vm-monthly-text;
-                        subtext: AppState.monthly-hours-label;
-                        value-color: Theme.accent-green;
-                    }
-                }
-            }
-        }
-    }
-
-    // Cloud Resource Inventory Card (Non-deleted disks, snapshots, firewalls, schedules)
-    Card {
-        accessible-title: "Cloud Resource Inventory (Non-Deleted)";
-
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                SectionHeading {
-                    text: "Cloud Resource Inventory (Non-Deleted)";
-                    level: 3;
-                }
-                StatusPill {
-                    text: "\{AppState.resource-inventory.length} Items";
-                    accent: AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted;
-                    bg: AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input;
-                }
-            }
-
-            ActionButton {
-                text: "Sync Inventory";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.sync-cloud(); }
-            }
-        }
-
-        if AppState.resource-inventory.length == 0 : Text {
-            text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
-            color: Theme.text-muted;
-            font-size: Theme.font-sm;
-            wrap: word-wrap;
-        }
-
-        for item in AppState.resource-inventory : Rectangle {
-            background: Theme.bg-input;
-            border-color: item.warn ? Theme.accent-amber : Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
-
-            HorizontalLayout {
-                padding: 8px;
-                spacing: Theme.space-sm;
-                alignment: space-between;
-
-                HorizontalLayout {
-                    spacing: Theme.space-sm;
-                    horizontal-stretch: 1;
-
-                    StatusPill {
-                        text: item.kind;
-                        accent: Theme.accent-sky;
-                        bg: Theme.accent-sky-soft;
-                    }
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: item.name;
-                            color: Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: item.detail;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                StatusPill {
-                    text: item.status;
-                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
-                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
                 }
             }
         }

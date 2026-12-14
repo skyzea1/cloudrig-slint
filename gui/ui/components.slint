@@ -139,12 +139,57 @@ export component StatusPill inherits Rectangle {
     }
 }
 
+component FocusRing inherits Rectangle {
+    in property <bool> active: false;
+    in property <length> radius: Theme.radius-sm;
+
+    visible: root.active;
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    border-radius: root.radius;
+    border-width: 2px;
+    border-color: Theme.focus-ring;
+    background: transparent;
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: max(0px, root.radius - 2px);
+        border-width: 1px;
+        border-color: Theme.focus-ring-inner;
+        background: transparent;
+    }
+}
+
 export component ActionButton inherits Rectangle {
     in property <string> text;
+    in property <string> accessible-name: root.text;
     in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+
+    forward-focus: fs;
+
+    public function focus-button() {
+        if (root.enabled) {
+            fs.focus();
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
@@ -185,6 +230,23 @@ export component ActionButton inherits Rectangle {
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
@@ -199,6 +261,7 @@ export component ActionButton inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: !root.enabled ? Theme.text-muted : root.label-col;
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
@@ -212,20 +275,57 @@ export component ActionButton inherits Rectangle {
 export component SegmentedOption inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
 
     height: 30px;
     vertical-stretch: 0;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
     border-color: root.active ? Theme.accent-sky : transparent;
     border-width: 1px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.48;
 
     animate background { duration: 150ms; easing: ease-out; }
 
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus && root.enabled;
+        radius: root.border-radius;
+    }
+
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
@@ -236,6 +336,7 @@ export component SegmentedOption inherits Rectangle {
         alignment: center;
 
         Text {
+            accessible-role: none;
             text: root.text;
             color: root.active ? Theme.accent-sky : Theme.text-muted;
             font-size: Theme.font-sm;
@@ -249,7 +350,22 @@ export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
     in property <bool> active: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
+
+    forward-focus: fs;
+
+    public function focus-nav() {
+        fs.focus();
+    }
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-description: root.badge;
+    accessible-checked: root.active;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     height: 38px;
     vertical-stretch: 0;
@@ -257,6 +373,23 @@ export component NavItem inherits Rectangle {
     background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
 
     animate background { duration: 150ms; easing: ease-out; }
+
+    fs := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    FocusRing {
+        active: fs.has-focus;
+        radius: root.border-radius;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -267,7 +400,6 @@ export component NavItem inherits Rectangle {
         padding-left: 0px;
         padding-right: 12px;
         spacing: 10px;
-        alignment: start;
 
         // Active accent bar on the left edge
         Rectangle {
@@ -279,6 +411,7 @@ export component NavItem inherits Rectangle {
         }
 
         Text {
+            accessible-role: none;
             text: root.label;
             color: root.active ? Theme.text-primary : Theme.text-muted;
             font-size: Theme.font-body;
@@ -287,7 +420,28 @@ export component NavItem inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        if root.badge != "" : Text {
+        if root.badge == "!" : Rectangle {
+            width: 18px;
+            height: 18px;
+            y: 10px;
+            border-radius: 9px;
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+
+            Text {
+                accessible-role: none;
+                text: "!";
+                color: Theme.accent-amber;
+                font-size: Theme.font-xs;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.badge != "" && root.badge != "!" : Text {
+            accessible-role: none;
             text: root.badge;
             color: Theme.accent-sky;
             font-size: Theme.font-xs;
@@ -343,9 +497,17 @@ export component MetricTile inherits Rectangle {
 export component CalloutBanner inherits Rectangle {
     in property <string> message;
     in property <string> action-label: "";
+    in property <string> secondary-action-label: "";
+    in property <string> primary-action-label: "";
+    in property <bool> action-ghost: false;
+    in property <bool> actions-enabled: true;
+    in property <bool> show-alert-icon: false;
     in property <color> accent: Theme.accent-amber;
+    in property <color> text-color: root.accent;
     in property <color> bg: Theme.accent-amber-soft;
     callback action-clicked();
+    callback secondary-action-clicked();
+    callback primary-action-clicked();
 
     vertical-stretch: 0;
     background: root.bg;
@@ -354,24 +516,74 @@ export component CalloutBanner inherits Rectangle {
     border-radius: Theme.radius-md;
 
     HorizontalLayout {
-        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
         spacing: 12px;
         alignment: space-between;
 
-        Text {
-            text: root.message;
-            color: root.accent;
-            font-size: Theme.font-sm;
-            font-weight: 600;
-            wrap: word-wrap;
-            vertical-alignment: center;
+        HorizontalLayout {
+            spacing: 10px;
             horizontal-stretch: 1;
+            alignment: start;
+
+            if root.show-alert-icon : Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: 1.5px;
+                border-color: root.accent;
+                background: transparent;
+                y: (parent.height - self.height) / 2;
+
+                Text {
+                    text: "!";
+                    color: root.accent;
+                    font-size: Theme.font-xs;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: root.message;
+                color: root.text-color;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
         }
 
-        if root.action-label != "" : ActionButton {
-            text: root.action-label;
-            compact: true;
-            clicked => { root.action-clicked(); }
+        if root.secondary-action-label != "" || root.primary-action-label != "" || root.action-label != "" : HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            if root.secondary-action-label != "" : ActionButton {
+                text: root.secondary-action-label;
+                variant: "secondary";
+                compact: true;
+                enabled: root.actions-enabled;
+                clicked => { root.secondary-action-clicked(); }
+            }
+
+            if root.primary-action-label != "" : ActionButton {
+                text: root.primary-action-label;
+                variant: "primary";
+                compact: true;
+                enabled: root.actions-enabled;
+                clicked => { root.primary-action-clicked(); }
+            }
+
+            if root.action-label != "" : ActionButton {
+                text: root.action-label;
+                variant: root.action-ghost ? "ghost" : "secondary";
+                compact: true;
+                clicked => { root.action-clicked(); }
+            }
         }
     }
 }
