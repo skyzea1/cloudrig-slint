@@ -187,20 +187,27 @@ export component ActionButton inherits Rectangle {
 export component SegmentedOption inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: 30px;
     vertical-stretch: 0;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
     border-color: root.active ? Theme.accent-sky : transparent;
     border-width: 1px;
     border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.48;
 
     animate background { duration: 150ms; easing: ease-out; }
 
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
