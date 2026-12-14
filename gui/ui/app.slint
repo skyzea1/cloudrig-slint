@@ -14,10 +14,11 @@ import {
 } from "types.slint";
 import { ActionButton, NavItem, SegmentedOption } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
+import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
 import { SafetyTab } from "tabs/safety_tab.slint";
 import { SpendingTab } from "tabs/spending_tab.slint";
-import { ConfigTab } from "tabs/config_tab.slint";
+import { ConfigTab, ConfigSaveBar } from "tabs/config_tab.slint";
 import { LogsTab } from "tabs/logs_tab.slint";
 
 export {
@@ -33,8 +34,156 @@ export {
     ResourceRow,
 }
 
+component UnsavedChangesModal inherits Rectangle {
+    callback cancel();
+    callback discard();
+    callback save();
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000aa;
+
+    init => {
+        cancel-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!cancel-btn.has-focus && !discard-btn.has-focus && !save-btn.has-focus) {
+                cancel-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (save-btn.has-focus) {
+                        discard-btn.focus-button();
+                    } else if (discard-btn.has-focus) {
+                        cancel-btn.focus-button();
+                    } else if (save-btn.enabled) {
+                        save-btn.focus-button();
+                    } else {
+                        discard-btn.focus-button();
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (cancel-btn.has-focus) {
+                        discard-btn.focus-button();
+                    } else if (discard-btn.has-focus) {
+                        if (save-btn.enabled) {
+                            save-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
+                    } else {
+                        cancel-btn.focus-button();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 470px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: Theme.accent-amber;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+
+                    accessible-role: groupbox;
+                    accessible-label: "Unsaved Changes";
+                    accessible-description: AppState.unsaved-modal-message;
+
+                    VerticalLayout {
+                        padding: Theme.space-xl;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        Text {
+                            text: "Unsaved Changes";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-title;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: AppState.unsaved-modal-message;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-body;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: end;
+
+                            cancel-btn := ActionButton {
+                                text: "Cancel";
+                                variant: "secondary";
+                                clicked => { root.cancel(); }
+                            }
+                            discard-btn := ActionButton {
+                                text: "Discard";
+                                variant: "danger";
+                                clicked => { root.discard(); }
+                            }
+                            save-btn := ActionButton {
+                                text: "Save Changes";
+                                variant: "primary";
+                                enabled: !AppState.busy;
+                                clicked => { root.save(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <image> window-icon;
+
+    function restore-focus-after-unsaved-modal() {
+        if (AppState.active-tab == 0) {
+            nav-home.focus-nav();
+        } else if (AppState.active-tab == 1) {
+            nav-setup.focus-nav();
+        } else if (AppState.active-tab == 2) {
+            nav-machine.focus-nav();
+        } else if (AppState.active-tab == 3) {
+            nav-safety.focus-nav();
+        } else if (AppState.active-tab == 4) {
+            nav-spending.focus-nav();
+        } else if (AppState.active-tab == 5) {
+            nav-config.focus-nav();
+        } else {
+            nav-logs.focus-nav();
+        }
+    }
     title: "CloudRig Slint \{AppState.app-version} — Spot Cloud Gaming";
     icon: root.window-icon;
     preferred-width: 1140px;
@@ -87,38 +236,44 @@ export component AppWindow inherits Window {
                 // Navigation Items
                 VerticalLayout {
                     spacing: 4px;
-                    NavItem {
+                    nav-home := NavItem {
                         label: "Home";
                         badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
                         active: AppState.active-tab == 0;
-                        clicked => { AppState.active-tab = 0; }
+                        clicked => { AppLogic.request-tab-switch(0); }
                     }
-                    NavItem {
-                        label: "Machine";
-                        active: AppState.active-tab == 1;
-                        clicked => { AppState.active-tab = 1; }
-                    }
-                    NavItem {
-                        label: "Safety";
-                        active: AppState.active-tab == 2;
-                        clicked => { AppState.active-tab = 2; }
-                    }
-                    NavItem {
-                        label: "Spending";
-                        active: AppState.active-tab == 3;
-                        clicked => { AppState.active-tab = 3; }
-                    }
-                    NavItem {
-                        label: "Config";
+                    nav-setup := NavItem {
+                        label: "Setup";
                         badge: AppState.setup-incomplete ? "!" : "";
-                        active: AppState.active-tab == 4;
-                        clicked => { AppState.active-tab = 4; }
+                        active: AppState.active-tab == 1;
+                        clicked => { AppLogic.request-tab-switch(1); }
                     }
-                    NavItem {
+                    nav-machine := NavItem {
+                        label: "Machine";
+                        active: AppState.active-tab == 2;
+                        clicked => { AppLogic.request-tab-switch(2); }
+                    }
+                    nav-safety := NavItem {
+                        label: "Safety";
+                        active: AppState.active-tab == 3;
+                        clicked => { AppLogic.request-tab-switch(3); }
+                    }
+                    nav-spending := NavItem {
+                        label: "Spending";
+                        active: AppState.active-tab == 4;
+                        clicked => { AppLogic.request-tab-switch(4); }
+                    }
+                    nav-config := NavItem {
+                        label: "Config";
+                        badge: AppState.has-unsaved-changes ? "●" : "";
+                        active: AppState.active-tab == 5;
+                        clicked => { AppLogic.request-tab-switch(5); }
+                    }
+                    nav-logs := NavItem {
                         label: "Logs";
                         badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
-                        active: AppState.active-tab == 5;
-                        clicked => { AppState.active-tab = 5; }
+                        active: AppState.active-tab == 6;
+                        clicked => { AppLogic.request-tab-switch(6); }
                     }
                 }
 
@@ -348,20 +503,24 @@ export component AppWindow inherits Window {
                     alignment: start;
 
                     if AppState.active-tab == 0 : HomeTab { }
-                    if AppState.active-tab == 1 : MachineTab { }
-                    if AppState.active-tab == 2 : SafetyTab { }
-                    if AppState.active-tab == 3 : SpendingTab { }
-                    if AppState.active-tab == 4 : ConfigTab { }
-                    if AppState.active-tab == 5 : LogsTab { }
+                    if AppState.active-tab == 1 : SetupTab { }
+                    if AppState.active-tab == 2 : MachineTab { }
+                    if AppState.active-tab == 3 : SafetyTab { }
+                    if AppState.active-tab == 4 : SpendingTab { }
+                    if AppState.active-tab == 5 : ConfigTab { }
+                    if AppState.active-tab == 6 : LogsTab { }
                 }
             }
+
+            // Sticky Unified Save / Discard Bar for ConfigTab
+            if AppState.active-tab == 5 && AppState.has-unsaved-changes : ConfigSaveBar { }
         }
     }
 
     // Floating Save / Feedback Toast Notification (bottom-right)
     if AppState.toast-visible : Rectangle {
         x: root.width - self.width - 24px;
-        y: root.height - self.height - 24px;
+        y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
         width: 380px;
         height: max(48px, toast-content.preferred-height);
         background: AppState.toast-ok ? #0f291e : #2b1215;
@@ -571,6 +730,22 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    // Unsaved Changes Navigation Guard Confirmation Modal
+    if AppState.unsaved-modal-open : UnsavedChangesModal {
+        cancel => {
+            AppLogic.unsaved-modal-cancel();
+            root.restore-focus-after-unsaved-modal();
+        }
+        discard => {
+            AppLogic.unsaved-modal-discard();
+            root.restore-focus-after-unsaved-modal();
+        }
+        save => {
+            AppLogic.unsaved-modal-save();
+            root.restore-focus-after-unsaved-modal();
         }
     }
 }
