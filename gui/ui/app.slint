@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -122,11 +122,9 @@ component UnsavedChangesModal inherits Rectangle {
                         spacing: Theme.space-md;
                         alignment: start;
 
-                        Text {
+                        SectionHeading {
                             text: "Unsaved Changes";
-                            color: Theme.text-primary;
-                            font-size: Theme.font-title;
-                            font-weight: 700;
+                            level: 2;
                         }
 
                         Text {
@@ -210,16 +208,15 @@ export component AppWindow inherits Window {
                         source: @image-url("assets/logo.svg");
                         width: 34px;
                         height: 34px;
+                        accessible-role: none;
                     }
 
                     VerticalLayout {
                         alignment: center;
                         spacing: 1px;
-                        Text {
+                        SectionHeading {
                             text: "CloudRig";
-                            color: Theme.text-primary;
-                            font-size: Theme.font-title;
-                            font-weight: 800;
+                            level: 1;
                         }
                         Text {
                             text: AppState.app-version;
@@ -625,11 +622,9 @@ export component AppWindow inherits Window {
                             spacing: Theme.space-md;
                             alignment: start;
 
-                            Text {
+                            SectionHeading {
                                 text: "Confirm Delete Cloud VM";
-                                color: Theme.text-primary;
-                                font-size: Theme.font-title;
-                                font-weight: 700;
+                                level: 2;
                             }
 
                             // Target VM Identity Summary

@@ -1,7 +1,7 @@
 import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, Divider, StatusPill, ActionButton } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,16 +9,15 @@ export component SafetyTab inherits VerticalLayout {
 
     // 3-Layer Cost Protection Card
     Card {
+        accessible-title: "3-Layer Cost Protection (Zero Surprise Bills)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "3-Layer Cost Protection (Zero Surprise Bills)";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 2;
             }
 
             HorizontalLayout {
@@ -390,18 +389,17 @@ export component SafetyTab inherits VerticalLayout {
 
     // Live GPU Quota Checker Card
     Card {
+        accessible-title: "Live \{AppState.provider-short} GPU Quota Checker";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Live \{AppState.provider-short} GPU Quota Checker";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 2;
                 }
                 if AppState.has-quota-report : StatusPill {
                     text: AppState.quota-all-ok ? "ALL OK" : "ACTION NEEDED";
@@ -450,49 +448,43 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-sm;
             }
 
-            if AppState.quota-rows.length > 0 : Rectangle {
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-md;
+            if AppState.quota-rows.length > 0 : DataTable {
+                label: "Live \{AppState.provider-short} GPU Quotas";
+                description: "Columns: Quota / Metric, Scope / Code, Limit, Usage, Status, Note";
+                row-count: AppState.quota-rows.length;
 
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
+                    Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
+                    Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; accessible-role: none; }
+                    Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                }
 
-                    HorizontalLayout {
-                        padding: 6px;
-                        spacing: 8px;
-                        Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; }
-                        Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
-                        Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; }
-                        Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                        Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                        Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
+                for q[idx] in AppState.quota-rows : DataTableRow {
+                    row-index: idx;
+                    row-padding: 6px;
+                    row-label: "Quota / Metric: \{q.label}, Scope / Code: \{q.scope}";
+                    row-description: q.note != ""
+                        ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
+                        : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
+
+                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
+                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
+                    Text {
+                        text: q.ok ? "OK" : "NEED QUOTA";
+                        color: q.ok ? Theme.accent-green : Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        width: 90px;
+                        vertical-alignment: center;
                     }
-
-                    for q[idx] in AppState.quota-rows : Rectangle {
-                        background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
-                        border-radius: Theme.radius-sm;
-
-                        HorizontalLayout {
-                            padding: 6px;
-                            spacing: 8px;
-                            Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
-                            Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
-                            Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                            Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
-                            Text {
-                                text: q.ok ? "OK" : "NEED QUOTA";
-                                color: q.ok ? Theme.accent-green : Theme.accent-red;
-                                font-size: Theme.font-xs;
-                                font-weight: 700;
-                                width: 90px;
-                                vertical-alignment: center;
-                            }
-                            Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                        }
-                    }
+                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                 }
             }
         }
@@ -500,18 +492,17 @@ export component SafetyTab inherits VerticalLayout {
 
     // Cloud Resource Inventory Card (Relocated from HomeTab — Non-deleted disks, snapshots, firewalls, schedules)
     Card {
+        accessible-title: "Cloud Resource Inventory (Non-Deleted)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Cloud Resource Inventory (Non-Deleted)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";

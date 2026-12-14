@@ -1,7 +1,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, ProgressBar } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,18 +9,17 @@ export component SetupTab inherits VerticalLayout {
 
     // Step 1 — Install Local Tools (with embedded Windows dependency checklist & live readiness pill)
     Card {
+        accessible-title: "Step 1 — Install Local Tools";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Step 1 — Install Local Tools";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: AppState.deps-status-text;
@@ -74,69 +73,60 @@ export component SetupTab inherits VerticalLayout {
             }
         }
 
-        Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-md;
+        DataTable {
+            label: "Windows Dependencies";
+            description: "Columns: Tool, Status, Location / Notes, Action";
+            row-count: AppState.dep-rows.length;
 
-            VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 8px;
+                Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
+                Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
+            }
 
+            if AppState.dep-rows.length == 0 : Text {
+                text: "Checking installed local tools...";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+
+            for d[idx] in AppState.dep-rows : DataTableRow {
+                row-index: idx;
+                row-label: "Tool: \{d.name}, Status: \{d.broken ? "Broken" : d.installed ? "Installed" : "Missing"}";
+                row-description: "Location / Notes: \{d.detail}, Action: \{(!d.installed || d.broken) && d.winget-id != "" ? (d.broken ? "Reinstall" : "Install (winget)") : "None"}";
+
+                Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
                 HorizontalLayout {
-                    padding: 6px;
-                    spacing: 8px;
-                    Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
-                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                    Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
-                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; }
+                    width: 90px;
+                    alignment: start;
+                    StatusPill {
+                        text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
+                        accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
+                        bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
                 }
-
-                if AppState.dep-rows.length == 0 : Text {
-                    text: "Checking installed local tools...";
-                    color: Theme.text-muted;
+                Text {
+                    text: d.detail;
+                    color: d.broken ? Theme.accent-red : Theme.text-muted;
                     font-size: Theme.font-xs;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
-
-                for d[idx] in AppState.dep-rows : Rectangle {
-                    background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
-                    border-radius: Theme.radius-sm;
-
-                    HorizontalLayout {
-                        padding: 6px;
-                        spacing: 8px;
-                        Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
-                        HorizontalLayout {
-                            width: 90px;
-                            alignment: start;
-                            StatusPill {
-                                text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
-                                accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
-                                bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
-                            }
-                        }
-                        Text {
-                            text: d.detail;
-                            color: d.broken ? Theme.accent-red : Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        HorizontalLayout {
-                            width: 130px;
-                            alignment: end;
-                            if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
-                                text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
-                                    ? "Installing... \{AppState.dep-install-percent}%"
-                                    : (d.broken ? "Reinstall" : "Install (winget)");
-                                variant: d.broken ? "primary" : "secondary";
-                                compact: true;
-                                enabled: !AppState.busy && !AppState.dep-installing;
-                                clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
-                            }
-                        }
+                HorizontalLayout {
+                    width: 130px;
+                    alignment: end;
+                    if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
+                        text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                            ? "Installing... \{AppState.dep-install-percent}%"
+                            : (d.broken ? "Reinstall" : "Install (winget)");
+                        variant: d.broken ? "primary" : "secondary";
+                        compact: true;
+                        enabled: !AppState.busy && !AppState.dep-installing;
+                        clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                     }
                 }
             }
@@ -145,16 +135,15 @@ export component SetupTab inherits VerticalLayout {
 
     // Step 2 — Connect Cloud Account
     Card {
+        accessible-title: "Step 2 — Connect Cloud Account (\{AppState.provider-short})";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "Step 2 — Connect Cloud Account (\{AppState.provider-short})";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             HorizontalLayout {
@@ -222,16 +211,15 @@ export component SetupTab inherits VerticalLayout {
 
     // Step 3 — Paste Tailscale Auth Key
     Card {
+        accessible-title: "Step 3 — Paste Tailscale Auth Key";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "Step 3 — Paste Tailscale Auth Key";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             StatusPill {
