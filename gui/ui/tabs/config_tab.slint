@@ -471,7 +471,7 @@ export component ConfigTab inherits VerticalLayout {
                 Row {
                     SettingLabel {
                         title: "Resolution";
-                        hint: "Output stream resolution passed to Moonlight (or choose Custom).";
+                        hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
                     }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
@@ -479,6 +479,7 @@ export component ConfigTab inherits VerticalLayout {
                             horizontal-stretch: 1;
                             height: 34px;
                             model: [
+                                "Auto (Match Client)",
                                 "1280x720 (720p HD)",
                                 "1920x1080 (1080p Full HD)",
                                 "2560x1440 (1440p QHD)",
@@ -490,7 +491,7 @@ export component ConfigTab inherits VerticalLayout {
                             current-index <=> AppState.game-res-index;
                             selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
                         }
-                        if AppState.game-res-index == 6 : LineEdit {
+                        if AppState.game-res-index == 7 : LineEdit {
                             width: 150px;
                             height: 34px;
                             placeholder-text: "e.g. 1920x1200";
