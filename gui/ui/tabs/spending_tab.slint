@@ -1,7 +1,6 @@
-import { ComboBox, Slider } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, MetricTile } from "../components.slint";
+import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,59 +8,43 @@ export component SpendingTab inherits VerticalLayout {
 
     // Monthly Cost & Streaming Egress Estimator Card
     Card {
+        accessible-title: "Monthly Cost & Streaming Egress Estimator";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "Monthly Cost & Streaming Egress Estimator";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 2;
             }
 
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: end;
-
-                Text {
-                    text: "Target VM:";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                ComboBox {
-                    width: 280px;
-                    height: 32px;
-                    model: AppState.estimator-vm-options;
-                    current-index <=> AppState.selected-estimator-vm-index;
-                    selected => { AppLogic.select-estimator-vm(self.current-index); }
-                }
+            LabeledComboBox {
+                label: "Target VM:";
+                accessible-name-override: "Target VM";
+                hint: "Choose which VM configuration to estimate monthly costs for.";
+                show-hint: false;
+                row-spacing: Theme.space-sm;
+                input-width: 280px;
+                input-height: 32px;
+                model: AppState.estimator-vm-options;
+                current-index <=> AppState.selected-estimator-vm-index;
+                selected => { AppLogic.select-estimator-vm(self.current-index); }
             }
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-
-            Text {
-                text: "Gaming hours / week:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-            }
-
-            Slider {
-                width: 240px;
-                height: 24px;
-                minimum: 1.0;
-                maximum: 40.0;
-                value <=> AppState.hours-per-week;
-                changed(v) => { AppLogic.set-hours-per-week(v); }
-            }
+        LabeledSlider {
+            label: "Gaming hours / week:";
+            accessible-name-override: "Gaming hours per week";
+            hint: "Weekly gaming hours used to estimate monthly GPU compute and streaming egress cost.";
+            show-hint: false;
+            row-spacing: Theme.space-md;
+            input-width: 240px;
+            input-height: 24px;
+            minimum: 1.0;
+            maximum: 40.0;
+            value <=> AppState.hours-per-week;
+            changed(v) => { AppLogic.set-hours-per-week(v); }
 
             Text {
                 text: "\{Math.round(AppState.hours-per-week)} hrs/wk \{AppState.monthly-hours-label}";
@@ -109,18 +92,17 @@ export component SpendingTab inherits VerticalLayout {
 
     // Multi-VM Tracker Card (Relocated from HomeTab — Selectable VMs + Per-VM Cost Estimation)
     Card {
+        accessible-title: "Cloud VMs (\{AppState.provider-short})";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Cloud VMs (\{AppState.provider-short})";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} Running";
@@ -281,16 +263,15 @@ export component SpendingTab inherits VerticalLayout {
 
     // AWS Live Month-to-Date Spend Card (provider-scoped)
     if AppState.provider-index == 1 : Card {
+        accessible-title: "AWS Live Month-to-Date Spend (Cost Explorer)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "AWS Live Month-to-Date Spend (Cost Explorer)";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             HorizontalLayout {
@@ -346,16 +327,15 @@ export component SpendingTab inherits VerticalLayout {
 
     // Persistent Disks & GCP Snapshots Card
     Card {
+        accessible-title: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
-                color: Theme.text-primary;
-                font-size: Theme.font-subhead;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 3;
             }
 
             if AppState.provider-index == 0 : ActionButton {

@@ -1,7 +1,7 @@
-import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, Divider, StatusPill, ActionButton } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,16 +9,15 @@ export component SafetyTab inherits VerticalLayout {
 
     // 3-Layer Cost Protection Card
     Card {
+        accessible-title: "3-Layer Cost Protection (Zero Surprise Bills)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            Text {
+            SectionHeading {
                 text: "3-Layer Cost Protection (Zero Surprise Bills)";
-                color: Theme.text-primary;
-                font-size: Theme.font-title;
-                font-weight: 700;
-                vertical-alignment: center;
+                level: 2;
             }
 
             HorizontalLayout {
@@ -79,10 +78,14 @@ export component SafetyTab inherits VerticalLayout {
                 spacing: Theme.space-md;
                 alignment: start;
 
-                Text { text: "Idle Auto-Stop (minutes):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 84px;
-                    height: 34px;
+                LabeledLineEdit {
+                    label: "Idle Auto-Stop (minutes):";
+                    accessible-name-override: "Idle Auto-Stop (minutes)";
+                    hint: "Minutes of inactivity before the in-VM watchdog automatically stops the VM.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
                     text <=> AppState.game-idle-min;
                     edited => {
                         AppState.safety-dirty = true;
@@ -90,10 +93,14 @@ export component SafetyTab inherits VerticalLayout {
                     }
                 }
 
-                Text { text: "Max Session Cap (hours):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-                LineEdit {
-                    width: 84px;
-                    height: 34px;
+                LabeledLineEdit {
+                    label: "Max Session Cap (hours):";
+                    accessible-name-override: "Max Session Cap (hours)";
+                    hint: "Maximum continuous session duration in hours before automatic shutdown.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
                     text <=> AppState.game-max-session-hours;
                     edited => {
                         AppState.safety-dirty = true;
@@ -144,62 +151,51 @@ export component SafetyTab inherits VerticalLayout {
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    VerticalLayout {
-                        spacing: 4px;
+                    LabeledComboBox {
+                        stacked: true;
                         width: 168px;
-                        Text {
-                            text: "Daily Stop Time";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
-                        }
-                        ComboBox {
-                            height: 34px;
-                            model: [
-                                "12:00 AM", "01:00 AM", "02:00 AM", "03:00 AM",
-                                "04:00 AM", "05:00 AM", "06:00 AM", "07:00 AM",
-                                "08:00 AM", "09:00 AM", "10:00 AM", "11:00 AM",
-                                "12:00 PM", "01:00 PM", "02:00 PM", "03:00 PM",
-                                "04:00 PM", "05:00 PM", "06:00 PM", "07:00 PM",
-                                "08:00 PM", "09:00 PM", "10:00 PM", "11:00 PM"
-                            ];
-                            current-index <=> AppState.daily-stop-time-index;
-                            selected => { AppLogic.select-daily-stop-time(self.current-index); }
-                        }
+                        horizontal-stretch: 0;
+                        label: "Daily Stop Time";
+                        hint: "Local time of day when the cloud schedule stops your VM.";
+                        show-hint: false;
+                        model: [
+                            "12:00 AM", "01:00 AM", "02:00 AM", "03:00 AM",
+                            "04:00 AM", "05:00 AM", "06:00 AM", "07:00 AM",
+                            "08:00 AM", "09:00 AM", "10:00 AM", "11:00 AM",
+                            "12:00 PM", "01:00 PM", "02:00 PM", "03:00 PM",
+                            "04:00 PM", "05:00 PM", "06:00 PM", "07:00 PM",
+                            "08:00 PM", "09:00 PM", "10:00 PM", "11:00 PM"
+                        ];
+                        current-index <=> AppState.daily-stop-time-index;
+                        selected => { AppLogic.select-daily-stop-time(self.current-index); }
                     }
 
-                    VerticalLayout {
-                        spacing: 4px;
+                    LabeledComboBox {
+                        stacked: true;
                         horizontal-stretch: 1;
-                        Text {
-                            text: "Timezone";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
-                        }
-                        ComboBox {
-                            height: 34px;
-                            model: [
-                                "Asia/Kuala_Lumpur (UTC+8)",
-                                "Asia/Singapore (UTC+8)",
-                                "Asia/Tokyo (UTC+9)",
-                                "Asia/Seoul (UTC+9)",
-                                "Asia/Hong_Kong (UTC+8)",
-                                "Asia/Bangkok (UTC+7)",
-                                "Asia/Jakarta (UTC+7)",
-                                "Asia/Kolkata (UTC+5:30)",
-                                "Australia/Sydney (UTC+10/+11)",
-                                "Europe/London (UTC+0/+1)",
-                                "Europe/Berlin (UTC+1/+2)",
-                                "America/New_York (UTC-5/-4)",
-                                "America/Chicago (UTC-6/-5)",
-                                "America/Los_Angeles (UTC-8/-7)",
-                                "UTC (UTC+0)",
-                                "Custom timezone..."
-                            ];
-                            current-index <=> AppState.daily-stop-timezone-index;
-                            selected => { AppLogic.select-daily-stop-timezone(self.current-index); }
-                        }
+                        label: "Timezone";
+                        hint: "Timezone used for the daily forced stop schedule.";
+                        show-hint: false;
+                        model: [
+                            "Asia/Kuala_Lumpur (UTC+8)",
+                            "Asia/Singapore (UTC+8)",
+                            "Asia/Tokyo (UTC+9)",
+                            "Asia/Seoul (UTC+9)",
+                            "Asia/Hong_Kong (UTC+8)",
+                            "Asia/Bangkok (UTC+7)",
+                            "Asia/Jakarta (UTC+7)",
+                            "Asia/Kolkata (UTC+5:30)",
+                            "Australia/Sydney (UTC+10/+11)",
+                            "Europe/London (UTC+0/+1)",
+                            "Europe/Berlin (UTC+1/+2)",
+                            "America/New_York (UTC-5/-4)",
+                            "America/Chicago (UTC-6/-5)",
+                            "America/Los_Angeles (UTC-8/-7)",
+                            "UTC (UTC+0)",
+                            "Custom timezone..."
+                        ];
+                        current-index <=> AppState.daily-stop-timezone-index;
+                        selected => { AppLogic.select-daily-stop-timezone(self.current-index); }
                     }
 
                     VerticalLayout {
@@ -218,15 +214,16 @@ export component SafetyTab inherits VerticalLayout {
                     spacing: Theme.space-sm;
                     alignment: start;
 
-                    Text {
-                        text: "Custom IANA Timezone:";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        vertical-alignment: center;
-                    }
-                    if AppState.provider-index == 0 : LineEdit {
-                        width: 220px;
-                        height: 32px;
+                    if AppState.provider-index == 0 : LabeledLineEdit {
+                        label: "Custom IANA Timezone:";
+                        accessible-name-override: "Custom IANA Timezone";
+                        hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
+                        show-hint: false;
+                        label-font-size: Theme.font-xs;
+                        label-font-weight: 400;
+                        row-spacing: Theme.space-sm;
+                        input-width: 220px;
+                        input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
                         text <=> AppState.gcp-timezone;
                         edited => {
@@ -234,9 +231,16 @@ export component SafetyTab inherits VerticalLayout {
                             AppLogic.update-schedule-preview();
                         }
                     }
-                    if AppState.provider-index == 1 : LineEdit {
-                        width: 220px;
-                        height: 32px;
+                    if AppState.provider-index == 1 : LabeledLineEdit {
+                        label: "Custom IANA Timezone:";
+                        accessible-name-override: "Custom IANA Timezone";
+                        hint: "IANA timezone identifier such as Europe/Paris or Asia/Kuala_Lumpur.";
+                        show-hint: false;
+                        label-font-size: Theme.font-xs;
+                        label-font-weight: 400;
+                        row-spacing: Theme.space-sm;
+                        input-width: 220px;
+                        input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
                         text <=> AppState.aws-timezone;
                         edited => {
@@ -254,61 +258,59 @@ export component SafetyTab inherits VerticalLayout {
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    VerticalLayout {
-                        spacing: 4px;
+                    if AppState.provider-index == 0 : LabeledLineEdit {
+                        stacked: true;
                         width: 170px;
-                        Text {
-                            text: "Cron Expression";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
+                        horizontal-stretch: 0;
+                        label: "Cron Expression";
+                        hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
+                        show-hint: false;
+                        placeholder-text: "0 4 * * *";
+                        text <=> AppState.gcp-daily-stop-cron;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
                         }
-                        if AppState.provider-index == 0 : LineEdit {
-                            height: 34px;
-                            placeholder-text: "0 4 * * *";
-                            text <=> AppState.gcp-daily-stop-cron;
-                            edited => {
-                                AppState.safety-dirty = true;
-                                AppLogic.update-schedule-preview();
-                            }
-                        }
-                        if AppState.provider-index == 1 : LineEdit {
-                            height: 34px;
-                            placeholder-text: "0 4 * * *";
-                            text <=> AppState.aws-daily-stop-cron;
-                            edited => {
-                                AppState.safety-dirty = true;
-                                AppLogic.update-schedule-preview();
-                            }
+                    }
+                    if AppState.provider-index == 1 : LabeledLineEdit {
+                        stacked: true;
+                        width: 170px;
+                        horizontal-stretch: 0;
+                        label: "Cron Expression";
+                        hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
+                        show-hint: false;
+                        placeholder-text: "0 4 * * *";
+                        text <=> AppState.aws-daily-stop-cron;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
                         }
                     }
 
-                    VerticalLayout {
-                        spacing: 4px;
+                    if AppState.provider-index == 0 : LabeledLineEdit {
+                        stacked: true;
                         horizontal-stretch: 1;
-                        Text {
-                            text: "IANA Timezone";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
+                        label: "IANA Timezone";
+                        hint: "IANA timezone identifier used for the daily stop cron schedule.";
+                        show-hint: false;
+                        placeholder-text: "Asia/Kuala_Lumpur";
+                        text <=> AppState.gcp-timezone;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
                         }
-                        if AppState.provider-index == 0 : LineEdit {
-                            height: 34px;
-                            placeholder-text: "Asia/Kuala_Lumpur";
-                            text <=> AppState.gcp-timezone;
-                            edited => {
-                                AppState.safety-dirty = true;
-                                AppLogic.update-schedule-preview();
-                            }
-                        }
-                        if AppState.provider-index == 1 : LineEdit {
-                            height: 34px;
-                            placeholder-text: "Asia/Kuala_Lumpur";
-                            text <=> AppState.aws-timezone;
-                            edited => {
-                                AppState.safety-dirty = true;
-                                AppLogic.update-schedule-preview();
-                            }
+                    }
+                    if AppState.provider-index == 1 : LabeledLineEdit {
+                        stacked: true;
+                        horizontal-stretch: 1;
+                        label: "IANA Timezone";
+                        hint: "IANA timezone identifier used for the daily stop cron schedule.";
+                        show-hint: false;
+                        placeholder-text: "Asia/Kuala_Lumpur";
+                        text <=> AppState.aws-timezone;
+                        edited => {
+                            AppState.safety-dirty = true;
+                            AppLogic.update-schedule-preview();
                         }
                     }
 
@@ -390,18 +392,17 @@ export component SafetyTab inherits VerticalLayout {
 
     // Live GPU Quota Checker Card
     Card {
+        accessible-title: "Live \{AppState.provider-short} GPU Quota Checker";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Live \{AppState.provider-short} GPU Quota Checker";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 2;
                 }
                 if AppState.has-quota-report : StatusPill {
                     text: AppState.quota-all-ok ? "ALL OK" : "ACTION NEEDED";
@@ -450,49 +451,43 @@ export component SafetyTab inherits VerticalLayout {
                 font-size: Theme.font-sm;
             }
 
-            if AppState.quota-rows.length > 0 : Rectangle {
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-md;
+            if AppState.quota-rows.length > 0 : DataTable {
+                label: "Live \{AppState.provider-short} GPU Quotas";
+                description: "Columns: Quota / Metric, Scope / Code, Limit, Usage, Status, Note";
+                row-count: AppState.quota-rows.length;
 
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: 8px;
+                    Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
+                    Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
+                    Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; accessible-role: none; }
+                    Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                }
 
-                    HorizontalLayout {
-                        padding: 6px;
-                        spacing: 8px;
-                        Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; }
-                        Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; }
-                        Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; }
-                        Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                        Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; }
-                        Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
+                for q[idx] in AppState.quota-rows : DataTableRow {
+                    row-index: idx;
+                    row-padding: 6px;
+                    row-label: "Quota / Metric: \{q.label}, Scope / Code: \{q.scope}";
+                    row-description: q.note != ""
+                        ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
+                        : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
+
+                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
+                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
+                    Text {
+                        text: q.ok ? "OK" : "NEED QUOTA";
+                        color: q.ok ? Theme.accent-green : Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        width: 90px;
+                        vertical-alignment: center;
                     }
-
-                    for q[idx] in AppState.quota-rows : Rectangle {
-                        background: Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent;
-                        border-radius: Theme.radius-sm;
-
-                        HorizontalLayout {
-                            padding: 6px;
-                            spacing: 8px;
-                            Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
-                            Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
-                            Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                            Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
-                            Text {
-                                text: q.ok ? "OK" : "NEED QUOTA";
-                                color: q.ok ? Theme.accent-green : Theme.accent-red;
-                                font-size: Theme.font-xs;
-                                font-weight: 700;
-                                width: 90px;
-                                vertical-alignment: center;
-                            }
-                            Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                        }
-                    }
+                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                 }
             }
         }
@@ -500,18 +495,17 @@ export component SafetyTab inherits VerticalLayout {
 
     // Cloud Resource Inventory Card (Relocated from HomeTab — Non-deleted disks, snapshots, firewalls, schedules)
     Card {
+        accessible-title: "Cloud Resource Inventory (Non-Deleted)";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                Text {
+                SectionHeading {
                     text: "Cloud Resource Inventory (Non-Deleted)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                    level: 3;
                 }
                 StatusPill {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";

@@ -1,7 +1,7 @@
-import { CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, StatusPill, ActionButton, SegmentedOption, MetricTile } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -9,6 +9,8 @@ export component MachineTab inherits VerticalLayout {
 
     // GCP-Style Step-by-Step VM Setup Wizard Header & Live Monthly Estimate Strip
     Card {
+        accessible-title: "\{AppState.provider-short} VM Configuration Wizard";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -16,11 +18,9 @@ export component MachineTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: 2px;
                 horizontal-stretch: 1;
-                Text {
+                SectionHeading {
                     text: "\{AppState.provider-short} VM Configuration Wizard";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
+                    level: 2;
                     overflow: elide;
                 }
                 Text {
@@ -172,6 +172,8 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 1 (TOP): OS, System & Storage Settings (with Disk Type selector)
     if AppState.machine-show-all || AppState.machine-wizard-step == 0 : Card {
+        accessible-title: "1. Operating System & Storage";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -179,11 +181,9 @@ export component MachineTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: 2px;
                 horizontal-stretch: 1;
-                Text {
+                SectionHeading {
                     text: "1. Operating System & Storage";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                 }
                 Text {
                     text: "Choose your gaming OS image, persistent disk type, and storage capacity.";
@@ -245,26 +245,15 @@ export component MachineTab inherits VerticalLayout {
         if AppState.vm-os-mode-index == 1 : VerticalLayout {
             spacing: 6px;
 
-            HorizontalLayout {
-                spacing: Theme.space-md;
-                alignment: start;
-
-                Text {
-                    text: "Custom Image URL:";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    width: 146px;
-                }
-
-                LineEdit {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
-                    text <=> AppState.win-dd-image-url;
-                    edited => { AppState.windows-dirty = true; }
-                }
+            LabeledLineEdit {
+                label: "Custom Image URL:";
+                accessible-name-override: "Custom Image URL";
+                hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
+                show-hint: false;
+                label-width: 146px;
+                placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
+                text <=> AppState.win-dd-image-url;
+                edited => { AppState.windows-dirty = true; }
             }
 
             Text {
@@ -276,36 +265,30 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // Storage Tier Selector (maps to provider disk SKUs in .env)
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
+        if AppState.provider-index == 0 : LabeledComboBox {
+            label: "Storage Tier:";
+            accessible-name-override: "Storage Tier";
+            hint: "Choose the GCP persistent disk tier for your gaming VM.";
+            show-hint: false;
+            label-width: 110px;
+            input-width: 360px;
+            enabled: !AppState.busy && AppState.backend-ok;
+            model: AppState.gcp-disk-type-options;
+            current-index <=> AppState.gcp-disk-type-index;
+            selected => { AppLogic.select-disk-type(self.current-index); }
+        }
 
-            Text {
-                text: "Storage Tier:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-
-            if AppState.provider-index == 0 : ComboBox {
-                width: 360px;
-                height: 34px;
-                enabled: !AppState.busy && AppState.backend-ok;
-                model: AppState.gcp-disk-type-options;
-                current-index <=> AppState.gcp-disk-type-index;
-                selected => { AppLogic.select-disk-type(self.current-index); }
-            }
-
-            if AppState.provider-index == 1 : ComboBox {
-                width: 360px;
-                height: 34px;
-                enabled: !AppState.busy && AppState.backend-ok;
-                model: AppState.aws-disk-type-options;
-                current-index <=> AppState.aws-disk-type-index;
-                selected => { AppLogic.select-disk-type(self.current-index); }
-            }
+        if AppState.provider-index == 1 : LabeledComboBox {
+            label: "Storage Tier:";
+            accessible-name-override: "Storage Tier";
+            hint: "Choose the AWS EBS volume tier for your gaming VM.";
+            show-hint: false;
+            label-width: 110px;
+            input-width: 360px;
+            enabled: !AppState.busy && AppState.backend-ok;
+            model: AppState.aws-disk-type-options;
+            current-index <=> AppState.aws-disk-type-index;
+            selected => { AppLogic.select-disk-type(self.current-index); }
         }
 
         // Disk Capacity Inputs
@@ -313,60 +296,60 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            Text {
-                text: "Boot Disk (GB):";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Boot Disk (GB):";
+                accessible-name-override: "Boot Disk (GB)";
+                hint: "Boot disk size in gigabytes.";
+                show-hint: false;
+                label-width: 110px;
+                input-width: 84px;
                 text <=> AppState.gcp-disk-gb;
                 edited => { AppState.gcp-dirty = true; }
             }
 
-            Text { text: "Persistent Games Disk (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Persistent Games Disk (GB):";
+                accessible-name-override: "Persistent Games Disk (GB)";
+                hint: "Separate persistent games disk size in gigabytes, or 0 for a single disk.";
+                show-hint: false;
+                label-font-weight: 400;
+                row-spacing: Theme.space-sm;
+                input-width: 84px;
                 text <=> AppState.gcp-games-disk-gb;
                 edited => { AppState.gcp-dirty = true; }
-            }
 
-            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+            }
         }
 
         if AppState.provider-index == 1 : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            Text {
-                text: "Root EBS (GB):";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
-            }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Root EBS (GB):";
+                accessible-name-override: "Root EBS (GB)";
+                hint: "Root AWS EBS volume size in gigabytes.";
+                show-hint: false;
+                label-width: 110px;
+                input-width: 84px;
                 text <=> AppState.aws-disk-gb;
                 edited => { AppState.aws-dirty = true; }
             }
 
-            Text { text: "Persistent Games EBS (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
-            LineEdit {
-                width: 84px;
-                height: 34px;
+            LabeledLineEdit {
+                label: "Persistent Games EBS (GB):";
+                accessible-name-override: "Persistent Games EBS (GB)";
+                hint: "Separate persistent AWS EBS games volume size in gigabytes, or 0 for a single disk.";
+                show-hint: false;
+                label-font-weight: 400;
+                row-spacing: Theme.space-sm;
+                input-width: 84px;
                 text <=> AppState.aws-games-disk-gb;
                 edited => { AppState.aws-dirty = true; }
-            }
 
-            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+            }
         }
 
         // Wizard Step Footer
@@ -391,17 +374,17 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 2: Provisioning Model & Network Settings
     if AppState.machine-show-all || AppState.machine-wizard-step == 1 : Card {
+        accessible-title: "2. Provisioning & Network";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             VerticalLayout {
                 spacing: 2px;
-                Text {
+                SectionHeading {
                     text: "2. Provisioning & Network";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                 }
                 Text {
                     text: "Spot VMs save 60–90% over On-Demand. Auto-Stop halts billing when you exit Moonlight.";
@@ -545,6 +528,8 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 3 (BOTTOM): GCP-Style Region & Zone Selection + GPU Type / Count Filtering
     if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Card {
+        accessible-title: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -552,11 +537,9 @@ export component MachineTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: 2px;
                 horizontal-stretch: 1;
-                Text {
+                SectionHeading {
                     text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-subhead;
-                    font-weight: 700;
+                    level: 3;
                     overflow: elide;
                 }
                 Text {
@@ -599,61 +582,33 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
-            VerticalLayout {
-                spacing: 4px;
+            LabeledComboBox {
+                stacked: true;
                 horizontal-stretch: 1;
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Theme.space-xs;
-                    Text {
-                        text: AppState.provider-index == 0 ? "Region *" : "AWS Region *";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    if AppState.testing-latency : Text {
-                        text: "Probing regions...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                    }
-                    if !AppState.testing-latency && AppState.has-latency-report : Text {
-                        text: "Sorted by lowest latency";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                    }
-                }
-                ComboBox {
-                    height: 36px;
-                    model: AppState.region-options;
-                    current-index <=> AppState.selected-region-index;
-                    selected => { AppLogic.select-region(self.current-index); }
-                }
+                label: AppState.provider-index == 0 ? "Region" : "AWS Region";
+                required: true;
+                hint: "Cloud region where your gaming VM will be created.";
+                show-hint: false;
+                label-trailing: AppState.testing-latency ? "Probing regions..." : (AppState.has-latency-report ? "Sorted by lowest latency" : "");
+                label-trailing-color: AppState.testing-latency ? Theme.accent-sky : Theme.text-muted;
+                input-height: 36px;
+                model: AppState.region-options;
+                current-index <=> AppState.selected-region-index;
+                selected => { AppLogic.select-region(self.current-index); }
             }
 
-            if AppState.provider-index == 0 : VerticalLayout {
-                spacing: 4px;
+            if AppState.provider-index == 0 : LabeledComboBox {
+                stacked: true;
                 horizontal-stretch: 1;
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: Theme.space-xs;
-                    Text {
-                        text: "Zone *";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Auto-selects best availability";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                    }
-                }
-                ComboBox {
-                    height: 36px;
-                    model: AppState.zone-options;
-                    current-index <=> AppState.selected-zone-index;
-                    selected => { AppLogic.select-zone(self.current-index); }
-                }
+                label: "Zone";
+                required: true;
+                hint: "Availability zone within the selected region. Auto-selects best availability.";
+                show-hint: false;
+                label-trailing: "Auto-selects best availability";
+                input-height: 36px;
+                model: AppState.zone-options;
+                current-index <=> AppState.selected-zone-index;
+                selected => { AppLogic.select-zone(self.current-index); }
             }
         }
 
@@ -738,38 +693,28 @@ export component MachineTab inherits VerticalLayout {
                 spacing: Theme.space-md;
                 horizontal-stretch: 1;
 
-                VerticalLayout {
-                    spacing: 4px;
+                LabeledComboBox {
+                    stacked: true;
                     horizontal-stretch: 2;
-                    Text {
-                        text: "GPU type";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    ComboBox {
-                        height: 36px;
-                        model: AppState.gpu-type-options;
-                        current-index <=> AppState.selected-gpu-type-index;
-                        selected => { AppLogic.select-gpu-type(self.current-index); }
-                    }
+                    label: "GPU type";
+                    hint: "GPU accelerator family for your cloud gaming VM.";
+                    show-hint: false;
+                    input-height: 36px;
+                    model: AppState.gpu-type-options;
+                    current-index <=> AppState.selected-gpu-type-index;
+                    selected => { AppLogic.select-gpu-type(self.current-index); }
                 }
 
-                if AppState.provider-index == 0 : VerticalLayout {
-                    spacing: 4px;
+                if AppState.provider-index == 0 : LabeledComboBox {
+                    stacked: true;
                     horizontal-stretch: 1;
-                    Text {
-                        text: "Number of GPUs";
-                        color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    ComboBox {
-                        height: 36px;
-                        model: AppState.gpu-count-options;
-                        current-index <=> AppState.selected-gpu-count-index;
-                        selected => { AppLogic.select-gpu-count(self.current-index); }
-                    }
+                    label: "Number of GPUs";
+                    hint: "Number of GPU accelerators attached to the VM.";
+                    show-hint: false;
+                    input-height: 36px;
+                    model: AppState.gpu-count-options;
+                    current-index <=> AppState.selected-gpu-count-index;
+                    selected => { AppLogic.select-gpu-count(self.current-index); }
                 }
             }
 
@@ -840,97 +785,92 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        if AppState.gpu-presets.length > 0 : Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-md;
+        if AppState.gpu-presets.length > 0 : DataTable {
+            label: "\{AppState.provider-short} GPU Catalog";
+            description: AppState.provider-index == 0
+                ? "Columns: Machine, GPU / Specs, Spot / hr, On-Demand, Status, Action"
+                : "Columns: Instance, GPU / Specs, Spot / hr, On-Demand, Status, Action";
+            row-count: AppState.gpu-presets.length;
 
-            VerticalLayout {
+            // Header row (rebalanced so GPU / Specs gets priority width at 920px)
+            HorizontalLayout {
                 padding: 8px;
-                spacing: 4px;
+                spacing: 6px;
+                Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 108px; accessible-role: none; }
+                Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 70px; horizontal-alignment: right; accessible-role: none; }
+                Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 78px; horizontal-alignment: right; accessible-role: none; }
+                Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 42px; horizontal-alignment: center; accessible-role: none; }
+                Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 74px; horizontal-alignment: right; accessible-role: none; }
+            }
 
-                // Header row (rebalanced so GPU / Specs gets priority width at 920px)
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 6px;
-                    Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 108px; }
-                    Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
-                    Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 70px; horizontal-alignment: right; }
-                    Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 78px; horizontal-alignment: right; }
-                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 42px; horizontal-alignment: center; }
-                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 74px; horizontal-alignment: right; }
+            for preset[idx] in AppState.gpu-presets : DataTableRow {
+                row-index: idx;
+                selectable: true;
+                selected: preset.selected;
+                row-padding: 8px;
+                row-spacing: 6px;
+                row-label: AppState.provider-index == 0
+                    ? "Machine: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}"
+                    : "Instance: \{preset.machine-type}, GPU / Specs: \{preset.gpu-label}";
+                row-description: "Spot / hr: \{preset.spot-price}, On-Demand: \{preset.ondemand-price}, Status: \{preset.source-label}, Action: \{preset.selected ? "Selected" : "Available"}";
+
+                Text {
+                    text: preset.machine-type;
+                    color: preset.selected ? Theme.accent-green : Theme.text-primary;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    width: 108px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
-
-                for preset[idx] in AppState.gpu-presets : Rectangle {
-                    background: preset.selected ? Theme.accent-green-soft
-                        : (Math.mod(idx, 2) == 1 ? Theme.bg-card : transparent);
-                    border-color: preset.selected ? Theme.accent-green : transparent;
-                    border-width: preset.selected ? 1px : 0px;
-                    border-radius: Theme.radius-sm;
-
-                    HorizontalLayout {
-                        padding: 8px;
-                        spacing: 6px;
-
-                        Text {
-                            text: preset.machine-type;
-                            color: preset.selected ? Theme.accent-green : Theme.text-primary;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                            width: 108px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: preset.gpu-label;
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-sm;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: preset.spot-price;
-                            color: preset.selected ? Theme.accent-green : Theme.accent-sky;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                            width: 70px;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: preset.ondemand-price;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-sm;
-                            width: 78px;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: preset.source-label;
-                            color: preset.live-price ? Theme.accent-green : Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            font-weight: 600;
-                            width: 42px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        HorizontalLayout {
-                            width: 74px;
-                            alignment: end;
-                            if preset.selected : StatusPill {
-                                text: "Selected";
-                                accent: Theme.accent-green;
-                                bg: Theme.accent-green-soft;
-                            }
-                            if !preset.selected : ActionButton {
-                                text: "Select";
-                                compact: true;
-                                enabled: !AppState.busy;
-                                clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
-                            }
-                        }
+                Text {
+                    text: preset.gpu-label;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: preset.spot-price;
+                    color: preset.selected ? Theme.accent-green : Theme.accent-sky;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    width: 70px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: preset.ondemand-price;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    width: 78px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: preset.source-label;
+                    color: preset.live-price ? Theme.accent-green : Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                    width: 42px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    width: 74px;
+                    alignment: end;
+                    if preset.selected : StatusPill {
+                        text: "Selected";
+                        accent: Theme.accent-green;
+                        bg: Theme.accent-green-soft;
+                    }
+                    if !preset.selected : ActionButton {
+                        text: "Select";
+                        compact: true;
+                        enabled: !AppState.busy;
+                        clicked => { AppLogic.select-gpu-preset(preset.machine-type, preset.gpu-type); }
                     }
                 }
             }
@@ -954,12 +894,8 @@ export component MachineTab inherits VerticalLayout {
 
     // STAGE 4: Review & Monthly Estimate (GCP-style Summary & Create)
     if AppState.machine-show-all || AppState.machine-wizard-step == 3 : Card {
-        Text {
-            text: "4. Review Configuration & Monthly Estimate";
-            color: Theme.text-primary;
-            font-size: Theme.font-subhead;
-            font-weight: 700;
-        }
+        heading: "4. Review Configuration & Monthly Estimate";
+        heading-level: 3;
 
         Rectangle {
             background: Theme.bg-input;
