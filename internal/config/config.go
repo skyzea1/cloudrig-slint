@@ -19,6 +19,16 @@ import (
 	_ "time/tzdata"
 )
 
+// Safe bounds for dynamic display matching.
+const (
+	MinResWidth  = 640
+	MaxResWidth  = 7680
+	MinResHeight = 480
+	MaxResHeight = 4320
+	MinGameFPS   = 24
+	MaxGameFPS   = 240
+)
+
 // Setting describes one configurable key in .env.
 type Setting struct {
 	Key     string `json:"key"`
@@ -80,8 +90,8 @@ var Registry = []Setting{
 	{Key: "TAILSCALE_HOSTNAME", Kind: "text", Default: "cloudrig-box", Label: "Tailscale Hostname", Group: "Streaming", Note: "Hostname the cloud gaming VM advertises on your tailnet."},
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
-	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (e.g. 1920x1080)."},
-	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate."},
+	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
+	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
 	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
@@ -285,6 +295,62 @@ func (e *Env) Save() error {
 	return nil
 }
 
+// ParseResolution parses and validates a strict <width>x<height> string
+// within safe bounds (640x480 to 7680x4320).
+func ParseResolution(raw string) (width, height int, ok bool) {
+	if raw == "" {
+		return 0, 0, false
+	}
+	lower := strings.ToLower(raw)
+	wStr, hStr, found := strings.Cut(lower, "x")
+	if !found || !isASCIIUnsignedInt(wStr) || !isASCIIUnsignedInt(hStr) {
+		return 0, 0, false
+	}
+	w, err1 := strconv.Atoi(wStr)
+	h, err2 := strconv.Atoi(hStr)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	if w < MinResWidth || w > MaxResWidth || h < MinResHeight || h > MaxResHeight {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func isASCIIUnsignedInt(s string) bool {
+	if len(s) == 0 || s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeResolution returns a normalized "<width>x<height>" string if raw is
+// a valid resolution within safe bounds, or fallback otherwise.
+func SanitizeResolution(raw, fallback string) string {
+	if w, h, ok := ParseResolution(strings.TrimSpace(raw)); ok {
+		return fmt.Sprintf("%dx%d", w, h)
+	}
+	return fallback
+}
+
+// SanitizeFPS returns a validated FPS value in [MinGameFPS, MaxGameFPS], or fallback.
+func SanitizeFPS(raw string, fallback int) int {
+	s := strings.TrimSpace(raw)
+	if !isASCIIUnsignedInt(s) {
+		return fallback
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < MinGameFPS || n > MaxGameFPS {
+		return fallback
+	}
+	return n
+}
+
 // IsSecretKey reports whether key is registered as a secret setting in Registry.
 func IsSecretKey(key string) bool {
 	norm := strings.ToUpper(strings.TrimSpace(key))
@@ -339,6 +405,14 @@ func Validate(key, value string) string {
 		return "must not contain control characters"
 	}
 	switch key {
+	case "GAME_RES":
+		if strings.EqualFold(value, "auto") {
+			return ""
+		}
+		if _, _, ok := ParseResolution(value); !ok {
+			return fmt.Sprintf("must be 'auto' or <width>x<height> between %dx%d and %dx%d", MinResWidth, MinResHeight, MaxResWidth, MaxResHeight)
+		}
+		return ""
 	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
 		return ValidateCron(value)
 	case "GCP_TIMEZONE", "AWS_TIMEZONE":
@@ -355,7 +429,13 @@ func Validate(key, value string) string {
 				return "must be a whole number"
 			}
 			if s.Rule != "" {
-				if minVal, err := strconv.Atoi(s.Rule); err == nil && n < minVal {
+				if minStr, maxStr, hasRange := strings.Cut(s.Rule, "-"); hasRange {
+					minVal, errMin := strconv.Atoi(minStr)
+					maxVal, errMax := strconv.Atoi(maxStr)
+					if errMin == nil && errMax == nil && (n < minVal || n > maxVal) {
+						return fmt.Sprintf("must be between %d and %d", minVal, maxVal)
+					}
+				} else if minVal, err := strconv.Atoi(s.Rule); err == nil && n < minVal {
 					return fmt.Sprintf("must be at least %d", minVal)
 				}
 			}
