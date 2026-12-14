@@ -3021,25 +3021,27 @@ impl AppController {
 
     fn res_preset_from_index(idx: i32) -> Option<&'static str> {
         match idx {
-            0 => Some("1280x720"),
-            1 => Some("1920x1080"),
-            2 => Some("2560x1440"),
-            3 => Some("3840x2160"),
-            4 => Some("2560x1080"),
-            5 => Some("3440x1440"),
+            0 => Some("auto"),
+            1 => Some("1280x720"),
+            2 => Some("1920x1080"),
+            3 => Some("2560x1440"),
+            4 => Some("3840x2160"),
+            5 => Some("2560x1080"),
+            6 => Some("3440x1440"),
             _ => None,
         }
     }
 
     fn res_index_from_value(val: &str) -> i32 {
         match val.trim().to_ascii_lowercase().as_str() {
-            "1280x720" => 0,
-            "1920x1080" => 1,
-            "2560x1440" => 2,
-            "3840x2160" => 3,
-            "2560x1080" => 4,
-            "3440x1440" => 5,
-            _ => 6,
+            "auto" => 0,
+            "1280x720" => 1,
+            "1920x1080" => 2,
+            "2560x1440" => 3,
+            "3840x2160" => 4,
+            "2560x1080" => 5,
+            "3440x1440" => 6,
+            _ => 7,
         }
     }
 
@@ -4724,6 +4726,12 @@ impl AppController {
             .parse()
             .unwrap_or(20000.0);
         state.set_game_bitrate_mbps_label(format!("{:.1} Mbps", kbps / 1000.0).into());
+        let raw_res = state.get_game_res();
+        let res_label = if raw_res.trim().eq_ignore_ascii_case("auto") {
+            "Auto (Match Client)"
+        } else {
+            raw_res.as_str()
+        };
         let stream_text = format!(
             "{} · {} @ {} FPS · {:.1} Mbps ({:.0} kbps)",
             if self.provider == Provider::Gcp {
@@ -4731,7 +4739,7 @@ impl AppController {
             } else {
                 "EC2"
             },
-            state.get_game_res(),
+            res_label,
             state.get_game_fps(),
             kbps / 1000.0,
             kbps
@@ -6814,6 +6822,24 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn res_preset_index_roundtrip_includes_auto_and_custom() {
+        assert_eq!(AppController::res_preset_from_index(0), Some("auto"));
+        assert_eq!(AppController::res_preset_from_index(1), Some("1280x720"));
+        assert_eq!(AppController::res_preset_from_index(2), Some("1920x1080"));
+        assert_eq!(AppController::res_preset_from_index(3), Some("2560x1440"));
+        assert_eq!(AppController::res_preset_from_index(4), Some("3840x2160"));
+        assert_eq!(AppController::res_preset_from_index(5), Some("2560x1080"));
+        assert_eq!(AppController::res_preset_from_index(6), Some("3440x1440"));
+        assert_eq!(AppController::res_preset_from_index(7), None);
+
+        assert_eq!(AppController::res_index_from_value("auto"), 0);
+        assert_eq!(AppController::res_index_from_value("AUTO"), 0);
+        assert_eq!(AppController::res_index_from_value("1920x1080"), 2);
+        assert_eq!(AppController::res_index_from_value("3440x1440"), 6);
+        assert_eq!(AppController::res_index_from_value("1920x1200"), 7);
+    }
+
+    #[test]
     fn settings_saved_keeps_busy_true_while_action_active() {
         let mut ctrl = AppController::new();
         assert!(!ctrl.effective_busy());
@@ -8153,7 +8179,7 @@ exit /b 0\r\n",
             // Selecting a non-Custom preset persists via save_entries
             state.set_streaming_dirty(true);
             let (tx, rx) = mpsc::channel();
-            logic.invoke_select_game_res(2); // 2560x1440
+            logic.invoke_select_game_res(3); // 2560x1440
             {
                 let mut c = ctrl_rc.borrow_mut();
                 c.rx = Some(rx);
@@ -8185,7 +8211,7 @@ exit /b 0\r\n",
 
             // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
             state.set_streaming_dirty(true);
-            logic.invoke_select_game_res(6); // Custom
+            logic.invoke_select_game_res(7); // Custom
             assert!(state.get_streaming_dirty());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
 
