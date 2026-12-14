@@ -70,6 +70,7 @@ export global AppState {
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
     in-out property <bool> busy: false;
+    in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;
@@ -324,6 +325,7 @@ export global AppLogic {
     callback select-disk-type(int);
     callback toggle-spot(bool);
     callback save-all-settings();
+    callback save-and-create-box();
     callback save-gcp-settings();
     callback save-aws-settings();
     callback save-windows-settings();

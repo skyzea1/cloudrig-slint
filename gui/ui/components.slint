@@ -165,7 +165,7 @@ export component SegmentedOption inherits Rectangle {
 
     height: 30px;
     vertical-stretch: 0;
-    background: root.active ? Theme.accent-sky-soft : (ta.has-hover ? Theme.bg-hover : transparent);
+    background: root.active ? Theme.accent-sky-soft : (root.enabled && ta.has-hover ? Theme.bg-hover : transparent);
     border-color: (fs.has-focus && root.enabled) ? Theme.accent-sky : (root.active ? Theme.accent-sky : transparent);
     border-width: (fs.has-focus && root.enabled) ? 2px : 1px;
     border-radius: Theme.radius-sm;
@@ -188,7 +188,11 @@ export component SegmentedOption inherits Rectangle {
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
