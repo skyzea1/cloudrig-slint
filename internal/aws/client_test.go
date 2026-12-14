@@ -1953,16 +1953,20 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 		overrides      map[string]string
 		wantSSM        bool
 		wantAMI        string
+		wantScheme     string
+		wantGzip       bool
 		wantScriptFunc func(t *testing.T, env *config.Env) string
 		wantPrefix     string
 	}{
 		{
-			name: "linux mode passes raw startup script via file://",
+			name: "linux mode passes gzipped startup script via fileb://",
 			overrides: map[string]string{
 				"VM_OS_MODE": "linux",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "fileb://",
+			wantGzip:   true,
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := gcp.BuildStartupScript(env)
@@ -1979,8 +1983,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "",
 			},
-			wantSSM: true,
-			wantAMI: "ami-0123456789abcdef0",
+			wantSSM:    true,
+			wantAMI:    "ami-0123456789abcdef0",
+			wantScheme: "file://",
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
 				s, err := buildWindowsUserData(env, "")
@@ -1997,8 +2002,9 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				"VM_OS_MODE":     "windows",
 				"AWS_CUSTOM_AMI": "ami-0fedcba9876543210",
 			},
-			wantSSM: false,
-			wantAMI: "ami-0fedcba9876543210",
+			wantSSM:    false,
+			wantAMI:    "ami-0fedcba9876543210",
+			wantScheme: "file://",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
 				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
 			},
@@ -2015,7 +2021,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 				ssmCalls    int
 				runCalls    int
 				tmpFilePath string
-				gotContent  string
+				gotRawBytes []byte
 				gotAMI      string
 			)
 
@@ -2040,8 +2046,8 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if !ok {
 						t.Fatalf("missing --user-data argument in %v", args)
 					}
-					if !strings.HasPrefix(udArg, "file://") {
-						t.Fatalf("--user-data = %q, want file:// prefix", udArg)
+					if !strings.HasPrefix(udArg, tc.wantScheme) {
+						t.Fatalf("--user-data = %q, want %s prefix", udArg, tc.wantScheme)
 					}
 					// Ensure secrets do not appear in CLI arguments.
 					joined := strings.Join(args, " ")
@@ -2049,7 +2055,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 						t.Fatalf("secrets leaked into AWS CLI arguments: %s", joined)
 					}
 
-					tmpFilePath = strings.TrimPrefix(udArg, "file://")
+					tmpFilePath = strings.TrimPrefix(udArg, tc.wantScheme)
 					if runtime.GOOS != "windows" {
 						info, err := os.Stat(tmpFilePath)
 						if err != nil {
@@ -2063,7 +2069,7 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 					if err != nil {
 						t.Fatalf("read temp user-data file %q: %v", tmpFilePath, err)
 					}
-					gotContent = string(raw)
+					gotRawBytes = raw
 					return []byte(`{"Instances":[{"InstanceId":"i-12345"}]}`), nil
 				}
 				t.Fatalf("unexpected runAWS call: %v", args)
@@ -2086,14 +2092,40 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			if gotAMI != tc.wantAMI {
 				t.Fatalf("--image-id = %q, want %q", gotAMI, tc.wantAMI)
 			}
+			if len(gotRawBytes) > maxUserDataBytes {
+				t.Fatalf("user-data payload is %d bytes, exceeds max %d", len(gotRawBytes), maxUserDataBytes)
+			}
+
+			var gotContent string
+			if tc.wantGzip {
+				if len(gotRawBytes) < 2 || gotRawBytes[0] != 0x1f || gotRawBytes[1] != 0x8b {
+					t.Fatalf("expected gzip header (0x1f 0x8b), got %x", gotRawBytes[:min(2, len(gotRawBytes))])
+				}
+				if len(gotRawBytes) >= len(wantScript) {
+					t.Fatalf("expected gzipped user-data (%d bytes) to be smaller than raw script (%d bytes)", len(gotRawBytes), len(wantScript))
+				}
+				gr, err := gzip.NewReader(bytes.NewReader(gotRawBytes))
+				if err != nil {
+					t.Fatalf("gzip.NewReader: %v", err)
+				}
+				unpacked, err := io.ReadAll(gr)
+				if err != nil {
+					_ = gr.Close()
+					t.Fatalf("decompress gzipped user-data: %v", err)
+				}
+				if err := gr.Close(); err != nil {
+					t.Fatalf("close gzip reader: %v", err)
+				}
+				gotContent = string(unpacked)
+			} else {
+				gotContent = string(gotRawBytes)
+			}
+
 			if !strings.HasPrefix(gotContent, tc.wantPrefix) {
 				t.Fatalf("user-data content does not start with raw prefix %q: got %q", tc.wantPrefix, gotContent[:min(40, len(gotContent))])
 			}
 			if gotContent != wantScript {
 				t.Fatalf("user-data content mismatch (got %d bytes, want %d bytes)", len(gotContent), len(wantScript))
-			}
-			if len(gotContent) > maxUserDataBytes {
-				t.Fatalf("user-data content is %d bytes, exceeds max %d", len(gotContent), maxUserDataBytes)
 			}
 
 			if _, err := os.Stat(tmpFilePath); !errors.Is(err, os.ErrNotExist) {

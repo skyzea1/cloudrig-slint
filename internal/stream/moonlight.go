@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -135,17 +136,8 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	if opts.BitrateKbps > 0 {
 		args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
 	}
-	if opts.Resolution != "" {
-		switch opts.Resolution {
-		case "1280x720":
-			args = append(args, "--720")
-		case "1920x1080":
-			args = append(args, "--1080")
-		case "2560x1440":
-			args = append(args, "--1440")
-		case "3840x2160":
-			args = append(args, "--4k")
-		}
+	if w, h, ok := config.ParseResolution(strings.TrimSpace(opts.Resolution)); ok {
+		args = append(args, "--resolution", fmt.Sprintf("%dx%d", w, h))
 	}
 	switch strings.ToLower(opts.DisplayMode) {
 	case "fullscreen", "borderless", "windowed":
