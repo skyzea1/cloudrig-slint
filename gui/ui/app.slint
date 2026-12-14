@@ -294,7 +294,7 @@ export component AppWindow inherits Window {
                         height: 8px;
                         y: 13px;
                         border-radius: 4px;
-                        background: (AppState.busy || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
                             ? Theme.accent-sky
                             : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
                     }
@@ -341,7 +341,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.checking-quota || AppState.checking-spend) : Text {
+                    if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend) : Text {
                         text: "Working...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;

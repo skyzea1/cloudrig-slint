@@ -44,6 +44,7 @@ export component SafetyTab inherits VerticalLayout {
             CheckBox {
                 height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
+                enabled: !AppState.busy && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
