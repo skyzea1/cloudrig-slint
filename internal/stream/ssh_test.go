@@ -11,6 +11,42 @@ import (
 	"testing"
 )
 
+func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
+	winTarget, winCmd := buildBootstrapLogSSHSpec("100.64.0.10", "windows")
+	if winTarget != "Administrator@100.64.0.10" {
+		t.Fatalf("windows SSH target = %q, want Administrator@100.64.0.10", winTarget)
+	}
+	if !strings.Contains(winCmd, `C:\cloudrig-ready`) || !strings.Contains(winCmd, `C:\cloudrig-bootstrap.log`) {
+		t.Fatalf("windows SSH cmd missing Windows paths: %s", winCmd)
+	}
+
+	linTarget, linCmd := buildBootstrapLogSSHSpec("100.64.0.10", "linux")
+	if linTarget != "gamer@100.64.0.10" {
+		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
+	}
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
+		t.Fatalf("linux SSH cmd missing Linux paths: %s", linCmd)
+	}
+}
+
+func TestParseBootstrapLogOutput(t *testing.T) {
+	bs := parseBootstrapLogOutput("100.64.0.10", "__READY__\r\n[cloudrig] NVIDIA installed\r\n[cloudrig] Bootstrap complete\r\n")
+	if !bs.Ready {
+		t.Fatalf("expected Ready=true")
+	}
+	if len(bs.Lines) != 2 || bs.Lines[0] != "[cloudrig] NVIDIA installed" {
+		t.Fatalf("unexpected parsed lines: %#v", bs.Lines)
+	}
+
+	bs2 := parseBootstrapLogOutput("100.64.0.10", "__INSTALLING__\nWaiting for bootstrap log...\n")
+	if bs2.Ready {
+		t.Fatalf("expected Ready=false")
+	}
+	if len(bs2.Lines) != 1 || bs2.Lines[0] != "Waiting for bootstrap log..." {
+		t.Fatalf("unexpected installing lines: %#v", bs2.Lines)
+	}
+}
+
 func TestFetchBootstrapLogRedactsSecrets(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stub ssh test")
@@ -38,7 +74,7 @@ EOF
 
 	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	bs, err := FetchBootstrapLog(context.Background(), "100.64.0.1")
+	bs, err := FetchBootstrapLog(context.Background(), "100.64.0.1", "linux")
 	if err != nil {
 		t.Fatalf("FetchBootstrapLog failed: %v", err)
 	}
@@ -73,7 +109,7 @@ EOF
 }
 
 func TestFetchBootstrapLogEmptyHost(t *testing.T) {
-	_, err := FetchBootstrapLog(context.Background(), "")
+	_, err := FetchBootstrapLog(context.Background(), "", "linux")
 	if err == nil {
 		t.Fatalf("expected error for empty host")
 	}
@@ -84,19 +120,19 @@ func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
 	t.Cleanup(func() { runSSHOutput = orig })
 
 	t.Run("checks both persistent and legacy ready markers and parses ready state", func(t *testing.T) {
-		var gotHost, gotCmd string
-		runSSHOutput = func(_ context.Context, host, remoteCmd string) ([]byte, error) {
-			gotHost = host
+		var gotTarget, gotCmd string
+		runSSHOutput = func(_ context.Context, target, remoteCmd string) ([]byte, error) {
+			gotTarget = target
 			gotCmd = remoteCmd
 			return []byte("__READY__\n[cloudrig] Bootstrap complete\n"), nil
 		}
 
-		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10", "linux")
 		if err != nil {
 			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
 		}
-		if gotHost != "100.64.0.10" {
-			t.Errorf("host = %q, want 100.64.0.10", gotHost)
+		if gotTarget != "gamer@100.64.0.10" {
+			t.Errorf("target = %q, want gamer@100.64.0.10", gotTarget)
 		}
 		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-ready") {
 			t.Errorf("remoteCmd missing persistent marker check: %q", gotCmd)
@@ -117,7 +153,7 @@ func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
 			return []byte("__INSTALLING__\n[cloudrig] [4/8] Installing NVIDIA driver...\n"), nil
 		}
 
-		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10", "linux")
 		if err != nil {
 			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
 		}
@@ -134,7 +170,7 @@ func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
 			return []byte("Connection timed out"), errors.New("exit status 255")
 		}
 
-		_, err := FetchBootstrapLog(context.Background(), "100.64.0.10")
+		_, err := FetchBootstrapLog(context.Background(), "100.64.0.10", "linux")
 		if err == nil {
 			t.Fatalf("expected error on ssh failure")
 		}

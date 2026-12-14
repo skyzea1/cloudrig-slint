@@ -329,6 +329,16 @@ export component MachineTab inherits VerticalLayout {
                 text <=> AppState.aws-disk-gb;
                 edited => { AppState.aws-dirty = true; }
             }
+
+            Text { text: "Persistent Games EBS (GB):"; color: Theme.text-secondary; font-size: Theme.font-sm; vertical-alignment: center; }
+            LineEdit {
+                width: 84px;
+                height: 34px;
+                text <=> AppState.aws-games-disk-gb;
+                edited => { AppState.aws-dirty = true; }
+            }
+
+            Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
         }
 
         // Wizard Step Footer
@@ -811,7 +821,7 @@ export component MachineTab inherits VerticalLayout {
                     Text { text: AppState.provider-index == 0 ? "Machine" : "Instance"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 155px; }
                     Text { text: "GPU / Specs"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; }
                     Text { text: "Spot / hr"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
-                    if AppState.provider-index == 0 : Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
+                    Text { text: "On-Demand"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 88px; }
                     Text { text: "Source"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 64px; }
                     Text { text: ""; width: 86px; }
                 }
@@ -852,7 +862,7 @@ export component MachineTab inherits VerticalLayout {
                             width: 88px;
                             vertical-alignment: center;
                         }
-                        if AppState.provider-index == 0 : Text {
+                        Text {
                             text: preset.ondemand-price;
                             color: Theme.text-muted;
                             font-size: Theme.font-sm;
