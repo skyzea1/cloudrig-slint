@@ -351,6 +351,8 @@ pub struct AppController {
     provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
+    backend_bin_path: String,
+    copying_logs: bool,
     busy: bool,
     saving_settings: bool,
     saving_settings_in_flight: usize,
@@ -405,12 +407,13 @@ pub struct AppController {
 impl AppController {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let backend_ok = backend::backend_is_available();
         Self {
             provider: Provider::Gcp,
             provider_generation: 0,
             currency: Currency::Myr,
-            backend_ok,
+            backend_ok: false,
+            backend_bin_path: String::new(),
+            copying_logs: false,
             busy: false,
             saving_settings: false,
             saving_settings_in_flight: 0,
@@ -480,19 +483,9 @@ impl AppController {
             state.set_hours_per_week(ctrl.hours_per_week);
             state.set_github_token(updater::read_github_token().into());
 
-            if !ctrl.backend_ok {
-                state.set_banner_ok(false);
-                state.set_banner_text(
-                    "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
-                );
-            } else {
-                state.set_banner_ok(true);
-                state.set_banner_text("Syncing cloud status & configuration...".into());
-                backend::fetch_config(ctrl.tx.clone());
-                backend::fetch_deps(ctrl.tx.clone());
-                backend::fetch_status(ctrl.tx.clone(), ctrl.provider, ctrl.provider_generation);
-                backend::fetch_gcp_discover(ctrl.tx.clone(), ctrl.provider_generation);
-            }
+            state.set_banner_ok(true);
+            state.set_banner_text("Checking CloudRig backend...".into());
+            backend::check_backend_async(ctrl.tx.clone());
 
             updater::check_for_updates(
                 ctrl.tx.clone(),
@@ -504,15 +497,6 @@ impl AppController {
             ctrl.sync_hero_metrics(ui);
             ctrl.sync_vm_specs(ui);
             ctrl.sync_cost_estimator(ui);
-            let startup_level = if ctrl.backend_ok { "ui" } else { "error" };
-            let startup_msg = format!(
-                "CloudRig {} started (provider={}, backend={}, bin={})",
-                APP_VERSION,
-                ctrl.provider.short_label(),
-                if ctrl.backend_ok { "ready" } else { "missing" },
-                backend::find_backend().display()
-            );
-            ctrl.push_ui_log(ui, startup_level, startup_msg);
         }
 
         Self::bind_callbacks(ui, &controller);
@@ -634,10 +618,38 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<AppState>()
-                        .set_error_hint(SharedString::default());
+                    ctrl.borrow().clear_error_hint(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_retry_spot_create(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(&ui, vec![p, "create".into()], "Retry Spot Create");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_launch_on_demand(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let p = c.provider.as_str().to_string();
+                    c.start_action(
+                        &ui,
+                        vec![p, "create".into(), "--on-demand".into()],
+                        "Launch On-Demand",
+                    );
                 }
             });
         }
@@ -1554,6 +1566,67 @@ impl AppController {
     fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
         let mut logs_dirty = false;
         match ev {
+            BackendEvent::BackendChecked {
+                available,
+                bin_path,
+            } => {
+                self.backend_ok = available;
+                self.backend_bin_path = bin_path;
+                let state = ui.global::<AppState>();
+                state.set_backend_ok(available);
+                if !available {
+                    state.set_banner_ok(false);
+                    state.set_banner_text(
+                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
+                    );
+                } else {
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Syncing cloud status & configuration...".into());
+                    backend::fetch_config(self.tx.clone());
+                    backend::fetch_deps(self.tx.clone());
+                    let gen = self.provider_generation;
+                    backend::fetch_status(self.tx.clone(), self.provider, gen);
+                    match self.provider {
+                        Provider::Gcp => {
+                            backend::fetch_gcp_discover(self.tx.clone(), gen);
+                        }
+                        Provider::Aws => {
+                            backend::fetch_aws_discover(self.tx.clone(), gen);
+                        }
+                    }
+                }
+                let startup_level = if self.backend_ok { "ui" } else { "error" };
+                let startup_msg = format!(
+                    "CloudRig {} started (provider={}, backend={}, bin={})",
+                    APP_VERSION,
+                    self.provider.short_label(),
+                    if self.backend_ok { "ready" } else { "missing" },
+                    self.backend_bin_path
+                );
+                logs_dirty |= self.append_ui_log(startup_level, startup_msg);
+            }
+            BackendEvent::ClipboardCopied {
+                ok,
+                line_count,
+                error,
+            } => {
+                self.copying_logs = false;
+                let state = ui.global::<AppState>();
+                if ok {
+                    state.set_banner_ok(true);
+                    state.set_banner_text("Copied system & backend logs to clipboard.".into());
+                    logs_dirty |= self.append_ui_log(
+                        "ok",
+                        format!("Copied {line_count} log lines to clipboard."),
+                    );
+                } else {
+                    let err = error.unwrap_or_else(|| "unknown clipboard error".into());
+                    state.set_banner_ok(false);
+                    state.set_banner_text(format!("Failed to copy logs: {err}").into());
+                    logs_dirty |=
+                        self.append_ui_log("error", format!("Clipboard copy failed: {err}"));
+                }
+            }
             BackendEvent::ConfigPathLoaded(path) => {
                 self.env_path = path.clone();
                 ui.global::<AppState>().set_env_path(path.into());
@@ -2012,6 +2085,7 @@ impl AppController {
                 ok,
                 message,
                 error_hint,
+                error_recovery,
             } => {
                 self.finish_action();
                 self.sync_busy_state(ui);
@@ -2024,7 +2098,20 @@ impl AppController {
                 state.set_dep_install_text(SharedString::default());
                 state.set_banner_ok(ok);
                 state.set_banner_text(message.clone().into());
-                state.set_error_hint(error_hint.unwrap_or_default().into());
+                match (!ok).then_some(error_recovery).flatten() {
+                    Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
+                        let banner_msg = self.format_stockout_message(&exhausted_zones, error_hint);
+                        let ondemand_label = self.current_ondemand_button_label();
+                        state.set_error_hint(banner_msg.into());
+                        state.set_error_hint_is_stockout(true);
+                        state.set_error_hint_ondemand_label(ondemand_label.into());
+                    }
+                    None => {
+                        state.set_error_hint(error_hint.unwrap_or_default().into());
+                        state.set_error_hint_is_stockout(false);
+                        state.set_error_hint_ondemand_label(SharedString::default());
+                    }
+                }
                 if was_dep_install {
                     self.show_toast(ui, ok, message.clone());
                 }
@@ -2032,7 +2119,11 @@ impl AppController {
                     self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
                 backend::fetch_status(self.tx.clone(), self.provider, self.provider_generation);
                 backend::fetch_deps(self.tx.clone());
-                if ok && message.contains("Custom") {
+                if ok
+                    && (message.contains("Custom")
+                        || message.contains("Create")
+                        || message.contains("On-Demand"))
+                {
                     backend::fetch_config(self.tx.clone());
                 }
             }
@@ -2128,6 +2219,7 @@ impl AppController {
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
         state.set_checking_quota(false);
+        self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -2247,8 +2339,133 @@ impl AppController {
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text(format!("Running {label}...").into());
-        state.set_error_hint(SharedString::default());
+        self.clear_error_hint(ui);
         backend::run_action(self.tx.clone(), args, label, cancel);
+    }
+
+    fn clear_error_hint(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_error_hint(SharedString::default());
+        state.set_error_hint_is_stockout(false);
+        state.set_error_hint_ondemand_label(SharedString::default());
+    }
+
+    fn current_ondemand_usd_per_hr(&self) -> f64 {
+        match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(disc) = &self.gcp_disc {
+                    let matched = disc
+                        .presets
+                        .iter()
+                        .find(|p| p.machine_type == mt && (gpu.is_empty() || p.gpu_type == gpu))
+                        .or_else(|| disc.presets.iter().find(|p| p.machine_type == mt));
+                    if let Some(p) = matched {
+                        let (_, ondemand_usd) = if p.effective_built_in() {
+                            (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour)
+                        } else {
+                            self.attachable_preset_prices(p, self.selected_gpu_count.max(1.0))
+                        };
+                        return ondemand_usd;
+                    }
+                }
+                0.0
+            }
+            Provider::Aws => {
+                let mt = self
+                    .config
+                    .get("AWS_INSTANCE_TYPE")
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if let Some(disc) = &self.aws_disc {
+                    if let Some(p) = disc.presets.iter().find(|p| p.machine_type == mt) {
+                        return p.est_ondemand_usd_per_hour;
+                    }
+                }
+                0.0
+            }
+        }
+    }
+
+    fn current_ondemand_button_label(&self) -> String {
+        let usd = self.current_ondemand_usd_per_hr();
+        if usd <= 0.0 {
+            return "Launch On-Demand".to_string();
+        }
+        let rate = match self.currency {
+            Currency::Myr => format!("RM {:.2}/hr", usd * self.fx_rate()),
+            Currency::Usd => format!("${:.2}/hr", usd),
+        };
+        format!("Launch On-Demand ({rate})")
+    }
+
+    fn format_stockout_message(
+        &self,
+        exhausted_zones: &[String],
+        fallback_hint: Option<String>,
+    ) -> String {
+        let shape = match self.provider {
+            Provider::Gcp => {
+                let mt = self
+                    .config
+                    .get("GCP_MACHINE_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let gpu = self
+                    .config
+                    .get("GCP_GPU_TYPE")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if mt.is_empty() {
+                    "selected GPU machine".to_string()
+                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                    mt.to_string()
+                } else {
+                    let short_gpu = gpu
+                        .strip_prefix("nvidia-tesla-")
+                        .or_else(|| gpu.strip_prefix("nvidia-"))
+                        .unwrap_or(gpu)
+                        .to_uppercase();
+                    format!("{mt} + {short_gpu}")
+                }
+            }
+            Provider::Aws => self
+                .config
+                .get("AWS_INSTANCE_TYPE")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("selected GPU instance")
+                .to_string(),
+        };
+
+        if !exhausted_zones.is_empty() {
+            let zones_str = match exhausted_zones.len() {
+                1 => exhausted_zones[0].clone(),
+                2 => format!("{} and {}", exhausted_zones[0], exhausted_zones[1]),
+                _ => format!(
+                    "{}, and {}",
+                    exhausted_zones[..exhausted_zones.len() - 1].join(", "),
+                    exhausted_zones[exhausted_zones.len() - 1]
+                ),
+            };
+            return format!("Spot capacity exhausted across {zones_str} for {shape}.");
+        }
+
+        if let Some(h) = fallback_hint {
+            if !h.trim().is_empty() {
+                return h;
+            }
+        }
+        format!("Spot capacity exhausted for {shape}.")
     }
 
     fn start_update(&mut self, ui: &AppWindow) {
@@ -2774,6 +2991,7 @@ impl AppController {
             instance_name: state.get_aws_instance_name().to_string(),
             custom_ami: state.get_aws_windows_ami().to_string(),
             disk_gb: state.get_aws_disk_gb().to_string(),
+            games_disk_gb: state.get_aws_games_disk_gb().to_string(),
             disk_type_index: state.get_aws_disk_type_index(),
         }
     }
@@ -3036,6 +3254,7 @@ impl AppController {
             state.set_aws_instance_name(get("AWS_INSTANCE_NAME", "cloudrig-box").into());
             state.set_aws_windows_ami(get("AWS_CUSTOM_AMI", "").into());
             state.set_aws_disk_gb(get("AWS_DISK_GB", "80").into());
+            state.set_aws_games_disk_gb(get("AWS_GAMES_DISK_GB", "100").into());
             state.set_aws_disk_type_index(settings::aws_disk_type_from_env(&get(
                 "AWS_DISK_TYPE",
                 "gp3",
@@ -3839,7 +4058,11 @@ impl AppController {
                             gpu_type: SharedString::default(),
                             gpu_label: label.into(),
                             spot_price: self.format_rate(p.est_spot_usd_per_hour).into(),
-                            ondemand_price: "—".into(),
+                            ondemand_price: if p.est_ondemand_usd_per_hour > 0.0 {
+                                self.format_rate(p.est_ondemand_usd_per_hour).into()
+                            } else {
+                                "—".into()
+                            },
                             source_label: if p.live_price { "LIVE" } else { "—" }.into(),
                             live_price: p.live_price,
                             selected: p.machine_type == active_mt,
@@ -3955,7 +4178,15 @@ impl AppController {
                     format!("{boot} GB Boot + {games} GB Games ({disk_type_lbl})")
                 }
             }
-            Provider::Aws => format!("{} GB Root EBS ({disk_type_lbl})", state.get_aws_disk_gb()),
+            Provider::Aws => {
+                let root = state.get_aws_disk_gb();
+                let games = state.get_aws_games_disk_gb();
+                if games.trim() == "0" || games.trim().is_empty() {
+                    format!("{root} GB Root EBS ({disk_type_lbl})")
+                } else {
+                    format!("{root} GB Root EBS + {games} GB Games ({disk_type_lbl})")
+                }
+            }
         };
 
         let tier = settings::gcp_network_tier_to_env(state.get_gcp_network_tier_index());
@@ -4238,7 +4469,15 @@ impl AppController {
                     .unwrap_or(100.0);
                 os_gb + games_gb
             }
-            Provider::Aws => state.get_aws_disk_gb().trim().parse().unwrap_or(80.0),
+            Provider::Aws => {
+                let root_gb: f64 = state.get_aws_disk_gb().trim().parse().unwrap_or(80.0);
+                let games_gb: f64 = state
+                    .get_aws_games_disk_gb()
+                    .trim()
+                    .parse()
+                    .unwrap_or(100.0);
+                root_gb + games_gb
+            }
         };
         let (disk_rate_usd, disk_type_lbl) = self.disk_rate_and_label(ui);
         let monthly_disk_usd = total_disk_gb * disk_rate_usd;
@@ -4860,12 +5099,16 @@ impl AppController {
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
         let state = ui.global::<AppState>();
-        let backend_bin = backend::find_backend().display().to_string();
+        let backend_bin = if self.backend_bin_path.is_empty() {
+            "unknown"
+        } else {
+            self.backend_bin_path.as_str()
+        };
         let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
         Self::format_diagnostics_bundle_from_fields(
             APP_VERSION,
             &self.env_path,
-            &backend_bin,
+            backend_bin,
             self.provider.short_label(),
             &state.get_vm_state(),
             &state.get_vm_location(),
@@ -4879,27 +5122,16 @@ impl AppController {
     }
 
     fn copy_logs(&mut self, ui: &AppWindow) {
-        if self.logs.is_empty() {
+        if self.logs.is_empty() || self.copying_logs {
             return;
         }
+        self.copying_logs = true;
         let bundle = self.format_diagnostics_bundle(ui);
+        let line_count = self.logs.len();
         let state = ui.global::<AppState>();
-        match backend::copy_text_to_clipboard(&bundle) {
-            Ok(()) => {
-                state.set_banner_ok(true);
-                state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                self.push_ui_log(
-                    ui,
-                    "ok",
-                    format!("Copied {} log lines to clipboard.", self.logs.len()),
-                );
-            }
-            Err(err) => {
-                state.set_banner_ok(false);
-                state.set_banner_text(format!("Failed to copy logs: {err}").into());
-                self.push_ui_log(ui, "error", format!("Clipboard copy failed: {err}"));
-            }
-        }
+        state.set_banner_ok(true);
+        state.set_banner_text("Copying system & backend logs to clipboard...".into());
+        backend::copy_text_to_clipboard_async(self.tx.clone(), bundle, line_count);
     }
 
     fn download_logs(&mut self, ui: &AppWindow) {
@@ -5115,7 +5347,11 @@ pub(crate) fn estimate_vm_hourly_usd(
         Provider::Aws => {
             if let Some(disc) = aws_disc {
                 if let Some(p) = disc.presets.iter().find(|p| p.machine_type == machine_type) {
-                    return if spot { p.est_spot_usd_per_hour } else { 0.0 };
+                    return if spot {
+                        p.est_spot_usd_per_hour
+                    } else {
+                        p.est_ondemand_usd_per_hour
+                    };
                 }
             }
             0.0
@@ -5138,6 +5374,22 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn app_controller_new_is_non_blocking_and_initializes_async_fields() {
+        let start = Instant::now();
+        let ctrl = AppController::new();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "AppController::new() blocked for {:?}",
+            elapsed
+        );
+        assert!(!ctrl.backend_ok);
+        assert!(ctrl.backend_bin_path.is_empty());
+        assert!(!ctrl.copying_logs);
+    }
 
     struct TestPlatform;
 
@@ -5410,8 +5662,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let mut ctrl = AppController::new();
-            assert!(ctrl.backend_ok, "fake backend should be detected");
+            let mut ctrl = new_test_controller();
             ctrl.provider = Provider::Gcp;
             fake.clear_log();
 
@@ -5442,8 +5693,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let mut ctrl = AppController::new();
-            assert!(ctrl.backend_ok);
+            let mut ctrl = new_test_controller();
             ctrl.provider = Provider::Gcp;
             fake.clear_log();
 
@@ -5514,8 +5764,7 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
 
-            let ctrl = Rc::new(RefCell::new(AppController::new()));
-            assert!(ctrl.borrow().backend_ok);
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
             ctrl.borrow_mut().provider = Provider::Gcp;
             AppController::bind_callbacks(&ui, &ctrl);
             fake.clear_log();
@@ -6653,6 +6902,7 @@ exit /b 0\r\n",
                         gpu_label: "NVIDIA A10G".into(),
                         gpu_count: 1,
                         est_spot_usd_per_hour: 0.4,
+                        est_ondemand_usd_per_hour: 1.0,
                         live_price: true,
                     },
                     AwsPreset {
@@ -6660,6 +6910,7 @@ exit /b 0\r\n",
                         gpu_label: "NVIDIA A10G".into(),
                         gpu_count: 4,
                         est_spot_usd_per_hour: 1.6,
+                        est_ondemand_usd_per_hour: 4.0,
                         live_price: true,
                     },
                 ],

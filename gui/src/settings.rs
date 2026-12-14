@@ -220,6 +220,7 @@ pub struct AwsSettings {
     pub instance_name: String,
     pub custom_ami: String,
     pub disk_gb: String,
+    pub games_disk_gb: String,
     pub disk_type_index: i32,
 }
 
@@ -301,6 +302,7 @@ pub fn serialize_aws_settings(s: &AwsSettings) -> Vec<(String, String)> {
         ("AWS_INSTANCE_NAME".into(), s.instance_name.trim().into()),
         ("AWS_CUSTOM_AMI".into(), s.custom_ami.trim().into()),
         ("AWS_DISK_GB".into(), s.disk_gb.trim().into()),
+        ("AWS_GAMES_DISK_GB".into(), s.games_disk_gb.trim().into()),
         (
             "AWS_DISK_TYPE".into(),
             aws_disk_type_to_env(s.disk_type_index).into(),
@@ -387,7 +389,7 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(36);
+    let mut entries = Vec::with_capacity(37);
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -564,6 +566,7 @@ mod tests {
             instance_name: " aws-rig ".into(),
             custom_ami: " ami-123 ".into(),
             disk_gb: " 120 ".into(),
+            games_disk_gb: " 100 ".into(),
             disk_type_index: 2,
         });
         assert_eq!(
@@ -572,6 +575,7 @@ mod tests {
                 ("AWS_INSTANCE_NAME".into(), "aws-rig".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-123".into()),
                 ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
             ]
         );
@@ -686,6 +690,7 @@ mod tests {
                 instance_name: " aws-box ".into(),
                 custom_ami: " ami-abc ".into(),
                 disk_gb: " 80 ".into(),
+                games_disk_gb: " 100 ".into(),
                 disk_type_index: 2,
             },
             use_spot: true,
@@ -736,6 +741,7 @@ mod tests {
                 ("AWS_INSTANCE_NAME".into(), "aws-box".into()),
                 ("AWS_CUSTOM_AMI".into(), "ami-abc".into()),
                 ("AWS_DISK_GB".into(), "80".into()),
+                ("AWS_GAMES_DISK_GB".into(), "100".into()),
                 ("AWS_DISK_TYPE".into(), "io2".into()),
                 ("AWS_SPOT".into(), "1".into()),
                 ("VM_OS_MODE".into(), "windows".into()),
