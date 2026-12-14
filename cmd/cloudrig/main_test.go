@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
@@ -227,31 +226,6 @@ func TestHandleConfigSetRejectsSecretsOnArgv(t *testing.T) {
 				t.Fatalf("secret %s should not have been written to .env", key)
 			}
 		})
-	}
-}
-
-func TestRefreshPostStartIPWaitsForFreshIP(t *testing.T) {
-	var stderr bytes.Buffer
-	out := &output.Out{Stderr: &stderr, JSON: true}
-
-	calls := 0
-	fetch := func(ctx context.Context) (vmStatusSnapshot, error) {
-		calls++
-		if calls < 3 {
-			return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: ""}, nil
-		}
-		return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: "54.169.42.18"}, nil
-	}
-
-	ip, err := refreshPostStartIP(context.Background(), out, fetch, 5*time.Millisecond, 200*time.Millisecond)
-	if err != nil {
-		t.Fatalf("refreshPostStartIP() error: %v", err)
-	}
-	if ip != "54.169.42.18" {
-		t.Fatalf("expected fresh IP 54.169.42.18, got %q", ip)
-	}
-	if calls != 3 {
-		t.Fatalf("expected 3 polls before IP assigned, got %d", calls)
 	}
 }
 

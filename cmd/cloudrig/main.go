@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -181,68 +180,6 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-type vmStatusSnapshot struct {
-	Exists     bool
-	Status     string
-	ExternalIP string
-}
-
-const (
-	defaultIPRefreshTimeout      = 30 * time.Second
-	defaultIPRefreshPollInterval = 3 * time.Second
-)
-
-// refreshPostStartIP fetches a fresh instance status and public IP after the VM
-// has reached the running state so cold-start openWithMoonlight never uses a
-// stale pre-start ExternalIP.
-func refreshPostStartIP(
-	ctx context.Context,
-	out *output.Out,
-	fetch func(context.Context) (vmStatusSnapshot, error),
-	pollInterval time.Duration,
-	maxWait time.Duration,
-) (string, error) {
-	if pollInterval <= 0 {
-		pollInterval = defaultIPRefreshPollInterval
-	}
-	if maxWait <= 0 {
-		maxWait = defaultIPRefreshTimeout
-	}
-
-	out.Step("ip-refresh", "Refreshing VM status and public IP...")
-
-	deadline := time.Now().Add(maxWait)
-	var lastIP string
-	for {
-		snap, err := fetch(ctx)
-		if err != nil {
-			return "", fmt.Errorf("refresh VM status/IP: %w", err)
-		}
-		if !snap.Exists {
-			return "", fmt.Errorf("VM no longer exists after start")
-		}
-		lastIP = strings.TrimSpace(snap.ExternalIP)
-		if strings.EqualFold(snap.Status, "RUNNING") && lastIP != "" {
-			out.OK("ip-refresh", fmt.Sprintf("IP Assigned (%s)", lastIP))
-			return lastIP, nil
-		}
-		if time.Now().After(deadline) {
-			if lastIP != "" {
-				out.OK("ip-refresh", fmt.Sprintf("IP Assigned (%s)", lastIP))
-			} else {
-				out.OK("ip-refresh", "VM running (waiting on Tailscale/private network)")
-			}
-			return lastIP, nil
-		}
-		timer := time.NewTimer(pollInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
@@ -799,10 +736,21 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, location=%s)", c.Project, loc))
 		return 0
 	case "status":
-		st, err := c.GetStatus(ctx, name)
+		flags := parseTargetFlags(args[1:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
 			return 1
+		}
+		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -811,8 +759,35 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			st.Name, cmp.Or(st.Zone, c.Region, "any zone"), st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
-		out.Step("gcp-create", fmt.Sprintf("Creating GCP Spot GPU VM %s (%s) in %s...", name, env.Get("GCP_MACHINE_TYPE"), cmp.Or(c.Zone, c.Region, "auto-zone")))
-		if err := c.CreateInstance(ctx, env); err != nil {
+		onDemand := false
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--on-demand" {
+				onDemand = true
+			}
+		}
+		targetLoc := c.Zone
+		if targetLoc == "" {
+			if r := c.EffectiveRegion(); r != "" {
+				targetLoc = r + " (auto-zone)"
+			} else {
+				targetLoc = "auto-zone"
+			}
+		}
+		modeLabel := "Spot"
+		if onDemand || env.Get("GCP_SPOT") == "0" {
+			modeLabel = "Standard (On-Demand)"
+		}
+		out.Step("gcp-create", fmt.Sprintf("Creating GCP %s GPU VM %s (%s) in %s...", modeLabel, name, env.Get("GCP_MACHINE_TYPE"), targetLoc))
+		err := c.CreateInstanceWithOptions(ctx, env, gcp.CreateOptions{
+			ForceOnDemand: onDemand,
+			OnProgress: func(msg string) {
+				out.Step("gcp-create", msg)
+			},
+			OnWarn: func(msg string) {
+				out.Warn(msg)
+			},
+		})
+		if err != nil {
 			out.Fail(err)
 			return 1
 		}
@@ -838,7 +813,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		startedVM := false
 		if st.Status != "RUNNING" {
-			out.Step("gcp-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
+			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, targetName); err != nil {
 				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
 					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultStopTimeout,
@@ -850,10 +825,33 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				return 1
 			}
 			startedVM = true
-			out.OK("gcp-start", fmt.Sprintf("GCP VM %s is running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
-			if refreshed, err := c.GetStatus(ctx, targetName); err == nil && refreshed != nil {
-				st = refreshed
+			out.OK("vm-start", fmt.Sprintf("GCP VM %s is running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
+		} else {
+			out.OK("vm-start", fmt.Sprintf("GCP VM %s is already running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
+		}
+		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+			cur, err := c.GetStatus(fetchCtx, targetName)
+			if err != nil {
+				return vmStatusSnapshot{}, err
 			}
+			return vmStatusSnapshot{
+				Exists:     cur.Exists,
+				Status:     cur.Status,
+				ExternalIP: cur.ExternalIP,
+			}, nil
+		}, defaultBootPollInterval, defaultIPRefreshTimeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, "GCP VM "+targetName, defaultStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping GCP VM %s to halt GPU billing...", targetName),
+						func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) },
+					)
+				}
+				return 130
+			}
+			out.Fail(err)
+			return 1
 		}
 		if sub == "open" {
 			refreshIP := func(rctx context.Context) (string, error) {
@@ -863,7 +861,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, st.ExternalIP, startedVM, refreshIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -922,10 +920,22 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 		}
+		if c.Zone == "" {
+			if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
+				if !includeResources {
+					out.Fail(err)
+					return 1
+				}
+				if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(targetName)); diskErr != nil {
+					out.Fail(err)
+					return 1
+				}
+			}
+		}
 		if includeResources {
-			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s and related disks/schedules/snapshots...", targetName))
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s and related disks/schedules/snapshots...", targetName, c.Zone))
 		} else {
-			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s (persistent games disk is kept)...", targetName))
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s (persistent games disk is kept)...", targetName, c.Zone))
 		}
 		if err := c.DeleteInstance(ctx, targetName); err != nil {
 			out.Fail(err)
@@ -1049,6 +1059,14 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					i++
 				}
 			}
+			if c.Zone == "" {
+				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+					if _, zoneErr := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); zoneErr != nil {
+						out.Fail(zoneErr)
+						return 1
+					}
+				}
+			}
 			diskType := env.Get("GCP_DISK_TYPE")
 			if c.Zone == "" {
 				if _, err := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); err != nil {
@@ -1091,7 +1109,15 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			return 0
 		case "create":
-			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s...", gcp.GamesDiskName(name)))
+			if c.Zone == "" {
+				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+					if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(name)); diskErr != nil {
+						out.Fail(err)
+						return 1
+					}
+				}
+			}
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", gcp.GamesDiskName(name), c.Zone))
 			snapName, err := c.CreateGamesSnapshot(ctx, name)
 			if err != nil {
 				out.Fail(err)
@@ -1116,7 +1142,13 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
-		out.Step("gcp-watchdog", "Attaching GCP cloud-side daily stop schedule...")
+		if c.Zone == "" {
+			if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+				out.Fail(err)
+				return 1
+			}
+		}
+		out.Step("gcp-watchdog", fmt.Sprintf("Attaching GCP cloud-side daily stop schedule in %s...", c.Zone))
 		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
 			out.Fail(err)
 			return 1
@@ -1171,25 +1203,6 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		return 0
 	case "status":
-		st, err := aws.GetStatus(ctx, env)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		if out.JSON {
-			return printJSONOrFail(out, st)
-		}
-		fmt.Printf("AWS %s (%s): %s | %s | IP: %s | ~$%.2f/h\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP, st.EstHourlyUSD)
-		return 0
-	case "init", "create":
-		out.Step("aws-create", fmt.Sprintf("Launching AWS Spot GPU VM %s (%s) in %s...", env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
-		if err := aws.CreateInstance(ctx, env); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		out.OK("aws-create", "AWS EC2 GPU VM launched")
-		return 0
-	case "start", "open":
 		flags := parseTargetFlags(args[1:])
 		var (
 			st  *aws.InstanceStatus
@@ -1197,6 +1210,54 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		)
 		if flags.InstanceID != "" {
 			st, err = aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		} else {
+			st, err = aws.GetStatus(ctx, env)
+		}
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+		}
+		if out.JSON {
+			return printJSONOrFail(out, st)
+		}
+		fmt.Printf("AWS %s (%s): %s | %s | IP: %s | ~$%.2f/h\n", st.Name, st.Region, st.Status, st.MachineType, st.ExternalIP, st.EstHourlyUSD)
+		return 0
+	case "init", "create":
+		onDemand := false
+		for i := 1; i < len(args); i++ {
+			if args[i] == "--on-demand" {
+				onDemand = true
+			}
+		}
+		modeLabel := "Spot"
+		if onDemand || env.Get("AWS_SPOT") == "0" {
+			modeLabel = "On-Demand"
+		}
+		out.Step("aws-create", fmt.Sprintf("Launching AWS %s GPU VM %s (%s) in %s...", modeLabel, env.Get("AWS_INSTANCE_NAME"), env.Get("AWS_INSTANCE_TYPE"), env.Get("AWS_REGION")))
+		err := aws.CreateInstanceWithOptions(ctx, env, aws.CreateOptions{
+			ForceOnDemand: onDemand,
+			OnProgress: func(msg string) {
+				out.Step("aws-create", msg)
+			},
+		})
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-create", "AWS EC2 GPU VM launched")
+		return 0
+	case "start", "open":
+		flags := parseTargetFlags(args[1:])
+		region := env.Get("AWS_REGION")
+		var (
+			st  *aws.InstanceStatus
+			err error
+		)
+		if flags.InstanceID != "" {
+			st, err = aws.GetStatusByID(ctx, region, flags.InstanceID)
 		} else {
 			st, err = aws.GetStatus(ctx, env)
 		}
@@ -1220,21 +1281,15 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		stopAWS := func(stopCtx context.Context) error {
 			if flags.InstanceID != "" {
-				return aws.StopInstanceByID(stopCtx, env.Get("AWS_REGION"), flags.InstanceID)
+				return aws.StopInstanceByID(stopCtx, region, flags.InstanceID)
 			}
 			return aws.StopInstance(stopCtx, env)
 		}
-		getAWSStatus := func(sctx context.Context) (*aws.InstanceStatus, error) {
-			if flags.InstanceID != "" {
-				return aws.GetStatusByID(sctx, env.Get("AWS_REGION"), flags.InstanceID)
-			}
-			return aws.GetStatus(sctx, env)
-		}
 		startedVM := false
 		if st.Status != "RUNNING" {
-			out.Step("aws-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
+			out.Step("vm-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
 			if flags.InstanceID != "" {
-				err = aws.StartInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+				err = aws.StartInstanceByID(ctx, region, flags.InstanceID)
 			} else {
 				err = aws.StartInstance(ctx, env)
 			}
@@ -1249,20 +1304,59 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				return 1
 			}
 			startedVM = true
-			out.OK("aws-start", fmt.Sprintf("%s is running", vmLabel))
-			if refreshed, err := getAWSStatus(ctx); err == nil && refreshed != nil {
-				st = refreshed
+			out.OK("vm-start", fmt.Sprintf("%s is running", vmLabel))
+		} else {
+			out.OK("vm-start", fmt.Sprintf("%s is already running", vmLabel))
+		}
+		freshIP, err := refreshPostStartIP(ctx, out, func(fetchCtx context.Context) (vmStatusSnapshot, error) {
+			var (
+				cur *aws.InstanceStatus
+				err error
+			)
+			if flags.InstanceID != "" {
+				cur, err = aws.GetStatusByID(fetchCtx, region, flags.InstanceID)
+			} else {
+				cur, err = aws.GetStatus(fetchCtx, env)
 			}
+			if err != nil {
+				return vmStatusSnapshot{}, err
+			}
+			return vmStatusSnapshot{
+				Exists:     cur.Exists,
+				Status:     cur.Status,
+				ExternalIP: cur.ExternalIP,
+			}, nil
+		}, defaultBootPollInterval, defaultIPRefreshTimeout)
+		if err != nil {
+			if ctx.Err() != nil {
+				if sub == "open" && startedVM && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
+					_ = stopVMDetached(ctx, out, vmLabel, defaultStopTimeout,
+						fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+						stopAWS,
+					)
+				}
+				return 130
+			}
+			out.Fail(err)
+			return 1
 		}
 		if sub == "open" {
 			refreshIP := func(rctx context.Context) (string, error) {
-				refreshed, err := getAWSStatus(rctx)
+				var (
+					refreshed *aws.InstanceStatus
+					err       error
+				)
+				if flags.InstanceID != "" {
+					refreshed, err = aws.GetStatusByID(rctx, region, flags.InstanceID)
+				} else {
+					refreshed, err = aws.GetStatus(rctx, env)
+				}
 				if err != nil {
 					return "", err
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, st.ExternalIP, startedVM, refreshIP, stopAWS)
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":

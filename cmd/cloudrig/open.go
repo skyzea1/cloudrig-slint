@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	defaultReadinessTimeout   = 2 * time.Minute
-	defaultPollInterval       = 3 * time.Second
-	defaultProbeTimeout       = 3 * time.Second
+	defaultReadinessTimeout   = defaultBootWaitTimeout
+	defaultPollInterval       = defaultBootPollInterval
+	defaultProbeTimeout       = defaultTCPProbeTimeout
 	defaultProgressInterval   = 15 * time.Second
 	defaultMinSessionDuration = 5 * time.Second
 	defaultStopTimeout        = 2 * time.Minute
@@ -123,14 +123,18 @@ func openWithMoonlight(
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
 ) int {
+	bootCfg := defaultBootWaitConfig(env)
 	return runOpenSession(ctx, out, openSessionConfig{
-		VMLabel:       vmLabel,
-		FallbackIP:    fallbackIP,
-		StartedVM:     startedVM,
-		TailscaleHost: env.Get("TAILSCALE_HOSTNAME"),
-		TailscaleKey:  env.Get("TAILSCALE_AUTH_KEY"),
-		AutoStop:      env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
-		RefreshIP:     refreshIP,
+		VMLabel:          vmLabel,
+		FallbackIP:       fallbackIP,
+		StartedVM:        startedVM,
+		TailscaleHost:    bootCfg.TailscaleHost,
+		TailscaleKey:     bootCfg.TailscaleAuthKey,
+		AutoStop:         env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
+		ReadinessTimeout: bootCfg.Timeout,
+		PollInterval:     bootCfg.PollInterval,
+		ProbeTimeout:     bootCfg.ProbeTimeout,
+		RefreshIP:        refreshIP,
 		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
 			return launchMoonlightForEnv(launchCtx, env, target, waitForExit)
 		},
@@ -157,80 +161,31 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 		return 130
 	}
 
-	startTime := cfg.Now()
-	deadline := startTime.Add(cfg.ReadinessTimeout)
-	var lastProgress time.Time
-	waited := false
-
-	fallbackIP := cfg.FallbackIP
-	var target string
-	var viaTailscale bool
-
-	for {
+	res, err := waitForStreamingReady(ctx, bootWaitConfig{
+		Timeout:          cfg.ReadinessTimeout,
+		PollInterval:     cfg.PollInterval,
+		ProbeTimeout:     cfg.ProbeTimeout,
+		ProgressInterval: cfg.ProgressInterval,
+		TailscaleHost:    cfg.TailscaleHost,
+		TailscaleAuthKey: cfg.TailscaleKey,
+		ResolveTailscale: cfg.ResolveTailscaleIP,
+		RefreshIP:        cfg.RefreshIP,
+		ProbeTCPCtx:      cfg.ProbeTCP,
+		Now:              cfg.Now,
+	}, out, cfg.VMLabel, cfg.FallbackIP)
+	if err != nil {
 		if ctx.Err() != nil {
 			return cancelDuringBoot()
 		}
-
-		tsIP := strings.TrimSpace(cfg.ResolveTailscaleIP(ctx, cfg.TailscaleHost))
-		if ctx.Err() != nil {
-			return cancelDuringBoot()
-		}
-		if tsIP != "" {
-			target = tsIP
-			viaTailscale = true
-		} else {
-			viaTailscale = false
-			if fallbackIP == "" && cfg.RefreshIP != nil {
-				if ip, err := cfg.RefreshIP(ctx); err == nil {
-					fallbackIP = strings.TrimSpace(ip)
-				}
-				if ctx.Err() != nil {
-					return cancelDuringBoot()
-				}
-			}
-			target = fallbackIP
-		}
-
-		if target != "" && cfg.ProbeTCP(ctx, target, "47989", cfg.ProbeTimeout) {
-			if waited {
-				out.OK("readiness", fmt.Sprintf("Sunshine is ready on %s:47989", target))
-			}
-			break
-		}
-		if ctx.Err() != nil {
-			return cancelDuringBoot()
-		}
-
-		now := cfg.Now()
-		if !now.Before(deadline) {
-			emitReadinessTimeout(out, cfg, target, fallbackIP, viaTailscale)
-			return 1
-		}
-
-		if lastProgress.IsZero() || now.Sub(lastProgress) >= cfg.ProgressInterval {
-			waited = true
-			lastProgress = now
-			elapsedSec := int(now.Sub(startTime).Seconds())
-			emitReadinessProgress(out, cfg, target, viaTailscale, elapsedSec)
-		}
-
-		sleepDur := cfg.PollInterval
-		if remaining := deadline.Sub(now); remaining < sleepDur {
-			sleepDur = remaining
-		}
-		timer := time.NewTimer(sleepDur)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return cancelDuringBoot()
-		case <-timer.C:
-		}
+		out.Die(err.Error())
+		return 1
 	}
 
 	if ctx.Err() != nil {
 		return cancelDuringBoot()
 	}
 
+	target := res.TargetHost
 	if cfg.AutoStop {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
 	} else {
@@ -238,7 +193,7 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 	}
 
 	startedAt := cfg.Now()
-	err := cfg.LaunchMoonlight(ctx, target, cfg.AutoStop)
+	err = cfg.LaunchMoonlight(ctx, target, cfg.AutoStop)
 
 	var exitErr *stream.MoonlightExitError
 	isPostLaunchErr := errors.As(err, &exitErr)
@@ -293,39 +248,4 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 		return 130
 	}
 	return 0
-}
-
-func emitReadinessProgress(out *output.Out, cfg openSessionConfig, target string, viaTailscale bool, elapsedSec int) {
-	switch {
-	case viaTailscale && target != "":
-		out.Step("readiness", fmt.Sprintf("Waiting for Sunshine on Tailscale %s:47989 (%ds elapsed)...", target, elapsedSec))
-	case target != "" && cfg.TailscaleHost != "":
-		out.Step("readiness", fmt.Sprintf("Waiting for Tailscale peer %q or Sunshine on %s:47989 (%ds elapsed)...", cfg.TailscaleHost, target, elapsedSec))
-	case target != "":
-		out.Step("readiness", fmt.Sprintf("Waiting for Sunshine on %s:47989 (%ds elapsed)...", target, elapsedSec))
-	case cfg.TailscaleHost != "":
-		out.Step("readiness", fmt.Sprintf("Waiting for %s IP and Tailscale peer %q (%ds elapsed)...", cfg.VMLabel, cfg.TailscaleHost, elapsedSec))
-	default:
-		out.Step("readiness", fmt.Sprintf("Waiting for %s to become reachable on port 47989 (%ds elapsed)...", cfg.VMLabel, elapsedSec))
-	}
-}
-
-func emitReadinessTimeout(out *output.Out, cfg openSessionConfig, target, fallbackIP string, viaTailscale bool) {
-	if !viaTailscale {
-		if cfg.TailscaleKey == "" {
-			hostDesc := target
-			if hostDesc == "" {
-				hostDesc = cfg.VMLabel
-			}
-			out.Die(fmt.Sprintf("Cannot reach Sunshine on %s:47989 and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config (or wait for first-boot setup) — %s was left running.", hostDesc, cfg.VMLabel))
-			return
-		}
-		ipDesc := fallbackIP
-		if ipDesc == "" {
-			ipDesc = "no public IP yet"
-		}
-		out.Die(fmt.Sprintf("VM is running (%s), but Tailscale peer %q is not online yet. First-boot NVIDIA + Tailscale + Sunshine setup takes ~4-6 min (includes 1 reboot). Click 'Check Bootstrap' to monitor progress — %s was left running.", ipDesc, cfg.TailscaleHost, cfg.VMLabel))
-		return
-	}
-	out.Die(fmt.Sprintf("Tailscale connected (%s), but Sunshine is not listening on port 47989 yet. Wait 1-2 min for first-boot setup to finish and click 'Check Bootstrap' — %s was left running.", target, cfg.VMLabel))
 }
