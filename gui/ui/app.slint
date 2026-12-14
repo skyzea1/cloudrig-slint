@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption } from "components.slint";
+import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -433,6 +433,9 @@ export component AppWindow inherits Window {
                 height: 34px;
                 vertical-stretch: 0;
                 background: Theme.bg-card;
+                accessible-role: region;
+                accessible-label: "Application status";
+                accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
 
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
@@ -441,6 +444,7 @@ export component AppWindow inherits Window {
                     alignment: start;
 
                     Rectangle {
+                        accessible-role: none;
                         width: 8px;
                         height: 8px;
                         y: 13px;
@@ -457,6 +461,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
+                        accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
                     }
 
                     if AppState.updating || AppState.dep-installing : HorizontalLayout {
@@ -465,21 +470,15 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             alignment: center;
-                            Rectangle {
+                            ProgressBar {
                                 width: 120px;
                                 height: 6px;
                                 border-radius: 3px;
-                                background: Theme.bg-input;
-                                clip: true;
-
-                                Rectangle {
-                                    x: 0px;
-                                    y: 0px;
-                                    height: 100%;
-                                    width: parent.width * (AppState.updating ? AppState.update-progress : AppState.dep-install-progress);
-                                    border-radius: 3px;
-                                    background: Theme.accent-sky;
-                                }
+                                progress: AppState.updating ? AppState.update-progress : AppState.dep-install-progress;
+                                percent: AppState.updating ? AppState.update-progress-percent : AppState.dep-install-percent;
+                                label: AppState.updating
+                                    ? (AppState.update-progress-text != "" ? AppState.update-progress-text : "Application update progress")
+                                    : (AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}");
                             }
                         }
 
@@ -498,6 +497,7 @@ export component AppWindow inherits Window {
                         font-size: Theme.font-xs;
                         font-weight: 700;
                         vertical-alignment: center;
+                        accessible-live-region: AccessibleLiveness.polite;
                     }
                 }
             }
@@ -542,47 +542,13 @@ export component AppWindow inherits Window {
     }
 
     // Floating Save / Feedback Toast Notification (bottom-right)
-    if AppState.toast-visible : Rectangle {
+    if AppState.toast-visible : AccessibleToast {
         x: root.width - self.width - 24px;
         y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
-        width: 380px;
-        height: max(48px, toast-content.preferred-height);
-        background: AppState.toast-ok ? #0f291e : #2b1215;
-        border-color: AppState.toast-ok ? Theme.accent-green : Theme.accent-red;
-        border-width: 1px;
-        border-radius: Theme.radius-md;
-        drop-shadow-blur: 14px;
-        drop-shadow-color: #00000088;
-
-        toast-content := HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 10px;
-            padding-top: 10px;
-            padding-bottom: 10px;
-            spacing: 10px;
-            alignment: space-between;
-
-            Text {
-                text: (AppState.toast-ok ? "✓ " : "✕ ") + AppState.toast-text;
-                color: AppState.toast-ok ? Theme.accent-green : Theme.accent-red;
-                font-size: Theme.font-sm;
-                font-weight: 700;
-                wrap: word-wrap;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-
-            VerticalLayout {
-                alignment: center;
-                ActionButton {
-                    text: "×";
-                    variant: "ghost";
-                    height: 28px;
-                    compact: true;
-                    clicked => { AppLogic.dismiss-toast(); }
-                }
-            }
-        }
+        message: AppState.toast-text;
+        ok: AppState.toast-ok;
+        dismiss => { AppLogic.dismiss-toast(); }
+        paused-changed(paused) => { AppLogic.set-toast-paused(paused); }
     }
 
     // Confirm Destroy Cloud VM Modal Overlay (compact centered dialog with focus trap & Escape close)

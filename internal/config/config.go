@@ -48,6 +48,7 @@ var Registry = []Setting{
 	{Key: "WIN_ISO_URL", Kind: "text", Default: "", Label: "Win 11 ISO URL", Group: "General", Note: "Optional custom Windows 11 Pro ISO URL for bin456789/reinstall. Leave empty to auto-fetch official en-us Windows 11 Pro ISO."},
 	{Key: "WIN_PASSWORD", Kind: "secret", Default: "", Label: "Win 11 Admin Password", Group: "General", Note: "Windows 11 Pro Administrator password (also used for reinstall.sh SSH log access). Auto-generated on first Windows VM creation if empty."},
 	{Key: "GITHUB_TOKEN", Kind: "secret", Default: "", Label: "GitHub Token (Private Updates)", Group: "General", Note: "Optional read-only GitHub token (Contents: Read) for 1-click in-app updates from a private repo."},
+	{Key: "UI_TOAST_TIMEOUT_SEC", Kind: "choice", Default: "4", Rule: "0,4,10,20", Label: "Notification Auto-Dismiss (sec)", Group: "General", Note: "Seconds before success toast notifications auto-dismiss (0 disables auto-dismiss; errors always stay until dismissed)."},
 
 	// GCP settings (referenced from Cloudy Pad)
 	{Key: "GCP_PROJECT", Kind: "text", Default: "", Label: "GCP Project ID", Group: "GCP", Note: "Google Cloud project ID with Compute Engine API enabled."},
