@@ -1141,7 +1141,8 @@ fn run_action_command_blocking(
     let stderr_tx = tx.clone();
     let stderr_handle = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
-            let mut last_error_text = String::new();
+            let mut last_ndjson_error = String::new();
+            let mut last_plain_stderr = String::new();
             let mut raw_non_ndjson = Vec::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
@@ -1160,8 +1161,8 @@ fn run_action_command_blocking(
                     }
                     if !ev.text.is_empty() {
                         let clean = clean_log_message(&ev.text);
-                        if ev.t == "error" {
-                            last_error_text = clean.clone();
+                        if ev.t == "error" && !clean.is_empty() {
+                            last_ndjson_error = clean.clone();
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -1177,17 +1178,20 @@ fn run_action_command_blocking(
                 } else {
                     let clean = clean_log_message(trimmed);
                     raw_non_ndjson.push(line);
-                    last_error_text = clean.clone();
+                    last_plain_stderr = clean.clone();
                     let _ = stderr_tx.send(BackendEvent::LogLine(clean));
                 }
+            }
+            if !last_ndjson_error.is_empty() {
+                return last_ndjson_error;
             }
             if !raw_non_ndjson.is_empty() {
                 let joined = raw_non_ndjson.join("\n");
                 if let Some(json_summary) = extract_json_error_summary(&joined) {
-                    last_error_text = json_summary;
+                    return json_summary;
                 }
             }
-            last_error_text
+            last_plain_stderr
         })
     });
 
@@ -1317,14 +1321,17 @@ fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
     cmd.args(args);
     let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() && stdout.is_empty() {
+    if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let clean = extract_clean_stderr(&stderr);
-        return Err(if clean.is_empty() {
-            format!("backend exited with {}", out.status)
-        } else {
-            clean
-        });
+        let clean_stderr = extract_clean_stderr(&stderr);
+        if !clean_stderr.is_empty() {
+            return Err(clean_stderr);
+        }
+        let clean_stdout = extract_clean_stderr(&stdout);
+        if !clean_stdout.is_empty() {
+            return Err(clean_stdout);
+        }
+        return Err(format!("backend exited with {}", out.status));
     }
     Ok(stdout)
 }
@@ -1356,6 +1363,7 @@ enum JsonFetchErrorPolicy {
     AwsSpend,
     Bootstrap,
     Latency,
+    #[cfg(test)]
     Silent,
 }
 
@@ -1426,6 +1434,7 @@ fn dispatch_json_result<T, F>(
                         "Could not parse latency JSON: {e}"
                     )));
                 }
+                #[cfg(test)]
                 JsonFetchErrorPolicy::Silent => {}
             },
         },
@@ -1476,6 +1485,7 @@ fn dispatch_json_result<T, F>(
             JsonFetchErrorPolicy::Latency => {
                 let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
             }
+            #[cfg(test)]
             JsonFetchErrorPolicy::Silent => {}
         },
     }
@@ -1625,7 +1635,10 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         None,
         ["deps", "--json"],
         BackendEvent::DepsLoaded,
-        JsonFetchErrorPolicy::Silent,
+        JsonFetchErrorPolicy::Error {
+            parse_prefix: "Failed to parse dependencies JSON",
+            cmd_prefix: "Failed to check dependencies",
+        },
     );
 }
 
@@ -2794,6 +2807,265 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(
             err.contains("timed out"),
             "expected timeout error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_codes_removes_csi_sequences_and_preserves_plain_text() {
+        assert_eq!(strip_ansi_codes(""), "");
+        assert_eq!(strip_ansi_codes("plain text 100%"), "plain text 100%");
+        assert_eq!(
+            strip_ansi_codes("\x1b[32mSuccessfully installed\x1b[0m"),
+            "Successfully installed"
+        );
+        assert_eq!(
+            strip_ansi_codes("\x1b[2K\x1b[1G\x1b[1;33mDownloading 42%\x1b[0m"),
+            "Downloading 42%"
+        );
+        assert_eq!(strip_ansi_codes("prefix\x1bXsuffix"), "prefixXsuffix");
+    }
+
+    #[test]
+    fn parse_size_bytes_handles_units_and_rejects_invalid_inputs() {
+        assert_eq!(parse_size_bytes("512", "B"), Some(512.0));
+        assert_eq!(parse_size_bytes(" 2.5 ", " kb "), Some(2.5 * 1024.0));
+        assert_eq!(parse_size_bytes("4", "KiB"), Some(4.0 * 1024.0));
+        assert_eq!(parse_size_bytes("12.5", "MB"), Some(12.5 * 1024.0 * 1024.0));
+        assert_eq!(parse_size_bytes("1", "MiB"), Some(1024.0 * 1024.0));
+        assert_eq!(
+            parse_size_bytes("1.5", "gb"),
+            Some(1.5 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(
+            parse_size_bytes("2", "GiB"),
+            Some(2.0 * 1024.0 * 1024.0 * 1024.0)
+        );
+
+        assert_eq!(parse_size_bytes("abc", "MB"), None);
+        assert_eq!(parse_size_bytes("", "MB"), None);
+        assert_eq!(parse_size_bytes("10", "TB"), None);
+        assert_eq!(parse_size_bytes("10", ""), None);
+    }
+
+    #[test]
+    fn parse_winget_progress_parses_percentages_sizes_and_stages() {
+        // Explicit percentage mapping: 15 + (68 * 65 / 100) = 59
+        assert_eq!(
+            parse_winget_progress("  ██████░░ 68%", 5, "Moonlight"),
+            Some((59, "Downloading Moonlight... 68%".to_string()))
+        );
+        // Monotonic floor keeps current_pct if higher
+        assert_eq!(
+            parse_winget_progress("  ███░░░░░ 20%", 50, "Moonlight"),
+            Some((50, "Downloading Moonlight... 20%".to_string()))
+        );
+        // Invalid percentage >100% is ignored
+        assert_eq!(parse_winget_progress("150%", 5, "Moonlight"), None);
+
+        // Size ratio mapping (same unit and mixed units)
+        let (pct, msg) = parse_winget_progress("15.6 MB / 31.2 MB", 5, "Tailscale")
+            .expect("expected size progress");
+        assert_eq!(pct, 47); // 15 + (50 * 65 / 100) = 47
+        assert_eq!(msg, "Downloading Tailscale (15.6 MB / 31.2 MB)");
+
+        let (pct_mixed, msg_mixed) = parse_winget_progress("512 KB / 1 MB", 5, "Tailscale")
+            .expect("expected mixed-unit size progress");
+        assert_eq!(pct_mixed, 47);
+        assert_eq!(msg_mixed, "Downloading Tailscale (512 KB / 1 MB)");
+
+        // Zero total size is ignored
+        assert_eq!(parse_winget_progress("1 MB / 0 MB", 5, "Tailscale"), None);
+
+        // Stage transitions
+        assert_eq!(
+            parse_winget_progress("Found Moonlight [id]", 5, "Moonlight"),
+            Some((10, "Found Moonlight, preparing download...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Downloading https://example.com/setup.exe", 5, "Moonlight"),
+            Some((15, "Downloading Moonlight...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully verified installer hash", 5, "Moonlight"),
+            Some((82, "Verified Moonlight installer hash...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Starting package install...", 5, "Moonlight"),
+            Some((
+                88,
+                "Installing Moonlight... (approve UAC prompt if shown)".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully installed", 5, "Moonlight"),
+            Some((98, "Verifying Moonlight installation...".to_string()))
+        );
+        // Unrecognized line returns None
+        assert_eq!(parse_winget_progress("   ---   ", 5, "Moonlight"), None);
+    }
+
+    #[test]
+    fn extract_clean_stderr_parses_ndjson_lines_and_mixed_output() {
+        let single = r#"{"t":"error","text":"GCP credentials expired"}"#;
+        assert_eq!(extract_clean_stderr(single), "GCP credentials expired");
+
+        let mixed = concat!(
+            r#"{"t":"info","text":"Checking project"}"#,
+            "\n",
+            r#"{"t":"step","id":"auth","state":"running","text":""}"#,
+            "\n",
+            r#"{"t":"error","text":"Permission denied"}"#,
+            "\n",
+            "plain trailing warning\n"
+        );
+        assert_eq!(
+            extract_clean_stderr(mixed),
+            "Checking project — Permission denied — plain trailing warning"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_json_cmd_with_bin_handles_success_and_nonzero_exit_fallbacks() {
+        let sh = Path::new("/bin/sh");
+
+        // Exit 0 with stdout succeeds
+        let ok = run_json_cmd_with_bin(sh, &["-c", r#"printf '{"ok":true}\n'"#])
+            .expect("exit 0 should succeed");
+        assert_eq!(ok, r#"{"ok":true}"#);
+
+        // Non-zero exit with BOTH stdout and stderr fails using cleaned stderr
+        let err_stderr = run_json_cmd_with_bin(
+            sh,
+            &[
+                "-c",
+                r#"printf '{"partial":true}\n'; printf '{"t":"error","text":"auth token invalid"}\n' >&2; exit 1"#,
+            ],
+        )
+        .expect_err("non-zero exit with stdout must fail");
+        assert_eq!(err_stderr, "auth token invalid");
+
+        // Non-zero exit with stdout and empty stderr falls back to cleaned stdout
+        let err_stdout =
+            run_json_cmd_with_bin(sh, &["-c", "printf 'quota check failed\\n'; exit 2"])
+                .expect_err("non-zero exit with empty stderr must fail");
+        assert_eq!(err_stdout, "quota check failed");
+
+        // Non-zero exit with empty stdout and empty stderr falls back to exit status
+        let err_status = run_json_cmd_with_bin(sh, &["-c", "exit 3"])
+            .expect_err("non-zero exit with empty output must fail");
+        assert!(
+            err_status.starts_with("backend exited with "),
+            "expected exit status fallback, got: {err_status}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_preserves_ndjson_error_over_plain_stderr_and_raw_json() {
+        // 1. NDJSON Spot stockout error followed by plain stderr lines keeps the NDJSON error
+        //    so classify_error_hint still produces ErrorRecovery::SpotStockout.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"
+            printf '{"t":"error","text":"Spot capacity exhausted across asia-southeast1-a and asia-southeast1-b (ZONE_RESOURCE_POOL_EXHAUSTED)"}\n' >&2
+            printf 'exit status 1\n' >&2
+            exit 1
+            "#,
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let _handle = run_action_with_command(tx, 201, cmd, "Create VM", Duration::from_secs(5));
+
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(BackendEvent::ActionFinished {
+                ok,
+                message,
+                error_hint,
+                error_recovery,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(200))
+            {
+                finished = Some((ok, message, error_hint, error_recovery));
+                break;
+            }
+        }
+        let (ok, message, error_hint, error_recovery) =
+            finished.expect("expected ActionFinished for NDJSON + plain stderr");
+        assert!(!ok);
+        assert!(
+            message.contains("ZONE_RESOURCE_POOL_EXHAUSTED"),
+            "NDJSON error should be preserved, got: {message}"
+        );
+        assert!(error_hint.is_some());
+        assert_eq!(
+            error_recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![
+                    "asia-southeast1-a".to_string(),
+                    "asia-southeast1-b".to_string(),
+                ],
+            })
+        );
+
+        // 2. Multiple NDJSON error events + trailing raw JSON keep the last NDJSON error.
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args([
+            "-c",
+            r#"
+            printf '{"t":"error","text":"first error"}\n' >&2
+            printf '{"t":"error","text":"final structured error"}\n' >&2
+            printf '{"error":{"code":500,"message":"raw json fallback"}}\n' >&2
+            exit 1
+            "#,
+        ]);
+        let (tx2, rx2) = mpsc::channel();
+        let _handle2 = run_action_with_command(tx2, 202, cmd2, "Start VM", Duration::from_secs(5));
+
+        let mut finished2 = None;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            if let Ok(BackendEvent::ActionFinished { ok, message, .. }) =
+                rx2.recv_timeout(Duration::from_millis(200))
+            {
+                finished2 = Some((ok, message));
+                break;
+            }
+        }
+        let (ok2, message2) = finished2.expect("expected ActionFinished for multi-NDJSON + JSON");
+        assert!(!ok2);
+        assert_eq!(message2, "Start VM failed: final structured error");
+
+        // 3. Without any NDJSON error, raw JSON summary is still used as fallback.
+        let mut cmd3 = Command::new("/bin/sh");
+        cmd3.args([
+            "-c",
+            r#"
+            printf '{\n  "error": {\n    "code": 403,\n    "status": "PERMISSION_DENIED",\n    "message": "compute.instances.start denied"\n  }\n}\n' >&2
+            exit 1
+            "#,
+        ]);
+        let (tx3, rx3) = mpsc::channel();
+        let _handle3 =
+            run_action_with_command(tx3, 203, cmd3, "Fallback JSON", Duration::from_secs(5));
+
+        let mut finished3 = None;
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline3 {
+            if let Ok(BackendEvent::ActionFinished { ok, message, .. }) =
+                rx3.recv_timeout(Duration::from_millis(200))
+            {
+                finished3 = Some((ok, message));
+                break;
+            }
+        }
+        let (ok3, message3) = finished3.expect("expected ActionFinished for raw JSON fallback");
+        assert!(!ok3);
+        assert!(
+            message3.contains("PERMISSION_DENIED") && message3.contains("compute.instances.start"),
+            "raw JSON summary fallback should be used, got: {message3}"
         );
     }
 }
