@@ -5,6 +5,8 @@ package config
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"math/big"
@@ -393,6 +395,75 @@ func isValidHostOrIP(host string) bool {
 		return true
 	}
 	return len(host) <= 253 && reHostname.MatchString(host)
+}
+
+const (
+	defaultTailscaleHostname = "cloudrig-box"
+	maxTailscaleLabelLen     = 63
+	tailscaleHashSuffixLen   = 8
+)
+
+func sanitizeTailscaleLabel(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastHyphen := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastHyphen = false
+		} else if b.Len() > 0 && !lastHyphen {
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// DeriveTailscaleHostname derives a deterministic, RFC 1123 and GCP-label-safe
+// Tailscale hostname (1-63 chars, lowercase ASCII [a-z0-9-], no leading/trailing
+// hyphens) for a VM by combining the sanitized TAILSCALE_HOSTNAME prefix with
+// the cloud VM name. When the combined label exceeds 63 characters, it truncates
+// and appends a deterministic 8-hex-character SHA-256 suffix.
+func DeriveTailscaleHostname(prefix, vmName string) string {
+	cleanPrefix := sanitizeTailscaleLabel(prefix)
+	if cleanPrefix == "" {
+		cleanPrefix = defaultTailscaleHostname
+	}
+	rawVM := strings.TrimSpace(vmName)
+	cleanVM := sanitizeTailscaleLabel(rawVM)
+
+	shortHash := func() string {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(prefix) + "\x00" + rawVM))
+		return hex.EncodeToString(sum[:])[:tailscaleHashSuffixLen]
+	}
+
+	var combined string
+	switch {
+	case rawVM == "":
+		combined = cleanPrefix
+	case cleanVM == "":
+		combined = cleanPrefix + "-" + shortHash()
+	case cleanVM == cleanPrefix:
+		combined = cleanPrefix
+	default:
+		combined = cleanPrefix + "-" + cleanVM
+	}
+
+	if len(combined) <= maxTailscaleLabelLen {
+		return combined
+	}
+
+	suffix := shortHash()
+	maxBase := maxTailscaleLabelLen - 1 - len(suffix)
+	base := strings.TrimRight(combined[:maxBase], "-")
+	if base == "" {
+		base = "vm"
+	}
+	return base + "-" + suffix
 }
 
 // Validate checks a value against Registry rules and rejects newline/control-character

@@ -32,8 +32,34 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler            = handleGCP
+	awsHandler            = handleAWS
+	pairSunshineFunc      = stream.PairSunshine
+	openSSHFunc           = stream.OpenSSH
+	fetchBootstrapLogFunc = stream.FetchBootstrapLog
+	lookupGCPStatusFunc   = func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+		c, err := gcp.NewClient(env)
+		if err != nil {
+			return nil, err
+		}
+		if zone != "" {
+			c.Zone = zone
+		}
+		return c.GetStatus(ctx, cmp.Or(name, env.Get("GCP_INSTANCE_NAME")))
+	}
+	lookupAWSStatusFunc = func(ctx context.Context, env *config.Env, instanceID string) (*aws.InstanceStatus, error) {
+		if instanceID != "" {
+			st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), instanceID)
+			if err != nil {
+				return nil, err
+			}
+			if st.Exists && strings.TrimSpace(st.TailscaleHostname) == "" {
+				st.TailscaleHostname = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+			}
+			return st, nil
+		}
+		return aws.GetStatus(ctx, env)
+	}
 )
 
 func main() {
@@ -125,12 +151,7 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "logs", "bootstrap-log":
 		return handleLogs(ctx, env, rest, out)
 	case "ssh":
-		host := resolveActiveHost(ctx, env)
-		if err := stream.OpenSSH(ctx, host); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		return 0
+		return handleSSH(ctx, env, rest, out)
 	case "config":
 		return handleConfig(env, rest, out)
 	case "deps":
@@ -203,22 +224,64 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func resolveActiveHost(ctx context.Context, env *config.Env) string {
-	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
-		return ip
+func resolveTargetProvider(env *config.Env, flags targetFlags) string {
+	if flags.Provider != "" {
+		return flags.Provider
 	}
-	if env.Get("CLOUD_PROVIDER") == "aws" {
-		if st, err := aws.GetStatus(ctx, env); err == nil && st.ExternalIP != "" {
-			return st.ExternalIP
+	if flags.InstanceID != "" {
+		return "aws"
+	}
+	if flags.Name != "" || flags.Zone != "" {
+		return "gcp"
+	}
+	if env != nil && strings.EqualFold(strings.TrimSpace(env.Get("CLOUD_PROVIDER")), "aws") {
+		return "aws"
+	}
+	return "gcp"
+}
+
+func resolveTargetHost(ctx context.Context, env *config.Env, flags targetFlags) string {
+	hasExplicitTarget := flags.Provider != "" || flags.Name != "" || flags.Zone != "" || flags.InstanceID != ""
+	provider := resolveTargetProvider(env, flags)
+
+	if provider == "aws" {
+		if st, err := lookupAWSStatusFunc(ctx, env, flags.InstanceID); err == nil {
+			if !st.Exists {
+				return ""
+			}
+			tsHost := cmp.Or(strings.TrimSpace(st.TailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+			if tsHost != "" {
+				if ip := strings.TrimSpace(resolveTailscaleIPFunc(ctx, tsHost)); ip != "" {
+					return ip
+				}
+			}
+			return strings.TrimSpace(st.ExternalIP)
 		}
-		return ""
+	} else {
+		if st, err := lookupGCPStatusFunc(ctx, env, flags.Name, flags.Zone); err == nil {
+			if !st.Exists {
+				return ""
+			}
+			tsHost := cmp.Or(strings.TrimSpace(st.TailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+			if tsHost != "" {
+				if ip := strings.TrimSpace(resolveTailscaleIPFunc(ctx, tsHost)); ip != "" {
+					return ip
+				}
+			}
+			return strings.TrimSpace(st.ExternalIP)
+		}
 	}
-	if c, err := gcp.NewClient(env); err == nil {
-		if st, err := c.GetStatus(ctx, env.Get("GCP_INSTANCE_NAME")); err == nil && st.ExternalIP != "" {
-			return st.ExternalIP
+
+	if !hasExplicitTarget {
+		if ip := strings.TrimSpace(resolveTailscaleIPFunc(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))); ip != "" {
+			return ip
 		}
 	}
 	return ""
+}
+
+func resolveActiveHost(ctx context.Context, env *config.Env) string {
+	return resolveTargetHost(ctx, env, targetFlags{})
 }
 
 func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
@@ -274,17 +337,36 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 }
 
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
-	if len(args) < 1 {
-		out.Die("usage: cloudrig pair <4-digit-PIN>")
+	flags, pos, err := parseTargetFlagsWithPositionals(args)
+	if err != nil {
+		out.Die(err.Error())
 		return 1
 	}
-	host := resolveActiveHost(ctx, env)
+	if len(pos) < 1 {
+		out.Die("usage: cloudrig pair <4-digit-PIN> [--provider <gcp|aws>] [--name <vm-name>] [--zone <zone>] [--instance-id <id>]")
+		return 1
+	}
+	host := resolveTargetHost(ctx, env, flags)
 	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := stream.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+	if err := pairSunshineFunc(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), pos[0]); err != nil {
 		out.Fail(err)
 		return 1
 	}
 	out.OK("pair", "Moonlight paired with Sunshine!")
+	return 0
+}
+
+func handleSSH(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	flags, _, err := parseTargetFlagsWithPositionals(args)
+	if err != nil {
+		out.Die(err.Error())
+		return 1
+	}
+	host := resolveTargetHost(ctx, env, flags)
+	if err := openSSHFunc(ctx, host); err != nil {
+		out.Fail(err)
+		return 1
+	}
 	return 0
 }
 
@@ -424,6 +506,7 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 }
 
 type targetFlags struct {
+	Provider   string
 	Name       string
 	Zone       string
 	InstanceID string
@@ -431,236 +514,203 @@ type targetFlags struct {
 	IncludeAll bool
 }
 
-func parseTargetFlags(args []string) targetFlags {
+func parseTargetFlagsWithPositionals(args []string) (targetFlags, []string, error) {
 	var f targetFlags
+	var pos []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
-			if i+1 < len(args) {
-				f.Name = strings.TrimSpace(args[i+1])
-				i++
+		arg := args[i]
+		switch {
+		case arg == "--provider" || arg == "-p":
+			if i+1 >= len(args) {
+				return f, nil, fmt.Errorf("--provider requires a value (gcp or aws)")
 			}
-		case "--zone":
-			if i+1 < len(args) {
-				f.Zone = strings.TrimSpace(args[i+1])
-				i++
+			i++
+			f.Provider = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--provider="):
+			f.Provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--provider=")))
+		case arg == "--name":
+			if i+1 >= len(args) {
+				return f, nil, fmt.Errorf("--name requires a value")
 			}
-		case "--instance-id":
-			if i+1 < len(args) {
-				f.InstanceID = strings.TrimSpace(args[i+1])
-				i++
+			i++
+			f.Name = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--name="):
+			f.Name = strings.TrimSpace(strings.TrimPrefix(arg, "--name="))
+		case arg == "--zone":
+			if i+1 >= len(args) {
+				return f, nil, fmt.Errorf("--zone requires a value")
 			}
-		case "--image-name":
-			if i+1 < len(args) {
-				f.ImageName = strings.TrimSpace(args[i+1])
-				i++
+			i++
+			f.Zone = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--zone="):
+			f.Zone = strings.TrimSpace(strings.TrimPrefix(arg, "--zone="))
+		case arg == "--instance-id":
+			if i+1 >= len(args) {
+				return f, nil, fmt.Errorf("--instance-id requires a value")
 			}
-		case "--include-disks", "--all", "--purge":
+			i++
+			f.InstanceID = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--instance-id="):
+			f.InstanceID = strings.TrimSpace(strings.TrimPrefix(arg, "--instance-id="))
+		case arg == "--image-name":
+			if i+1 >= len(args) {
+				return f, nil, fmt.Errorf("--image-name requires a value")
+			}
+			i++
+			f.ImageName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--image-name="):
+			f.ImageName = strings.TrimSpace(strings.TrimPrefix(arg, "--image-name="))
+		case arg == "--include-disks" || arg == "--all" || arg == "--purge":
 			f.IncludeAll = true
+		default:
+			pos = append(pos, arg)
 		}
 	}
+	if f.Provider != "" && f.Provider != "gcp" && f.Provider != "aws" {
+		return f, nil, fmt.Errorf("unsupported provider %q (expected gcp or aws)", f.Provider)
+	}
+	return f, pos, nil
+}
+
+func parseTargetFlags(args []string) targetFlags {
+	f, _, _ := parseTargetFlagsWithPositionals(args)
 	return f
 }
 
-func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
-	flags := parseTargetFlags(args)
-	osMode := env.Get("VM_OS_MODE")
-	explicitGCP := flags.Name != "" || flags.Zone != ""
-	explicitAWS := flags.InstanceID != ""
-
-	if !explicitGCP && !explicitAWS {
-		tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
-		if tsIP != "" {
-			if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
-				if out.JSON {
-					return printJSONOrFail(out, bs)
-				}
-				state := "INSTALLING"
-				if bs.Failed {
-					state = "FAILED"
-				} else if bs.Ready {
-					state = "READY"
-				}
-				fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-				for _, l := range bs.Lines {
-					fmt.Println(l)
-				}
-				return 0
-			}
-		}
-	}
-
-	// AWS explicit instance target
-	if explicitAWS {
-		st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		if !st.Exists {
-			out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
-			return 1
-		}
-		if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
-			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
-			host := st.ExternalIP
-			if host == "" {
-				host = st.InstanceID
-			}
-			bs := &stream.BootstrapStatus{
-				Host:   host,
-				Ready:  ready && !failed,
-				Failed: failed,
-				Lines:  lines,
-			}
-			if out.JSON {
-				return printJSONOrFail(out, bs)
-			}
-			state := "INSTALLING (AWS EC2 Console)"
-			if bs.Failed {
-				state = "FAILED (AWS EC2 Console)"
-			} else if bs.Ready {
-				state = "READY"
-			}
-			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-			for _, l := range bs.Lines {
-				fmt.Println(l)
-			}
-			return 0
-		}
-		host := st.ExternalIP
-		if host == "" {
-			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", flags.InstanceID))
-			return 1
-		}
-		bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		if out.JSON {
-			return printJSONOrFail(out, bs)
-		}
-		state := "INSTALLING"
-		if bs.Failed {
-			state = "FAILED"
-		} else if bs.Ready {
-			state = "READY"
-		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-		for _, l := range bs.Lines {
-			fmt.Println(l)
-		}
-		return 0
-	}
-
-	// Fallback (or explicit GCP target) to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
-	if explicitGCP || env.Get("CLOUD_PROVIDER") != "aws" {
-		c, err := gcp.NewClient(env)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		name := env.Get("GCP_INSTANCE_NAME")
-		if flags.Name != "" {
-			name = flags.Name
-		}
-		if flags.Zone != "" {
-			c.Zone = flags.Zone
-		}
-		st, err := c.GetStatus(ctx, name)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		if !st.Exists {
-			out.Die(fmt.Sprintf("GCP VM %q does not exist yet — create a VM first", name))
-			return 1
-		}
-		serialRaw, err := c.GetSerialPortOutput(ctx, name)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
-		ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
-		bs := &stream.BootstrapStatus{
-			Host:   st.ExternalIP,
-			Ready:  ready && !failed,
-			Failed: failed,
-			Lines:  lines,
-		}
-		if out.JSON {
-			return printJSONOrFail(out, bs)
-		}
-		state := "INSTALLING (GCP Serial Console)"
-		if bs.Failed {
-			state = "FAILED (GCP Serial Console)"
-		} else if bs.Ready {
-			state = "READY"
-		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-		for _, l := range bs.Lines {
-			fmt.Println(l)
-		}
-		return 0
-	}
-
-	// Fallback to AWS EC2 console output when SSH is unavailable.
-	st, err := aws.GetStatus(ctx, env)
-	if err != nil {
-		out.Fail(err)
-		return 1
-	}
-	if !st.Exists {
-		out.Die(fmt.Sprintf("AWS VM %q does not exist yet — create a VM first", env.Get("AWS_INSTANCE_NAME")))
-		return 1
-	}
-	if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
-		ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
-		host := st.ExternalIP
-		if host == "" {
-			host = st.InstanceID
-		}
-		bs := &stream.BootstrapStatus{
-			Host:   host,
-			Ready:  ready && !failed,
-			Failed: failed,
-			Lines:  lines,
-		}
-		if out.JSON {
-			return printJSONOrFail(out, bs)
-		}
-		state := "INSTALLING (AWS EC2 Console)"
-		if bs.Failed {
-			state = "FAILED (AWS EC2 Console)"
-		} else if bs.Ready {
-			state = "READY"
-		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
-		for _, l := range bs.Lines {
-			fmt.Println(l)
-		}
-		return 0
-	}
-
-	host := resolveActiveHost(ctx, env)
-	bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
-	if err != nil {
-		out.Fail(err)
-		return 1
-	}
+func printBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, consoleLabel string) int {
 	if out.JSON {
 		return printJSONOrFail(out, bs)
 	}
 	state := "INSTALLING"
-	if bs.Ready {
+	if bs.Failed {
+		state = "FAILED"
+	} else if bs.Ready {
 		state = "READY"
+	}
+	if consoleLabel != "" && !bs.Ready {
+		state += " (" + consoleLabel + ")"
 	}
 	fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
 	for _, l := range bs.Lines {
 		fmt.Println(l)
 	}
 	return 0
+}
+
+func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	flags, _, err := parseTargetFlagsWithPositionals(args)
+	if err != nil {
+		out.Die(err.Error())
+		return 1
+	}
+	osMode := env.Get("VM_OS_MODE")
+	hasExplicitTarget := flags.Provider != "" || flags.Name != "" || flags.Zone != "" || flags.InstanceID != ""
+	provider := resolveTargetProvider(env, flags)
+
+	tryTailscaleLog := func(tsHost string) (*stream.BootstrapStatus, bool) {
+		tsHost = strings.TrimSpace(tsHost)
+		if tsHost == "" {
+			return nil, false
+		}
+		tsIP := strings.TrimSpace(resolveTailscaleIPFunc(ctx, tsHost))
+		if tsIP == "" {
+			return nil, false
+		}
+		bs, err := fetchBootstrapLogFunc(ctx, tsIP, osMode)
+		if err != nil {
+			return nil, false
+		}
+		return bs, true
+	}
+
+	if provider == "aws" {
+		st, err := lookupAWSStatusFunc(ctx, env, flags.InstanceID)
+		if err != nil {
+			if !hasExplicitTarget {
+				if bs, ok := tryTailscaleLog(env.Get("TAILSCALE_HOSTNAME")); ok {
+					return printBootstrapStatus(out, bs, "")
+				}
+			}
+			out.Fail(err)
+			return 1
+		}
+		if !st.Exists {
+			if flags.InstanceID != "" {
+				out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
+			} else {
+				out.Die(fmt.Sprintf("AWS VM %q does not exist yet — create a VM first", env.Get("AWS_INSTANCE_NAME")))
+			}
+			return 1
+		}
+		tsHost := cmp.Or(strings.TrimSpace(st.TailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		if bs, ok := tryTailscaleLog(tsHost); ok {
+			return printBootstrapStatus(out, bs, "")
+		}
+		if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
+			host := cmp.Or(st.ExternalIP, st.InstanceID)
+			bs := &stream.BootstrapStatus{
+				Host:   host,
+				Ready:  ready && !failed,
+				Failed: failed,
+				Lines:  lines,
+			}
+			return printBootstrapStatus(out, bs, "AWS EC2 Console")
+		}
+		host := strings.TrimSpace(st.ExternalIP)
+		if host == "" {
+			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", cmp.Or(flags.InstanceID, st.InstanceID, st.Name)))
+			return 1
+		}
+		bs, err := fetchBootstrapLogFunc(ctx, host, osMode)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		return printBootstrapStatus(out, bs, "")
+	}
+
+	// GCP target (explicit or default provider)
+	st, err := lookupGCPStatusFunc(ctx, env, flags.Name, flags.Zone)
+	if err != nil {
+		if !hasExplicitTarget {
+			if bs, ok := tryTailscaleLog(env.Get("TAILSCALE_HOSTNAME")); ok {
+				return printBootstrapStatus(out, bs, "")
+			}
+		}
+		out.Fail(err)
+		return 1
+	}
+	name := cmp.Or(flags.Name, env.Get("GCP_INSTANCE_NAME"))
+	if !st.Exists {
+		out.Die(fmt.Sprintf("GCP VM %q does not exist yet — create a VM first", name))
+		return 1
+	}
+	tsHost := cmp.Or(strings.TrimSpace(st.TailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+	if bs, ok := tryTailscaleLog(tsHost); ok {
+		return printBootstrapStatus(out, bs, "")
+	}
+	c, err := gcp.NewClient(env)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if z := cmp.Or(st.Zone, flags.Zone); z != "" {
+		c.Zone = z
+	}
+	serialRaw, err := c.GetSerialPortOutput(ctx, cmp.Or(st.Name, name))
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
+	bs := &stream.BootstrapStatus{
+		Host:   st.ExternalIP,
+		Ready:  ready && !failed,
+		Failed: failed,
+		Lines:  lines,
+	}
+	return printBootstrapStatus(out, bs, "GCP Serial Console")
 }
 
 func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.QuotaReport {
@@ -820,7 +870,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.TailscaleHostname, st.ExternalIP)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -931,7 +981,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, st.TailscaleHostname, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -1287,8 +1337,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
+		if st.Exists && strings.TrimSpace(st.TailscaleHostname) == "" {
+			st.TailscaleHostname = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.TailscaleHostname, st.ExternalIP)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1342,6 +1395,9 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				out.Die("AWS instance does not exist yet — run `cloudrig aws init` first")
 			}
 			return 1
+		}
+		if st.Exists && strings.TrimSpace(st.TailscaleHostname) == "" {
+			st.TailscaleHostname = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
 		}
 		vmLabel := "AWS EC2 VM"
 		if st.Name != "" {
@@ -1426,7 +1482,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
+			return openWithMoonlight(ctx, env, out, vmLabel, st.TailscaleHostname, freshIP, startedVM, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":

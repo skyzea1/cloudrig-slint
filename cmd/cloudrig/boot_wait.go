@@ -41,6 +41,11 @@ type bootWaitConfig struct {
 	Now              func() time.Time
 }
 
+var (
+	resolveTailscaleIPFunc = stream.ResolveTailscaleIP
+	probeTCPContextFunc    = probeTCPContext
+)
+
 func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
 	timeoutSec := env.GetInt("BOOT_WAIT_TIMEOUT_SEC", int(defaultBootWaitTimeout/time.Second))
 	if timeoutSec <= 0 {
@@ -53,8 +58,8 @@ func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
 		ProgressInterval: defaultProgressInterval,
 		TailscaleHost:    strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
 		TailscaleAuthKey: strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
-		ResolveTailscale: stream.ResolveTailscaleIP,
-		ProbeTCPCtx:      probeTCPContext,
+		ResolveTailscale: resolveTailscaleIPFunc,
+		ProbeTCPCtx:      probeTCPContextFunc,
 		Now:              time.Now,
 	}
 }
@@ -327,11 +332,14 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+func populateStreamingReadiness(ctx context.Context, env *config.Env, tailscaleHost, externalIP string) (tailscaleIP string, sunshineReady bool) {
+	tsHost := strings.TrimSpace(tailscaleHost)
+	if tsHost == "" && env != nil {
+		tsHost = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+	}
 	if tsHost != "" {
 		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
-		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
+		tailscaleIP = strings.TrimSpace(resolveTailscaleIPFunc(tsCtx, tsHost))
 		cancel()
 	}
 	target := tailscaleIP
@@ -339,7 +347,7 @@ func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP
 		target = strings.TrimSpace(externalIP)
 	}
 	if target != "" {
-		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
+		sunshineReady = probeTCPContextFunc(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

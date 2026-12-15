@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -433,5 +434,49 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	cancel()
 	if probeTCPContext(cancelledCtx, host, port, time.Second) {
 		t.Fatal("expected probeTCPContext to return false for cancelled context")
+	}
+}
+
+func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
+	origResolve := resolveTailscaleIPFunc
+	origProbe := probeTCPContextFunc
+	origLaunch := launchMoonlightForEnvFunc
+	t.Cleanup(func() {
+		resolveTailscaleIPFunc = origResolve
+		probeTCPContextFunc = origProbe
+		launchMoonlightForEnvFunc = origLaunch
+	})
+
+	var resolvedHost, launchedTarget string
+	resolveTailscaleIPFunc = func(_ context.Context, host string) string {
+		resolvedHost = host
+		if host == "cloudrig-box-vm2" {
+			return "100.64.0.22"
+		}
+		return "100.64.0.11"
+	}
+	probeTCPContextFunc = func(_ context.Context, host, port string, _ time.Duration) bool {
+		return host == "100.64.0.22" && port == "47989"
+	}
+	launchMoonlightForEnvFunc = func(_ context.Context, _ *config.Env, target string, _ bool) error {
+		launchedTarget = target
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "cloudrig-box",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+	out, _ := newTestOut()
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", "cloudrig-box-vm2", "34.1.2.2", false, nil, nil)
+	if rc != 0 {
+		t.Fatalf("openWithMoonlight rc=%d, want 0", rc)
+	}
+	if resolvedHost != "cloudrig-box-vm2" {
+		t.Fatalf("resolvedHost = %q, want %q", resolvedHost, "cloudrig-box-vm2")
+	}
+	if launchedTarget != "100.64.0.22" {
+		t.Fatalf("launchedTarget = %q, want %q", launchedTarget, "100.64.0.22")
 	}
 }

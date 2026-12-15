@@ -710,8 +710,8 @@ func TestWave3ProjectionAndURLCompatibility(t *testing.T) {
 		t.Fatalf("billingCatalogFields missing resourceFamily: %q", billingCatalogFields)
 	}
 
-	// #72: GetStatus projection must retain lastStartTimestamp and guestAccelerators.acceleratorCount.
-	for _, want := range []string{"lastStartTimestamp", "guestAccelerators(acceleratorType,acceleratorCount)"} {
+	// #72: GetStatus projection must retain lastStartTimestamp, labels, and guestAccelerators.acceleratorCount.
+	for _, want := range []string{"lastStartTimestamp", "labels", "guestAccelerators(acceleratorType,acceleratorCount)"} {
 		if !strings.Contains(fieldsInstanceStatus, want) {
 			t.Fatalf("fieldsInstanceStatus missing %q: %q", want, fieldsInstanceStatus)
 		}
