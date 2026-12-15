@@ -45,10 +45,11 @@ type VMInfo struct {
 
 // DiskInfo summarizes an existing EBS volume.
 type DiskInfo struct {
-	Name   string `json:"name"`
-	SizeGB string `json:"size_gb"`
-	Type   string `json:"type"`
-	Status string `json:"status"`
+	Name       string `json:"name"`
+	SizeGB     string `json:"size_gb"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	AttachedTo string `json:"attached_to,omitempty"`
 }
 
 // DiscoveryResult holds live AWS account metadata for GUI dropdown selectors.
@@ -204,10 +205,14 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	}
 	var vResp struct {
 		Volumes []struct {
-			VolumeId   string `json:"VolumeId"`
-			Size       int    `json:"Size"`
-			VolumeType string `json:"VolumeType"`
-			State      string `json:"State"`
+			VolumeId    string `json:"VolumeId"`
+			Size        int    `json:"Size"`
+			VolumeType  string `json:"VolumeType"`
+			State       string `json:"State"`
+			Attachments []struct {
+				InstanceId string `json:"InstanceId"`
+				State      string `json:"State"`
+			} `json:"Attachments"`
 		} `json:"Volumes"`
 	}
 	if json.Unmarshal(raw, &vResp) != nil {
@@ -215,11 +220,21 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	}
 	out := make([]DiskInfo, 0, len(vResp.Volumes))
 	for _, v := range vResp.Volumes {
+		attachedTo := ""
+		for _, att := range v.Attachments {
+			id := strings.TrimSpace(att.InstanceId)
+			if id == "" || strings.EqualFold(strings.TrimSpace(att.State), "detached") {
+				continue
+			}
+			attachedTo = id
+			break
+		}
 		out = append(out, DiskInfo{
-			Name:   v.VolumeId,
-			SizeGB: strconv.Itoa(v.Size),
-			Type:   v.VolumeType,
-			Status: v.State,
+			Name:       v.VolumeId,
+			SizeGB:     strconv.Itoa(v.Size),
+			Type:       v.VolumeType,
+			Status:     v.State,
+			AttachedTo: attachedTo,
 		})
 	}
 	return out

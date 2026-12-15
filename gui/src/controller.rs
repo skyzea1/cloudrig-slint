@@ -296,7 +296,8 @@ struct ActiveVmTarget {
 enum PostSaveAction {
     None,
     RefreshCloud,
-    CreateOrStartBox,
+    CreateBox,
+    StartBox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1076,7 +1077,17 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().create_or_start_box(&ui);
+                    ctrl.borrow_mut().create_box(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_start_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_box(&ui);
                 }
             });
         }
@@ -1398,6 +1409,23 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_edit_disk_size(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    let state = ui.global::<AppState>();
+                    match c.provider {
+                        Provider::Gcp => state.set_gcp_dirty(true),
+                        Provider::Aws => state.set_aws_dirty(true),
+                    }
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_toggle_spot(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
@@ -1443,6 +1471,16 @@ impl AppController {
             logic.on_save_and_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_and_create_box(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_and_start_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_and_start_box(&ui);
                 }
             });
         }
@@ -2269,7 +2307,11 @@ impl AppController {
                     self.update_setup_incomplete(ui);
                 } else {
                     self.pending_nav = None;
-                    if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
+                    if section == "all"
+                        && matches!(
+                            self.post_save_action,
+                            PostSaveAction::CreateBox | PostSaveAction::StartBox
+                        )
                     {
                         self.post_save_action = PostSaveAction::None;
                     }
@@ -2316,8 +2358,11 @@ impl AppController {
                     && !had_pending_nav
                 {
                     match post_action {
-                        PostSaveAction::CreateOrStartBox => {
-                            self.create_or_start_box(ui);
+                        PostSaveAction::CreateBox => {
+                            self.create_box(ui);
+                        }
+                        PostSaveAction::StartBox => {
+                            self.start_box(ui);
                         }
                         PostSaveAction::RefreshCloud => {
                             self.refresh_all(ui);
@@ -3072,17 +3117,18 @@ impl AppController {
         }
     }
 
-    fn create_or_start_box(&mut self, ui: &AppWindow) {
+    fn create_box(&mut self, ui: &AppWindow) {
         let p = self.provider.as_str().to_string();
-        if self.active_vm_is_missing() {
-            self.start_action(ui, vec![p, "create".into()], "Create Cloud VM");
-        } else {
-            let target = self.active_vm_target();
-            let mut args = vec![p, "start".into()];
-            self.append_target_flags(&mut args, &target);
-            let label = format!("Start VM ({})", target.name);
-            self.start_action(ui, args, &label);
-        }
+        self.start_action(ui, vec![p, "create".into()], "Create Cloud VM");
+    }
+
+    fn start_box(&mut self, ui: &AppWindow) {
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "start".into()];
+        self.append_target_flags(&mut args, &target);
+        let label = format!("Start VM ({})", target.name);
+        self.start_action(ui, args, &label);
     }
 
     fn save_and_create_box(&mut self, ui: &AppWindow) {
@@ -3103,7 +3149,28 @@ impl AppController {
             return;
         }
         ui.global::<AppState>().set_active_tab(0);
-        self.save_all_settings_with_action(ui, PostSaveAction::CreateOrStartBox);
+        self.save_all_settings_with_action(ui, PostSaveAction::CreateBox);
+    }
+
+    fn save_and_start_box(&mut self, ui: &AppWindow) {
+        if !self.backend_ok {
+            self.push_ui_log(
+                ui,
+                "warn",
+                "Ignored Start Existing VM: backend binary is not available.",
+            );
+            return;
+        }
+        if self.is_action_busy() || self.pending_action.is_some() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                "Ignored Start Existing VM: another cloud action or dependency install is already running.",
+            );
+            return;
+        }
+        ui.global::<AppState>().set_active_tab(0);
+        self.save_all_settings_with_action(ui, PostSaveAction::StartBox);
     }
 
     fn request_status_poll(&mut self) {
@@ -4717,7 +4784,7 @@ impl AppController {
                 return self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
             }
         }
-        self.current_spot_usd_per_hr()
+        self.live_vm_hourly_usd()
     }
 
     fn append_target_flags(&self, args: &mut Vec<String>, target: &ActiveVmTarget) {
@@ -4808,11 +4875,15 @@ impl AppController {
         )
     }
 
-    fn current_spot_usd_per_hr(&self) -> f64 {
-        let spot = self.is_spot_enabled();
+    fn live_vm_hourly_usd(&self) -> f64 {
         if self.status.exists && self.status.est_hourly_usd > 0.0 {
             return self.status.est_hourly_usd;
         }
+        self.draft_configured_hourly_usd()
+    }
+
+    fn draft_configured_hourly_usd(&self) -> f64 {
+        let spot = self.is_spot_enabled();
         match self.provider {
             Provider::Gcp => {
                 let mt = self
@@ -5006,7 +5077,7 @@ impl AppController {
             }
         };
         state.set_vm_shape(shape.into());
-        state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
+        state.set_vm_spot_rate(self.format_rate(self.live_vm_hourly_usd()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
         state.set_sunshine_ready(running && self.status.sunshine_ready);
@@ -5919,6 +5990,88 @@ impl AppController {
         state.set_resource_inventory(ModelRc::new(VecModel::from(res_rows)));
     }
 
+    fn attached_disks_monthly_cost(&self, vm: &CloudVmInfo) -> Option<(f64, String)> {
+        let mut total_gb = 0.0;
+        let mut monthly_usd = 0.0;
+        let mut count = 0usize;
+        let mut single_rate: Option<f64> = None;
+        let mut type_labels: Vec<String> = Vec::new();
+
+        let mut accumulate = |size_str: &str, raw_type: &str| {
+            let gb: f64 = size_str.trim().parse().unwrap_or(0.0);
+            if gb <= 0.0 {
+                return;
+            }
+            let (rate_usd, display_label) =
+                settings::disk_rate_and_display_for_type(self.provider, raw_type);
+            total_gb += gb;
+            monthly_usd += gb * rate_usd;
+            count += 1;
+            if single_rate.is_none() {
+                single_rate = Some(rate_usd);
+            }
+            if !type_labels.iter().any(|l| l == &display_label) {
+                type_labels.push(display_label);
+            }
+        };
+
+        match self.provider {
+            Provider::Gcp => {
+                if let Some(disc) = self.gcp_disc.as_ref() {
+                    for d in &disc.disks {
+                        if !d.attached_to.is_empty()
+                            && d.attached_to == vm.name
+                            && (d.zone.is_empty() || vm.zone.is_empty() || d.zone == vm.zone)
+                        {
+                            accumulate(&d.size_gb, &d.r#type);
+                        }
+                    }
+                }
+            }
+            Provider::Aws => {
+                if let Some(disc) = self.aws_disc.as_ref() {
+                    for d in &disc.disks {
+                        let matches_vm = !d.attached_to.is_empty()
+                            && ((!vm.instance_id.is_empty() && d.attached_to == vm.instance_id)
+                                || d.attached_to == vm.name);
+                        if matches_vm {
+                            accumulate(&d.size_gb, &d.r#type);
+                        }
+                    }
+                }
+            }
+        }
+
+        if count == 0 {
+            return None;
+        }
+
+        let subtext = if type_labels.len() == 1 {
+            let rate = single_rate.unwrap_or(0.0);
+            let attached_tag = if count == 1 {
+                "attached".to_string()
+            } else {
+                format!("{count} attached")
+            };
+            format!(
+                "{:.0} GB {} ({}) · {}",
+                total_gb,
+                type_labels[0],
+                attached_tag,
+                self.format_gb_rate(rate)
+            )
+        } else {
+            format!(
+                "{:.0} GB ({} · {} attached)",
+                total_gb,
+                type_labels.join(" + "),
+                count
+            )
+        };
+
+        Some((monthly_usd, subtext))
+    }
+
     fn sync_cost_estimator(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let monthly_hours = (self.hours_per_week as f64) * 4.33;
@@ -5943,7 +6096,7 @@ impl AppController {
             let tag = if vm.spot { "Spot" } else { "On-Demand" };
             (rate, tag)
         } else {
-            let rate = self.current_spot_usd_per_hr();
+            let rate = self.draft_configured_hourly_usd();
             let tag = if self.is_spot_enabled() {
                 "Spot"
             } else {
@@ -5975,7 +6128,29 @@ impl AppController {
             }
         };
         let (disk_rate_usd, disk_type_lbl) = self.disk_rate_and_label(ui);
-        let monthly_disk_usd = total_disk_gb * disk_rate_usd;
+        let (monthly_disk_usd, monthly_disk_sub) = if let Some(vm) = selected_vm {
+            if let Some((attached_usd, attached_sub)) = self.attached_disks_monthly_cost(vm) {
+                (attached_usd, attached_sub)
+            } else {
+                (
+                    total_disk_gb * disk_rate_usd,
+                    format!(
+                        "{:.0} GB {} (draft fallback — no attached disks found)",
+                        total_disk_gb, disk_type_lbl
+                    ),
+                )
+            }
+        } else {
+            (
+                total_disk_gb * disk_rate_usd,
+                format!(
+                    "{:.0} GB {} · {}",
+                    total_disk_gb,
+                    disk_type_lbl,
+                    self.format_gb_rate(disk_rate_usd)
+                ),
+            )
+        };
 
         let bitrate_kbps: f64 = state
             .get_game_bitrate_kbps()
@@ -6004,15 +6179,7 @@ impl AppController {
             format!("{} {}", self.format_rate(hourly_usd), pricing_tag).into(),
         );
         state.set_monthly_disk_text(self.format_money(monthly_disk_usd).into());
-        state.set_monthly_disk_sub(
-            format!(
-                "{:.0} GB {} · {}",
-                total_disk_gb,
-                disk_type_lbl,
-                self.format_gb_rate(disk_rate_usd)
-            )
-            .into(),
-        );
+        state.set_monthly_disk_sub(monthly_disk_sub.into());
         state.set_monthly_egress_text(self.format_money(monthly_egress_usd).into());
         state.set_monthly_egress_free(monthly_egress_usd < 0.01);
         state.set_monthly_egress_sub(
@@ -7308,7 +7475,7 @@ mod tests {
 
             // Simulate failure first: post_save_action should clear and NOT start an action.
             ctrl.saving_config_count = 1;
-            ctrl.post_save_action = PostSaveAction::CreateOrStartBox;
+            ctrl.post_save_action = PostSaveAction::CreateBox;
             ctrl.sync_busy_state(&ui);
 
             ctrl.tx
@@ -7329,9 +7496,9 @@ mod tests {
             assert!(!ui.global::<AppState>().get_banner_ok());
             assert!(ui.global::<AppState>().get_toast_visible());
 
-            // Simulate success: post_save_action should trigger create_or_start_box -> start_action.
+            // Simulate success: post_save_action should trigger create_box -> start_action.
             ctrl.saving_config_count = 1;
-            ctrl.post_save_action = PostSaveAction::CreateOrStartBox;
+            ctrl.post_save_action = PostSaveAction::CreateBox;
             ctrl.sync_busy_state(&ui);
 
             ctrl.tx
@@ -10030,6 +10197,275 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn draft_cost_estimator_updates_when_vm_exists_while_hero_uses_live_rate() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.currency = Currency::Usd;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.hours_per_week = 10.0;
+            ctrl.provider = Provider::Gcp;
+            ctrl.status = BoxStatus {
+                exists: true,
+                name: "cloudrig-box".into(),
+                state: "RUNNING".into(),
+                machine_type: "n1-standard-4".into(),
+                zone: "asia-southeast1-b".into(),
+                est_hourly_usd: 0.99,
+                ..Default::default()
+            };
+            ctrl.running_started_unix = Some(1_700_000_000);
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                presets: vec![GcpPreset {
+                    machine_type: "n1-standard-4".into(),
+                    gpu_type: "nvidia-tesla-t4".into(),
+                    gpu_label: "NVIDIA T4".into(),
+                    built_in_gpu: false,
+                    gpu_count: 1.0,
+                    max_gpu_count: 4,
+                    gpu_spot_usd_per_hour: 0.11,
+                    est_spot_usd_per_hour: 0.14,
+                    est_ondemand_usd_per_hour: 0.55,
+                    live_price: true,
+                }],
+                ..Default::default()
+            });
+            ctrl.config
+                .insert("GCP_MACHINE_TYPE".into(), "n1-standard-4".into());
+            ctrl.config
+                .insert("GCP_GPU_TYPE".into(), "nvidia-tesla-t4".into());
+            ctrl.config.insert("GCP_SPOT".into(), "true".into());
+            ctrl.selected_gpu_count = 1.0;
+
+            ctrl.sync_hero_metrics(&ui);
+            ctrl.sync_cost_estimator(&ui);
+
+            let state = ui.global::<AppState>();
+            // Hero card & session timer reflect live VM rate ($0.990/hr)
+            assert_eq!(state.get_vm_spot_rate().as_str(), "$0.990/hr");
+            let timer = ctrl
+                .format_session_timer_text_at(Instant::now(), Some(1_700_003_600), true)
+                .unwrap();
+            assert_eq!(timer, "01:00:00 ($0.99)");
+
+            // Draft estimator reflects configured Spot rate ($0.140/hr), not $0.990/hr
+            assert_eq!(state.get_monthly_compute_sub().as_str(), "$0.140/hr Spot");
+            let spot_compute = state.get_monthly_compute_text().to_string();
+
+            // Switching to On-Demand updates draft estimator immediately while hero stays $0.990/hr
+            ctrl.config.insert("GCP_SPOT".into(), "false".into());
+            ctrl.sync_hero_metrics(&ui);
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_vm_spot_rate().as_str(), "$0.990/hr");
+            assert_eq!(
+                state.get_monthly_compute_sub().as_str(),
+                "$0.550/hr On-Demand"
+            );
+            assert_ne!(state.get_monthly_compute_text().as_str(), spot_compute);
+
+            // Changing GPU count updates draft estimator immediately
+            ctrl.config.insert("GCP_SPOT".into(), "true".into());
+            ctrl.selected_gpu_count = 2.0;
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_compute_sub().as_str(), "$0.250/hr Spot");
+        });
+    }
+
+    #[test]
+    fn edit_disk_size_callback_marks_dirty_and_updates_estimate_without_saving() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.currency = Currency::Usd;
+            ctrl.provider = Provider::Gcp;
+            let ctrl_rc = Rc::new(RefCell::new(ctrl));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+            state.set_gcp_dirty(false);
+            state.set_gcp_disk_type_index(0); // pd-balanced ($0.10/GB)
+            state.set_gcp_disk_gb("60".into());
+            state.set_gcp_games_disk_gb("100".into());
+            ctrl_rc.borrow().sync_vm_specs(&ui);
+            ctrl_rc.borrow().sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$16.00");
+
+            // Edit GCP games disk to 300 GB -> 360 GB * $0.10 = $36.00
+            state.set_gcp_games_disk_gb("300".into());
+            logic.invoke_edit_disk_size();
+
+            assert!(state.get_gcp_dirty());
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$36.00");
+            assert!(state.get_monthly_disk_sub().contains("360 GB"));
+            assert!(state.get_spec_storage_text().contains("300 GB Games"));
+
+            // Switch to AWS and edit Root EBS to 200 GB + 100 GB games = 300 GB * $0.08 = $24.00
+            ctrl_rc.borrow_mut().provider = Provider::Aws;
+            state.set_aws_dirty(false);
+            state.set_aws_disk_type_index(0); // gp3 ($0.08/GB)
+            state.set_aws_disk_gb("200".into());
+            state.set_aws_games_disk_gb("100".into());
+            logic.invoke_edit_disk_size();
+
+            assert!(state.get_aws_dirty());
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$24.00");
+            assert!(state.get_monthly_disk_sub().contains("300 GB"));
+        });
+    }
+
+    #[test]
+    fn target_vm_prices_attached_disks_and_falls_back_when_none_attached() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.currency = Currency::Usd;
+            ctrl.provider = Provider::Gcp;
+            let state = ui.global::<AppState>();
+            state.set_gcp_disk_type_index(0); // pd-balanced ($0.10/GB)
+            state.set_gcp_disk_gb("60".into());
+            state.set_gcp_games_disk_gb("100".into());
+
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![
+                    CloudVmInfo {
+                        name: "vm-attached".into(),
+                        zone: "asia-southeast1-b".into(),
+                        status: "STOPPED".into(),
+                        machine_type: "n1-standard-4".into(),
+                        gpu_type: "nvidia-tesla-t4".into(),
+                        spot: true,
+                        ..Default::default()
+                    },
+                    CloudVmInfo {
+                        name: "vm-no-disks".into(),
+                        zone: "asia-southeast1-b".into(),
+                        status: "STOPPED".into(),
+                        machine_type: "n1-standard-4".into(),
+                        gpu_type: "nvidia-tesla-t4".into(),
+                        spot: true,
+                        ..Default::default()
+                    },
+                ],
+                disks: vec![
+                    crate::state::GcpDiskInfo {
+                        name: "vm-attached".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "100".into(),
+                        r#type: "pd-ssd".into(), // $0.17/GB -> $17.00
+                        status: "READY".into(),
+                        in_use: true,
+                        attached_to: "vm-attached".into(),
+                    },
+                    crate::state::GcpDiskInfo {
+                        name: "vm-attached-games".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "200".into(),
+                        r#type: "pd-balanced".into(), // $0.10/GB -> $20.00
+                        status: "READY".into(),
+                        in_use: true,
+                        attached_to: "vm-attached".into(),
+                    },
+                    crate::state::GcpDiskInfo {
+                        name: "orphan-disk".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "500".into(),
+                        r#type: "pd-standard".into(),
+                        status: "READY".into(),
+                        in_use: false,
+                        attached_to: "".into(),
+                    },
+                ],
+                ..Default::default()
+            });
+
+            // Select vm-attached -> 100*0.17 + 200*0.10 = $37.00 across 300 GB
+            ctrl.selected_vm_name = Some("vm-attached".into());
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$37.00");
+            assert!(state.get_monthly_disk_sub().contains("300 GB"));
+            assert!(state.get_monthly_disk_sub().contains("2 attached"));
+
+            // Select vm-no-disks -> falls back to draft 160 GB * $0.10 = $16.00 with clear note
+            ctrl.selected_vm_name = Some("vm-no-disks".into());
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$16.00");
+            assert!(state.get_monthly_disk_sub().contains("draft fallback"));
+
+            // AWS matches attached volumes by instance_id
+            ctrl.provider = Provider::Aws;
+            ctrl.aws_disc = Some(AwsDiscovery {
+                instances: vec![CloudVmInfo {
+                    name: "cloudrig-aws".into(),
+                    instance_id: "i-0abc123".into(),
+                    status: "STOPPED".into(),
+                    machine_type: "g4dn.xlarge".into(),
+                    spot: true,
+                    ..Default::default()
+                }],
+                disks: vec![crate::state::AwsDiskInfo {
+                    name: "vol-001".into(),
+                    size_gb: "250".into(),
+                    r#type: "gp3".into(), // $0.08/GB -> $20.00
+                    status: "in-use".into(),
+                    attached_to: "i-0abc123".into(),
+                }],
+                ..Default::default()
+            });
+            ctrl.selected_vm_name = Some("cloudrig-aws".into());
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_disk_text().as_str(), "$20.00");
+            assert!(state.get_monthly_disk_sub().contains("250 GB"));
+            assert!(state.get_monthly_disk_sub().contains("attached"));
+        });
+    }
+
+    #[test]
+    fn explicit_create_box_and_start_box_dispatch_correct_cli_subcommands() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Gcp;
+            ctrl.status = BoxStatus {
+                exists: true,
+                name: "cloudrig-box".into(),
+                zone: "asia-southeast1-b".into(),
+                state: "STOPPED".into(),
+                ..Default::default()
+            };
+            let state = ui.global::<AppState>();
+
+            // With unsaved changes, create_box queues `gcp create` even when status.exists is true
+            state.set_gcp_dirty(true);
+            ctrl.create_box(&ui);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec!["gcp".into(), "create".into()],
+                    label: "Create Cloud VM".into(),
+                })
+            );
+
+            // Reset and verify start_box queues `gcp start` with target flags
+            ctrl.pending_action = None;
+            ctrl.saving_config_count = 0;
+            state.set_gcp_dirty(true);
+            ctrl.start_box(&ui);
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "gcp".into(),
+                        "start".into(),
+                        "--name".into(),
+                        "cloudrig-box".into(),
+                        "--zone".into(),
+                        "asia-southeast1-b".into(),
+                    ],
+                    label: "Start VM (cloudrig-box)".into(),
+                })
             );
         });
     }

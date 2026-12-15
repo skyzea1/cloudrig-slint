@@ -304,7 +304,7 @@ export component MachineTab inherits VerticalLayout {
                 label-width: 110px;
                 input-width: 84px;
                 text <=> AppState.gcp-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
+                edited => { AppLogic.edit-disk-size(); }
             }
 
             LabeledLineEdit {
@@ -316,7 +316,7 @@ export component MachineTab inherits VerticalLayout {
                 row-spacing: Theme.space-sm;
                 input-width: 84px;
                 text <=> AppState.gcp-games-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
+                edited => { AppLogic.edit-disk-size(); }
 
                 Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
             }
@@ -334,7 +334,7 @@ export component MachineTab inherits VerticalLayout {
                 label-width: 110px;
                 input-width: 84px;
                 text <=> AppState.aws-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+                edited => { AppLogic.edit-disk-size(); }
             }
 
             LabeledLineEdit {
@@ -346,7 +346,7 @@ export component MachineTab inherits VerticalLayout {
                 row-spacing: Theme.space-sm;
                 input-width: 84px;
                 text <=> AppState.aws-games-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+                edited => { AppLogic.edit-disk-size(); }
 
                 Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
             }
@@ -948,6 +948,40 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
+        if !AppState.vm-missing : Rectangle {
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text {
+                    text: "ℹ";
+                    color: Theme.accent-amber;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                    vertical-alignment: top;
+                }
+                Text {
+                    text: AppState.active-target-name != ""
+                        ? "Existing VM detected (\{AppState.active-target-name} · \{AppState.vm-state}). Starting it will keep its current hardware. Use Recreate Cloud VM to apply new specs."
+                        : "Existing VM detected (\{AppState.vm-state}). Starting it will keep its current hardware. Use Recreate Cloud VM to apply new specs.";
+                    color: Theme.accent-amber;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
@@ -961,16 +995,32 @@ export component MachineTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 ActionButton {
                     text: "Save Machine Settings";
-                    variant: "primary";
+                    variant: AppState.vm-missing ? "primary" : "secondary";
                     enabled: !AppState.busy;
                     clicked => { AppLogic.save-all-settings(); }
                 }
-                ActionButton {
+                if AppState.vm-missing : ActionButton {
                     text: "Create Cloud VM";
                     variant: "success";
                     enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok;
                     clicked => {
                         AppLogic.save-and-create-box();
+                    }
+                }
+                if !AppState.vm-missing : ActionButton {
+                    text: "Start Existing VM";
+                    variant: "primary";
+                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok && !AppState.vm-running;
+                    clicked => {
+                        AppLogic.save-and-start-box();
+                    }
+                }
+                if !AppState.vm-missing : ActionButton {
+                    text: "Recreate Cloud VM";
+                    variant: "warning";
+                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok;
+                    clicked => {
+                        AppState.confirm-destroy-open = true;
                     }
                 }
             }

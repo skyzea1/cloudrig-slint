@@ -666,3 +666,52 @@ func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
 		t.Fatalf("est_hourly_usd = %v, want 0.19", decoded["est_hourly_usd"])
 	}
 }
+
+func TestListVolumesPopulatesAttachedTo(t *testing.T) {
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{
+			"Volumes": [
+				{
+					"VolumeId": "vol-111",
+					"Size": 100,
+					"VolumeType": "gp3",
+					"State": "in-use",
+					"Attachments": [
+						{"InstanceId": "i-old", "State": "detached"},
+						{"InstanceId": "i-0abc1234567890def", "State": "attached"}
+					]
+				},
+				{
+					"VolumeId": "vol-222",
+					"Size": 250,
+					"VolumeType": "gp2",
+					"State": "available",
+					"Attachments": []
+				}
+			]
+		}`), nil
+	})
+
+	disks := listVolumes(context.Background(), "ap-southeast-1")
+	if len(disks) != 2 {
+		t.Fatalf("expected 2 volumes, got %d", len(disks))
+	}
+	if disks[0].AttachedTo != "i-0abc1234567890def" {
+		t.Fatalf("disks[0].AttachedTo = %q, want i-0abc1234567890def", disks[0].AttachedTo)
+	}
+	if disks[1].AttachedTo != "" {
+		t.Fatalf("disks[1].AttachedTo = %q, want empty", disks[1].AttachedTo)
+	}
+
+	raw, err := json.Marshal(disks[1])
+	if err != nil {
+		t.Fatalf("json.Marshal(unattached) failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if _, ok := decoded["attached_to"]; ok {
+		t.Fatalf("expected attached_to to be omitted when empty, got %s", string(raw))
+	}
+}

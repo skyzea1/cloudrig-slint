@@ -169,7 +169,7 @@ component FocusRing inherits Rectangle {
 export component ActionButton inherits Rectangle {
     in property <string> text;
     in property <string> accessible-name: root.text;
-    in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
+    in property <string> variant: "secondary"; // "primary" | "success" | "warning" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
     in property <bool> compact: false;
     out property <bool> has-hover: ta.has-hover;
@@ -196,6 +196,7 @@ export component ActionButton inherits Rectangle {
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber-soft
         : root.variant == "danger" ? Theme.accent-red-soft
         : root.variant == "ghost" ? transparent
         : Theme.bg-card-alt;
@@ -203,6 +204,7 @@ export component ActionButton inherits Rectangle {
     property <color> hover-bg:
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
+        : root.variant == "warning" ? #3D2E14
         : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
@@ -210,12 +212,14 @@ export component ActionButton inherits Rectangle {
     property <color> border-col:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : root.variant == "ghost" ? transparent
         : Theme.border-strong;
 
     property <color> label-col:
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : Theme.text-primary;
 

@@ -241,6 +241,8 @@ pub struct GcpDiskInfo {
     pub status: String,
     #[serde(default)]
     pub in_use: bool,
+    #[serde(default)]
+    pub attached_to: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -291,6 +293,8 @@ pub struct AwsDiskInfo {
     pub r#type: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub attached_to: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

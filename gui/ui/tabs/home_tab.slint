@@ -498,7 +498,13 @@ export component HomeTab inherits VerticalLayout {
                         text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
                         variant: "secondary";
                         enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
-                        clicked => { AppLogic.create-box(); }
+                        clicked => {
+                            if (AppState.vm-missing) {
+                                AppLogic.create-box();
+                            } else {
+                                AppLogic.start-box();
+                            }
+                        }
                     }
                 }
 

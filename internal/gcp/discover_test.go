@@ -418,12 +418,13 @@ func TestListDisksAggregatedAndFallbackParity(t *testing.T) {
 			InUse:  false,
 		},
 		{
-			Name:   "zeta-games",
-			Zone:   "us-central1-a",
-			SizeGB: "500",
-			Type:   "pd-ssd",
-			Status: "READY",
-			InUse:  true,
+			Name:       "zeta-games",
+			Zone:       "us-central1-a",
+			SizeGB:     "500",
+			Type:       "pd-ssd",
+			Status:     "READY",
+			InUse:      true,
+			AttachedTo: "rig-1",
 		},
 	}
 
@@ -1324,4 +1325,35 @@ func BenchmarkFetchRegionBillingRates(b *testing.B) {
 		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
 		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
 	})
+}
+
+func TestDiskInfoFromRespPopulatesAttachedTo(t *testing.T) {
+	attached := diskInfoFromResp(gceDiskResp{
+		Name:   "cloudrig-box",
+		SizeGb: "100",
+		Status: "READY",
+		Type:   "https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/diskTypes/pd-balanced",
+		Users:  []string{"https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/instances/cloudrig-box"},
+	}, "asia-southeast1-b")
+	if !attached.InUse || attached.AttachedTo != "cloudrig-box" {
+		t.Fatalf("attached DiskInfo = %+v, want InUse=true AttachedTo=cloudrig-box", attached)
+	}
+
+	unattached := diskInfoFromResp(gceDiskResp{
+		Name:   "cloudrig-box-games",
+		SizeGb: "200",
+		Status: "READY",
+		Type:   "https://www.googleapis.com/compute/v1/projects/p/zones/asia-southeast1-b/diskTypes/pd-ssd",
+	}, "asia-southeast1-b")
+	if unattached.InUse || unattached.AttachedTo != "" {
+		t.Fatalf("unattached DiskInfo = %+v, want InUse=false AttachedTo empty", unattached)
+	}
+
+	raw, err := json.Marshal(unattached)
+	if err != nil {
+		t.Fatalf("json.Marshal(unattached) failed: %v", err)
+	}
+	if strings.Contains(string(raw), "attached_to") {
+		t.Fatalf("expected attached_to to be omitted when empty, got %s", string(raw))
+	}
 }

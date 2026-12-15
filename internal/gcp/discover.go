@@ -37,12 +37,13 @@ var (
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
 type DiskInfo struct {
-	Name   string `json:"name"`
-	Zone   string `json:"zone,omitempty"`
-	SizeGB string `json:"size_gb"`
-	Type   string `json:"type"`
-	Status string `json:"status"`
-	InUse  bool   `json:"in_use"`
+	Name       string `json:"name"`
+	Zone       string `json:"zone,omitempty"`
+	SizeGB     string `json:"size_gb"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	InUse      bool   `json:"in_use"`
+	AttachedTo string `json:"attached_to,omitempty"`
 }
 
 // VMInfo summarizes an existing GCP Compute Engine VM in a zone.
@@ -1402,13 +1403,21 @@ func (c *Client) listInstances(ctx context.Context) ([]VMInfo, error) {
 }
 
 func diskInfoFromResp(d gceDiskResp, zone string) DiskInfo {
+	attachedTo := ""
+	for _, u := range d.Users {
+		if name := strings.TrimSpace(shortName(u)); name != "" {
+			attachedTo = name
+			break
+		}
+	}
 	return DiskInfo{
-		Name:   d.Name,
-		Zone:   zone,
-		SizeGB: d.SizeGb,
-		Type:   shortName(d.Type),
-		Status: d.Status,
-		InUse:  len(d.Users) > 0,
+		Name:       d.Name,
+		Zone:       zone,
+		SizeGB:     d.SizeGb,
+		Type:       shortName(d.Type),
+		Status:     d.Status,
+		InUse:      len(d.Users) > 0,
+		AttachedTo: attachedTo,
 	}
 }
 
