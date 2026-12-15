@@ -107,7 +107,13 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
 
 ### Pre-Commit Hooks (Lefthook)
 
-Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by staged file globs.
+Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by staged file globs:
+- `go-fmt`: fails on unformatted Go files and propagates non-zero `gofmt` exit codes (e.g., syntax errors).
+- `go-vet` and `go-test`: vet and test Go packages, including changes to embedded/tested assets (`lib/bootstrap.sh`, `lib/windows-bootstrap.ps1`, `testdata/**`).
+- `rust-fmt`: checks Rust formatting (including `gui/rustfmt.toml` updates).
+- `rust-clippy` and `rust-test`: run `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` against `gui/Cargo.toml`.
+- `shell-check`: runs `bash -n` and `shellcheck --severity=warning` on staged shell scripts.
+- `secret-files`: blocks staged credential files matching `.gitignore` patterns.
 
 - **Install Lefthook (native binary, no Python/WSL/Docker required):**
   ```powershell
@@ -146,7 +152,7 @@ Every push to `main` cuts an automated versioned Windows release (with patch/min
 
 ## Guardrails
 
-- **Strict mode only:** Do not weaken, disable, or bypass `gofmt`, `go vet`, `go test`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `bash -n`, or `shellcheck --severity=warning`.
+- **Strict mode only:** Do not weaken, disable, or bypass `gofmt` (including non-zero exit codes on syntax errors), `go vet`, `go test`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, `bash -n`, or `shellcheck --severity=warning`.
 - **Strict PowerShell native errors (PowerShell 7.4+):** Both `verify` and `build-windows` in `.github/workflows/windows-build.yml` enforce `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` via job-level `defaults.run.shell`. Do not override the job default with a plain `shell: pwsh`, enable the same preference variables in local PowerShell build scripts, and materialize native command output into an array (`@(...)`) before piping to early-terminating cmdlets such as `Select-Object -First 1`.
 - **Preserve existing lint directives:** Keep intentional lint attributes such as `#[allow(clippy::too_many_arguments)]` in `gui/build.rs`.
 - **Never commit secrets:** The `secret-files` pre-commit hook blocks staged paths matching `.gitignore` credential patterns (`.env`, `*.pem`, `*.key`, `*service-account*.json`, `gcp-key.json`). Keep `.env.example` sanitized.
