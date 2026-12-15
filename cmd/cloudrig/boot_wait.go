@@ -36,7 +36,6 @@ type bootWaitConfig struct {
 	TailscaleAuthKey string
 	ResolveTailscale func(ctx context.Context, host string) string
 	RefreshIP        func(ctx context.Context) (string, error)
-	ProbeTCP         func(host, port string, timeout time.Duration) bool
 	ProbeTCPCtx      func(ctx context.Context, host, port string, timeout time.Duration) bool
 	Now              func() time.Time
 }
@@ -142,14 +141,7 @@ func waitForStreamingReady(
 	}
 	probeFn := cfg.ProbeTCPCtx
 	if probeFn == nil {
-		if cfg.ProbeTCP != nil {
-			legacy := cfg.ProbeTCP
-			probeFn = func(_ context.Context, host, port string, timeout time.Duration) bool {
-				return legacy(host, port, timeout)
-			}
-		} else {
-			probeFn = probeTCPContext
-		}
+		probeFn = probeTCPContext
 	}
 
 	startTime := cfg.Now()

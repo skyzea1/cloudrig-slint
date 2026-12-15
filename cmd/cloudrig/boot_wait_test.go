@@ -88,7 +88,7 @@ func TestWaitForStreamingReadyRetriesTailscaleAndSunshine(t *testing.T) {
 			}
 			return ""
 		},
-		ProbeTCP: func(host, port string, timeout time.Duration) bool {
+		ProbeTCPCtx: func(_ context.Context, host, port string, timeout time.Duration) bool {
 			if host == "100.88.14.9" && port == "47989" {
 				probeAttempts++
 				return probeAttempts >= 3
@@ -138,7 +138,7 @@ func TestWaitForStreamingReadyTimeoutNamesLastCompletedStage(t *testing.T) {
 		ResolveTailscale: func(ctx context.Context, host string) string {
 			return "100.88.14.9"
 		},
-		ProbeTCP: func(host, port string, timeout time.Duration) bool {
+		ProbeTCPCtx: func(_ context.Context, host, port string, timeout time.Duration) bool {
 			return false
 		},
 	}
@@ -172,7 +172,7 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 		TailscaleHost:    "cloudrig-box",
 		TailscaleAuthKey: "tskey-auth-test",
 		ResolveTailscale: func(ctx context.Context, host string) string { return "" },
-		ProbeTCP:         func(host, port string, timeout time.Duration) bool { return false },
+		ProbeTCPCtx:      func(_ context.Context, host, port string, timeout time.Duration) bool { return false },
 	}
 
 	_, err := waitForStreamingReady(ctx, cfg, out, "AWS EC2 VM", "54.169.42.18")
