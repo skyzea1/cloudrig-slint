@@ -3,7 +3,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -25,6 +28,7 @@ var (
 	procGetAclInformation            = advapi32.NewProc("GetAclInformation")
 	procGetAce                       = advapi32.NewProc("GetAce")
 	procEqualSid                     = advapi32.NewProc("EqualSid")
+	procConvertSDToStringSDW         = advapi32.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
 )
 
 type aclSizeInformation struct {
@@ -203,4 +207,127 @@ func createPredictableTmpTarget(t *testing.T, envPath, decoyPath string) string 
 		t.Fatalf("create predictable tmp file %s: %v", tmpPath, err)
 	}
 	return tmpPath
+}
+
+func currentUserSID(t *testing.T) string {
+	t.Helper()
+	token, err := syscall.OpenCurrentProcessToken()
+	if err != nil {
+		t.Fatalf("OpenCurrentProcessToken: %v", err)
+	}
+	defer token.Close()
+
+	tu, err := token.GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	sidStr, err := tu.User.Sid.String()
+	if err != nil {
+		t.Fatalf("Sid.String: %v", err)
+	}
+	return sidStr
+}
+
+func readFileDACLSDDL(t *testing.T, path string) string {
+	t.Helper()
+	pathUTF16, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString(%q): %v", path, err)
+	}
+
+	var sd uintptr
+	ret, _, _ := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathUTF16)),
+		seFileObject,
+		daclSecurityInformation,
+		0,
+		0,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&sd)),
+	)
+	if ret != 0 {
+		t.Fatalf("GetNamedSecurityInfoW(%q): %v", path, syscall.Errno(ret))
+	}
+	defer procLocalFree.Call(sd)
+
+	var sddlPtr *uint16
+	var sddlLen uint32
+	r1, _, callErr := procConvertSDToStringSDW.Call(
+		sd,
+		sddlRevision1,
+		daclSecurityInformation,
+		uintptr(unsafe.Pointer(&sddlPtr)),
+		uintptr(unsafe.Pointer(&sddlLen)),
+	)
+	if r1 == 0 || sddlPtr == nil {
+		t.Fatalf("ConvertSecurityDescriptorToStringSecurityDescriptorW(%q): %v", path, callErr)
+	}
+	defer procLocalFree.Call(uintptr(unsafe.Pointer(sddlPtr)))
+
+	return syscall.UTF16ToString(unsafe.Slice(sddlPtr, int(sddlLen)))
+}
+
+func assertProtectedOwnerOnlyDACL(t *testing.T, path string) {
+	t.Helper()
+	sid := currentUserSID(t)
+	sddl := readFileDACLSDDL(t, path)
+
+	idx := strings.IndexByte(sddl, '(')
+	if idx < 0 {
+		t.Fatalf("expected ACE in DACL SDDL for %q, got %q", path, sddl)
+	}
+	header := sddl[:idx]
+	aces := sddl[idx:]
+	if !strings.HasPrefix(header, "D:") || !strings.Contains(header, "P") {
+		t.Fatalf("expected protected DACL (D:P...) for %q, got %q", path, sddl)
+	}
+
+	candidates := []string{sid}
+	if strings.HasSuffix(sid, "-500") {
+		candidates = append(candidates, "LA")
+	}
+	for _, principal := range candidates {
+		wantFA := fmt.Sprintf("(A;;FA;;;%s)", principal)
+		wantHex := fmt.Sprintf("(A;;0x1f01ff;;;%s)", principal)
+		if aces == wantFA || strings.EqualFold(aces, wantHex) {
+			return
+		}
+	}
+	t.Fatalf("expected single owner-only full-access ACE for %q (SID %s), got %q (full SDDL: %q)",
+		path, sid, aces, sddl)
+}
+
+func TestRestrictFilePathAppliesWindowsOwnerOnlyDACL(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "CloudRig Config", "日本語 café")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	filePath := filepath.Join(dir, "secret.env")
+	if err := os.WriteFile(filePath, []byte("SUNSHINE_PASS=secret\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	if err := restrictFilePath(filePath); err != nil {
+		t.Fatalf("restrictFilePath failed: %v", err)
+	}
+	assertProtectedOwnerOnlyDACL(t, filePath)
+}
+
+func TestSaveAppliesWindowsOwnerOnlyDACL(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), "CloudRig User", ".env")
+	if err := os.MkdirAll(filepath.Dir(envPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	env := Load(envPath)
+	if err := env.Set("SUNSHINE_PASS", "WinDaclSecret2026"); err != nil {
+		t.Fatalf("env.Set failed: %v", err)
+	}
+	assertProtectedOwnerOnlyDACL(t, envPath)
+
+	// Verify overwrite preserves protected owner-only DACL as well.
+	if err := env.Set("GITHUB_TOKEN", "github_pat_dacl_test"); err != nil {
+		t.Fatalf("env.Set overwrite failed: %v", err)
+	}
+	assertProtectedOwnerOnlyDACL(t, envPath)
 }
