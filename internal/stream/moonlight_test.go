@@ -117,8 +117,9 @@ eDP-1 connected 1920x1200+0+0
 }
 
 const (
-	moonlightHelperModeEnv  = "CLOUDRIG_MOONLIGHT_TEST_HELPER"
-	moonlightHelperReadyEnv = "CLOUDRIG_MOONLIGHT_TEST_READY_FILE"
+	moonlightHelperModeEnv   = "CLOUDRIG_MOONLIGHT_TEST_HELPER"
+	moonlightHelperReadyEnv  = "CLOUDRIG_MOONLIGHT_TEST_READY_FILE"
+	moonlightHelperOutputEnv = "CLOUDRIG_MOONLIGHT_TEST_OUTPUT"
 )
 
 func TestMain(m *testing.M) {
@@ -126,6 +127,9 @@ func TestMain(m *testing.M) {
 	case "exit0":
 		os.Exit(0)
 	case "exit1":
+		os.Exit(1)
+	case "exit1_output":
+		_, _ = os.Stderr.WriteString(os.Getenv(moonlightHelperOutputEnv))
 		os.Exit(1)
 	case "sleep":
 		if readyFile := os.Getenv(moonlightHelperReadyEnv); readyFile != "" {
@@ -379,5 +383,273 @@ printf '\n' >> "$MOCK_ML_LOG"
 	}
 	if !strings.Contains(string(rawLog), "[stream] [100.64.0.42] [Desktop]") {
 		t.Fatalf("unexpected moonlight argv log:\n%s", string(rawLog))
+	}
+}
+
+func TestSummarizeDepFailure(t *testing.T) {
+	cases := []struct {
+		name         string
+		tool         string
+		binPath      string
+		raw          string
+		runErr       error
+		ctxErr       error
+		wantContains string
+		wantExact    string
+	}{
+		{
+			name:         "timeout from context error",
+			tool:         "moonlight",
+			binPath:      `C:\Program Files\Moonlight Game Streaming\Moonlight.exe`,
+			runErr:       errors.New("signal: killed"),
+			ctxErr:       context.DeadlineExceeded,
+			wantContains: "timed out",
+		},
+		{
+			name:         "timeout from run error",
+			tool:         "gcloud",
+			binPath:      `C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd`,
+			runErr:       context.DeadlineExceeded,
+			wantContains: "timed out",
+		},
+		{
+			name:         "windowsapps stub path with backslashes",
+			tool:         "aws",
+			binPath:      `C:\Users\gamer\AppData\Local\Microsoft\WindowsApps\aws.exe`,
+			runErr:       errors.New("exit status 9009"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:         "windowsapps stub path with forward slashes",
+			tool:         "moonlight",
+			binPath:      `/c/Users/gamer/AppData/Local/Microsoft/WindowsApps/Moonlight.exe`,
+			runErr:       errors.New("exit status 1"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:         "microsoft store alias message in output",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings.",
+			runErr:       errors.New("exit status 9009"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:      "broken python awscli shim",
+			tool:      "aws",
+			binPath:   `C:\Users\gamer\.local\bin\aws.cmd`,
+			raw:       "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'\n",
+			runErr:    errors.New("exit status 1"),
+			wantExact: "Broken Python awscli shim — reinstall AWS CLI v2",
+		},
+		{
+			name:         "broken python module shim for non-aws tool",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "ModuleNotFoundError: No module named 'googlecloudsdk'\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken Python shim for gcloud",
+		},
+		{
+			name:         "broken pip launcher shim",
+			tool:         "aws",
+			binPath:      `C:\Python311\Scripts\aws.exe`,
+			raw:          `Fatal error in launcher: Unable to create process using '"C:\OldPython\python.exe"  "C:\Python311\Scripts\aws.exe" --version'`,
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken Python shim for aws",
+		},
+		{
+			name:         "broken python venv shim",
+			tool:         "gcloud",
+			binPath:      `C:\venv\Scripts\gcloud.exe`,
+			raw:          `No Python at 'C:\Python310\python.exe'`,
+			runErr:       errors.New("exit status 103"),
+			wantContains: "Broken Python shim for gcloud",
+		},
+		{
+			name:         "broken batch shim unrecognized command",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "'python' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken batch shim for gcloud",
+		},
+		{
+			name:         "broken batch shim missing path",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "The system cannot find the path specified.\r\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken batch shim for gcloud",
+		},
+		{
+			name:      "fallback uses last non-empty line",
+			tool:      "tailscale",
+			binPath:   "/usr/bin/tailscale",
+			raw:       "warning: something\npermission denied\n\n",
+			runErr:    errors.New("exit status 1"),
+			wantExact: "tailscale failed health check: permission denied",
+		},
+		{
+			name:      "fallback uses runErr when output is empty",
+			tool:      "ssh",
+			binPath:   "/usr/bin/ssh",
+			raw:       "   \n",
+			runErr:    errors.New("exit status 2"),
+			wantExact: "ssh failed health check: exit status 2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := summarizeDepFailure(tc.tool, tc.binPath, tc.raw, tc.runErr, tc.ctxErr)
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("summarizeDepFailure() = %q, want %q", got, tc.wantExact)
+			}
+			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
+				t.Fatalf("summarizeDepFailure() = %q, want substring %q", got, tc.wantContains)
+			}
+		})
+	}
+}
+
+func TestProbeCLIMoonlightAndFailures(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+
+	t.Run("healthy moonlight with empty stdout", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return exe }
+		t.Setenv(moonlightHelperModeEnv, "exit0")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || st.Broken || st.Error != "" || st.Path != exe {
+			t.Fatalf("expected healthy moonlight status, got %+v", st)
+		}
+	})
+
+	t.Run("broken moonlight non-zero exit", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return exe }
+		t.Setenv(moonlightHelperModeEnv, "exit1_output")
+		t.Setenv(moonlightHelperOutputEnv, "qt.qpa.plugin: could not load platform plugin\n")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected broken moonlight status, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "could not load platform plugin") {
+			t.Fatalf("expected failure detail in Error, got %q", st.Error)
+		}
+	})
+
+	t.Run("hanging moonlight times out", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		origTimeout := depProbeTimeout
+		t.Cleanup(func() {
+			resolveToolFunc = origResolve
+			depProbeTimeout = origTimeout
+		})
+		resolveToolFunc = func(name string) string { return exe }
+		depProbeTimeout = 100 * time.Millisecond
+		t.Setenv(moonlightHelperModeEnv, "sleep")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected timed-out moonlight to be marked broken, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "timed out") {
+			t.Fatalf("expected timeout error message, got %q", st.Error)
+		}
+	})
+
+	t.Run("windowsapps stub path classified", func(t *testing.T) {
+		stubDir := filepath.Join(t.TempDir(), "WindowsApps")
+		if err := os.MkdirAll(stubDir, 0o755); err != nil {
+			t.Fatalf("mkdir WindowsApps: %v", err)
+		}
+		stubBin := filepath.Join(stubDir, filepath.Base(exe))
+		data, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatalf("read test executable: %v", err)
+		}
+		if err := os.WriteFile(stubBin, data, 0o755); err != nil {
+			t.Fatalf("write stub executable: %v", err)
+		}
+
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return stubBin }
+		t.Setenv(moonlightHelperModeEnv, "exit1")
+
+		st := probeCLI(context.Background(), "aws", []string{"--version"}, "AWS EC2 Spot provisioning")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected WindowsApps stub to be marked broken, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "WindowsApps stub") {
+			t.Fatalf("expected WindowsApps stub classification, got %q", st.Error)
+		}
+	})
+
+	t.Run("missing binary", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return "" }
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if st.Installed || st.Broken || st.Path != "" {
+			t.Fatalf("expected missing status, got %+v", st)
+		}
+	})
+}
+
+func TestCheckDepsProbesMoonlightAtIndexZero(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+
+	origResolve := resolveToolFunc
+	t.Cleanup(func() { resolveToolFunc = origResolve })
+	resolveToolFunc = func(name string) string {
+		if name == "moonlight" {
+			return exe
+		}
+		return ""
+	}
+
+	t.Setenv(moonlightHelperModeEnv, "exit1_output")
+	t.Setenv(moonlightHelperOutputEnv, "The system cannot find the path specified.\r\n")
+
+	deps := CheckDeps(context.Background())
+	if len(deps) != 5 {
+		t.Fatalf("expected 5 deps, got %d", len(deps))
+	}
+	wantOrder := []string{"moonlight", "tailscale", "gcloud", "aws", "ssh"}
+	for i, want := range wantOrder {
+		if deps[i].Name != want {
+			t.Fatalf("deps[%d].Name = %q, want %q", i, deps[i].Name, want)
+		}
+	}
+	if !deps[0].Installed || !deps[0].Broken {
+		t.Fatalf("expected moonlight at index 0 to be probed and marked broken, got %+v", deps[0])
+	}
+	if !strings.Contains(deps[0].Error, "Broken batch shim for moonlight") {
+		t.Fatalf("expected broken batch shim error for moonlight, got %q", deps[0].Error)
+	}
+	if deps[0].Required != "Streaming games (all providers)" {
+		t.Fatalf("unexpected moonlight Required field: %q", deps[0].Required)
+	}
+
+	// Verify healthy moonlight with nil context still succeeds cleanly.
+	t.Setenv(moonlightHelperModeEnv, "exit0")
+	//nolint:staticcheck // intentionally testing nil context fallback
+	deps = CheckDeps(nil)
+	if !deps[0].Installed || deps[0].Broken || deps[0].Error != "" {
+		t.Fatalf("expected healthy moonlight on exit 0, got %+v", deps[0])
 	}
 }

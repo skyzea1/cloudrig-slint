@@ -4,6 +4,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -173,10 +174,47 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	return cmd.Start()
 }
 
-func summarizeDepFailure(name, raw string, err error) string {
+var (
+	resolveToolFunc = toolpath.Resolve
+	depProbeTimeout = 5 * time.Second
+)
+
+func isWindowsAppsPath(binPath string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(binPath, "/", `\`))
+	return strings.Contains(normalized, `\windowsapps\`)
+}
+
+func summarizeDepFailure(name, binPath, raw string, runErr, ctxErr error) string {
+	if errors.Is(ctxErr, context.DeadlineExceeded) || errors.Is(runErr, context.DeadlineExceeded) {
+		return fmt.Sprintf("%s health check timed out — binary may be hung or awaiting interactive input", name)
+	}
+
+	lowerRaw := strings.ToLower(raw)
+	if isWindowsAppsPath(binPath) || strings.Contains(lowerRaw, "install from the microsoft store") {
+		return fmt.Sprintf("%s resolved to a WindowsApps stub — install the official native %s binary", name, name)
+	}
+
 	if strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'") {
 		return "Broken Python awscli shim — reinstall AWS CLI v2"
 	}
+
+	if strings.Contains(raw, "ModuleNotFoundError:") ||
+		strings.Contains(raw, "ImportError:") ||
+		strings.Contains(raw, "Fatal error in launcher:") ||
+		strings.Contains(raw, "No Python at ") ||
+		strings.Contains(lowerRaw, "python was not found") ||
+		strings.Contains(raw, "Traceback (most recent call last):") {
+		return fmt.Sprintf("Broken Python shim for %s — reinstall %s", name, name)
+	}
+
+	if strings.Contains(lowerRaw, "is not recognized as an internal or external command") ||
+		strings.Contains(lowerRaw, "the system cannot find the path specified") ||
+		strings.Contains(lowerRaw, "the system cannot find the file specified") ||
+		strings.Contains(lowerRaw, "cannot find the batch label specified") ||
+		strings.Contains(lowerRaw, "the input line is too long") {
+		return fmt.Sprintf("Broken batch shim for %s — reinstall %s", name, name)
+	}
+
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -184,16 +222,16 @@ func summarizeDepFailure(name, raw string, err error) string {
 			return fmt.Sprintf("%s failed health check: %s", name, line)
 		}
 	}
-	return fmt.Sprintf("%s failed health check: %v", name, err)
+	return fmt.Sprintf("%s failed health check: %v", name, runErr)
 }
 
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
-	p := toolpath.Resolve(name)
+	p := resolveToolFunc(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
 	if len(versionArgs) > 0 {
-		tctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		tctx, cancel := context.WithTimeout(parent, depProbeTimeout)
 		defer cancel()
 		out, runErr := exec.CommandContext(tctx, p, versionArgs...).CombinedOutput()
 		if runErr != nil {
@@ -201,7 +239,7 @@ func probeCLI(parent context.Context, name string, versionArgs []string, req str
 				Name:      name,
 				Installed: true,
 				Broken:    true,
-				Error:     summarizeDepFailure(name, string(out), runErr),
+				Error:     summarizeDepFailure(name, p, string(out), runErr, tctx.Err()),
 				Path:      p,
 				Required:  req,
 			}
@@ -211,18 +249,10 @@ func probeCLI(parent context.Context, name string, versionArgs []string, req str
 }
 
 // CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming,
-// running a lightweight --version health check on CLI binaries to detect broken shims.
+// running a lightweight --version health check on binaries to detect broken shims.
 func CheckDeps(ctx context.Context) []DepStatus {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	moonPath := FindMoonlight()
-	results := make([]DepStatus, 5)
-	results[0] = DepStatus{
-		Name:      "moonlight",
-		Installed: moonPath != "",
-		Path:      moonPath,
-		Required:  "Streaming games (all providers)",
 	}
 
 	type spec struct {
@@ -232,12 +262,14 @@ func CheckDeps(ctx context.Context) []DepStatus {
 		req  string
 	}
 	specs := []spec{
+		{0, "moonlight", []string{"--version"}, "Streaming games (all providers)"},
 		{1, "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
 		{2, "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
 		{3, "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
 		{4, "ssh", []string{"-V"}, "Direct shell / own Linux host"},
 	}
 
+	results := make([]DepStatus, len(specs))
 	var wg sync.WaitGroup
 	for _, s := range specs {
 		wg.Add(1)
