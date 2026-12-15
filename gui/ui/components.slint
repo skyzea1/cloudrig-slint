@@ -115,6 +115,7 @@ export component StatusPill inherits Rectangle {
     in property <string> text;
     in property <color> accent: Theme.accent-sky;
     in property <color> bg: Theme.accent-sky-soft;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.off;
 
     height: 24px;
     vertical-stretch: 0;
@@ -136,6 +137,7 @@ export component StatusPill inherits Rectangle {
             font-size: Theme.font-xs;
             font-weight: 700;
             vertical-alignment: center;
+            accessible-live-region: root.live-region;
         }
     }
 }
@@ -508,15 +510,24 @@ export component CalloutBanner inherits Rectangle {
     in property <color> accent: Theme.accent-amber;
     in property <color> text-color: root.accent;
     in property <color> bg: Theme.accent-amber-soft;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.polite;
+    in property <string> accessible-prefix: "";
     callback action-clicked();
     callback secondary-action-clicked();
     callback primary-action-clicked();
+
+    property <string> resolved-accessible-label: root.accessible-prefix != ""
+        ? "\{root.accessible-prefix}: \{root.message}"
+        : root.message;
 
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
     border-width: 1px;
     border-radius: Theme.radius-md;
+    accessible-role: region;
+    accessible-label: root.resolved-accessible-label;
+    accessible-live-region: root.live-region;
 
     HorizontalLayout {
         padding-left: 14px;
@@ -532,6 +543,7 @@ export component CalloutBanner inherits Rectangle {
             alignment: start;
 
             if root.show-alert-icon : Rectangle {
+                accessible-role: none;
                 width: 20px;
                 height: 20px;
                 border-radius: 10px;
@@ -541,6 +553,7 @@ export component CalloutBanner inherits Rectangle {
                 y: (parent.height - self.height) / 2;
 
                 Text {
+                    accessible-role: none;
                     text: "!";
                     color: root.accent;
                     font-size: Theme.font-xs;
@@ -558,6 +571,8 @@ export component CalloutBanner inherits Rectangle {
                 wrap: word-wrap;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                accessible-label: root.resolved-accessible-label;
+                accessible-live-region: root.live-region;
             }
         }
 
@@ -587,6 +602,51 @@ export component CalloutBanner inherits Rectangle {
                 compact: true;
                 clicked => { root.action-clicked(); }
             }
+        }
+    }
+}
+
+export component LiveStatusText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: Theme.text-secondary;
+    in property <length> font-size: Theme.font-sm;
+    in property <int> font-weight: 400;
+    in property <TextWrap> wrap: word-wrap;
+    in property <TextVerticalAlignment> vertical-alignment: top;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextOverflow> overflow: clip;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.polite;
+    in property <string> accessible-name: "";
+    in property <bool> collapse-when-empty: false;
+    in property <length> top-gap: 0px;
+
+    property <bool> is-collapsed: root.collapse-when-empty && root.text == "";
+
+    background: transparent;
+    clip: root.is-collapsed;
+    vertical-stretch: 0;
+    min-height: root.is-collapsed ? 0px : content.min-height;
+    preferred-height: root.is-collapsed ? 0px : content.preferred-height;
+    max-height: root.is-collapsed ? 0px : 100000px;
+
+    content := VerticalLayout {
+        padding-top: root.is-collapsed ? 0px : root.top-gap;
+        padding-bottom: 0px;
+        padding-left: 0px;
+        padding-right: 0px;
+
+        Text {
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            wrap: root.wrap;
+            vertical-alignment: root.vertical-alignment;
+            horizontal-alignment: root.horizontal-alignment;
+            overflow: root.overflow;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
+            accessible-live-region: root.live-region;
         }
     }
 }

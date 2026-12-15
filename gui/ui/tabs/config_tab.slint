@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LiveStatusText, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -606,14 +606,14 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
+            LiveStatusText {
                 text: AppState.update-status-text;
-                color: AppState.update-status-level == "ok" ? Theme.accent-green
+                text-color: AppState.update-status-level == "ok" ? Theme.accent-green
                     : AppState.update-status-level == "error" ? Theme.accent-red
                     : AppState.update-status-level == "warn" ? Theme.accent-amber
                     : Theme.text-muted;
                 font-size: Theme.font-xs;
-                wrap: word-wrap;
+                live-region: AccessibleLiveness.polite;
             }
         }
         // Notifications & Accessibility Card
@@ -678,14 +678,14 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
+            LiveStatusText {
                 text: AppState.update-status-text;
-                color: AppState.update-status-level == "ok" ? Theme.accent-green
+                text-color: AppState.update-status-level == "ok" ? Theme.accent-green
                     : AppState.update-status-level == "error" ? Theme.accent-red
                     : AppState.update-status-level == "warn" ? Theme.accent-amber
                     : Theme.text-muted;
                 font-size: Theme.font-sm;
-                wrap: word-wrap;
+                live-region: AccessibleLiveness.polite;
             }
 
             if AppState.release-notes != "" : Rectangle {
@@ -767,14 +767,18 @@ export component ConfigTab inherits VerticalLayout {
 
             if AppState.dep-installing : VerticalLayout {
                 spacing: 6px;
+                accessible-role: region;
+                accessible-label: "Dependency installation status";
 
                 HorizontalLayout {
                     alignment: space-between;
-                    Text {
+                    LiveStatusText {
                         text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
-                        color: Theme.accent-sky;
+                        text-color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 600;
+                        wrap: no-wrap;
+                        live-region: AccessibleLiveness.polite;
                     }
                     Text {
                         text: "\{AppState.dep-install-percent}%";
@@ -859,6 +863,9 @@ export component ConfigSaveBar inherits Rectangle {
     background: Theme.bg-sidebar;
     border-color: Theme.accent-amber;
     border-width: 1px;
+    accessible-role: region;
+    accessible-label: "Unsaved configuration changes: You have unsaved configuration edits in \{AppState.env-path}.";
+    accessible-live-region: AccessibleLiveness.polite;
 
     HorizontalLayout {
         padding-left: Theme.space-lg;
@@ -878,12 +885,14 @@ export component ConfigSaveBar inherits Rectangle {
                 bg: Theme.accent-amber-soft;
             }
 
-            Text {
+            LiveStatusText {
                 text: "You have unsaved configuration edits in \{AppState.env-path}.";
-                color: Theme.text-secondary;
+                text-color: Theme.text-secondary;
                 font-size: Theme.font-sm;
+                wrap: no-wrap;
                 vertical-alignment: center;
                 overflow: elide;
+                live-region: AccessibleLiveness.polite;
             }
         }
 

@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -44,14 +44,18 @@ export component SetupTab inherits VerticalLayout {
 
         if AppState.dep-installing : VerticalLayout {
             spacing: 6px;
+            accessible-role: region;
+            accessible-label: "Dependency installation status";
 
             HorizontalLayout {
                 alignment: space-between;
-                Text {
+                LiveStatusText {
                     text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
-                    color: Theme.accent-sky;
+                    text-color: Theme.accent-sky;
                     font-size: Theme.font-xs;
                     font-weight: 600;
+                    wrap: no-wrap;
+                    live-region: AccessibleLiveness.polite;
                 }
                 Text {
                     text: "\{AppState.dep-install-percent}%";

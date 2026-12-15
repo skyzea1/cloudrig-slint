@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
+import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LiveStatusText, LabeledComboBox, LabeledSlider } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -301,13 +301,18 @@ export component SpendingTab inherits VerticalLayout {
         if AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
+            accessible-role: region;
+            accessible-label: "Live AWS spend: \{AppState.aws-spend-total} \{AppState.aws-spend-period}";
+            accessible-live-region: AccessibleLiveness.polite;
 
-            Text {
+            LiveStatusText {
                 text: AppState.aws-spend-total;
-                color: Theme.accent-green;
+                text-color: Theme.accent-green;
                 font-size: Theme.font-title;
                 font-weight: 700;
+                wrap: no-wrap;
                 vertical-alignment: center;
+                live-region: AccessibleLiveness.polite;
             }
             Text {
                 text: AppState.aws-spend-period;
@@ -317,11 +322,11 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.has-aws-spend && !AppState.aws-spend-available : Text {
+        if AppState.has-aws-spend && !AppState.aws-spend-available : LiveStatusText {
             text: AppState.aws-spend-note;
-            color: Theme.accent-amber;
+            text-color: Theme.accent-amber;
             font-size: Theme.font-sm;
-            wrap: word-wrap;
+            live-region: AccessibleLiveness.polite;
         }
     }
 

@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LiveStatusText, LabeledLineEdit } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -11,6 +11,8 @@ export component HomeTab inherits VerticalLayout {
         action-label: "Open Setup";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
+        live-region: AccessibleLiveness.polite;
+        accessible-prefix: "Setup required";
         action-clicked => {
             AppLogic.request-tab-switch(1);
         }
@@ -27,6 +29,8 @@ export component HomeTab inherits VerticalLayout {
         accent: Theme.accent-red;
         text-color: #FFDAD6;
         bg: Theme.accent-red-soft;
+        live-region: AccessibleLiveness.assertive;
+        accessible-prefix: "Error";
         secondary-action-clicked => { AppLogic.retry-spot-create(); }
         primary-action-clicked => { AppLogic.launch-on-demand(); }
         action-clicked => { AppLogic.dismiss-error-hint(); }
@@ -38,20 +42,23 @@ export component HomeTab inherits VerticalLayout {
         border-color: Theme.accent-red;
         border-width: 1px;
         border-radius: Theme.radius-md;
+        accessible-role: region;
+        accessible-label: "Error tip: \{AppState.error-hint}";
+        accessible-live-region: AccessibleLiveness.assertive;
 
         HorizontalLayout {
             padding: 12px;
             spacing: 10px;
             alignment: space-between;
 
-            Text {
+            LiveStatusText {
                 text: "Tip: \{AppState.error-hint}";
-                color: Theme.accent-red;
+                text-color: Theme.accent-red;
                 font-size: Theme.font-sm;
                 font-weight: 600;
-                wrap: word-wrap;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+                live-region: AccessibleLiveness.assertive;
             }
 
             HorizontalLayout {
@@ -221,6 +228,9 @@ export component HomeTab inherits VerticalLayout {
             border-width: 1px;
             border-radius: Theme.radius-md;
             vertical-stretch: 0;
+            accessible-role: region;
+            accessible-label: "VM boot readiness progress";
+            accessible-live-region: AccessibleLiveness.polite;
 
             HorizontalLayout {
                 padding: Theme.space-md;
@@ -233,6 +243,7 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-1-state == "ok" ? "✓"
                             : AppState.boot-step-1-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-1-state == "ok" ? Theme.accent-green
@@ -258,6 +269,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-1-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -269,6 +281,7 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-2-state == "ok" ? "✓"
                             : AppState.boot-step-2-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-2-state == "ok" ? Theme.accent-green
@@ -294,6 +307,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-2-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -305,6 +319,7 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-3-state == "ok" ? "✓"
                             : AppState.boot-step-3-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-3-state == "ok" ? Theme.accent-green
@@ -330,6 +345,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-3-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -341,6 +357,7 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     Text {
+                        accessible-role: none;
                         text: AppState.boot-step-4-state == "ok" ? "✓"
                             : AppState.boot-step-4-state == "running" ? "↻" : "○";
                         color: AppState.boot-step-4-state == "ok" ? Theme.accent-green
@@ -366,6 +383,7 @@ export component HomeTab inherits VerticalLayout {
                             color: AppState.boot-step-4-state == "ok" ? Theme.accent-green : Theme.text-muted;
                             font-size: Theme.font-xs;
                             wrap: word-wrap;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                     }
                 }
@@ -697,6 +715,9 @@ export component HomeTab inherits VerticalLayout {
             border-color: Theme.border-subtle;
             border-width: 1px;
             border-radius: Theme.radius-sm;
+            accessible-role: region;
+            accessible-label: "Bootstrap output";
+            accessible-live-region: AccessibleLiveness.polite;
 
             VerticalLayout {
                 padding: 10px;
@@ -707,6 +728,7 @@ export component HomeTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     font-family: "Consolas";
                     wrap: word-wrap;
+                    accessible-live-region: AccessibleLiveness.polite;
                 }
             }
         }
