@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, CalloutBanner, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -94,7 +94,12 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "C:\\path\\to\\service-account.json";
                     text <=> AppState.gcp-credentials-file;
-                    edited => { AppState.gcp-dirty = true; }
+                    error-text: AppState.config-gcp-credentials-error;
+                    edited => {
+                        AppState.gcp-dirty = true;
+                        AppState.config-gcp-credentials-error = "";
+                        AppLogic.validate-config-fields();
+                    }
 
                     ActionButton {
                         text: "Browse...";
@@ -109,7 +114,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "my-gcp-project-id";
                     text <=> AppState.gcp-project;
-                    edited => { AppState.gcp-dirty = true; }
+                    error-text: AppState.config-gcp-project-error;
+                    edited => {
+                        AppState.gcp-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 LabeledLineEdit {
                     label: "Instance Name";
@@ -117,7 +126,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.gcp-instance-name;
-                    edited => { AppState.gcp-dirty = true; }
+                    error-text: AppState.config-gcp-instance-name-error;
+                    edited => {
+                        AppState.gcp-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 LabeledComboBox {
                     label: "Network Tier";
@@ -135,7 +148,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)";
                     text <=> AppState.gcp-custom-image;
-                    edited => { AppState.gcp-dirty = true; }
+                    error-text: AppState.config-gcp-custom-image-error;
+                    edited => {
+                        AppState.gcp-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 if AppState.vm-os-mode-index == 1 : HorizontalLayout {
                     spacing: Theme.space-md;
@@ -203,7 +220,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.aws-instance-name;
-                    edited => { AppState.aws-dirty = true; }
+                    error-text: AppState.config-aws-instance-name-error;
+                    edited => {
+                        AppState.aws-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
                     label: "Windows Custom AMI";
@@ -212,7 +233,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)";
                     text <=> AppState.aws-windows-ami;
-                    edited => { AppState.aws-dirty = true; }
+                    error-text: AppState.config-aws-custom-ami-error;
+                    edited => {
+                        AppState.aws-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
             }
 
@@ -337,7 +362,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "192.168.1.50 or my-pc.ts.net";
                     text <=> AppState.own-host;
-                    edited => { AppState.own-dirty = true; }
+                    error-text: AppState.config-own-host-error;
+                    edited => {
+                        AppState.own-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 LabeledLineEdit {
                     label: "Wake-on-LAN MAC";
@@ -410,7 +439,11 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.tailscale-hostname;
-                    edited => { AppState.streaming-dirty = true; }
+                    error-text: AppState.config-tailscale-hostname-error;
+                    edited => {
+                        AppState.streaming-dirty = true;
+                        AppLogic.validate-config-fields();
+                    }
                 }
                 LabeledComboBox {
                     label: "Resolution";
@@ -438,8 +471,17 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 150px;
                         placeholder-text: "e.g. 1920x1200";
                         text <=> AppState.game-res;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-config-fields();
+                        }
                     }
+                }
+                if AppState.config-game-res-error != "" : Text {
+                    text: "Resolution: \{AppState.config-game-res-error}";
+                    color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
                 }
                 LabeledComboBox {
                     label: "Frame Rate (FPS)";
@@ -458,8 +500,17 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 110px;
                         placeholder-text: "e.g. 75";
                         text <=> AppState.game-fps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-config-fields();
+                        }
                     }
+                }
+                if AppState.config-game-fps-error != "" : Text {
+                    text: "Frame Rate (FPS): \{AppState.config-game-fps-error}";
+                    color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
                 }
                 LabeledComboBox {
                     label: "Bitrate (Mbps / kbps)";
@@ -489,7 +540,10 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 120px;
                         placeholder-text: "kbps (e.g. 25000)";
                         text <=> AppState.game-bitrate-kbps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-config-fields();
+                        }
                     }
                     if AppState.game-bitrate-index == 9 : Text {
                         text: AppState.game-bitrate-mbps-label;
@@ -497,6 +551,12 @@ export component ConfigTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         vertical-alignment: center;
                     }
+                }
+                if AppState.config-game-bitrate-error != "" : Text {
+                    text: "Bitrate (kbps): \{AppState.config-game-bitrate-error}";
+                    color: Theme.accent-red;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
                 }
                 LabeledComboBox {
                     label: "Display Mode";
@@ -809,6 +869,28 @@ export component ConfigTab inherits VerticalLayout {
                     Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
                 }
 
+                if AppState.deps-error != "" : CalloutBanner {
+                    message: "Dependency check failed: \{AppState.deps-error}";
+                    accent: Theme.accent-red;
+                    bg: Theme.accent-red-soft;
+                    show-alert-icon: true;
+                    action-label: "Recheck";
+                    actions-enabled: AppState.backend-ok && !AppState.dep-installing;
+                    action-clicked => { AppLogic.recheck-deps(); }
+                }
+
+                if AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
+                    text: "Checking installed local tools...";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
+
+                if !AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
+                    text: "No local tools reported. Click Recheck to probe again.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                }
+
                 for d[idx] in AppState.dep-rows : DataTableRow {
                     row-index: idx;
                     row-padding: 6px;
@@ -831,7 +913,7 @@ export component ConfigTab inherits VerticalLayout {
                         font-size: Theme.font-xs;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
                     HorizontalLayout {
                         width: 130px;

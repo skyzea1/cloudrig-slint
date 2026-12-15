@@ -694,38 +694,58 @@ pub fn run_winget_install(
     });
 }
 
+#[cfg(windows)]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    let aws_cmd = [
+        std::env::var("ProgramFiles").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Amazon")
+                .join("AWSCLIV2")
+                .join("aws.exe")
+        }),
+        std::env::var("ProgramFiles(x86)").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Amazon")
+                .join("AWSCLIV2")
+                .join("aws.exe")
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.exists())
+    .map(|p| format!("\"{}\" configure", p.display()))
+    .unwrap_or_else(|| "aws configure".to_string());
+
+    Command::new("cmd")
+        .args(["/C", "start", "cmd", "/K", &aws_cmd])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open terminal for `aws configure`: {e}"))
+}
+
+#[cfg(not(windows))]
+fn spawn_aws_configure_cmd() -> Result<(), String> {
+    Err("Launching `aws configure` terminal is only supported on Windows.".to_string())
+}
+
+fn dispatch_aws_configure_result(tx: &Sender<BackendEvent>, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult {
+                ok: true,
+                message: "Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            });
+        }
+        Err(message) => {
+            let _ = tx.send(BackendEvent::AwsConfigureResult { ok: false, message });
+        }
+    }
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        #[cfg(windows)]
-        {
-            let aws_cmd = [
-                std::env::var("ProgramFiles").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-                std::env::var("ProgramFiles(x86)").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.exists())
-            .map(|p| format!("\"{}\" configure", p.display()))
-            .unwrap_or_else(|| "aws configure".to_string());
-
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", &aws_cmd])
-                .spawn();
-        }
-        let _ = tx.send(BackendEvent::LogLine(
-            "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                .to_string(),
-        ));
+        dispatch_aws_configure_result(&tx, spawn_aws_configure_cmd());
     });
 }
 
@@ -1356,7 +1376,7 @@ enum JsonFetchErrorPolicy {
     AwsSpend,
     Bootstrap,
     Latency,
-    Silent,
+    Deps,
 }
 
 fn dispatch_json_result<T, F>(
@@ -1426,7 +1446,11 @@ fn dispatch_json_result<T, F>(
                         "Could not parse latency JSON: {e}"
                     )));
                 }
-                JsonFetchErrorPolicy::Silent => {}
+                JsonFetchErrorPolicy::Deps => {
+                    let _ = tx.send(BackendEvent::DepsError(format!(
+                        "Could not parse dependency check JSON: {e}"
+                    )));
+                }
             },
         },
         Err(e) => match error_policy {
@@ -1476,7 +1500,9 @@ fn dispatch_json_result<T, F>(
             JsonFetchErrorPolicy::Latency => {
                 let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
             }
-            JsonFetchErrorPolicy::Silent => {}
+            JsonFetchErrorPolicy::Deps => {
+                let _ = tx.send(BackendEvent::DepsError(clean_log_message(&e)));
+            }
         },
     }
 }
@@ -1625,7 +1651,7 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         None,
         ["deps", "--json"],
         BackendEvent::DepsLoaded,
-        JsonFetchErrorPolicy::Silent,
+        JsonFetchErrorPolicy::Deps,
     );
 }
 
@@ -2231,21 +2257,67 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
     }
 
     #[test]
-    fn dispatch_json_result_silent_policy_drops_parse_and_cmd_errors() {
+    fn dispatch_json_result_deps_policy_emits_deps_error_on_parse_and_cmd_failures() {
         let (tx, rx) = mpsc::channel();
         dispatch_json_result(
             &tx,
             Ok("invalid".to_string()),
             BackendEvent::DepsLoaded,
-            JsonFetchErrorPolicy::Silent,
+            JsonFetchErrorPolicy::Deps,
         );
+        match rx.try_recv().expect("expected DepsError for parse failure") {
+            BackendEvent::DepsError(msg) => {
+                assert!(msg.starts_with("Could not parse dependency check JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let traceback = "deps probe failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: boom\n";
         dispatch_json_result(
             &tx,
-            Err("command failed".to_string()),
+            Err(traceback.to_string()),
             BackendEvent::DepsLoaded,
-            JsonFetchErrorPolicy::Silent,
+            JsonFetchErrorPolicy::Deps,
         );
+        match rx
+            .try_recv()
+            .expect("expected DepsError for command failure")
+        {
+            BackendEvent::DepsError(msg) => {
+                assert_eq!(msg, "deps probe failed: RuntimeError: boom");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_aws_configure_result_emits_ok_and_error_events() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_aws_configure_result(&tx, Ok(()));
+        match rx.try_recv().expect("expected AwsConfigureResult ok") {
+            BackendEvent::AwsConfigureResult { ok, message } => {
+                assert!(ok);
+                assert!(message.contains("aws configure"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        dispatch_aws_configure_result(&tx, Err("spawn failed".to_string()));
+        match rx.try_recv().expect("expected AwsConfigureResult err") {
+            BackendEvent::AwsConfigureResult { ok, message } => {
+                assert!(!ok);
+                assert_eq!(message, "spawn failed");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn spawn_aws_configure_cmd_reports_unsupported_os_on_non_windows() {
+        let err = spawn_aws_configure_cmd().expect_err("non-Windows should return error");
+        assert!(err.contains("only supported on Windows"));
     }
 
     #[test]

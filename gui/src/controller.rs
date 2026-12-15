@@ -594,6 +594,7 @@ pub struct AppController {
 
     status: BoxStatus,
     config: BTreeMap<String, String>,
+    pending_config_saves: VecDeque<(String, Vec<(String, String)>)>,
     deps: Vec<DepStatus>,
     bootstrap: BootstrapStatus,
     snapshots: Vec<SnapshotInfo>,
@@ -671,6 +672,7 @@ impl AppController {
             selected_vm_name: None,
             status: BoxStatus::default(),
             config: BTreeMap::new(),
+            pending_config_saves: VecDeque::new(),
             deps: Vec::new(),
             bootstrap: BootstrapStatus::default(),
             snapshots: Vec::new(),
@@ -1754,25 +1756,24 @@ impl AppController {
         // Config & Wizard actions
         {
             let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_config_fields(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let _ = ctrl.borrow().validate_config_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_browse_gcp_credentials(move || {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("GCP Service Account JSON", &["json"])
                     .pick_file()
                 {
                     if let Some(ui) = weak.upgrade() {
-                        let path_str = path.display().to_string();
-                        let state = ui.global::<AppState>();
-                        state.set_gcp_credentials_file(path_str.into());
-                        if let Ok(raw) = std::fs::read_to_string(&path) {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                                if let Some(pid) = v.get("project_id").and_then(|x| x.as_str()) {
-                                    if state.get_gcp_project().trim().is_empty() {
-                                        state.set_gcp_project(pid.into());
-                                    }
-                                }
-                            }
-                        }
-                        state.set_gcp_dirty(true);
+                        ctrl.borrow_mut().apply_selected_gcp_credentials(&ui, &path);
                     }
                 }
             });
@@ -1841,9 +1842,12 @@ impl AppController {
         }
 
         {
+            let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_recheck_deps(move || {
-                backend::fetch_deps(ctrl.borrow().tx.clone());
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().start_deps_check(&ui);
+                }
             });
         }
 
@@ -1901,7 +1905,7 @@ impl AppController {
                     state.set_game_res_index(idx);
                     if let Some(val) = Self::res_preset_from_index(idx) {
                         state.set_game_res(val.into());
-                        c.config.insert("GAME_RES".into(), val.into());
+                        let _ = c.validate_config_inputs(&ui);
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
                         c.sync_vm_specs(&ui);
                         c.save_entries(
@@ -1912,6 +1916,7 @@ impl AppController {
                             false,
                         );
                     } else {
+                        let _ = c.validate_config_inputs(&ui);
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
                         c.sync_vm_specs(&ui);
                     }
@@ -1929,7 +1934,7 @@ impl AppController {
                     state.set_game_fps_index(idx);
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
-                        c.config.insert("GAME_FPS".into(), val.into());
+                        let _ = c.validate_config_inputs(&ui);
                         c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
                         c.sync_vm_specs(&ui);
                         c.save_entries(
@@ -1940,6 +1945,7 @@ impl AppController {
                             false,
                         );
                     } else {
+                        let _ = c.validate_config_inputs(&ui);
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
                         c.sync_vm_specs(&ui);
                     }
@@ -1957,7 +1963,7 @@ impl AppController {
                     state.set_game_bitrate_index(idx);
                     if let Some(val) = Self::bitrate_preset_from_index(idx) {
                         state.set_game_bitrate_kbps(val.into());
-                        c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
+                        let _ = c.validate_config_inputs(&ui);
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
                         c.push_ui_log(
@@ -1975,6 +1981,7 @@ impl AppController {
                             false,
                         );
                     } else {
+                        let _ = c.validate_config_inputs(&ui);
                         let kbps: f64 = state
                             .get_game_bitrate_kbps()
                             .trim()
@@ -2123,6 +2130,12 @@ impl AppController {
                 if !available {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
+                    state.set_deps_loading(false);
+                    state.set_deps_error(
+                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
+                    );
+                    state.set_deps_all_ready(false);
+                    state.set_deps_status_text("Unavailable".into());
                     state.set_banner_ok(false);
                     state.set_banner_text(
                         "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
@@ -2131,7 +2144,7 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
-                    backend::fetch_deps(self.tx.clone());
+                    self.start_deps_check(ui);
                     let gen = self.provider_generation;
                     self.request_status_poll();
                     self.schedule_status_poll_timer();
@@ -2232,12 +2245,16 @@ impl AppController {
             } => {
                 self.finish_save_settings();
                 self.sync_busy_state(ui);
+                let pending_entries = self.take_pending_config_save(&section);
                 let state = ui.global::<AppState>();
                 if !self.is_action_busy() {
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
                 }
                 if ok {
+                    if let Some(entries) = pending_entries {
+                        self.apply_config_entries(&entries);
+                    }
                     match section.as_str() {
                         "gcp" => state.set_gcp_dirty(false),
                         "aws" => state.set_aws_dirty(false),
@@ -2267,12 +2284,15 @@ impl AppController {
                     }
                     state.set_last_saved_section(section.clone().into());
                     self.update_setup_incomplete(ui);
+                    self.sync_vm_specs(ui);
+                    self.sync_cost_estimator(ui);
                 } else {
                     self.pending_nav = None;
                     if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
                     {
                         self.post_save_action = PostSaveAction::None;
                     }
+                    self.update_setup_incomplete(ui);
                 }
                 self.show_toast(ui, ok, message.clone());
                 logs_dirty |= self.append_log(format!(
@@ -2388,7 +2408,33 @@ impl AppController {
             }
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
+                let state = ui.global::<AppState>();
+                state.set_deps_loading(false);
+                state.set_deps_error("".into());
                 self.sync_deps_model(ui);
+            }
+            BackendEvent::DepsError(err) => {
+                let state = ui.global::<AppState>();
+                state.set_deps_loading(false);
+                state.set_deps_error(err.clone().into());
+                state.set_deps_all_ready(false);
+                state.set_deps_status_text("Check Failed".into());
+                logs_dirty |=
+                    self.append_log(format!("[ERROR] [DEPS] Dependency check failed: {err}"));
+            }
+            BackendEvent::AwsConfigureResult { ok, message } => {
+                if ok {
+                    logs_dirty |= self.append_log(format!("[INFO] {message}"));
+                    self.show_toast(ui, true, message);
+                } else {
+                    logs_dirty |= self.append_log(format!("[ERROR] {message}"));
+                    let state = ui.global::<AppState>();
+                    if !self.is_action_busy() {
+                        state.set_banner_ok(false);
+                        state.set_banner_text(message.clone().into());
+                    }
+                    self.show_toast(ui, false, message);
+                }
             }
             BackendEvent::BootstrapLoaded(bs) => {
                 self.bootstrap = bs;
@@ -2793,7 +2839,7 @@ impl AppController {
                         backend::fetch_aws_discover(self.tx.clone(), gen);
                     }
                 }
-                backend::fetch_deps(self.tx.clone());
+                self.start_deps_check(ui);
                 if ok
                     && (message.contains("Custom")
                         || message.contains("Create")
@@ -2874,13 +2920,53 @@ impl AppController {
 
     fn discard_unsaved_changes(&mut self, ui: &AppWindow) {
         self.clear_all_dirty_flags(ui);
+        ui.global::<AppState>()
+            .set_config_gcp_credentials_error("".into());
         self.push_config_to_ui(ui);
+        self.validate_safety_inputs(ui);
+        let _ = self.validate_config_inputs(ui);
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.sync_safety_schedule_controls(ui);
         self.show_toast(ui, true, "Unsaved changes discarded.");
         self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
+    }
+
+    fn start_deps_check(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_deps_loading(true);
+        state.set_deps_error("".into());
+        if self.deps.is_empty() {
+            state.set_deps_status_text("Checking...".into());
+        }
+        backend::fetch_deps(self.tx.clone());
+    }
+
+    fn apply_selected_gcp_credentials(&mut self, ui: &AppWindow, path: &std::path::Path) {
+        let path_str = path.display().to_string();
+        let state = ui.global::<AppState>();
+        state.set_gcp_credentials_file(path_str.into());
+        match validation::validate_gcp_credentials_file(path) {
+            Ok(creds) => {
+                state.set_config_gcp_credentials_error("".into());
+                if state.get_gcp_project().trim().is_empty() {
+                    state.set_gcp_project(creds.project_id.into());
+                }
+                state.set_gcp_dirty(true);
+                let _ = self.validate_config_inputs(ui);
+            }
+            Err(err) => {
+                state.set_config_gcp_credentials_error(err.clone().into());
+                let _ = self.validate_config_inputs(ui);
+                self.update_setup_incomplete(ui);
+                self.push_ui_log(
+                    ui,
+                    "warn",
+                    format!("Rejected GCP credentials file {}: {err}", path.display()),
+                );
+            }
+        }
     }
 
     fn execute_pending_nav(&mut self, ui: &AppWindow) {
@@ -4078,6 +4164,8 @@ impl AppController {
         if !self.backend_ok || entries.is_empty() {
             return;
         }
+        self.pending_config_saves
+            .push_back((section.to_string(), entries.clone()));
         self.begin_save_settings();
         self.sync_busy_state(ui);
         if !self.is_action_busy() {
@@ -4092,6 +4180,16 @@ impl AppController {
             entries,
             refresh_cloud,
         );
+    }
+
+    fn take_pending_config_save(&mut self, section: &str) -> Option<Vec<(String, String)>> {
+        let pos = self
+            .pending_config_saves
+            .iter()
+            .position(|(sec, _)| sec == section)?;
+        self.pending_config_saves
+            .remove(pos)
+            .map(|(_, entries)| entries)
     }
 
     fn apply_config_entries(&mut self, entries: &[(String, String)]) {
@@ -4163,13 +4261,125 @@ impl AppController {
         }
     }
 
+    fn report_invalid_fields(&mut self, ui: &AppWindow, invalid_fields: &[String]) {
+        let msg = format!(
+            "Cannot save — fix invalid field(s): {}",
+            invalid_fields.join(", ")
+        );
+        let state = ui.global::<AppState>();
+        state.set_banner_ok(false);
+        state.set_banner_text(msg.clone().into());
+        self.show_toast(ui, false, msg);
+    }
+
+    fn validate_config_inputs(&self, ui: &AppWindow) -> Vec<String> {
+        let state = ui.global::<AppState>();
+        let mut invalid = Vec::new();
+
+        let creds_err = state.get_config_gcp_credentials_error().to_string();
+        if !creds_err.trim().is_empty() {
+            invalid.push("Service Account JSON (Config)".to_string());
+        }
+
+        let gcp_project_err = validation::validate_gcp_project(&state.get_gcp_project());
+        if gcp_project_err.is_some() {
+            invalid.push("GCP Project ID (Config)".to_string());
+        }
+        state.set_config_gcp_project_error(gcp_project_err.unwrap_or_default().into());
+
+        let gcp_instance_err =
+            validation::validate_gcp_instance_name(&state.get_gcp_instance_name());
+        if gcp_instance_err.is_some() {
+            invalid.push("GCP Instance Name (Config)".to_string());
+        }
+        state.set_config_gcp_instance_name_error(gcp_instance_err.unwrap_or_default().into());
+
+        let gcp_custom_image_err =
+            validation::validate_gcp_custom_image(&state.get_gcp_custom_image());
+        if gcp_custom_image_err.is_some() {
+            invalid.push("Windows Custom Image (Config)".to_string());
+        }
+        state.set_config_gcp_custom_image_error(gcp_custom_image_err.unwrap_or_default().into());
+
+        let aws_instance_err =
+            validation::validate_aws_instance_name(&state.get_aws_instance_name());
+        if aws_instance_err.is_some() {
+            invalid.push("EC2 Instance Name (Config)".to_string());
+        }
+        state.set_config_aws_instance_name_error(aws_instance_err.unwrap_or_default().into());
+
+        let aws_custom_ami_err = validation::validate_aws_custom_ami(&state.get_aws_windows_ami());
+        if aws_custom_ami_err.is_some() {
+            invalid.push("Windows Custom AMI (Config)".to_string());
+        }
+        state.set_config_aws_custom_ami_error(aws_custom_ami_err.unwrap_or_default().into());
+
+        let own_host_err = validation::validate_own_host(&state.get_own_host());
+        if own_host_err.is_some() {
+            invalid.push("Own PC Host / IP (Config)".to_string());
+        }
+        state.set_config_own_host_error(own_host_err.unwrap_or_default().into());
+
+        let ts_host_err = validation::validate_tailscale_hostname(&state.get_tailscale_hostname());
+        if ts_host_err.is_some() {
+            invalid.push("Tailscale Hostname (Config)".to_string());
+        }
+        state.set_config_tailscale_hostname_error(ts_host_err.unwrap_or_default().into());
+
+        let game_res_err = validation::validate_game_res(&state.get_game_res());
+        if game_res_err.is_some() {
+            invalid.push("Resolution (Config)".to_string());
+        }
+        state.set_config_game_res_error(game_res_err.unwrap_or_default().into());
+
+        let game_fps_err = validation::validate_game_fps(&state.get_game_fps());
+        if game_fps_err.is_some() {
+            invalid.push("Frame Rate (Config)".to_string());
+        }
+        state.set_config_game_fps_error(game_fps_err.unwrap_or_default().into());
+
+        let game_bitrate_err =
+            validation::validate_game_bitrate_kbps(&state.get_game_bitrate_kbps());
+        if game_bitrate_err.is_some() {
+            invalid.push("Bitrate (Config)".to_string());
+        }
+        state.set_config_game_bitrate_error(game_bitrate_err.unwrap_or_default().into());
+
+        state.set_config_has_errors(!invalid.is_empty());
+        invalid
+    }
+
     fn save_gcp_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let mut invalid = Vec::new();
+        if !state.get_config_gcp_credentials_error().trim().is_empty() {
+            invalid.push("Service Account JSON (Config)".to_string());
+        }
+        let gcp_project_err = validation::validate_gcp_project(&state.get_gcp_project());
+        if gcp_project_err.is_some() {
+            invalid.push("GCP Project ID (Config)".to_string());
+        }
+        state.set_config_gcp_project_error(gcp_project_err.unwrap_or_default().into());
+
+        let gcp_instance_err =
+            validation::validate_gcp_instance_name(&state.get_gcp_instance_name());
+        if gcp_instance_err.is_some() {
+            invalid.push("GCP Instance Name (Config)".to_string());
+        }
+        state.set_config_gcp_instance_name_error(gcp_instance_err.unwrap_or_default().into());
+
+        let gcp_custom_image_err =
+            validation::validate_gcp_custom_image(&state.get_gcp_custom_image());
+        if gcp_custom_image_err.is_some() {
+            invalid.push("Windows Custom Image (Config)".to_string());
+        }
+        state.set_config_gcp_custom_image_error(gcp_custom_image_err.unwrap_or_default().into());
+
+        if !invalid.is_empty() {
+            self.report_invalid_fields(ui, &invalid);
+            return;
+        }
         let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(
             ui,
             "gcp",
@@ -4181,10 +4391,25 @@ impl AppController {
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let mut invalid = Vec::new();
+        let aws_instance_err =
+            validation::validate_aws_instance_name(&state.get_aws_instance_name());
+        if aws_instance_err.is_some() {
+            invalid.push("EC2 Instance Name (Config)".to_string());
+        }
+        state.set_config_aws_instance_name_error(aws_instance_err.unwrap_or_default().into());
+
+        let aws_custom_ami_err = validation::validate_aws_custom_ami(&state.get_aws_windows_ami());
+        if aws_custom_ami_err.is_some() {
+            invalid.push("Windows Custom AMI (Config)".to_string());
+        }
+        state.set_config_aws_custom_ami_error(aws_custom_ami_err.unwrap_or_default().into());
+
+        if !invalid.is_empty() {
+            self.report_invalid_fields(ui, &invalid);
+            return;
+        }
         let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(
             ui,
             "aws",
@@ -4198,33 +4423,70 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
     }
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let own_host_err = validation::validate_own_host(&state.get_own_host());
+        state.set_config_own_host_error(own_host_err.clone().unwrap_or_default().into());
+        if own_host_err.is_some() {
+            self.report_invalid_fields(ui, &["Own PC Host / IP (Config)".to_string()]);
+            return;
+        }
         let entries =
             settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let mut invalid = Vec::new();
+        let ts_host_err = validation::validate_tailscale_hostname(&state.get_tailscale_hostname());
+        if ts_host_err.is_some() {
+            invalid.push("Tailscale Hostname (Config)".to_string());
+        }
+        state.set_config_tailscale_hostname_error(ts_host_err.unwrap_or_default().into());
+
+        let game_res_err = validation::validate_game_res(&state.get_game_res());
+        if game_res_err.is_some() {
+            invalid.push("Resolution (Config)".to_string());
+        }
+        state.set_config_game_res_error(game_res_err.unwrap_or_default().into());
+
+        let game_fps_err = validation::validate_game_fps(&state.get_game_fps());
+        if game_fps_err.is_some() {
+            invalid.push("Frame Rate (Config)".to_string());
+        }
+        state.set_config_game_fps_error(game_fps_err.unwrap_or_default().into());
+
+        let game_bitrate_err =
+            validation::validate_game_bitrate_kbps(&state.get_game_bitrate_kbps());
+        if game_bitrate_err.is_some() {
+            invalid.push("Bitrate (Config)".to_string());
+        }
+        state.set_config_game_bitrate_error(game_bitrate_err.unwrap_or_default().into());
+
+        if !invalid.is_empty() {
+            self.report_invalid_fields(ui, &invalid);
+            return;
+        }
         let entries =
             settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
-    fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
+    fn validate_safety_inputs_with_names(&self, ui: &AppWindow) -> Vec<String> {
         let state = ui.global::<AppState>();
+        let mut invalid = Vec::new();
         let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
+        if idle_err.is_some() {
+            invalid.push("Idle Auto-Stop (Safety)".to_string());
+        }
         let max_err = validation::validate_max_session_hours(&state.get_game_max_session_hours());
+        if max_err.is_some() {
+            invalid.push("Max Session Cap (Safety)".to_string());
+        }
         let (cron_val, tz_val, is_aws) = match self.provider {
             Provider::Gcp => (
                 state.get_gcp_daily_stop_cron().to_string(),
@@ -4238,16 +4500,25 @@ impl AppController {
             ),
         };
         let cron_err = validation::validate_cron(&cron_val, is_aws);
+        if cron_err.is_some() {
+            invalid.push("Daily Stop Cron (Safety)".to_string());
+        }
         let tz_err = validation::validate_timezone(&tz_val);
+        if tz_err.is_some() {
+            invalid.push("Timezone (Safety)".to_string());
+        }
 
-        let has_errors =
-            idle_err.is_some() || max_err.is_some() || cron_err.is_some() || tz_err.is_some();
+        let has_errors = !invalid.is_empty();
         state.set_safety_idle_error(idle_err.unwrap_or_default().into());
         state.set_safety_max_session_error(max_err.unwrap_or_default().into());
         state.set_safety_cron_error(cron_err.unwrap_or_default().into());
         state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
         state.set_safety_has_errors(has_errors);
-        !has_errors
+        invalid
+    }
+
+    fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
+        self.validate_safety_inputs_with_names(ui).is_empty()
     }
 
     fn collect_safety_entries(&self, ui: &AppWindow) -> Vec<(String, String)> {
@@ -4260,16 +4531,12 @@ impl AppController {
     }
 
     fn save_safety_settings(&mut self, ui: &AppWindow) {
-        if !self.validate_safety_inputs(ui) {
-            let msg = "Fix invalid Safety settings before saving.";
-            let state = ui.global::<AppState>();
-            state.set_banner_ok(false);
-            state.set_banner_text(msg.into());
-            self.show_toast(ui, false, msg);
+        let invalid = self.validate_safety_inputs_with_names(ui);
+        if !invalid.is_empty() {
+            self.report_invalid_fields(ui, &invalid);
             return;
         }
         let entries = self.collect_safety_entries(ui);
-        self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
@@ -4315,12 +4582,10 @@ impl AppController {
     }
 
     fn save_all_settings_with_action(&mut self, ui: &AppWindow, post_action: PostSaveAction) {
-        if !self.validate_safety_inputs(ui) {
-            let msg = "Fix invalid Safety settings before saving.";
-            let state = ui.global::<AppState>();
-            state.set_banner_ok(false);
-            state.set_banner_text(msg.into());
-            self.show_toast(ui, false, msg);
+        let mut invalid = self.validate_config_inputs(ui);
+        invalid.extend(self.validate_safety_inputs_with_names(ui));
+        if !invalid.is_empty() {
+            self.report_invalid_fields(ui, &invalid);
             return;
         }
         let state = ui.global::<AppState>();
@@ -4340,11 +4605,7 @@ impl AppController {
             ui_toast_timeout_sec: self.toast_timer.timeout_secs().to_string(),
         };
         let entries = settings::serialize_all_settings(&all);
-        self.apply_config_entries(&entries);
         state.set_github_token(clean_gh.into());
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         if self.backend_ok && !entries.is_empty() {
             self.post_save_action = post_action;
         }
@@ -4365,6 +4626,7 @@ impl AppController {
 
         if !dirty.gcp {
             state.set_gcp_credentials_file(get("GCP_CREDENTIALS_FILE", "").into());
+            state.set_config_gcp_credentials_error("".into());
             state.set_gcp_project(get("GCP_PROJECT", "").into());
             state.set_gcp_instance_name(get("GCP_INSTANCE_NAME", "cloudrig-box").into());
             state.set_gcp_network_tier_index(settings::gcp_network_tier_from_env(&get(
@@ -4766,6 +5028,7 @@ impl AppController {
         state.set_daily_stop_timezone_index(timezone_index_from_iana(&tz_val));
         self.sync_safety_schedule_preview(ui);
         self.validate_safety_inputs(ui);
+        let _ = self.validate_config_inputs(ui);
     }
 
     fn sync_safety_schedule_preview(&self, ui: &AppWindow) {
@@ -9757,10 +10020,23 @@ exit /b 0\r\n",
             let mut ctrl = new_test_controller();
             let state = ui.global::<AppState>();
 
+            let (tx, rx) = mpsc::channel();
             state.set_gcp_disk_gb("90".into());
             state.set_gcp_games_disk_gb("250".into());
             state.set_gcp_disk_type_index(1); // pd-ssd
             ctrl.save_gcp_settings(&ui);
+            ctrl.rx = Some(rx);
+            // Commit-on-ack: self.config must not mutate until SettingsSaved ok=true
+            assert_eq!(ctrl.config.get("GCP_DISK_GB"), None);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "gcp".into(),
+                ok: true,
+                message: "GCP settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
             assert_eq!(
                 ctrl.config.get("GCP_DISK_GB").map(String::as_str),
                 Some("90")
@@ -9774,10 +10050,19 @@ exit /b 0\r\n",
                 Some("pd-ssd")
             );
 
-            ctrl.saving_config_count = 0;
             state.set_aws_disk_gb("150".into());
             state.set_aws_disk_type_index(2); // io2
             ctrl.save_aws_settings(&ui);
+            assert_eq!(ctrl.config.get("AWS_DISK_GB"), None);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "aws".into(),
+                ok: true,
+                message: "AWS settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
             assert_eq!(
                 ctrl.config.get("AWS_DISK_GB").map(String::as_str),
                 Some("150")
@@ -9814,10 +10099,7 @@ exit /b 0\r\n",
                     label: "Create Box".into(),
                 })
             );
-            assert_eq!(
-                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
-                Some("120")
-            );
+            assert_eq!(ctrl.config.get("GCP_DISK_GB"), None);
 
             // Second action while busy/pending must be rejected
             ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop Box");
@@ -9826,7 +10108,7 @@ exit /b 0\r\n",
                 Some("Create Box")
             );
 
-            // Deliver SettingsSaved ok=true -> clears dirty flags and starts queued Create Box
+            // Deliver SettingsSaved ok=true -> commits config, clears dirty flags, and starts queued Create Box
             tx.send(BackendEvent::SettingsSaved {
                 section: "all".into(),
                 ok: true,
@@ -9837,6 +10119,10 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
 
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
             assert!(ctrl.pending_action.is_none());
             assert!(!state.get_gcp_dirty());
             assert!(ctrl.action_in_flight);
@@ -9917,10 +10203,7 @@ exit /b 0\r\n",
             {
                 let mut c = ctrl_rc.borrow_mut();
                 c.rx = Some(rx);
-                assert_eq!(
-                    c.config.get("GAME_RES").map(String::as_str),
-                    Some("2560x1440")
-                );
+                assert_eq!(c.config.get("GAME_RES"), None);
                 assert!(
                     c.saving_config_count > 0,
                     "preset selection must trigger save_entries"
@@ -9928,7 +10211,7 @@ exit /b 0\r\n",
                 assert!(state.get_saving_config());
             }
 
-            // SettingsSaved for section "streaming" clears streaming-dirty
+            // SettingsSaved for section "streaming" commits GAME_RES and clears streaming-dirty
             tx.send(BackendEvent::SettingsSaved {
                 section: "streaming".into(),
                 ok: true,
@@ -9938,6 +10221,10 @@ exit /b 0\r\n",
             })
             .unwrap();
             ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_RES").map(String::as_str),
+                Some("2560x1440")
+            );
             assert!(!state.get_streaming_dirty());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
             assert!(!state.get_saving_config());
@@ -9949,7 +10236,7 @@ exit /b 0\r\n",
             assert!(state.get_streaming_dirty());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
 
-            // Bitrate preset also triggers save_entries
+            // Bitrate preset also triggers save_entries and commits on ack
             state.set_streaming_dirty(true);
             logic.invoke_select_game_bitrate(4); // 30000
             assert_eq!(
@@ -9958,19 +10245,50 @@ exit /b 0\r\n",
                     .config
                     .get("GAME_BITRATE_KBPS")
                     .map(String::as_str),
-                Some("30000")
+                None
             );
             assert!(ctrl_rc.borrow().saving_config_count > 0);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "streaming".into(),
+                ok: true,
+                message: "Stream Bitrate saved to .env".into(),
+                detail: "GAME_BITRATE_KBPS=30000".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(
+                ctrl_rc
+                    .borrow()
+                    .config
+                    .get("GAME_BITRATE_KBPS")
+                    .map(String::as_str),
+                Some("30000")
+            );
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
 
-            // FPS preset also triggers save_entries
-            ctrl_rc.borrow_mut().finish_save_settings();
+            // FPS preset also triggers save_entries and commits on ack
             state.set_streaming_dirty(true);
             logic.invoke_select_game_fps(3); // 120
             assert_eq!(
                 ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
-                Some("120")
+                None
             );
             assert!(ctrl_rc.borrow().saving_config_count > 0);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "streaming".into(),
+                ok: true,
+                message: "Stream FPS saved to .env".into(),
+                detail: "GAME_FPS=120".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
+                Some("120")
+            );
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
         });
     }
 
@@ -10007,12 +10325,9 @@ exit /b 0\r\n",
                     label: "Arm GCP Daily Stop".into(),
                 })
             );
-            assert_eq!(
-                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
-                Some("30 3 * * *")
-            );
+            assert_eq!(ctrl.config.get("GCP_DAILY_STOP_CRON"), None);
 
-            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            // SettingsSaved ok=true commits config, clears safety_dirty, and starts Arm GCP Daily Stop
             tx.send(BackendEvent::SettingsSaved {
                 section: "all".into(),
                 ok: true,
@@ -10023,6 +10338,10 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
 
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
             assert!(ctrl.pending_action.is_none());
             assert!(!state.get_safety_dirty());
             assert!(ctrl.action_in_flight);
@@ -10031,6 +10350,196 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn deps_error_exits_loading_state_and_recheck_recovers() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            assert!(state.get_deps_loading());
+            tx.send(BackendEvent::DepsError(
+                "cloudrig deps exited with status 1".into(),
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_deps_loading());
+            assert_eq!(
+                state.get_deps_error().as_str(),
+                "cloudrig deps exited with status 1"
+            );
+            assert_eq!(state.get_deps_status_text().as_str(), "Check Failed");
+            assert!(!state.get_deps_all_ready());
+
+            // Simulate successful DepsLoaded after Recheck
+            tx.send(BackendEvent::DepsLoaded(vec![DepStatus {
+                name: "Moonlight".into(),
+                installed: true,
+                broken: false,
+                path: "C:\\Program Files\\Moonlight\\Moonlight.exe".into(),
+                required_for: "Streaming".into(),
+                error: String::new(),
+            }]))
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_deps_loading());
+            assert!(state.get_deps_error().is_empty());
+        });
+    }
+
+    #[test]
+    fn aws_configure_error_event_logs_error_and_shows_toast() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            tx.send(BackendEvent::AwsConfigureResult {
+                ok: false,
+                message: "Launching `aws configure` terminal is only supported on Windows.".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(state
+                .get_toast_text()
+                .as_str()
+                .contains("only supported on Windows"));
+            assert!(!state.get_banner_ok());
+        });
+    }
+
+    #[test]
+    fn gcp_credentials_picker_rejects_invalid_json_and_keeps_setup_incomplete() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            let dir =
+                std::env::temp_dir().join(format!("cloudrig-gcp-cred-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let bad_path = dir.join("not-a-key.json");
+            std::fs::write(
+                &bad_path,
+                r#"{"type": "service_account", "project_id": "p"}"#,
+            )
+            .unwrap();
+
+            ctrl.apply_selected_gcp_credentials(&ui, &bad_path);
+            assert!(!state.get_config_gcp_credentials_error().is_empty());
+            assert!(state
+                .get_config_gcp_credentials_error()
+                .as_str()
+                .contains("private_key"));
+            assert!(state.get_setup_incomplete());
+            assert!(!ctrl.config.contains_key("GCP_CREDENTIALS_FILE"));
+
+            let good_path = dir.join("valid-sa.json");
+            std::fs::write(
+                &good_path,
+                r#"{"type": "service_account", "project_id": "demo-proj", "client_email": "sa@demo-proj.iam.gserviceaccount.com", "private_key": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"}"#,
+            )
+            .unwrap();
+
+            ctrl.apply_selected_gcp_credentials(&ui, &good_path);
+            assert!(state.get_config_gcp_credentials_error().is_empty());
+            assert_eq!(state.get_gcp_project().as_str(), "demo-proj");
+            assert!(state.get_gcp_dirty());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn save_all_blocks_with_named_config_and_safety_fields() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_tailscale_hostname("cloudrig_invalid host!".into());
+            state.set_game_idle_min("2".into());
+            ctrl.save_all_settings(&ui);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(!state.get_banner_ok());
+            let banner = state.get_banner_text().to_string();
+            assert!(
+                banner.contains("Tailscale Hostname (Config)"),
+                "banner should name invalid Config field: {banner}"
+            );
+            assert!(
+                banner.contains("Idle Auto-Stop (Safety)"),
+                "banner should name invalid Safety field: {banner}"
+            );
+            assert!(!state.get_config_tailscale_hostname_error().is_empty());
+            assert!(!state.get_safety_idle_error().is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_settings_saved_keeps_persisted_config_and_discard_restores_it() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.config.insert("GCP_PROJECT".into(), "".into());
+            ctrl.config.insert("GCP_CREDENTIALS_FILE".into(), "".into());
+            ctrl.config
+                .insert("GCP_INSTANCE_NAME".into(), "persisted-box".into());
+            ctrl.push_config_to_ui(&ui);
+            ctrl.update_setup_incomplete(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(state.get_setup_incomplete());
+
+            // User edits GCP fields and attempts to save, but backend returns ok=false
+            state.set_gcp_project("unsaved-proj".into());
+            state.set_gcp_credentials_file("/tmp/sa.json".into());
+            state.set_gcp_instance_name("unsaved-box".into());
+            state.set_gcp_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.save_all_settings_with_refresh(&ui, false);
+            ctrl.rx = Some(rx);
+
+            // Before ack, self.config still holds persisted values
+            assert_eq!(
+                ctrl.config.get("GCP_INSTANCE_NAME").map(String::as_str),
+                Some("persisted-box")
+            );
+            assert!(state.get_setup_incomplete());
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: false,
+                message: "Failed to save All settings: permission denied".into(),
+                detail: "Save failed".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            // After failed ack, self.config and setup_incomplete still reflect persisted values
+            assert_eq!(
+                ctrl.config.get("GCP_INSTANCE_NAME").map(String::as_str),
+                Some("persisted-box")
+            );
+            assert_eq!(ctrl.config.get("GCP_PROJECT").map(String::as_str), Some(""));
+            assert!(state.get_setup_incomplete());
+            assert!(state.get_gcp_dirty());
+
+            // Clicking Discard restores the last persisted values into the UI
+            ctrl.discard_unsaved_changes(&ui);
+            assert_eq!(state.get_gcp_instance_name().as_str(), "persisted-box");
+            assert_eq!(state.get_gcp_project().as_str(), "");
+            assert!(!state.get_gcp_dirty());
         });
     }
 }

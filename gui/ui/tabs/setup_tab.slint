@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, CalloutBanner, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -22,8 +22,12 @@ export component SetupTab inherits VerticalLayout {
                 }
                 StatusPill {
                     text: AppState.deps-status-text;
-                    accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
-                    bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    accent: AppState.deps-error != "" ? Theme.accent-red
+                        : AppState.deps-all-ready ? Theme.accent-green
+                        : Theme.accent-amber;
+                    bg: AppState.deps-error != "" ? Theme.accent-red-soft
+                        : AppState.deps-all-ready ? Theme.accent-green-soft
+                        : Theme.accent-amber-soft;
                 }
             }
 
@@ -86,8 +90,24 @@ export component SetupTab inherits VerticalLayout {
                 Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
             }
 
-            if AppState.dep-rows.length == 0 : Text {
+            if AppState.deps-error != "" : CalloutBanner {
+                message: "Dependency check failed: \{AppState.deps-error}";
+                accent: Theme.accent-red;
+                bg: Theme.accent-red-soft;
+                show-alert-icon: true;
+                action-label: "Recheck";
+                actions-enabled: AppState.backend-ok && !AppState.dep-installing;
+                action-clicked => { AppLogic.recheck-deps(); }
+            }
+
+            if AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
                 text: "Checking installed local tools...";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+
+            if !AppState.deps-loading && AppState.dep-rows.length == 0 && AppState.deps-error == "" : Text {
+                text: "No local tools reported. Click Recheck to probe again.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
             }
@@ -113,7 +133,7 @@ export component SetupTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     width: 130px;
@@ -179,12 +199,18 @@ export component SetupTab inherits VerticalLayout {
                 }
                 if AppState.gcp-credentials-file != "" : Text {
                     text: AppState.gcp-credentials-file;
-                    color: Theme.text-muted;
+                    color: AppState.config-gcp-credentials-error != "" ? Theme.accent-red : Theme.text-muted;
                     font-size: Theme.font-xs;
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
+            }
+            if AppState.config-gcp-credentials-error != "" : Text {
+                text: AppState.config-gcp-credentials-error;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
 
@@ -253,6 +279,20 @@ export component SetupTab inherits VerticalLayout {
                 text: "Open Tailscale Keys Page";
                 compact: true;
                 clicked => { AppLogic.open-tailscale-keys(); }
+            }
+        }
+
+        LabeledLineEdit {
+            label: "Tailscale Hostname";
+            stacked: true;
+            hint: "Device name your cloud VM advertises on your Tailscale network.";
+            show-hint: false;
+            placeholder-text: "cloudrig-box";
+            text <=> AppState.tailscale-hostname;
+            error-text: AppState.config-tailscale-hostname-error;
+            edited => {
+                AppState.streaming-dirty = true;
+                AppLogic.validate-config-fields();
             }
         }
 

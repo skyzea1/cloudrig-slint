@@ -610,6 +610,7 @@ export component LabeledLineEdit inherits VerticalLayout {
     in property <InputType> input-type: InputType.text;
     in property <bool> enabled: true;
     in property <bool> read-only: false;
+    in property <string> error-text: "";
     in-out property <string> text;
     callback edited(string);
     callback accepted(string);
@@ -644,7 +645,7 @@ export component LabeledLineEdit inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
+        alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
 
         if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
             width: root.label-width;
@@ -685,28 +686,41 @@ export component LabeledLineEdit inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
-            spacing: Theme.space-sm;
+        VerticalLayout {
+            spacing: 4px;
             alignment: start;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-            LineEdit {
-                height: root.input-height;
-                min-width: root.input-width > 0px ? root.input-width : 0px;
-                max-width: root.input-width > 0px ? root.input-width : 100000px;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
                 horizontal-stretch: root.input-width > 0px ? 0 : 1;
-                placeholder-text: root.placeholder-text;
-                input-type: root.input-type;
-                enabled: root.enabled;
-                read-only: root.read-only;
-                text <=> root.text;
-                accessible-label: root.computed-accessible-label;
-                accessible-description: root.hint;
-                edited(val) => { root.edited(val); }
-                accepted(val) => { root.accepted(val); }
+
+                LineEdit {
+                    height: root.input-height;
+                    min-width: root.input-width > 0px ? root.input-width : 0px;
+                    max-width: root.input-width > 0px ? root.input-width : 100000px;
+                    horizontal-stretch: root.input-width > 0px ? 0 : 1;
+                    placeholder-text: root.placeholder-text;
+                    input-type: root.input-type;
+                    enabled: root.enabled;
+                    read-only: root.read-only;
+                    text <=> root.text;
+                    accessible-label: root.computed-accessible-label;
+                    accessible-description: root.error-text != "" ? "\{root.hint} Error: \{root.error-text}" : root.hint;
+                    edited(val) => { root.edited(val); }
+                    accepted(val) => { root.accepted(val); }
+                }
+
+                @children
             }
 
-            @children
+            if root.error-text != "" : Text {
+                text: root.error-text;
+                color: Theme.accent-red;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
         }
     }
 }

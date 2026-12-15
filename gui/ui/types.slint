@@ -103,6 +103,8 @@ export global AppState {
 
     // Setup tab readiness state
     in-out property <string> saved-tailscale-auth-key: "";
+    in-out property <bool> deps-loading: true;
+    in-out property <string> deps-error: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
 
@@ -302,6 +304,20 @@ export global AppState {
     in-out property <string> github-token: "";
     in-out property <bool> show-github-token: false;
 
+    // Config tab — inline validation errors
+    in-out property <string> config-gcp-credentials-error: "";
+    in-out property <string> config-gcp-project-error: "";
+    in-out property <string> config-gcp-instance-name-error: "";
+    in-out property <string> config-gcp-custom-image-error: "";
+    in-out property <string> config-aws-instance-name-error: "";
+    in-out property <string> config-aws-custom-ami-error: "";
+    in-out property <string> config-own-host-error: "";
+    in-out property <string> config-tailscale-hostname-error: "";
+    in-out property <string> config-game-res-error: "";
+    in-out property <string> config-game-fps-error: "";
+    in-out property <string> config-game-bitrate-error: "";
+    in-out property <bool> config-has-errors: false;
+
     // Tools & Dependencies
     in-out property <[DepRow]> dep-rows: [];
     in-out property <bool> dep-installing: false;
@@ -384,6 +400,7 @@ export global AppLogic {
     callback create-gcp-snapshot();
 
     // Config & Wizard actions
+    callback validate-config-fields();
     callback browse-gcp-credentials();
     callback run-aws-configure();
     callback open-tailscale-keys();

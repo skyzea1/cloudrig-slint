@@ -463,6 +463,11 @@ pub enum BackendEvent {
         text: String,
     },
     DepsLoaded(Vec<DepStatus>),
+    DepsError(String),
+    AwsConfigureResult {
+        ok: bool,
+        message: String,
+    },
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
     GcpDiscovered {

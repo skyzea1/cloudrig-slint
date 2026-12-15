@@ -1,4 +1,276 @@
-//! Strict validation for Safety tab fields matching Go internal/config/config.go.
+//! Strict pure-Rust validation for Safety and Config fields matching Go internal/config/config.go.
+
+use std::net::{IpAddr, Ipv6Addr};
+use std::path::Path;
+
+const MIN_RES_WIDTH: i32 = 640;
+const MAX_RES_WIDTH: i32 = 7680;
+const MIN_RES_HEIGHT: i32 = 480;
+const MAX_RES_HEIGHT: i32 = 4320;
+const MIN_GAME_FPS: i32 = 24;
+const MAX_GAME_FPS: i32 = 240;
+const MIN_GAME_BITRATE_KBPS: i32 = 500;
+
+fn check_newlines_and_controls(val: &str) -> Option<String> {
+    if val.contains(['\r', '\n']) {
+        return Some("must not contain newlines".to_string());
+    }
+    if val.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        return Some("must not contain control characters".to_string());
+    }
+    None
+}
+
+fn is_ascii_unsigned_int(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_hostname_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn is_valid_host_or_ip(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('-') || check_newlines_and_controls(host).is_some() {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    host.len() <= 253 && host.split('.').all(is_valid_hostname_label)
+}
+
+fn validate_gcp_identifier(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('-') {
+        return Some("must not start with '-'".to_string());
+    }
+    if trimmed.contains(['/', '\\', '?', '#']) || trimmed.contains("..") {
+        return Some("must not contain '/', '\\', '..', '?', or '#'".to_string());
+    }
+    None
+}
+
+pub fn validate_gcp_project(val: &str) -> Option<String> {
+    validate_gcp_identifier(val)
+}
+
+pub fn validate_gcp_instance_name(val: &str) -> Option<String> {
+    validate_gcp_identifier(val)
+}
+
+pub fn validate_gcp_custom_image(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('-') {
+        return Some("must not start with '-'".to_string());
+    }
+    None
+}
+
+pub fn validate_aws_instance_name(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('-') {
+        return Some("must not start with '-'".to_string());
+    }
+    if trimmed.len() > 255 {
+        return Some("must be at most 255 characters".to_string());
+    }
+    None
+}
+
+pub fn validate_aws_custom_ami(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let valid = trimmed.strip_prefix("ami-").is_some_and(|hex| {
+        (8..=17).contains(&hex.len()) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if !valid {
+        return Some("must be a valid AWS AMI ID (e.g. ami-0123456789abcdef0)".to_string());
+    }
+    None
+}
+
+fn validate_host_field(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('-') {
+        return Some("must not start with '-'".to_string());
+    }
+    if !is_valid_host_or_ip(trimmed) {
+        return Some("must be a valid hostname or IP address".to_string());
+    }
+    None
+}
+
+pub fn validate_own_host(val: &str) -> Option<String> {
+    validate_host_field(val)
+}
+
+pub fn validate_tailscale_hostname(val: &str) -> Option<String> {
+    validate_host_field(val)
+}
+
+pub fn validate_game_res(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let valid = lower.split_once('x').is_some_and(|(w_str, h_str)| {
+        is_ascii_unsigned_int(w_str)
+            && is_ascii_unsigned_int(h_str)
+            && w_str
+                .parse::<i32>()
+                .ok()
+                .is_some_and(|w| (MIN_RES_WIDTH..=MAX_RES_WIDTH).contains(&w))
+            && h_str
+                .parse::<i32>()
+                .ok()
+                .is_some_and(|h| (MIN_RES_HEIGHT..=MAX_RES_HEIGHT).contains(&h))
+    });
+    if valid {
+        None
+    } else {
+        Some(format!(
+            "must be 'auto' or <width>x<height> between {MIN_RES_WIDTH}x{MIN_RES_HEIGHT} and {MAX_RES_WIDTH}x{MAX_RES_HEIGHT}"
+        ))
+    }
+}
+
+pub fn validate_game_fps(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(n) if (MIN_GAME_FPS..=MAX_GAME_FPS).contains(&n) => None,
+        Ok(_) => Some(format!("must be between {MIN_GAME_FPS} and {MAX_GAME_FPS}")),
+        Err(_) => Some("must be a whole number".to_string()),
+    }
+}
+
+pub fn validate_game_bitrate_kbps(val: &str) -> Option<String> {
+    if let Some(err) = check_newlines_and_controls(val) {
+        return Some(err);
+    }
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(n) if n >= MIN_GAME_BITRATE_KBPS => None,
+        Ok(_) => Some(format!("must be at least {MIN_GAME_BITRATE_KBPS}")),
+        Err(_) => Some("must be a whole number".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedGcpCredentials {
+    pub project_id: String,
+}
+
+/// Validates a GCP service account JSON document without ever echoing secret values.
+pub fn validate_gcp_credentials_json(raw: &str) -> Result<ValidatedGcpCredentials, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| "Invalid GCP service account JSON: malformed JSON syntax.".to_string())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Invalid GCP service account JSON: expected a JSON object.".to_string());
+    };
+    let cred_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cred_type != "service_account" {
+        return Err(
+            "Invalid GCP service account JSON: 'type' must be \"service_account\".".to_string(),
+        );
+    }
+    let project_id = obj
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let client_email = obj
+        .get("client_email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let private_key = obj
+        .get("private_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let mut missing = Vec::new();
+    if project_id.is_empty() {
+        missing.push("project_id");
+    }
+    if client_email.is_empty() {
+        missing.push("client_email");
+    }
+    if private_key.is_empty() {
+        missing.push("private_key");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "Invalid GCP service account JSON: missing required {} field(s).",
+            missing.join(", ")
+        ));
+    }
+    Ok(ValidatedGcpCredentials {
+        project_id: project_id.to_string(),
+    })
+}
+
+pub fn validate_gcp_credentials_file(path: &Path) -> Result<ValidatedGcpCredentials, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read GCP service account JSON file: {e}"))?;
+    validate_gcp_credentials_json(&raw)
+}
 
 pub fn validate_idle_min(val: &str) -> Option<String> {
     let trimmed = val.trim();
@@ -680,5 +952,197 @@ mod tests {
                 "expected invalid tz: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn test_gcp_and_aws_config_validators_mirror_go_rules() {
+        // GCP_PROJECT & GCP_INSTANCE_NAME
+        for valid in ["", "my-gcp-project-123", "cloudrig-box"] {
+            assert!(validate_gcp_project(valid).is_none());
+            assert!(validate_gcp_instance_name(valid).is_none());
+        }
+        for invalid in [
+            "-leading-dash",
+            "proj/evil",
+            "proj\\evil",
+            "proj..evil",
+            "proj?x=1",
+            "proj#frag",
+            "proj\nnewline",
+            "proj\x07bell",
+        ] {
+            assert!(
+                validate_gcp_project(invalid).is_some(),
+                "expected invalid GCP_PROJECT: {invalid:?}"
+            );
+            assert!(
+                validate_gcp_instance_name(invalid).is_some(),
+                "expected invalid GCP_INSTANCE_NAME: {invalid:?}"
+            );
+        }
+
+        // GCP_CUSTOM_IMAGE
+        assert!(validate_gcp_custom_image("").is_none());
+        assert!(validate_gcp_custom_image("projects/my-proj/global/images/win11").is_none());
+        assert!(validate_gcp_custom_image("-flag").is_some());
+        assert!(validate_gcp_custom_image("img\nnext").is_some());
+
+        // AWS_INSTANCE_NAME
+        assert!(validate_aws_instance_name("").is_none());
+        assert!(validate_aws_instance_name("cloudrig-box").is_none());
+        assert!(validate_aws_instance_name("-flag").is_some());
+        assert!(validate_aws_instance_name(&"a".repeat(256)).is_some());
+        assert!(validate_aws_instance_name(&"a".repeat(255)).is_none());
+
+        // AWS_CUSTOM_AMI
+        for valid in ["", "ami-01234567", "ami-0123456789abcdef0"] {
+            assert!(
+                validate_aws_custom_ami(valid).is_none(),
+                "expected valid AMI: {valid}"
+            );
+        }
+        for invalid in [
+            "-ami-01234567",
+            "ami-1234567",
+            "ami-0123456789abcdef01",
+            "ami-ABCDEF01",
+            "not-an-ami",
+            "ami-01234567\n",
+        ] {
+            assert!(
+                validate_aws_custom_ami(invalid).is_some(),
+                "expected invalid AMI: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_host_and_streaming_validators_mirror_go_rules() {
+        // OWN_HOST & TAILSCALE_HOSTNAME
+        for valid in [
+            "",
+            "cloudrig-box",
+            "my-pc.tailnet.ts.net",
+            "192.168.1.50",
+            "100.64.0.1",
+            "[::1]",
+            "[fd7a:115c:a1e0::1]",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(
+                validate_own_host(valid).is_none(),
+                "expected valid host: {valid}"
+            );
+            assert!(
+                validate_tailscale_hostname(valid).is_none(),
+                "expected valid hostname: {valid}"
+            );
+        }
+        for invalid in [
+            "-badhost",
+            "bad_underscore",
+            "cloudrig_invalid host!",
+            "bad..host",
+            "bad-.host",
+            "[192.168.1.1]",
+            "host\nline",
+        ] {
+            assert!(
+                validate_own_host(invalid).is_some(),
+                "expected invalid host: {invalid:?}"
+            );
+            assert!(
+                validate_tailscale_hostname(invalid).is_some(),
+                "expected invalid hostname: {invalid:?}"
+            );
+        }
+
+        // GAME_RES
+        for valid in [
+            "auto",
+            "AUTO",
+            "640x480",
+            "1920x1080",
+            "3440X1440",
+            "7680x4320",
+        ] {
+            assert!(
+                validate_game_res(valid).is_none(),
+                "expected valid GAME_RES: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "639x480",
+            "640x479",
+            "7681x4320",
+            "7680x4321",
+            "01920x1080",
+            "1920x01080",
+            "1080p",
+            "1920x1080\n",
+        ] {
+            assert!(
+                validate_game_res(invalid).is_some(),
+                "expected invalid GAME_RES: {invalid:?}"
+            );
+        }
+
+        // GAME_FPS
+        for valid in ["24", "60", "144", "240"] {
+            assert!(validate_game_fps(valid).is_none());
+        }
+        for invalid in ["", "23", "241", "abc", "60\n"] {
+            assert!(validate_game_fps(invalid).is_some());
+        }
+
+        // GAME_BITRATE_KBPS
+        for valid in ["500", "20000", "150000"] {
+            assert!(validate_game_bitrate_kbps(valid).is_none());
+        }
+        for invalid in ["", "499", "0", "-100", "fast", "20000\n"] {
+            assert!(validate_game_bitrate_kbps(invalid).is_some());
+        }
+    }
+
+    #[test]
+    fn test_gcp_credentials_json_validation_never_echoes_private_key() {
+        let secret_marker = "SUPER_SECRET_PRIVATE_KEY_DO_NOT_LEAK";
+        let valid_json = format!(
+            r#"{{
+                "type": "service_account",
+                "project_id": "my-gcp-project",
+                "client_email": "cloudrig@my-gcp-project.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN PRIVATE KEY-----\n{secret_marker}\n-----END PRIVATE KEY-----\n"
+            }}"#
+        );
+        let validated =
+            validate_gcp_credentials_json(&valid_json).expect("valid service account JSON");
+        assert_eq!(validated.project_id, "my-gcp-project");
+
+        // Malformed JSON containing secret text must not echo secret
+        let malformed = format!("{{ \"private_key\": \"{secret_marker}\"");
+        let err = validate_gcp_credentials_json(&malformed).unwrap_err();
+        assert!(!err.contains(secret_marker));
+
+        // Non-service-account JSON
+        let wrong_type = format!(
+            r#"{{"type": "authorized_user", "project_id": "p", "client_email": "a@b", "private_key": "{secret_marker}"}}"#
+        );
+        let err = validate_gcp_credentials_json(&wrong_type).unwrap_err();
+        assert!(err.contains("service_account"));
+        assert!(!err.contains(secret_marker));
+
+        // Missing required keys
+        let missing_keys = r#"{"type": "service_account", "project_id": "p"}"#;
+        let err = validate_gcp_credentials_json(missing_keys).unwrap_err();
+        assert!(err.contains("client_email"));
+        assert!(err.contains("private_key"));
+
+        // Unreadable / nonexistent file
+        let err =
+            validate_gcp_credentials_file(Path::new("/nonexistent/path/to/service-account.json"))
+                .unwrap_err();
+        assert!(err.contains("Could not read GCP service account JSON file"));
     }
 }
