@@ -45,7 +45,10 @@ export component SafetyTab inherits VerticalLayout {
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
                 enabled: !AppState.busy && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
-                toggled => { AppLogic.toggle-auto-stop(self.checked); }
+                toggled => {
+                    AppState.safety-dirty = true;
+                    AppLogic.toggle-auto-stop(self.checked);
+                }
             }
             Text {
                 text: "When enabled, Start & Play waits for Moonlight to exit and stops your GCP/AWS VM within seconds.";

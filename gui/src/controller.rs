@@ -1612,20 +1612,11 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
             logic.on_toggle_auto_stop(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let val = if enabled { "1" } else { "0" };
-                    c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
-                    ui.global::<AppState>().set_auto_stop_on_exit(enabled);
-                    c.save_entries(
-                        &ui,
-                        "safety",
-                        "Auto-Stop setting",
-                        vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())],
-                        false,
-                    );
+                    let state = ui.global::<AppState>();
+                    state.set_auto_stop_on_exit(enabled);
+                    state.set_safety_dirty(true);
                 }
             });
         }
@@ -1901,20 +1892,13 @@ impl AppController {
                     state.set_game_res_index(idx);
                     if let Some(val) = Self::res_preset_from_index(idx) {
                         state.set_game_res(val.into());
-                        c.config.insert("GAME_RES".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
-                        c.sync_vm_specs(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Resolution",
-                            vec![("GAME_RES".into(), val.into())],
-                            false,
-                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
-                        c.sync_vm_specs(&ui);
                     }
+                    state.set_streaming_dirty(true);
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -1929,20 +1913,13 @@ impl AppController {
                     state.set_game_fps_index(idx);
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
-                        c.config.insert("GAME_FPS".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
-                        c.sync_vm_specs(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Frame Rate",
-                            vec![("GAME_FPS".into(), val.into())],
-                            false,
-                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
-                        c.sync_vm_specs(&ui);
                     }
+                    state.set_streaming_dirty(true);
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -1957,22 +1934,12 @@ impl AppController {
                     state.set_game_bitrate_index(idx);
                     if let Some(val) = Self::bitrate_preset_from_index(idx) {
                         state.set_game_bitrate_kbps(val.into());
-                        c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
                         c.push_ui_log(
                             &ui,
                             "ui",
                             format!("Bitrate preset selected: {mbps:.0} Mbps ({val} kbps)"),
-                        );
-                        c.sync_vm_specs(&ui);
-                        c.sync_cost_estimator(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Bitrate",
-                            vec![("GAME_BITRATE_KBPS".into(), val.into())],
-                            false,
                         );
                     } else {
                         let kbps: f64 = state
@@ -1984,9 +1951,10 @@ impl AppController {
                             format!("{:.1} Mbps", kbps / 1000.0).into(),
                         );
                         c.push_ui_log(&ui, "ui", "Bitrate set to Custom");
-                        c.sync_vm_specs(&ui);
-                        c.sync_cost_estimator(&ui);
                     }
+                    state.set_streaming_dirty(true);
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
                 }
             });
         }
@@ -9903,74 +9871,302 @@ exit /b 0\r\n",
     }
 
     #[test]
-    fn streaming_presets_save_non_custom_and_keep_custom_dirty() {
+    fn streaming_presets_mark_dirty_preserve_sibling_edits_and_survive_reload() {
         run_on_slint_thread(|ui| {
             let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
             AppController::bind_callbacks(&ui, &ctrl_rc);
             let state = ui.global::<AppState>();
             let logic = ui.global::<AppLogic>();
 
-            // Selecting a non-Custom preset persists via save_entries
+            // Seed persisted .env values in self.config and push to UI
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.config
+                    .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-old".into());
+                c.config.insert("GAME_RES".into(), "1920x1080".into());
+                c.config.insert("GAME_FPS".into(), "60".into());
+                c.config.insert("GAME_BITRATE_KBPS".into(), "20000".into());
+                c.push_config_to_ui(&ui);
+            }
+            assert!(!state.get_streaming_dirty());
+            assert!(!state.get_has_unsaved_changes());
+
+            // User edits sibling TAILSCALE_AUTH_KEY, then picks Resolution, FPS, and Bitrate presets
+            state.set_tailscale_auth_key("tskey-auth-new-unsaved".into());
             state.set_streaming_dirty(true);
-            let (tx, rx) = mpsc::channel();
+
             logic.invoke_select_game_res(3); // 2560x1440
+            logic.invoke_select_game_fps(3); // 120
+            logic.invoke_select_game_bitrate(4); // 30000
+
+            assert!(state.get_streaming_dirty());
+            assert!(state.get_has_unsaved_changes());
+            assert_eq!(state.get_game_res().as_str(), "2560x1440");
+            assert_eq!(state.get_game_fps().as_str(), "120");
+            assert_eq!(state.get_game_bitrate_kbps().as_str(), "30000");
+            assert_eq!(state.get_game_bitrate_mbps_label().as_str(), "30.0 Mbps");
+            assert!(state.get_spec_stream_text().as_str().contains("2560x1440"));
+            assert!(state.get_spec_stream_text().as_str().contains("120 FPS"));
+            assert!(state.get_spec_stream_text().as_str().contains("30.0 Mbps"));
+            assert!(state.get_monthly_egress_sub().as_str().contains("30 Mbps"));
+            assert_eq!(state.get_last_saved_section().as_str(), "");
+
+            // Must NOT mutate self.config early or dispatch single-key save_entries
+            {
+                let c = ctrl_rc.borrow();
+                assert_eq!(c.saving_config_count, 0);
+                assert!(!state.get_saving_config());
+                assert_eq!(
+                    c.config.get("GAME_RES").map(String::as_str),
+                    Some("1920x1080")
+                );
+                assert_eq!(c.config.get("GAME_FPS").map(String::as_str), Some("60"));
+                assert_eq!(
+                    c.config.get("GAME_BITRATE_KBPS").map(String::as_str),
+                    Some("20000")
+                );
+            }
+
+            // A background ConfigLoaded must NOT overwrite unsaved Tailscale key or preset edits
+            let mut incoming = BTreeMap::new();
+            incoming.insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-from-disk".into());
+            incoming.insert("GAME_RES".into(), "1280x720".into());
+            incoming.insert("GAME_FPS".into(), "30".into());
+            incoming.insert("GAME_BITRATE_KBPS".into(), "10000".into());
+            let (tx, rx) = mpsc::channel();
             {
                 let mut c = ctrl_rc.borrow_mut();
                 c.rx = Some(rx);
+                tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+                c.poll_events(&ui);
+            }
+            assert!(state.get_streaming_dirty());
+            assert_eq!(
+                state.get_tailscale_auth_key().as_str(),
+                "tskey-auth-new-unsaved"
+            );
+            assert_eq!(state.get_game_res().as_str(), "2560x1440");
+            assert_eq!(state.get_game_fps().as_str(), "120");
+            assert_eq!(state.get_game_bitrate_kbps().as_str(), "30000");
+
+            // Discard restores previous persisted .env values from self.config
+            ctrl_rc.borrow_mut().discard_unsaved_changes(&ui);
+            assert!(!state.get_streaming_dirty());
+            assert!(!state.get_has_unsaved_changes());
+            assert_eq!(state.get_tailscale_auth_key().as_str(), "tskey-auth-old");
+            assert_eq!(state.get_game_res().as_str(), "1920x1080");
+            assert_eq!(state.get_game_fps().as_str(), "60");
+            assert_eq!(state.get_game_bitrate_kbps().as_str(), "20000");
+
+            // Full-section save persists all Streaming keys and clears streaming-dirty on SettingsSaved
+            state.set_tailscale_auth_key("tskey-auth-final".into());
+            logic.invoke_select_game_res(3); // 2560x1440
+            logic.invoke_select_game_res(7); // Custom keeps dirty too
+            assert!(state.get_streaming_dirty());
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            let (tx2, rx2) = mpsc::channel();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.save_streaming_settings(&ui);
+                c.rx = Some(rx2);
+                assert_eq!(c.saving_config_count, 1);
+                assert_eq!(
+                    c.config.get("TAILSCALE_AUTH_KEY").map(String::as_str),
+                    Some("tskey-auth-final")
+                );
                 assert_eq!(
                     c.config.get("GAME_RES").map(String::as_str),
                     Some("2560x1440")
                 );
-                assert!(
-                    c.saving_config_count > 0,
-                    "preset selection must trigger save_entries"
-                );
-                assert!(state.get_saving_config());
             }
-
-            // SettingsSaved for section "streaming" clears streaming-dirty
-            tx.send(BackendEvent::SettingsSaved {
+            tx2.send(BackendEvent::SettingsSaved {
                 section: "streaming".into(),
                 ok: true,
-                message: "Stream Resolution saved to .env".into(),
-                detail: "GAME_RES=2560x1440".into(),
+                message: "Streaming settings saved to .env".into(),
+                detail: "Saved".into(),
                 refresh_cloud: false,
             })
             .unwrap();
             ctrl_rc.borrow_mut().poll_events(&ui);
             assert!(!state.get_streaming_dirty());
+            assert_eq!(state.get_last_saved_section().as_str(), "streaming");
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
-            assert!(!state.get_saving_config());
-            assert!(!state.get_busy());
+        });
+    }
 
-            // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_res(7); // Custom
+    #[test]
+    fn auto_stop_toggle_marks_safety_dirty_preserves_sibling_edits_and_survives_reload() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Seed persisted .env values in self.config and push to UI
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), "1".into());
+                c.config.insert("GAME_IDLE_MIN".into(), "15".into());
+                c.config.insert("GAME_MAX_SESSION_HOURS".into(), "6".into());
+                c.push_config_to_ui(&ui);
+            }
+            assert!(state.get_auto_stop_on_exit());
+            assert!(!state.get_safety_dirty());
+
+            // User edits Layer 2 inputs, then toggles Layer 1 auto-stop
+            state.set_game_idle_min("45".into());
+            state.set_game_max_session_hours("10".into());
+            state.set_safety_dirty(true);
+
+            logic.invoke_toggle_auto_stop(false);
+
+            assert!(!state.get_auto_stop_on_exit());
+            assert!(state.get_safety_dirty());
+            assert!(state.get_has_unsaved_changes());
+            assert_eq!(state.get_last_saved_section().as_str(), "");
+
+            // Must NOT mutate self.config early or dispatch single-key save_entries
+            {
+                let c = ctrl_rc.borrow();
+                assert_eq!(c.saving_config_count, 0);
+                assert!(!state.get_saving_config());
+                assert_eq!(
+                    c.config.get("GAME_AUTO_STOP_ON_EXIT").map(String::as_str),
+                    Some("1")
+                );
+            }
+
+            // A background ConfigLoaded must NOT overwrite unsaved Layer 1 or Layer 2 edits
+            let mut incoming = BTreeMap::new();
+            incoming.insert("GAME_AUTO_STOP_ON_EXIT".into(), "1".into());
+            incoming.insert("GAME_IDLE_MIN".into(), "20".into());
+            incoming.insert("GAME_MAX_SESSION_HOURS".into(), "4".into());
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.rx = Some(rx);
+                tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+                c.poll_events(&ui);
+            }
+            assert!(state.get_safety_dirty());
+            assert!(!state.get_auto_stop_on_exit());
+            assert_eq!(state.get_game_idle_min().as_str(), "45");
+            assert_eq!(state.get_game_max_session_hours().as_str(), "10");
+
+            // Discard restores previous persisted .env values from self.config
+            ctrl_rc.borrow_mut().discard_unsaved_changes(&ui);
+            assert!(!state.get_safety_dirty());
+            assert!(state.get_auto_stop_on_exit());
+            assert_eq!(state.get_game_idle_min().as_str(), "15");
+            assert_eq!(state.get_game_max_session_hours().as_str(), "6");
+
+            // Full-section save validates and persists all Safety keys together
+            state.set_game_idle_min("30".into());
+            state.set_game_max_session_hours("8".into());
+            logic.invoke_toggle_auto_stop(false);
+            assert!(state.get_safety_dirty());
+
+            let (tx2, rx2) = mpsc::channel();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.save_safety_settings(&ui);
+                c.rx = Some(rx2);
+                assert_eq!(c.saving_config_count, 1);
+                assert_eq!(
+                    c.config.get("GAME_AUTO_STOP_ON_EXIT").map(String::as_str),
+                    Some("0")
+                );
+                assert_eq!(
+                    c.config.get("GAME_IDLE_MIN").map(String::as_str),
+                    Some("30")
+                );
+                assert_eq!(
+                    c.config.get("GAME_MAX_SESSION_HOURS").map(String::as_str),
+                    Some("8")
+                );
+            }
+            tx2.send(BackendEvent::SettingsSaved {
+                section: "safety".into(),
+                ok: true,
+                message: "Safety settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert!(!state.get_safety_dirty());
+            assert_eq!(state.get_last_saved_section().as_str(), "safety");
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+        });
+    }
+
+    #[test]
+    fn unsaved_preset_or_auto_stop_triggers_guards_and_pre_action_autosave() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            state.set_active_tab(5);
+            state.set_config_section(0);
+
+            // Picking a stream preset triggers tab, section, and provider navigation guards
+            logic.invoke_select_game_res(3); // 2560x1440
             assert!(state.get_streaming_dirty());
-            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            assert!(state.get_has_unsaved_changes());
 
-            // Bitrate preset also triggers save_entries
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_bitrate(4); // 30000
-            assert_eq!(
-                ctrl_rc
-                    .borrow()
-                    .config
-                    .get("GAME_BITRATE_KBPS")
-                    .map(String::as_str),
-                Some("30000")
-            );
-            assert!(ctrl_rc.borrow().saving_config_count > 0);
+            ctrl_rc.borrow_mut().request_tab_switch(&ui, 0);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+            state.set_unsaved_modal_open(false);
+            ctrl_rc.borrow_mut().pending_nav = None;
 
-            // FPS preset also triggers save_entries
-            ctrl_rc.borrow_mut().finish_save_settings();
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_fps(3); // 120
-            assert_eq!(
-                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
-                Some("120")
-            );
-            assert!(ctrl_rc.borrow().saving_config_count > 0);
+            ctrl_rc.borrow_mut().request_config_section(&ui, 1);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_config_section(), 0);
+            state.set_unsaved_modal_open(false);
+            ctrl_rc.borrow_mut().pending_nav = None;
+
+            ctrl_rc.borrow_mut().select_provider(&ui, Provider::Aws);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(ctrl_rc.borrow().provider, Provider::Gcp);
+            state.set_unsaved_modal_open(false);
+            ctrl_rc.borrow_mut().pending_nav = None;
+
+            // Discard clears guard; toggling auto-stop alone triggers pre-action auto-save
+            ctrl_rc.borrow_mut().discard_unsaved_changes(&ui);
+            assert!(!state.get_has_unsaved_changes());
+
+            logic.invoke_toggle_auto_stop(false);
+            assert!(state.get_safety_dirty());
+            assert!(state.get_has_unsaved_changes());
+
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.start_action(&ui, vec!["gcp".into(), "up".into()], "Start & Play");
+                c.rx = Some(rx);
+                assert_eq!(c.saving_config_count, 1);
+                assert!(c.pending_action.is_some());
+                assert_eq!(
+                    c.config.get("GAME_AUTO_STOP_ON_EXIT").map(String::as_str),
+                    Some("0")
+                );
+            }
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert!(!state.get_safety_dirty());
+            assert!(ctrl_rc.borrow().action_in_flight);
         });
     }
 
