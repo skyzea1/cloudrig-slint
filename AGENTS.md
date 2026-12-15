@@ -147,8 +147,9 @@ Every push to `main` cuts an automated versioned Windows release (with patch/min
 1. **Update `CHANGELOG.md` (Required for every release):**
    - Add a dated top entry matching the upcoming release tag (`## [vX.Y.Z](https://github.com/skyzea1/cloudrig-slint/releases/tag/vX.Y.Z) — YYYY-MM-DD`) summarizing all new features, security fixes, refactors, and CI/build changes included in the release.
    - Never delete or rewrite historical entries.
-2. **Update `README.md` (Whenever needed):**
-   - Update `README.md` whenever a release adds or changes CLI commands, GUI tabs/features, security/updater behavior, architecture packages, or toolchain requirements (e.g., Go/Rust versions or build steps).
+2. **Keep `README.md` Concise & User-Facing (Put Deep Dives in `docs/`):**
+   - Keep `README.md` concise and user-facing (high-level features, Quick Start, 3-Layer Cost Protection summary table, everyday CLI quick reference, and doc links only).
+   - Put wave/PR implementation details in `CHANGELOG.md` and the relevant `docs/*.md` files ([docs/CLI.md](docs/CLI.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY.md](docs/SECURITY.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/VM_TRANSITIONS_AND_STORAGE.md](docs/VM_TRANSITIONS_AND_STORAGE.md))—never append internal implementation details, struct/function names, or raw env-var lists to `README.md`.
 3. **Keep `AGENTS.md` aligned:**
    - Update verification commands or guardrails here whenever `.github/workflows/windows-build.yml` or `lefthook.yml` checks change.
 
