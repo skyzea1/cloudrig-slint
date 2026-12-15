@@ -32,8 +32,11 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler              = handleGCP
+	awsHandler              = handleAWS
+	awsDeleteInstance       = aws.DeleteInstance
+	awsDeleteInstanceByID   = aws.DeleteInstanceByID
+	awsDeleteRelatedVolumes = aws.DeleteRelatedVolumes
 )
 
 func main() {
@@ -1474,21 +1477,22 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		var delErr error
 		if flags.InstanceID != "" {
-			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
+			delErr = awsDeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
 		} else {
-			delErr = aws.DeleteInstance(ctx, env, flags.IncludeAll)
+			delErr = awsDeleteInstance(ctx, env, flags.IncludeAll)
 		}
 		if delErr != nil {
 			out.Fail(delErr)
 			return 1
 		}
 		if flags.IncludeAll {
-			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			n, err := awsDeleteRelatedVolumes(ctx, env)
 			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
 			}
 			if err != nil {
-				out.Warn("Could not delete related EBS volumes: " + err.Error())
+				out.Fail(fmt.Errorf("could not delete related EBS volumes: %w", err))
+				return 1
 			}
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")

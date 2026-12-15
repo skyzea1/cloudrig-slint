@@ -850,20 +850,79 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		}
 	}
 
+	var (
+		launchedInstID          string
+		launchedSpotReqID       string
+		launchedAZ              string
+		createdGamesVolID       string
+		attachedCreatedGamesVol bool
+	)
+	var runResp struct {
+		Instances []struct {
+			InstanceId            string `json:"InstanceId"`
+			SpotInstanceRequestId string `json:"SpotInstanceRequestId"`
+			Placement             struct {
+				AvailabilityZone string `json:"AvailabilityZone"`
+			} `json:"Placement"`
+		} `json:"Instances"`
+	}
+	runParseErr := json.Unmarshal(runRaw, &runResp)
+	if runParseErr == nil && len(runResp.Instances) > 0 {
+		launchedInstID = strings.TrimSpace(runResp.Instances[0].InstanceId)
+		launchedSpotReqID = strings.TrimSpace(runResp.Instances[0].SpotInstanceRequestId)
+		launchedAZ = strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
+	}
+
+	rollback := func(primaryErr error) error {
+		rbCtx := ctx
+		var rbCancel context.CancelFunc
+		if ctx.Err() != nil {
+			rbCtx, rbCancel = context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+			defer rbCancel()
+		}
+
+		var rbErrs []error
+		if launchedSpotReqID != "" {
+			if _, err := runAWS(rbCtx, region, "ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", launchedSpotReqID); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback: cancel spot instance request %s: %w", launchedSpotReqID, err))
+			}
+		}
+
+		terminated := false
+		if launchedInstID != "" && ValidateInstanceID(launchedInstID) == nil {
+			if _, err := runAWS(rbCtx, region, "ec2", "terminate-instances", "--instance-ids", launchedInstID); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback: terminate instance %s: %w", launchedInstID, err))
+			} else {
+				terminated = true
+			}
+		}
+
+		if createdGamesVolID != "" {
+			if attachedCreatedGamesVol && terminated {
+				if _, err := runAWS(rbCtx, region, "ec2", "wait", "instance-terminated", "--instance-ids", launchedInstID); err != nil {
+					rbErrs = append(rbErrs, fmt.Errorf("rollback: wait for instance %s termination before deleting games volume %s: %w", launchedInstID, createdGamesVolID, err))
+				}
+			}
+			if _, err := runAWS(rbCtx, region, "ec2", "delete-volume", "--volume-id", createdGamesVolID); err != nil && !isVolumeNotFoundErr(err) {
+				rbErrs = append(rbErrs, fmt.Errorf("rollback: delete created games volume %s: %w", createdGamesVolID, err))
+			}
+		}
+
+		if len(rbErrs) == 0 {
+			return primaryErr
+		}
+		return errors.Join(append([]error{primaryErr}, rbErrs...)...)
+	}
+
 	if gamesDiskGB > 0 {
-		var runResp struct {
-			Instances []struct {
-				InstanceId string `json:"InstanceId"`
-				Placement  struct {
-					AvailabilityZone string `json:"AvailabilityZone"`
-				} `json:"Placement"`
-			} `json:"Instances"`
+		if runParseErr != nil {
+			return fmt.Errorf("parse launched EC2 instance for games volume attachment: %w", runParseErr)
 		}
-		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 {
-			return fmt.Errorf("parse launched EC2 instance for games volume attachment: %w", err)
+		if len(runResp.Instances) == 0 {
+			return fmt.Errorf("parse launched EC2 instance for games volume attachment: empty Instances response")
 		}
-		instID := strings.TrimSpace(runResp.Instances[0].InstanceId)
-		az := strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
+		instID := launchedInstID
+		az := launchedAZ
 		if err := ValidateInstanceID(instID); err != nil {
 			return err
 		}
@@ -872,16 +931,18 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		if existingGamesVol != nil {
 			volID = strings.TrimSpace(existingGamesVol.VolumeID)
 			if err := ValidateVolumeID(volID); err != nil {
-				return err
+				return rollback(err)
 			}
 			if existingGamesVol.SizeGB > 0 && gamesDiskGB > existingGamesVol.SizeGB {
-				_, _ = runAWS(ctx, region, "ec2", "modify-volume",
+				if _, err := runAWS(ctx, region, "ec2", "modify-volume",
 					"--volume-id", volID,
-					"--size", fmt.Sprintf("%d", gamesDiskGB))
+					"--size", fmt.Sprintf("%d", gamesDiskGB)); err != nil {
+					return rollback(fmt.Errorf("resize persistent games volume %s to %d GB: %w", volID, gamesDiskGB, err))
+				}
 			}
 		} else {
 			if err := ValidateAvailabilityZone(az); err != nil {
-				return fmt.Errorf("launched EC2 instance %s did not report a valid AvailabilityZone for games volume creation: %w", instID, err)
+				return rollback(fmt.Errorf("launched EC2 instance %s did not report a valid AvailabilityZone for games volume creation: %w", instID, err))
 			}
 			gamesTagsJSON, err := json.Marshal([]tagSpecification{
 				{
@@ -893,7 +954,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 				},
 			})
 			if err != nil {
-				return fmt.Errorf("encode games volume tag specifications: %w", err)
+				return rollback(fmt.Errorf("encode games volume tag specifications: %w", err))
 			}
 			volRaw, err := runAWS(ctx, region, "ec2", "create-volume",
 				"--availability-zone", az,
@@ -902,32 +963,39 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 				"--tag-specifications", string(gamesTagsJSON),
 			)
 			if err != nil {
-				return fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err)
+				return rollback(fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err))
 			}
 			var volResp struct {
 				VolumeId string `json:"VolumeId"`
 			}
-			if err := json.Unmarshal(volRaw, &volResp); err != nil || volResp.VolumeId == "" {
-				return fmt.Errorf("parse created games volume %q: %w", gamesVolName, err)
+			if err := json.Unmarshal(volRaw, &volResp); err != nil {
+				return rollback(fmt.Errorf("parse created games volume %q: %w", gamesVolName, err))
+			}
+			if strings.TrimSpace(volResp.VolumeId) == "" {
+				return rollback(fmt.Errorf("parse created games volume %q: empty VolumeId response", gamesVolName))
 			}
 			volID = strings.TrimSpace(volResp.VolumeId)
 			if err := ValidateVolumeID(volID); err != nil {
-				return err
+				return rollback(err)
 			}
+			createdGamesVolID = volID
 			if _, err := runAWS(ctx, region, "ec2", "wait", "volume-available", "--volume-ids", volID); err != nil {
-				return fmt.Errorf("wait for games volume %s to become available: %w", volID, err)
+				return rollback(fmt.Errorf("wait for games volume %s to become available: %w", volID, err))
 			}
 		}
 
 		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
-			return fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err)
+			return rollback(fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err))
 		}
 		if _, err := runAWS(ctx, region, "ec2", "attach-volume",
 			"--volume-id", volID,
 			"--instance-id", instID,
 			"--device", "/dev/sdf",
 		); err != nil {
-			return fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
+			return rollback(fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err))
+		}
+		if createdGamesVolID != "" {
+			attachedCreatedGamesVol = true
 		}
 		modifyBDMJSON, err := json.Marshal([]blockDeviceMapping{
 			{
@@ -938,27 +1006,22 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("encode games volume block device mapping: %w", err)
+			return rollback(fmt.Errorf("encode games volume block device mapping: %w", err))
 		}
 		if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
 			"--instance-id", instID,
 			"--block-device-mappings", string(modifyBDMJSON),
 		); err != nil {
-			return fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
+			return rollback(fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err))
 		}
 	}
 
 	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
-		var runResp struct {
-			Instances []struct {
-				InstanceId string `json:"InstanceId"`
-			} `json:"Instances"`
-		}
-		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+		if runParseErr != nil || len(runResp.Instances) == 0 || launchedInstID == "" {
 			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
 		}
-		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
-			return fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", runResp.Instances[0].InstanceId, err)
+		if err := EnsureDailyStopSchedule(ctx, env, launchedInstID); err != nil {
+			return rollback(fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", launchedInstID, err))
 		}
 	}
 	return nil
@@ -1242,10 +1305,15 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 }
 
 // DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes
-// in the region as well as any detached volumes recorded from terminated instances.
+// belonging to the configured instance (Name=<instance> or Name=<instance>-games)
+// as well as any detached volumes recorded from terminated instances.
 func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	if err := ValidateRegion(region); err != nil {
+		return 0, err
+	}
+	name := strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	if err := ValidateInstanceName(name); err != nil {
 		return 0, err
 	}
 
@@ -1278,6 +1346,7 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs .
 	filtersJSON, err := json.Marshal([]ec2Filter{
 		{Name: "status", Values: []string{"available"}},
 		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
+		{Name: "tag:Name", Values: []string{name, GamesVolumeName(name)}},
 	})
 	if err != nil {
 		errs = append(errs, fmt.Errorf("encode volume filters: %w", err))

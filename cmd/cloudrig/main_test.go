@@ -449,6 +449,72 @@ func TestRunTopLevelStopAndDestroyForwardFlags(t *testing.T) {
 	})
 }
 
+func TestHandleAWSDestroyIncludeDisksVolumeErrorFails(t *testing.T) {
+	origDeleteInstance := awsDeleteInstance
+	origDeleteInstanceByID := awsDeleteInstanceByID
+	origDeleteRelatedVolumes := awsDeleteRelatedVolumes
+	t.Cleanup(func() {
+		awsDeleteInstance = origDeleteInstance
+		awsDeleteInstanceByID = origDeleteInstanceByID
+		awsDeleteRelatedVolumes = origDeleteRelatedVolumes
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+
+	t.Run("returns exit code 1 and emits failure event on volume cleanup error", func(t *testing.T) {
+		awsDeleteInstance = func(ctx context.Context, env *config.Env, waitTerminated bool) error {
+			if !waitTerminated {
+				t.Fatalf("expected waitTerminated=true with --include-disks")
+			}
+			return nil
+		}
+		awsDeleteRelatedVolumes = func(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
+			return 1, fmt.Errorf("delete volume vol-0123456789abcdef0: UnauthorizedOperation")
+		}
+
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		rc := handleAWS(context.Background(), env, []string{"destroy", "--include-disks"}, out)
+		if rc != 1 {
+			t.Fatalf("handleAWS(destroy --include-disks) rc = %d, want 1", rc)
+		}
+		errOut := stderr.String()
+		if !strings.Contains(errOut, `"id":"aws-destroy-vol"`) {
+			t.Fatalf("expected deleted volume count event before failure, got: %s", errOut)
+		}
+		if !strings.Contains(errOut, `"t":"error"`) || !strings.Contains(errOut, "UnauthorizedOperation") {
+			t.Fatalf("expected failure event mentioning volume error, got: %s", errOut)
+		}
+		if strings.Contains(errOut, `"id":"aws-destroy","state":"ok"`) {
+			t.Fatalf("must not emit final aws-destroy ok event on volume cleanup failure, got: %s", errOut)
+		}
+	})
+
+	t.Run("returns exit code 0 when volume cleanup succeeds", func(t *testing.T) {
+		awsDeleteInstance = func(ctx context.Context, env *config.Env, waitTerminated bool) error {
+			return nil
+		}
+		awsDeleteRelatedVolumes = func(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
+			return 2, nil
+		}
+
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		rc := handleAWS(context.Background(), env, []string{"destroy", "--include-disks"}, out)
+		if rc != 0 {
+			t.Fatalf("handleAWS(destroy --include-disks) rc = %d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), `"id":"aws-destroy","state":"ok"`) {
+			t.Fatalf("expected aws-destroy ok event, got: %s", stderr.String())
+		}
+	})
+}
+
 func TestRunDispatchAndBuiltins(t *testing.T) {
 	ctx := context.Background()
 

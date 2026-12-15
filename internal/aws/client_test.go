@@ -2432,3 +2432,353 @@ func TestRedactAWSArgs(t *testing.T) {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
 	}
 }
+
+func TestDeleteRelatedVolumesScopedToInstanceName(t *testing.T) {
+	const (
+		volTargetRoot  = "vol-0000000000001001"
+		volTargetGames = "vol-0000000000001002"
+		volOtherVM     = "vol-0000000000001003"
+	)
+
+	var (
+		gotFilters []ec2Filter
+		deletedIDs []string
+	)
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters in %v", args)
+			}
+			if err := json.Unmarshal([]byte(rawFilters), &gotFilters); err != nil {
+				t.Fatalf("unmarshal --filters %q: %v", rawFilters, err)
+			}
+			// Simulate AWS filtering by tag:Name alongside status=available and tag:ManagedBy=cloudrig-slint.
+			var nameValues []string
+			for _, f := range gotFilters {
+				if f.Name == "tag:Name" {
+					nameValues = f.Values
+				}
+			}
+			allVols := []struct {
+				id   string
+				name string
+			}{
+				{id: volTargetRoot, name: "rig-alpha"},
+				{id: volTargetGames, name: "rig-alpha-games"},
+				{id: volOtherVM, name: "rig-beta-games"},
+			}
+			var matched []map[string]string
+			for _, v := range allVols {
+				if len(nameValues) == 0 || slices.Contains(nameValues, v.name) {
+					matched = append(matched, map[string]string{"VolumeId": v.id})
+				}
+			}
+			b, err := json.Marshal(map[string]any{"Volumes": matched})
+			if err != nil {
+				t.Fatalf("marshal volumes response: %v", err)
+			}
+			return b, nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			deletedIDs = append(deletedIDs, args[slices.Index(args, "--volume-id")+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	env := testAWSEnv(map[string]string{"AWS_INSTANCE_NAME": "rig-alpha"})
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted count = %d, want 2", n)
+	}
+	wantDeleted := []string{volTargetRoot, volTargetGames}
+	if !slices.Equal(deletedIDs, wantDeleted) {
+		t.Fatalf("deleted volume IDs = %v, want %v (other instance volume %s must remain untouched)", deletedIDs, wantDeleted, volOtherVM)
+	}
+
+	wantFilters := []ec2Filter{
+		{Name: "status", Values: []string{"available"}},
+		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
+		{Name: "tag:Name", Values: []string{"rig-alpha", GamesVolumeName("rig-alpha")}},
+	}
+	for _, want := range wantFilters {
+		found := false
+		for _, got := range gotFilters {
+			if got.Name == want.Name && slices.Equal(got.Values, want.Values) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected filter %+v in describe-volumes filters %+v", want, gotFilters)
+		}
+	}
+}
+
+func TestDeleteRelatedVolumesRejectsInvalidInstanceNameBeforeQuery(t *testing.T) {
+	called := false
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		called = true
+		return []byte(`{}`), nil
+	})
+
+	for _, badName := range []string{"", "   ", "--bad-name"} {
+		n, err := DeleteRelatedVolumes(context.Background(), testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME": badName,
+		}))
+		if err == nil {
+			t.Fatalf("DeleteRelatedVolumes(name=%q) expected error, got nil", badName)
+		}
+		if n != 0 {
+			t.Fatalf("DeleteRelatedVolumes(name=%q) deleted = %d, want 0", badName, n)
+		}
+	}
+	if called {
+		t.Fatal("AWS CLI must not be called when AWS_INSTANCE_NAME is invalid")
+	}
+}
+
+func TestCreateInstanceWithOptionsModifyVolumeErrorRollsBackWithoutDeletingExistingVolume(t *testing.T) {
+	const (
+		existingVolID = "vol-0123456789abcdef9"
+		launchedID    = "i-0123456789abcdef9"
+		spotReqID     = "sir-rollback01"
+	)
+
+	var order []string
+	var deletedVols []string
+	modifyErr := errors.New("VolumeModificationRateExceeded")
+
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 {
+			order = append(order, args[0]+" "+args[1])
+		}
+		key := strings.Join(args[:2], " ")
+		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
+		case "ssm get-parameter":
+			return []byte("ami-0123456789abcdef0\n"), nil
+		case "ec2 describe-volumes":
+			return []byte(`{"Volumes":[{"VolumeId":"` + existingVolID + `","AvailabilityZone":"ap-southeast-1a","Size":100}]}`), nil
+		case "ec2 run-instances":
+			return []byte(`{"Instances":[{"InstanceId":"` + launchedID + `","SpotInstanceRequestId":"` + spotReqID + `","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+		case "ec2 modify-volume":
+			return nil, modifyErr
+		case "ec2 cancel-spot-instance-requests":
+			if !slices.Contains(args, spotReqID) {
+				t.Fatalf("expected spot request %s in cancel args: %v", spotReqID, args)
+			}
+			return []byte(`{}`), nil
+		case "ec2 terminate-instances":
+			if !slices.Contains(args, launchedID) {
+				t.Fatalf("expected instance %s in terminate args: %v", launchedID, args)
+			}
+			return []byte(`{}`), nil
+		case "ec2 delete-volume":
+			deletedVols = append(deletedVols, args[slices.Index(args, "--volume-id")+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected aws call: %v", args)
+			return nil, nil
+		}
+	})
+
+	env := testAWSEnv(map[string]string{
+		"AWS_GAMES_DISK_GB": "200",
+		"AWS_SPOT":          "1",
+		"VM_OS_MODE":        "linux",
+	})
+
+	err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+	if err == nil {
+		t.Fatal("expected error when ec2 modify-volume fails, got nil")
+	}
+	if !errors.Is(err, modifyErr) {
+		t.Fatalf("expected error to wrap modify-volume error, got: %v", err)
+	}
+	if len(deletedVols) != 0 {
+		t.Fatalf("pre-existing games volume must never be deleted on rollback, deleted: %v", deletedVols)
+	}
+	cancelIdx := slices.Index(order, "ec2 cancel-spot-instance-requests")
+	termIdx := slices.Index(order, "ec2 terminate-instances")
+	if cancelIdx < 0 || termIdx < 0 || cancelIdx > termIdx {
+		t.Fatalf("expected cancel-spot-instance-requests before terminate-instances, order=%v", order)
+	}
+}
+
+func TestCreateInstanceWithOptionsRollsBackNewVolumeOnAttachAndModifyAttrFailures(t *testing.T) {
+	const (
+		newVolID   = "vol-0123456789abcd01"
+		launchedID = "i-0123456789abcd01"
+		spotReqID  = "sir-rollback02"
+	)
+
+	cases := []struct {
+		name           string
+		failOp         string
+		wantWaitTerm   bool
+		wantErrContain string
+	}{
+		{
+			name:           "attach-volume failure",
+			failOp:         "ec2 attach-volume",
+			wantWaitTerm:   false,
+			wantErrContain: "attach persistent games volume",
+		},
+		{
+			name:           "modify-instance-attribute failure",
+			failOp:         "ec2 modify-instance-attribute",
+			wantWaitTerm:   true,
+			wantErrContain: "preserve persistent games volume",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				order       []string
+				deletedVols []string
+				sawWaitTerm bool
+			)
+			opErr := errors.New("simulated " + tc.failOp + " failure")
+
+			withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+				key := strings.Join(args[:2], " ")
+				order = append(order, key)
+				if key == tc.failOp {
+					return nil, opErr
+				}
+				switch key {
+				case "ec2 describe-instances":
+					return []byte(`{"Reservations":[]}`), nil
+				case "ec2 describe-instance-type-offerings":
+					return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+				case "ssm get-parameter":
+					return []byte("ami-0123456789abcdef0\n"), nil
+				case "ec2 describe-volumes":
+					return []byte(`{"Volumes":[]}`), nil
+				case "ec2 run-instances":
+					return []byte(`{"Instances":[{"InstanceId":"` + launchedID + `","SpotInstanceRequestId":"` + spotReqID + `","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+				case "ec2 create-volume":
+					return []byte(`{"VolumeId":"` + newVolID + `"}`), nil
+				case "ec2 wait":
+					if len(args) >= 3 && args[2] == "instance-terminated" {
+						sawWaitTerm = true
+					}
+					return []byte(`{}`), nil
+				case "ec2 attach-volume", "ec2 modify-instance-attribute":
+					return []byte(`{}`), nil
+				case "ec2 cancel-spot-instance-requests":
+					if !slices.Contains(args, spotReqID) {
+						t.Fatalf("expected spot request %s in cancel args: %v", spotReqID, args)
+					}
+					return []byte(`{}`), nil
+				case "ec2 terminate-instances":
+					if !slices.Contains(args, launchedID) {
+						t.Fatalf("expected instance %s in terminate args: %v", launchedID, args)
+					}
+					return []byte(`{}`), nil
+				case "ec2 delete-volume":
+					deletedVols = append(deletedVols, args[slices.Index(args, "--volume-id")+1])
+					return []byte(`{}`), nil
+				default:
+					t.Fatalf("unexpected aws call: %v", args)
+					return nil, nil
+				}
+			})
+
+			env := testAWSEnv(map[string]string{
+				"AWS_GAMES_DISK_GB": "100",
+				"AWS_SPOT":          "1",
+				"VM_OS_MODE":        "linux",
+			})
+
+			err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+			if err == nil {
+				t.Fatalf("expected error when %s fails, got nil", tc.failOp)
+			}
+			if !errors.Is(err, opErr) || !strings.Contains(err.Error(), tc.wantErrContain) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(deletedVols, []string{newVolID}) {
+				t.Fatalf("deleted volumes = %v, want [%s]", deletedVols, newVolID)
+			}
+			if sawWaitTerm != tc.wantWaitTerm {
+				t.Fatalf("sawWaitTerm = %v, want %v", sawWaitTerm, tc.wantWaitTerm)
+			}
+			cancelIdx := slices.Index(order, "ec2 cancel-spot-instance-requests")
+			termIdx := slices.Index(order, "ec2 terminate-instances")
+			delIdx := slices.Index(order, "ec2 delete-volume")
+			if cancelIdx < 0 || termIdx < 0 || delIdx < 0 || cancelIdx > termIdx || termIdx > delIdx {
+				t.Fatalf("expected cancel -> terminate -> delete-volume order, got %v", order)
+			}
+		})
+	}
+}
+
+func TestCreateInstanceWithOptionsJoinsPrimaryAndRollbackErrors(t *testing.T) {
+	const (
+		newVolID   = "vol-0123456789abcd02"
+		launchedID = "i-0123456789abcd02"
+	)
+
+	attachErr := errors.New("AttachmentLimitExceeded")
+	terminateErr := errors.New("UnauthorizedOperation: TerminateInstances")
+	deleteVolErr := errors.New("UnauthorizedOperation: DeleteVolume")
+
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		key := strings.Join(args[:2], " ")
+		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
+		case "ec2 describe-instance-type-offerings":
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+		case "ssm get-parameter":
+			return []byte("ami-0123456789abcdef0\n"), nil
+		case "ec2 describe-volumes":
+			return []byte(`{"Volumes":[]}`), nil
+		case "ec2 run-instances":
+			return []byte(`{"Instances":[{"InstanceId":"` + launchedID + `","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+		case "ec2 create-volume":
+			return []byte(`{"VolumeId":"` + newVolID + `"}`), nil
+		case "ec2 wait":
+			return []byte(`{}`), nil
+		case "ec2 attach-volume":
+			return nil, attachErr
+		case "ec2 terminate-instances":
+			return nil, terminateErr
+		case "ec2 delete-volume":
+			return nil, deleteVolErr
+		default:
+			t.Fatalf("unexpected aws call: %v", args)
+			return nil, nil
+		}
+	})
+
+	env := testAWSEnv(map[string]string{
+		"AWS_GAMES_DISK_GB": "100",
+		"AWS_SPOT":          "0",
+		"VM_OS_MODE":        "linux",
+	})
+
+	err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+	if err == nil {
+		t.Fatal("expected joined error, got nil")
+	}
+	if !errors.Is(err, attachErr) {
+		t.Fatalf("expected joined error to include attachErr, got: %v", err)
+	}
+	if !errors.Is(err, terminateErr) {
+		t.Fatalf("expected joined error to include terminateErr, got: %v", err)
+	}
+	if !errors.Is(err, deleteVolErr) {
+		t.Fatalf("expected joined error to include deleteVolErr, got: %v", err)
+	}
+}
