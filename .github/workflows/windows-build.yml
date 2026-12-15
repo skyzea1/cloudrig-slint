@@ -19,6 +19,7 @@ jobs:
   verify:
     name: Verify Go & Rust
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -75,6 +76,7 @@ jobs:
     needs: [verify]
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -395,6 +397,7 @@ jobs:
     needs: [build-windows]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
 
