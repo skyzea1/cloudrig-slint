@@ -1,58 +1,29 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Section, InsetPanel, InlineStatus, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
-    // 3-Layer Cost Protection Card
-    Card {
+    // 3-Layer Cost Protection Section
+    Section {
         accessible-title: "3-Layer Cost Protection (Zero Surprise Bills)";
+        show-divider: true;
 
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            SectionHeading {
-                text: "3-Layer Cost Protection (Zero Surprise Bills)";
-                level: 2;
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-                if AppState.safety-dirty : StatusPill {
-                    text: "● Unsaved";
-                    accent: Theme.accent-amber;
-                    bg: Theme.accent-amber-soft;
-                }
-                if !AppState.safety-dirty && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : StatusPill {
-                    text: "✓ Saved";
-                    accent: Theme.accent-green;
-                    bg: Theme.accent-green-soft;
-                }
-            }
+        SectionHeading {
+            text: "3-Layer Cost Protection (Zero Surprise Bills)";
+            level: 2;
         }
 
         // Layer 1
-        VerticalLayout {
-            spacing: 4px;
-            alignment: start;
-
-            CheckBox {
-                height: 28px;
-                text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
-                enabled: !AppState.busy && AppState.backend-ok;
-                checked <=> AppState.auto-stop-on-exit;
-                toggled => { AppLogic.toggle-auto-stop(self.checked); }
-            }
-            Text {
-                text: "When enabled, Start & Play waits for Moonlight to exit and stops your GCP/AWS VM within seconds.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
+        CheckBox {
+            height: 28px;
+            text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
+            enabled: !AppState.busy && AppState.backend-ok;
+            checked <=> AppState.auto-stop-on-exit;
+            toggled => { AppLogic.toggle-auto-stop(self.checked); }
         }
 
         Divider { }
@@ -69,7 +40,7 @@ export component SafetyTab inherits VerticalLayout {
                 font-weight: 700;
             }
             Text {
-                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period).";
+                text: "Tracks Tailscale stream traffic, downloads, and Steam disk writes (20-min boot grace).";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -134,14 +105,6 @@ export component SafetyTab inherits VerticalLayout {
                 color: Theme.text-primary;
                 font-size: Theme.font-body;
                 font-weight: 700;
-            }
-            Text {
-                text: AppState.provider-index == 0
-                    ? "Automatically stops your GCP VM at the scheduled time every day, even if your PC is off."
-                    : "Automatically stops your AWS VM at the scheduled time every day using AWS cloud scheduling, even if your PC is off.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
             }
 
             if !AppState.use-custom-cron : VerticalLayout {
@@ -335,12 +298,8 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             // Live Plain-English Schedule Preview Banner
-            Rectangle {
-                background: Theme.accent-sky-soft;
-                border-color: Theme.accent-sky;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
-                vertical-stretch: 0;
+            InsetPanel {
+                bg: Theme.accent-sky-soft;
 
                 HorizontalLayout {
                     padding-left: 12px;
@@ -381,18 +340,28 @@ export component SafetyTab inherits VerticalLayout {
 
         HorizontalLayout {
             alignment: start;
+            spacing: Theme.space-md;
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
                 enabled: !AppState.busy && !AppState.safety-has-errors;
                 clicked => { AppLogic.save-safety-settings(); }
             }
+            if AppState.safety-dirty : InlineStatus {
+                text: "Unsaved changes";
+                accent: Theme.accent-amber;
+            }
+            if !AppState.safety-dirty && (AppState.last-saved-section == "safety" || AppState.last-saved-section == "all") : InlineStatus {
+                text: "Saved";
+                accent: Theme.accent-green;
+            }
         }
     }
 
-    // Live GPU Quota Checker Card
-    Card {
+    // Live GPU Quota Checker Section
+    Section {
         accessible-title: "Live \{AppState.provider-short} GPU Quota Checker";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -493,9 +462,10 @@ export component SafetyTab inherits VerticalLayout {
         }
     }
 
-    // Cloud Resource Inventory Card (Relocated from HomeTab — Non-deleted disks, snapshots, firewalls, schedules)
-    Card {
+    // Cloud Resource Inventory Section (Non-deleted disks, snapshots, firewalls, schedules)
+    Section {
         accessible-title: "Cloud Resource Inventory (Non-Deleted)";
+        show-divider: false;
 
         HorizontalLayout {
             alignment: space-between;
@@ -507,12 +477,10 @@ export component SafetyTab inherits VerticalLayout {
                     text: "Cloud Resource Inventory (Non-Deleted)";
                     level: 3;
                 }
-                StatusPill {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";
+                InlineStatus {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} items";
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
                         : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
-                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
-                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
                 }
             }
 
@@ -538,12 +506,8 @@ export component SafetyTab inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        for item in AppState.resource-inventory : Rectangle {
-            background: Theme.bg-input;
-            border-color: item.warn ? Theme.accent-amber : Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
+        for item in AppState.resource-inventory : InsetPanel {
+            bg: item.warn ? Theme.accent-amber-soft : Theme.bg-input;
 
             HorizontalLayout {
                 padding: 8px;
@@ -554,10 +518,13 @@ export component SafetyTab inherits VerticalLayout {
                     spacing: Theme.space-sm;
                     horizontal-stretch: 1;
 
-                    StatusPill {
+                    Text {
                         text: item.kind;
-                        accent: Theme.accent-sky;
-                        bg: Theme.accent-sky-soft;
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        width: 72px;
+                        vertical-alignment: center;
                     }
 
                     VerticalLayout {
@@ -579,10 +546,9 @@ export component SafetyTab inherits VerticalLayout {
                     }
                 }
 
-                StatusPill {
+                InlineStatus {
                     text: item.status;
                     accent: item.warn ? Theme.accent-amber : Theme.accent-green;
-                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
                 }
             }
         }

@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, Divider, InlineStatus, InsetPanel, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -261,7 +261,7 @@ export component AppWindow inherits Window {
                     }
                     nav-config := NavItem {
                         label: "Config";
-                        badge: AppState.has-unsaved-changes ? "●" : "";
+                        badge: AppState.has-unsaved-changes ? "Edited" : "";
                         active: AppState.active-tab == 5;
                         clicked => { AppLogic.request-tab-switch(5); }
                     }
@@ -275,51 +275,27 @@ export component AppWindow inherits Window {
 
                 Rectangle { vertical-stretch: 1; }
 
+                Divider { }
+
                 // Footer Provider Hint
-                Rectangle {
-                    background: Theme.bg-card;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-md;
+                VerticalLayout {
+                    spacing: 4px;
                     vertical-stretch: 0;
 
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        Text {
-                            text: "ACTIVE CLOUD";
-                            color: Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            font-weight: 700;
-                            letter-spacing: 0.6px;
-                        }
-                        Text {
-                            text: AppState.provider-index == 0 ? "GCP Spot GPU" : "AWS Spot GPU";
-                            color: Theme.accent-sky;
-                            font-size: Theme.font-sm;
-                            font-weight: 700;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                y: 4px;
-                                border-radius: 3px;
-                                background: !AppState.backend-ok ? Theme.accent-red
-                                    : AppState.setup-incomplete ? Theme.accent-amber
-                                    : Theme.accent-green;
-                            }
-                            Text {
-                                text: !AppState.backend-ok ? "Offline"
-                                    : AppState.setup-incomplete ? "Setup needed"
-                                    : "Connected";
-                                color: Theme.text-muted;
-                                font-size: Theme.font-xs;
-                            }
-                        }
+                    Text {
+                        text: AppState.provider-index == 0 ? "GCP Spot GPU" : "AWS Spot GPU";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                    }
+                    InlineStatus {
+                        text: !AppState.backend-ok ? "Offline"
+                            : AppState.setup-incomplete ? "Setup needed"
+                            : "Connected";
+                        accent: !AppState.backend-ok ? Theme.accent-red
+                            : AppState.setup-incomplete ? Theme.accent-amber
+                            : Theme.accent-green;
+                        text-color: Theme.text-muted;
                     }
                 }
             }
@@ -350,11 +326,7 @@ export component AppWindow inherits Window {
                     alignment: space-between;
 
                     // Provider Switcher
-                    Rectangle {
-                        background: Theme.bg-input;
-                        border-color: Theme.border-subtle;
-                        border-width: 1px;
-                        border-radius: Theme.radius-sm;
+                    InsetPanel {
                         height: 36px;
 
                         HorizontalLayout {
@@ -391,11 +363,7 @@ export component AppWindow inherits Window {
                             clicked => { AppLogic.start-update(); }
                         }
 
-                        Rectangle {
-                            background: Theme.bg-input;
-                            border-color: Theme.border-subtle;
-                            border-width: 1px;
-                            border-radius: Theme.radius-sm;
+                        InsetPanel {
                             height: 36px;
 
                             HorizontalLayout {
@@ -628,23 +596,16 @@ export component AppWindow inherits Window {
                             }
 
                             // Target VM Identity Summary
-                            Rectangle {
-                                background: Theme.bg-input;
-                                border-color: Theme.accent-red;
-                                border-width: 1px;
-                                border-radius: Theme.radius-sm;
-                                vertical-stretch: 0;
-
+                            InsetPanel {
                                 VerticalLayout {
                                     padding: 10px;
                                     spacing: 4px;
 
                                     Text {
-                                        text: "TARGET VM TO DELETE";
+                                        text: "Target VM to delete";
                                         color: Theme.accent-red;
                                         font-size: Theme.font-xs;
                                         font-weight: 700;
-                                        letter-spacing: 0.6px;
                                     }
 
                                     HorizontalLayout {
@@ -718,12 +679,8 @@ export component AppWindow inherits Window {
                                 wrap: word-wrap;
                             }
 
-                            Rectangle {
-                                background: Theme.bg-input;
-                                border-color: AppState.destroy-include-resources ? Theme.accent-red : Theme.border-subtle;
-                                border-width: 1px;
-                                border-radius: Theme.radius-sm;
-                                vertical-stretch: 0;
+                            InsetPanel {
+                                bg: AppState.destroy-include-resources ? Theme.accent-red-soft : Theme.bg-input;
 
                                 HorizontalLayout {
                                     padding: 10px;

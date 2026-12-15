@@ -1,44 +1,31 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Section, InsetPanel, InlineStatus, SectionHeading, DataTable, DataTableRow, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
     // GCP-Style Step-by-Step VM Setup Wizard Header & Live Monthly Estimate Strip
-    Card {
+    Section {
         accessible-title: "\{AppState.provider-short} VM Configuration Wizard";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            VerticalLayout {
-                spacing: 2px;
+            SectionHeading {
+                text: "\{AppState.provider-short} VM Configuration Wizard";
+                level: 2;
+                overflow: elide;
                 horizontal-stretch: 1;
-                SectionHeading {
-                    text: "\{AppState.provider-short} VM Configuration Wizard";
-                    level: 2;
-                    overflow: elide;
-                }
-                Text {
-                    text: "Configure OS & Storage, Provisioning, then Region, Zone & GPU.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    wrap: word-wrap;
-                }
             }
 
             // View Mode Toggle: Step-by-Step vs Show All
-            Rectangle {
+            InsetPanel {
                 height: 36px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
                     padding: 3px;
@@ -58,13 +45,8 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
-        if !AppState.machine-show-all : Rectangle {
+        if !AppState.machine-show-all : InsetPanel {
             height: 40px;
-            vertical-stretch: 0;
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
 
             HorizontalLayout {
                 padding: 4px;
@@ -98,13 +80,7 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // Two-Row Live Monthly Estimate Strip (always visible, never clips at 920px)
-        Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
-
+        InsetPanel {
             VerticalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
@@ -171,33 +147,13 @@ export component MachineTab inherits VerticalLayout {
     }
 
     // STAGE 1 (TOP): OS, System & Storage Settings (with Disk Type selector)
-    if AppState.machine-show-all || AppState.machine-wizard-step == 0 : Card {
+    if AppState.machine-show-all || AppState.machine-wizard-step == 0 : Section {
         accessible-title: "1. Operating System & Storage";
+        show-divider: AppState.machine-show-all;
 
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            VerticalLayout {
-                spacing: 2px;
-                horizontal-stretch: 1;
-                SectionHeading {
-                    text: "1. Operating System & Storage";
-                    level: 3;
-                }
-                Text {
-                    text: "Choose your gaming OS image, persistent disk type, and storage capacity.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    wrap: word-wrap;
-                }
-            }
-
-            StatusPill {
-                text: AppState.vm-os-mode-index == 1 ? "Windows 11 Pro" : "Linux";
-                accent: Theme.accent-sky;
-                bg: Theme.accent-sky-soft;
-            }
+        SectionHeading {
+            text: "1. Operating System & Storage";
+            level: 3;
         }
 
         // OS Mode Selector
@@ -214,13 +170,8 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            InsetPanel {
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
                     padding: 4px;
@@ -241,27 +192,16 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // Windows 11 Pro optional custom image URL & driver summary
-        if AppState.vm-os-mode-index == 1 : VerticalLayout {
-            spacing: 6px;
-
-            LabeledLineEdit {
-                label: "Custom Image URL:";
-                accessible-name-override: "Custom Image URL";
-                hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
-                show-hint: false;
-                label-width: 146px;
-                placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
-                text <=> AppState.win-dd-image-url;
-                edited => { AppState.windows-dirty = true; }
-            }
-
-            Text {
-                text: "Starts on free Ubuntu 22.04 (no cloud Windows license fee) and automatically installs Windows 11 Pro with NVIDIA GRID drivers, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
+        // Windows 11 Pro optional custom image URL
+        if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
+            label: "Custom Image URL:";
+            accessible-name-override: "Custom Image URL";
+            hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
+            show-hint: false;
+            label-width: 146px;
+            placeholder-text: "Optional — leave empty for automated Windows 11 Pro setup";
+            text <=> AppState.win-dd-image-url;
+            edited => { AppState.windows-dirty = true; }
         }
 
         // Storage Tier Selector (maps to provider disk SKUs in .env)
@@ -365,7 +305,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             if !AppState.machine-show-all : ActionButton {
-                text: "Next: Provisioning & Network →";
+                text: "Next: Provisioning & Network";
                 variant: "primary";
                 clicked => { AppState.machine-wizard-step = 1; }
             }
@@ -373,31 +313,13 @@ export component MachineTab inherits VerticalLayout {
     }
 
     // STAGE 2: Provisioning Model & Network Settings
-    if AppState.machine-show-all || AppState.machine-wizard-step == 1 : Card {
+    if AppState.machine-show-all || AppState.machine-wizard-step == 1 : Section {
         accessible-title: "2. Provisioning & Network";
+        show-divider: AppState.machine-show-all;
 
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
-
-            VerticalLayout {
-                spacing: 2px;
-                SectionHeading {
-                    text: "2. Provisioning & Network";
-                    level: 3;
-                }
-                Text {
-                    text: "Spot VMs save 60–90% over On-Demand. Auto-Stop halts billing when you exit Moonlight.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                }
-            }
-
-            StatusPill {
-                text: AppState.use-spot ? "Spot Pricing" : "On-Demand";
-                accent: AppState.use-spot ? Theme.accent-green : Theme.accent-amber;
-                bg: AppState.use-spot ? Theme.accent-green-soft : Theme.accent-amber-soft;
-            }
+        SectionHeading {
+            text: "2. Provisioning & Network";
+            level: 3;
         }
 
         // Provisioning Model (Spot vs On-Demand)
@@ -414,13 +336,8 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            InsetPanel {
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
                     padding: 4px;
@@ -455,13 +372,8 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            InsetPanel {
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
 
                 HorizontalLayout {
                     padding: 4px;
@@ -515,11 +427,11 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             ActionButton {
-                text: "← Back: OS & Storage";
+                text: "Back: OS & Storage";
                 clicked => { AppState.machine-wizard-step = 0; }
             }
             ActionButton {
-                text: "Next: Region & GPU →";
+                text: "Next: Region & GPU";
                 variant: "primary";
                 clicked => { AppState.machine-wizard-step = 2; }
             }
@@ -527,27 +439,19 @@ export component MachineTab inherits VerticalLayout {
     }
 
     // STAGE 3 (BOTTOM): GCP-Style Region & Zone Selection + GPU Type / Count Filtering
-    if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Card {
+    if AppState.machine-show-all || AppState.machine-wizard-step == 2 : Section {
         accessible-title: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
+        show-divider: AppState.machine-show-all;
 
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            VerticalLayout {
-                spacing: 2px;
+            SectionHeading {
+                text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
+                level: 3;
+                overflow: elide;
                 horizontal-stretch: 1;
-                SectionHeading {
-                    text: "3. \{AppState.provider-short} Region, Zone & Live GPU Catalog";
-                    level: 3;
-                    overflow: elide;
-                }
-                Text {
-                    text: "Pick Region & Zone, filter by GPU type/count, and select a machine.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    wrap: word-wrap;
-                }
             }
 
             HorizontalLayout {
@@ -613,13 +517,7 @@ export component MachineTab inherits VerticalLayout {
         }
 
         // Slim Recessed Latency Recommendation & Status Strip
-        if AppState.testing-latency || AppState.has-latency-report : Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-md;
-            vertical-stretch: 0;
-
+        if AppState.testing-latency || AppState.has-latency-report : InsetPanel {
             HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
@@ -631,13 +529,9 @@ export component MachineTab inherits VerticalLayout {
                 if AppState.testing-latency : HorizontalLayout {
                     spacing: Theme.space-sm;
                     alignment: start;
-                    VerticalLayout {
-                        alignment: center;
-                        StatusPill {
-                            text: "Testing...";
-                            accent: Theme.accent-sky;
-                            bg: Theme.accent-sky-soft;
-                        }
+                    InlineStatus {
+                        text: "Testing...";
+                        accent: Theme.accent-sky;
                     }
                     Text {
                         text: "Measuring TCP round-trip latency across \{AppState.provider-short} regions...";
@@ -648,30 +542,20 @@ export component MachineTab inherits VerticalLayout {
                 }
 
                 if !AppState.testing-latency && AppState.has-latency-report : HorizontalLayout {
-                    spacing: Theme.space-sm;
+                    spacing: Theme.space-md;
                     alignment: start;
                     horizontal-stretch: 1;
 
-                    if AppState.fastest-region-label != "" : VerticalLayout {
-                        alignment: center;
-                        StatusPill {
-                            text: AppState.fastest-region-label;
-                            accent: Theme.accent-green;
-                            bg: Theme.accent-green-soft;
-                        }
+                    if AppState.fastest-region-label != "" : InlineStatus {
+                        text: AppState.fastest-region-label;
+                        accent: Theme.accent-green;
                     }
 
-                    if AppState.selected-region-latency-text != "" : VerticalLayout {
-                        alignment: center;
-                        StatusPill {
-                            text: AppState.selected-region-latency-text;
-                            accent: AppState.selected-region-latency-tier == "good" ? Theme.accent-green
-                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber
-                                : Theme.accent-red;
-                            bg: AppState.selected-region-latency-tier == "good" ? Theme.accent-green-soft
-                                : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber-soft
-                                : Theme.accent-red-soft;
-                        }
+                    if AppState.selected-region-latency-text != "" : InlineStatus {
+                        text: AppState.selected-region-latency-text;
+                        accent: AppState.selected-region-latency-tier == "good" ? Theme.accent-green
+                            : AppState.selected-region-latency-tier == "warn" ? Theme.accent-amber
+                            : Theme.accent-red;
                     }
                 }
 
@@ -727,13 +611,8 @@ export component MachineTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     font-weight: 600;
                 }
-                Rectangle {
+                InsetPanel {
                     height: 36px;
-                    vertical-stretch: 0;
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
                         padding: 3px;
@@ -861,10 +740,12 @@ export component MachineTab inherits VerticalLayout {
                 HorizontalLayout {
                     width: 74px;
                     alignment: end;
-                    if preset.selected : StatusPill {
+                    if preset.selected : Text {
                         text: "Selected";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
+                        color: Theme.accent-green;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        vertical-alignment: center;
                     }
                     if !preset.selected : ActionButton {
                         text: "Select";
@@ -881,11 +762,11 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             ActionButton {
-                text: "← Back: Provisioning";
+                text: "Back: Provisioning";
                 clicked => { AppState.machine-wizard-step = 1; }
             }
             ActionButton {
-                text: "Next: Review & Estimate →";
+                text: "Next: Review & Estimate";
                 variant: "primary";
                 clicked => { AppState.machine-wizard-step = 3; }
             }
@@ -893,17 +774,12 @@ export component MachineTab inherits VerticalLayout {
     }
 
     // STAGE 4: Review & Monthly Estimate (GCP-style Summary & Create)
-    if AppState.machine-show-all || AppState.machine-wizard-step == 3 : Card {
+    if AppState.machine-show-all || AppState.machine-wizard-step == 3 : Section {
         heading: "4. Review Configuration & Monthly Estimate";
         heading-level: 3;
+        show-divider: false;
 
-        Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
-
+        InsetPanel {
             VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
@@ -925,23 +801,23 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
-                label: "GPU COMPUTE";
+                label: "GPU compute";
                 value: AppState.monthly-compute-text;
                 subtext: AppState.monthly-compute-sub;
             }
             MetricTile {
-                label: "PERSISTENT DISK";
+                label: "Persistent disk";
                 value: AppState.monthly-disk-text;
                 subtext: AppState.monthly-disk-sub;
             }
             MetricTile {
-                label: "STREAM EGRESS";
+                label: "Stream egress";
                 value: AppState.monthly-egress-text;
                 subtext: AppState.monthly-egress-sub;
                 value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
             }
             MetricTile {
-                label: "EST. MONTHLY TOTAL";
+                label: "Est. monthly total";
                 value: AppState.monthly-total-text;
                 subtext: AppState.fx-rate-sub;
                 value-color: Theme.accent-sky;
@@ -953,7 +829,7 @@ export component MachineTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             if !AppState.machine-show-all : ActionButton {
-                text: "← Back: Region & GPU";
+                text: "Back: Region & GPU";
                 clicked => { AppState.machine-wizard-step = 2; }
             }
 

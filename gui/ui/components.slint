@@ -20,6 +20,85 @@ export component SectionHeading inherits Text {
     accessible-description: "Heading level \{root.level}";
 }
 
+export component Section inherits Rectangle {
+    in property <string> heading: "";
+    in property <string> subtitle: "";
+    in property <int> heading-level: 3;
+    in property <string> accessible-title: root.heading;
+    in property <bool> show-divider: true;
+
+    background: transparent;
+    border-width: 0px;
+    vertical-stretch: 0;
+
+    accessible-role: groupbox;
+    accessible-label: root.accessible-title;
+
+    VerticalLayout {
+        padding-top: 2px;
+        padding-bottom: 2px;
+        spacing: Theme.space-md;
+        alignment: start;
+
+        if root.heading != "" : VerticalLayout {
+            spacing: 2px;
+            SectionHeading {
+                text: root.heading;
+                level: root.heading-level;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        @children
+
+        if root.show-divider : Divider { }
+    }
+}
+
+export component InsetPanel inherits Rectangle {
+    in property <color> bg: Theme.bg-input;
+
+    background: root.bg;
+    border-width: 0px;
+    border-radius: Theme.radius-sm;
+    vertical-stretch: 0;
+}
+
+export component InlineStatus inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> accent: Theme.accent-sky;
+    in property <color> text-color: root.accent;
+    in property <bool> show-dot: true;
+
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    if root.show-dot : VerticalLayout {
+        alignment: center;
+        Rectangle {
+            accessible-role: none;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: root.accent;
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: root.text-color;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
 export component Card inherits Rectangle {
     in property <string> heading: "";
     in property <string> subtitle: "";
@@ -64,9 +143,8 @@ export component DataTable inherits Rectangle {
     in property <int> row-count: 0;
 
     background: Theme.bg-input;
-    border-color: Theme.border-subtle;
-    border-width: 1px;
-    border-radius: Theme.radius-md;
+    border-width: 0px;
+    border-radius: Theme.radius-sm;
     vertical-stretch: 0;
 
     accessible-role: list;
@@ -92,8 +170,7 @@ export component DataTableRow inherits Rectangle {
 
     background: root.selected ? Theme.accent-green-soft
         : (Math.mod(root.row-index, 2) == 1 ? Theme.bg-card : transparent);
-    border-color: root.selected ? Theme.accent-green : transparent;
-    border-width: root.selected ? 1px : 0px;
+    border-width: 0px;
     border-radius: Theme.radius-sm;
     vertical-stretch: 0;
 
@@ -119,8 +196,7 @@ export component StatusPill inherits Rectangle {
     height: 24px;
     vertical-stretch: 0;
     background: root.bg;
-    border-color: root.accent;
-    border-width: 1px;
+    border-width: 0px;
     border-radius: Theme.radius-pill;
 
     HorizontalLayout {
@@ -429,8 +505,7 @@ export component NavItem inherits Rectangle {
             y: 10px;
             border-radius: 9px;
             background: Theme.accent-amber-soft;
-            border-color: Theme.accent-amber;
-            border-width: 1px;
+            border-width: 0px;
 
             Text {
                 accessible-role: none;
@@ -461,8 +536,7 @@ export component MetricTile inherits Rectangle {
     in property <color> value-color: Theme.text-primary;
 
     background: Theme.bg-input;
-    border-color: Theme.border-subtle;
-    border-width: 1px;
+    border-width: 0px;
     border-radius: Theme.radius-md;
     horizontal-stretch: 1;
     vertical-stretch: 0;
@@ -476,8 +550,7 @@ export component MetricTile inherits Rectangle {
             text: root.label;
             color: Theme.text-muted;
             font-size: Theme.font-xs;
-            font-weight: 700;
-            letter-spacing: 0.6px;
+            font-weight: 600;
         }
 
         Text {
@@ -535,14 +608,13 @@ export component CalloutBanner inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 border-radius: 10px;
-                border-width: 1.5px;
-                border-color: root.accent;
-                background: transparent;
+                border-width: 0px;
+                background: root.accent;
                 y: (parent.height - self.height) / 2;
 
                 Text {
                     text: "!";
-                    color: root.accent;
+                    color: Theme.text-on-accent;
                     font-size: Theme.font-xs;
                     font-weight: 800;
                     horizontal-alignment: center;
@@ -998,8 +1070,6 @@ export component AccessibleToast inherits Rectangle {
     border-color: root.ok ? Theme.accent-green : Theme.accent-red;
     border-width: 1px;
     border-radius: Theme.radius-md;
-    drop-shadow-blur: 14px;
-    drop-shadow-color: #00000088;
 
     accessible-role: region;
     accessible-label: (root.ok ? "Success: " : "Error: ") + root.message;
@@ -1015,22 +1085,39 @@ export component AccessibleToast inherits Rectangle {
         spacing: 10px;
         alignment: space-between;
 
-        Text {
-            text: (root.ok ? "✓ " : "✕ ") + root.message;
-            color: root.ok ? Theme.accent-green : Theme.accent-red;
-            font-size: Theme.font-sm;
-            font-weight: 700;
-            wrap: word-wrap;
-            vertical-alignment: center;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
             horizontal-stretch: 1;
-            accessible-label: root.message;
-            accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    accessible-role: none;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.ok ? Theme.accent-green : Theme.accent-red;
+                }
+            }
+
+            Text {
+                text: root.message;
+                color: root.ok ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 700;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                accessible-label: root.message;
+                accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+            }
         }
 
         VerticalLayout {
             alignment: center;
             dismiss-btn := ActionButton {
-                text: "×";
+                text: "X";
                 accessible-name: "Dismiss notification";
                 variant: "ghost";
                 height: 28px;

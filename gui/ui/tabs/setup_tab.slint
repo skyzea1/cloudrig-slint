@@ -1,14 +1,15 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
+import { Section, InlineStatus, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, ProgressBar, LabeledLineEdit } from "../components.slint";
 
 export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
     // Step 1 — Install Local Tools (with embedded Windows dependency checklist & live readiness pill)
-    Card {
+    Section {
         accessible-title: "Step 1 — Install Local Tools";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -36,9 +37,9 @@ export component SetupTab inherits VerticalLayout {
         }
 
         Text {
-            text: "Moonlight and Tailscale are required on your PC. Install or repair missing tools directly below without leaving Setup.";
+            text: "Install or repair Moonlight, Tailscale, and CLI tools below.";
             color: Theme.text-muted;
-            font-size: Theme.font-sm;
+            font-size: Theme.font-xs;
             wrap: word-wrap;
         }
 
@@ -64,8 +65,6 @@ export component SetupTab inherits VerticalLayout {
             ProgressBar {
                 height: 8px;
                 border-radius: 4px;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
                 progress: AppState.dep-install-progress;
                 percent: AppState.dep-install-percent;
                 label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}";
@@ -133,8 +132,9 @@ export component SetupTab inherits VerticalLayout {
     }
 
     // Step 2 — Connect Cloud Account
-    Card {
+    Section {
         accessible-title: "Step 2 — Connect Cloud Account (\{AppState.provider-short})";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -146,14 +146,13 @@ export component SetupTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
-                if AppState.provider-index == 0 && AppState.gcp-dirty : StatusPill {
-                    text: "● Unsaved";
+                spacing: Theme.space-sm;
+                if AppState.provider-index == 0 && AppState.gcp-dirty : InlineStatus {
+                    text: "Unsaved";
                     accent: Theme.accent-amber;
-                    bg: Theme.accent-amber-soft;
                 }
                 StatusPill {
-                    text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
+                    text: AppState.setup-incomplete ? "Needs Setup" : "Configured";
                     accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
                     bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
                 }
@@ -163,9 +162,9 @@ export component SetupTab inherits VerticalLayout {
         if AppState.provider-index == 0 : VerticalLayout {
             spacing: Theme.space-sm;
             Text {
-                text: "Select your GCP Service Account JSON key (Compute Admin role). Project ID will be detected automatically; click Save & Sync Cloud below to persist.";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
+                text: "Select a GCP Service Account JSON key (Compute Admin role), then click Save & Sync Cloud.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
             HorizontalLayout {
@@ -191,9 +190,9 @@ export component SetupTab inherits VerticalLayout {
         if AppState.provider-index == 1 : VerticalLayout {
             spacing: Theme.space-sm;
             Text {
-                text: "Configure your AWS IAM access key via AWS CLI (~/.aws/credentials or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY):";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
+                text: "Configure AWS CLI credentials (~/.aws/credentials):";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
                 wrap: word-wrap;
             }
             HorizontalLayout {
@@ -209,8 +208,9 @@ export component SetupTab inherits VerticalLayout {
     }
 
     // Step 3 — Paste Tailscale Auth Key
-    Card {
+    Section {
         accessible-title: "Step 3 — Paste Tailscale Auth Key";
+        show-divider: false;
 
         HorizontalLayout {
             alignment: space-between;
@@ -221,16 +221,13 @@ export component SetupTab inherits VerticalLayout {
                 level: 3;
             }
 
-            StatusPill {
+            InlineStatus {
                 text: AppState.tailscale-auth-key != AppState.saved-tailscale-auth-key ? "Unsaved"
-                    : AppState.saved-tailscale-auth-key != "" ? "✓ Saved"
+                    : AppState.saved-tailscale-auth-key != "" ? "Saved"
                     : "Missing";
                 accent: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
                     ? Theme.accent-green
                     : Theme.accent-amber;
-                bg: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
-                    ? Theme.accent-green-soft
-                    : Theme.accent-amber-soft;
             }
         }
 

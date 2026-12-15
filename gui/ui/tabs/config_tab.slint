@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Section, InsetPanel, InlineStatus, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -12,12 +12,9 @@ export component ConfigTab inherits VerticalLayout {
         alignment: space-between;
         height: 40px;
 
-        Rectangle {
+        InsetPanel {
             height: 38px;
-            background: Theme.bg-card;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+            bg: Theme.bg-card;
 
             HorizontalLayout {
                 padding: 4px;
@@ -50,36 +47,26 @@ export component ConfigTab inherits VerticalLayout {
         spacing: Theme.space-md;
         alignment: start;
 
-        // GCP Card (shown when GCP Spot GPU is active)
-        if AppState.provider-index == 0 : Card {
+        // GCP Section (shown when GCP Spot GPU is active)
+        if AppState.provider-index == 0 : Section {
             accessible-title: "Google Cloud (GCP)";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Google Cloud (GCP)"; level: 3; }
-                    Text {
-                        text: "Authentication, project ID, instance naming, and network tier for GCP Compute Engine Spot GPU VMs.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                SectionHeading { text: "Google Cloud (GCP)"; level: 3; }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.gcp-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.gcp-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.gcp-dirty && (AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
+                    if !AppState.gcp-dirty && (AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all") : InlineStatus {
+                        text: "Saved";
                         accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
                     }
                 }
             }
@@ -90,6 +77,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Service Account JSON";
                     hint: "GCP key file with Compute Admin role (avoids needing gcloud CLI).";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "C:\\path\\to\\service-account.json";
@@ -105,6 +93,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "GCP Project ID";
                     hint: "Target Google Cloud project with Compute Engine API enabled.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "my-gcp-project-id";
@@ -114,6 +103,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Instance Name";
                     hint: "VM name created and managed by CloudRig in GCP.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.gcp-instance-name;
@@ -122,6 +112,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Network Tier";
                     hint: "STANDARD includes 200 GiB/mo free egress; PREMIUM lowers latency.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: ["STANDARD (200 GiB/mo free)", "PREMIUM (Low latency)"];
@@ -131,9 +122,10 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
                     label: "Windows Custom Image";
                     hint: "Optional pre-baked GCP image; leave blank for automated setup.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)";
+                    placeholder-text: "Optional pre-baked GCP image";
                     text <=> AppState.gcp-custom-image;
                     edited => { AppState.gcp-dirty = true; }
                 }
@@ -141,12 +133,13 @@ export component ConfigTab inherits VerticalLayout {
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    VerticalLayout {
+                    Text {
                         width: 220px;
-                        spacing: 2px;
-                        alignment: center;
-                        Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
-                        Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        text: "NVIDIA vWS (GRID)";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        vertical-alignment: center;
                     }
                     CheckBox {
                         height: 28px;
@@ -157,39 +150,28 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
             }
-            Rectangle { height: 2px; }
         }
 
-        // AWS Card (shown when AWS Spot GPU is active)
-        if AppState.provider-index == 1 : Card {
+        // AWS Section (shown when AWS Spot GPU is active)
+        if AppState.provider-index == 1 : Section {
             accessible-title: "Amazon Web Services (AWS)";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Amazon Web Services (AWS)"; level: 3; }
-                    Text {
-                        text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential setup.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                SectionHeading { text: "Amazon Web Services (AWS)"; level: 3; }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.aws-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.aws-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.aws-dirty && (AppState.last-saved-section == "aws" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
+                    if !AppState.aws-dirty && (AppState.last-saved-section == "aws" || AppState.last-saved-section == "all") : InlineStatus {
+                        text: "Saved";
                         accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
                     }
                 }
             }
@@ -200,6 +182,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "EC2 Instance Name";
                     hint: "Name tag used to find and manage your EC2 gaming VM.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.aws-instance-name;
@@ -208,9 +191,10 @@ export component ConfigTab inherits VerticalLayout {
                 if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
                     label: "Windows Custom AMI";
                     hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)";
+                    placeholder-text: "Optional pre-baked AMI (ami-...)";
                     text <=> AppState.aws-windows-ami;
                     edited => { AppState.aws-dirty = true; }
                 }
@@ -228,36 +212,26 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        // Windows 11 Pro (Automated Setup) Card
-        if AppState.vm-os-mode-index == 1 : Card {
+        // Windows 11 Pro (Automated Setup) Section
+        if AppState.vm-os-mode-index == 1 : Section {
             accessible-title: "Windows 11 Pro (Automated Setup)";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Windows 11 Pro (Automated Setup)"; level: 3; }
-                    Text {
-                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                SectionHeading { text: "Windows 11 Pro (Automated Setup)"; level: 3; }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.windows-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.windows-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
+                    if !AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") : InlineStatus {
+                        text: "Saved";
                         accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
                     }
                 }
             }
@@ -268,15 +242,17 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Custom Windows Image URL (optional)";
                     hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
+                    placeholder-text: "https://.../win11pro.raw.gz (optional)";
                     text <=> AppState.win-dd-image-url;
                     edited => { AppState.windows-dirty = true; }
                 }
                 LabeledLineEdit {
                     label: "Windows Admin Password";
                     hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "Defaults to your Sunshine password if empty";
@@ -293,36 +269,26 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        // Own PC Card
-        Card {
+        // Own PC Section
+        Section {
             accessible-title: "Own PC / Home Server ($0.00/hr Streaming)";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Own PC / Home Server ($0.00/hr Streaming)"; level: 3; }
-                    Text {
-                        text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                SectionHeading { text: "Own PC / Home Server ($0.00/hr Streaming)"; level: 3; }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.own-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.own-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
+                    if !AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") : InlineStatus {
+                        text: "Saved";
                         accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
                     }
                 }
             }
@@ -333,6 +299,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Own PC Host / IP";
                     hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "192.168.1.50 or my-pc.ts.net";
@@ -342,6 +309,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Wake-on-LAN MAC";
                     hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
@@ -351,36 +319,26 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        // Tailscale & Moonlight Card
-        Card {
+        // Tailscale & Moonlight Section
+        Section {
             accessible-title: "Tailscale & Moonlight Streaming";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
 
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Tailscale & Moonlight Streaming"; level: 3; }
-                    Text {
-                        text: "Private VPN mesh connection and Moonlight video stream quality (lower bitrate reduces cloud egress cost).";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
+                SectionHeading { text: "Tailscale & Moonlight Streaming"; level: 3; }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.streaming-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.streaming-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
+                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all") : InlineStatus {
+                        text: "Saved";
                         accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
                     }
                 }
             }
@@ -391,6 +349,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Tailscale Auth Key";
                     hint: "Reusable auth key so your cloud VM joins your tailnet automatically.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "tskey-auth-...";
@@ -407,6 +366,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledLineEdit {
                     label: "Tailscale Hostname";
                     hint: "Device name your cloud VM advertises on your Tailscale network.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     text <=> AppState.tailscale-hostname;
@@ -415,6 +375,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Resolution";
                     hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: [
@@ -444,6 +405,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Frame Rate (FPS)";
                     hint: "Target stream frame rate; match your monitor refresh rate.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
@@ -464,6 +426,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Bitrate (Mbps / kbps)";
                     hint: "Higher = sharper video; 15-20 Mbps balances quality & egress cost.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: [
@@ -501,6 +464,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Display Mode";
                     hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: ["fullscreen", "borderless", "windowed"];
@@ -510,6 +474,7 @@ export component ConfigTab inherits VerticalLayout {
                 LabeledComboBox {
                     label: "Video Codec";
                     hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
+                    show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     model: ["auto", "H.264", "HEVC", "AV1"];
@@ -520,12 +485,13 @@ export component ConfigTab inherits VerticalLayout {
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    VerticalLayout {
+                    Text {
                         width: 220px;
-                        spacing: 2px;
-                        alignment: center;
-                        Text { text: "Performance Overlay"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
-                        Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        text: "Performance Overlay";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        vertical-alignment: center;
                     }
                     CheckBox {
                         height: 28px;
@@ -538,9 +504,10 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        // GitHub Token Card (with live inline verification status)
-        Card {
+        // GitHub Token Section (with live inline verification status)
+        Section {
             accessible-title: "GitHub Token (Private Repo 1-Click Updates)";
+            show-divider: true;
 
             HorizontalLayout {
                 alignment: space-between;
@@ -552,11 +519,10 @@ export component ConfigTab inherits VerticalLayout {
                 }
 
                 HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.github-dirty : StatusPill {
-                        text: "● Unsaved";
+                    spacing: Theme.space-sm;
+                    if AppState.github-dirty : InlineStatus {
+                        text: "Unsaved";
                         accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
                     }
                     StatusPill {
                         text: AppState.update-status-level == "ok" ? "Connected"
@@ -575,19 +541,12 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
-                text: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-
             LabeledLineEdit {
                 label: "GitHub Token";
                 hide-visual-label: true;
                 hint: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
                 show-hint: false;
-                placeholder-text: "github_pat_... or ghp_...";
+                placeholder-text: "github_pat_... or ghp_... (Contents: Read)";
                 input-type: AppState.show-github-token ? InputType.text : InputType.password;
                 text <=> AppState.github-token;
                 edited => { AppState.github-dirty = true; }
@@ -616,27 +575,20 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
-        // Notifications & Accessibility Card
-        Card {
+        // Notifications & Accessibility Section
+        Section {
             accessible-title: "Notifications & Accessibility";
+            show-divider: false;
 
-            VerticalLayout {
-                spacing: 2px;
-                SectionHeading {
-                    text: "Notifications & Accessibility";
-                    level: 3;
-                }
-                Text {
-                    text: "Control how long success toast notifications stay visible. Error notifications always remain until dismissed.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    wrap: word-wrap;
-                }
+            SectionHeading {
+                text: "Notifications & Accessibility";
+                level: 3;
             }
 
             LabeledComboBox {
                 label: "Success Toast Auto-Dismiss";
                 hint: "Hovering or focusing a toast pauses the countdown. Choose Off to require manual dismissal.";
+                show-hint: false;
                 label-width: 220px;
                 label-color: Theme.text-primary;
                 model: ["4 seconds (Default)", "10 seconds", "20 seconds", "Off (Manual dismiss)"];
@@ -651,8 +603,9 @@ export component ConfigTab inherits VerticalLayout {
         spacing: Theme.space-md;
         alignment: start;
 
-        Card {
+        Section {
             accessible-title: "CloudRig Updates (Current: \{AppState.app-version})";
+            show-divider: true;
             HorizontalLayout {
                 alignment: space-between;
                 spacing: Theme.space-sm;
@@ -688,12 +641,7 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            if AppState.release-notes != "" : Rectangle {
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
-
+            if AppState.release-notes != "" : InsetPanel {
                 VerticalLayout {
                     padding: 12px;
                     Text {
@@ -727,8 +675,6 @@ export component ConfigTab inherits VerticalLayout {
                 ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
                     progress: AppState.update-progress;
                     percent: AppState.update-progress-percent;
                     label: AppState.update-progress-text != "" ? AppState.update-progress-text : "Downloading update";
@@ -748,8 +694,9 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
-        Card {
+        Section {
             accessible-title: "Windows Dependencies";
+            show-divider: false;
 
             HorizontalLayout {
                 alignment: space-between;
@@ -787,8 +734,6 @@ export component ConfigTab inherits VerticalLayout {
                 ProgressBar {
                     height: 8px;
                     border-radius: 4px;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
                     progress: AppState.dep-install-progress;
                     percent: AppState.dep-install-percent;
                     label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}";
@@ -857,51 +802,57 @@ export component ConfigSaveBar inherits Rectangle {
     height: 58px;
     vertical-stretch: 0;
     background: Theme.bg-sidebar;
-    border-color: Theme.accent-amber;
-    border-width: 1px;
 
-    HorizontalLayout {
-        padding-left: Theme.space-lg;
-        padding-right: Theme.space-lg;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: Theme.space-md;
-        alignment: space-between;
+    VerticalLayout {
+        spacing: 0px;
 
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
-
-            StatusPill {
-                text: "● Unsaved Changes";
-                accent: Theme.accent-amber;
-                bg: Theme.accent-amber-soft;
-            }
-
-            Text {
-                text: "You have unsaved configuration edits in \{AppState.env-path}.";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        Rectangle {
+            height: 1px;
+            background: Theme.accent-amber;
         }
 
         HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: end;
+            padding-left: Theme.space-lg;
+            padding-right: Theme.space-lg;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: Theme.space-md;
+            alignment: space-between;
 
-            ActionButton {
-                text: "Discard";
-                variant: "secondary";
-                enabled: !AppState.busy;
-                clicked => { AppLogic.discard-unsaved-changes(); }
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                InlineStatus {
+                    text: "Unsaved changes";
+                    accent: Theme.accent-amber;
+                }
+
+                Text {
+                    text: "Edits pending for \{AppState.env-path}";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
-            ActionButton {
-                text: "Save Changes";
-                variant: "primary";
-                enabled: !AppState.busy;
-                clicked => { AppLogic.save-all-settings(); }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                ActionButton {
+                    text: "Discard";
+                    variant: "secondary";
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.discard-unsaved-changes(); }
+                }
+                ActionButton {
+                    text: "Save Changes";
+                    variant: "primary";
+                    enabled: !AppState.busy;
+                    clicked => { AppLogic.save-all-settings(); }
+                }
             }
         }
     }

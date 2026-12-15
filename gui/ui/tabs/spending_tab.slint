@@ -1,14 +1,15 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
+import { Section, InsetPanel, InlineStatus, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
-    // Monthly Cost & Streaming Egress Estimator Card
-    Card {
+    // Monthly Cost & Streaming Egress Estimator Section
+    Section {
         accessible-title: "Monthly Cost & Streaming Egress Estimator";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -59,23 +60,23 @@ export component SpendingTab inherits VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
-                label: "GPU COMPUTE";
+                label: "GPU compute";
                 value: AppState.monthly-compute-text;
                 subtext: AppState.monthly-compute-sub;
             }
             MetricTile {
-                label: "PERSISTENT DISK";
+                label: "Persistent disk";
                 value: AppState.monthly-disk-text;
                 subtext: AppState.monthly-disk-sub;
             }
             MetricTile {
-                label: "STREAM EGRESS";
+                label: "Stream egress";
                 value: AppState.monthly-egress-text;
                 subtext: AppState.monthly-egress-sub;
                 value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
             }
             MetricTile {
-                label: "EST. MONTHLY TOTAL";
+                label: "Est. monthly total";
                 value: AppState.monthly-total-text;
                 subtext: AppState.fx-rate-sub;
                 value-color: Theme.accent-sky;
@@ -90,9 +91,10 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // Multi-VM Tracker Card (Relocated from HomeTab — Selectable VMs + Per-VM Cost Estimation)
-    Card {
+    // Multi-VM Tracker Section (Selectable VMs + Per-VM Cost Estimation)
+    Section {
         accessible-title: "Cloud VMs (\{AppState.provider-short})";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -104,12 +106,10 @@ export component SpendingTab inherits VerticalLayout {
                     text: "Cloud VMs (\{AppState.provider-short})";
                     level: 3;
                 }
-                StatusPill {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} Running";
+                InlineStatus {
+                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} running";
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
                         : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
-                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
-                        : (AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input);
                 }
             }
 
@@ -135,12 +135,8 @@ export component SpendingTab inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        for vm in AppState.active-vms : Rectangle {
-            background: vm.selected ? Theme.accent-sky-soft : Theme.bg-input;
-            border-color: vm.selected ? Theme.accent-sky : (vm.running ? Theme.accent-green : Theme.border-subtle);
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
+        for vm in AppState.active-vms : InsetPanel {
+            bg: vm.selected ? Theme.accent-sky-soft : Theme.bg-input;
 
             HorizontalLayout {
                 padding: 10px;
@@ -168,7 +164,7 @@ export component SpendingTab inherits VerticalLayout {
                             overflow: elide;
                         }
                         Text {
-                            text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
+                            text: vm.ip != "" ? "\{vm.location} - IP: \{vm.ip}" : vm.location;
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
                             overflow: elide;
@@ -188,10 +184,9 @@ export component SpendingTab inherits VerticalLayout {
                         vertical-alignment: center;
                     }
 
-                    if vm.selected : StatusPill {
-                        text: "Active Target";
+                    if vm.selected : InlineStatus {
+                        text: "Active target";
                         accent: Theme.accent-sky;
-                        bg: Theme.bg-card;
                     }
                     if !vm.selected : ActionButton {
                         text: "Manage";
@@ -211,12 +206,8 @@ export component SpendingTab inherits VerticalLayout {
         }
 
         // Selected VM Pricing Estimation Panel
-        if AppState.selected-vm-name != "" : Rectangle {
-            background: Theme.bg-card-alt;
-            border-color: Theme.accent-sky;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
+        if AppState.selected-vm-name != "" : InsetPanel {
+            bg: Theme.bg-card-alt;
 
             VerticalLayout {
                 padding: 12px;
@@ -242,16 +233,16 @@ export component SpendingTab inherits VerticalLayout {
                     spacing: Theme.space-sm;
 
                     MetricTile {
-                        label: "HOURLY RATE";
+                        label: "Hourly rate";
                         value: AppState.selected-vm-hourly-text;
                         value-color: Theme.accent-sky;
                     }
                     MetricTile {
-                        label: "CURRENT USAGE";
+                        label: "Current usage";
                         value: AppState.selected-vm-usage-note;
                     }
                     MetricTile {
-                        label: "EST. MONTHLY TOTAL";
+                        label: "Est. monthly total";
                         value: AppState.selected-vm-monthly-text;
                         subtext: AppState.monthly-hours-label;
                         value-color: Theme.accent-green;
@@ -261,9 +252,10 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // AWS Live Month-to-Date Spend Card (provider-scoped)
-    if AppState.provider-index == 1 : Card {
+    // AWS Live Month-to-Date Spend Section (provider-scoped)
+    if AppState.provider-index == 1 : Section {
         accessible-title: "AWS Live Month-to-Date Spend (Cost Explorer)";
+        show-divider: true;
 
         HorizontalLayout {
             alignment: space-between;
@@ -325,9 +317,10 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // Persistent Disks & GCP Snapshots Card
-    Card {
+    // Persistent Disks & GCP Snapshots Section
+    Section {
         accessible-title: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+        show-divider: false;
 
         HorizontalLayout {
             alignment: space-between;
