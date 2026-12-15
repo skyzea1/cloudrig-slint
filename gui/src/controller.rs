@@ -567,6 +567,8 @@ impl LogBuffer {
 pub struct AppController {
     provider: Provider,
     provider_generation: u64,
+    status_generation: u64,
+    status_loaded_generation: Option<u64>,
     currency: Currency,
     backend_ok: bool,
     backend_bin_path: String,
@@ -613,10 +615,13 @@ pub struct AppController {
     running_started_unix: Option<i64>,
     boot_wait_active: bool,
     boot_wait_started_at: Option<Instant>,
+    boot_wait_external_ip: Option<String>,
+    boot_wait_tailscale_ip: Option<String>,
+    boot_wait_sunshine_ready: bool,
     active_process: Option<Arc<backend::ActiveProcess>>,
     next_action_id: u64,
     active_action_id: Option<u64>,
-    status_in_flight_gen: [Option<u64>; 2],
+    status_in_flight_gen: [Option<(u64, u64)>; 2],
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
     ui_weak: Option<Weak<AppWindow>>,
@@ -645,6 +650,8 @@ impl AppController {
         Self {
             provider: Provider::Gcp,
             provider_generation: 1,
+            status_generation: 1,
+            status_loaded_generation: None,
             currency: Currency::Myr,
             backend_ok: false,
             backend_bin_path: String::new(),
@@ -689,6 +696,9 @@ impl AppController {
             running_started_unix: None,
             boot_wait_active: false,
             boot_wait_started_at: None,
+            boot_wait_external_ip: None,
+            boot_wait_tailscale_ip: None,
+            boot_wait_sunshine_ready: false,
             active_process: None,
             next_action_id: 0,
             active_action_id: None,
@@ -1143,15 +1153,12 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let name_str = name.to_string();
-                    c.selected_vm_name = if name_str.is_empty() {
+                    let next_target = if name_str.is_empty() {
                         None
                     } else {
                         Some(name_str)
                     };
-                    c.update_running_since_for_active_target(&ui);
-                    c.sync_multi_vm_and_inventory(&ui);
-                    c.sync_hero_metrics(&ui);
-                    c.sync_cost_estimator(&ui);
+                    c.select_active_vm(&ui, next_target);
                 }
             });
         }
@@ -1671,7 +1678,11 @@ impl AppController {
             logic.on_select_estimator_vm(move |idx| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
-                    c.selected_vm_name = if idx <= 0 {
+                    if c.is_target_switch_busy() {
+                        c.sync_multi_vm_and_inventory(&ui);
+                        return;
+                    }
+                    let next_target = if idx <= 0 {
                         None
                     } else {
                         let target_idx = (idx - 1) as usize;
@@ -1688,11 +1699,10 @@ impl AppController {
                                 .map(|v| v.name.clone()),
                         }
                     };
-                    ui.global::<AppState>().set_selected_estimator_vm_index(idx);
-                    c.update_running_since_for_active_target(&ui);
-                    c.sync_multi_vm_and_inventory(&ui);
-                    c.sync_hero_metrics(&ui);
-                    c.sync_cost_estimator(&ui);
+                    if !c.select_active_vm(&ui, next_target) {
+                        ui.global::<AppState>().set_selected_estimator_vm_index(idx);
+                        c.sync_cost_estimator(&ui);
+                    }
                 }
             });
         }
@@ -2333,17 +2343,23 @@ impl AppController {
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                status_generation,
                 status: st,
             } => {
                 let slot = provider.to_index() as usize;
-                if self.status_in_flight_gen[slot] == Some(generation) {
+                if self.status_in_flight_gen[slot] == Some((generation, status_generation)) {
                     self.status_in_flight_gen[slot] = None;
                 }
-                // Discard stale status responses from an older provider generation.
-                if !self.is_current_provider_event(provider, generation) {
+                // Discard stale status responses from an older provider or target generation.
+                if !self.is_current_status_event(provider, generation, status_generation) {
                     return logs_dirty;
                 }
-                self.status = st;
+                self.status = if self.boot_wait_active {
+                    self.merge_boot_wait_status(st)
+                } else {
+                    st
+                };
+                self.status_loaded_generation = Some(status_generation);
                 self.status_synced = true;
                 self.update_running_since_for_active_target(ui);
                 self.maybe_finish_cloud_sync(ui);
@@ -2353,13 +2369,14 @@ impl AppController {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                status_generation,
                 error,
             } => {
                 let slot = provider.to_index() as usize;
-                if self.status_in_flight_gen[slot] == Some(generation) {
+                if self.status_in_flight_gen[slot] == Some((generation, status_generation)) {
                     self.status_in_flight_gen[slot] = None;
                 }
-                if !self.is_current_provider_event(provider, generation) {
+                if !self.is_current_status_event(provider, generation, status_generation) {
                     return logs_dirty;
                 }
                 let msg = format!("{} status sync failed: {error}", provider.short_label());
@@ -2931,6 +2948,90 @@ impl AppController {
         provider == self.provider && generation == self.provider_generation
     }
 
+    pub(crate) fn is_current_status_event(
+        &self,
+        provider: Provider,
+        generation: u64,
+        status_generation: u64,
+    ) -> bool {
+        self.is_current_provider_event(provider, generation)
+            && status_generation == self.status_generation
+    }
+
+    fn is_target_switch_busy(&self) -> bool {
+        self.is_action_busy() || self.pending_action.is_some() || self.boot_wait_active
+    }
+
+    fn has_live_status_for_active_target(&self) -> bool {
+        self.selected_vm_name.is_none()
+            || self.status_loaded_generation == Some(self.status_generation)
+    }
+
+    fn active_status_target_flags(&self) -> Vec<String> {
+        let target = self.active_vm_target();
+        if !target.is_selected {
+            return Vec::new();
+        }
+        let mut flags = Vec::new();
+        self.append_target_flags(&mut flags, &target);
+        flags
+    }
+
+    fn effective_status_for_poll_cadence(&self) -> BoxStatus {
+        if self.has_live_status_for_active_target() {
+            return self.status.clone();
+        }
+        let target = self.active_vm_target();
+        if let Some(vm) = target.discovered {
+            return BoxStatus {
+                exists: true,
+                name: vm.name,
+                instance_id: vm.instance_id,
+                state: vm.status,
+                sunshine_ready: false,
+                ..Default::default()
+            };
+        }
+        self.status.clone()
+    }
+
+    fn merge_boot_wait_status(&self, mut incoming: BoxStatus) -> BoxStatus {
+        if let Some(ip) = &self.boot_wait_external_ip {
+            incoming.external_ip = ip.clone();
+        } else if !self.status.external_ip.is_empty() && incoming.external_ip.is_empty() {
+            incoming.external_ip = self.status.external_ip.clone();
+        }
+        if let Some(ts_ip) = &self.boot_wait_tailscale_ip {
+            incoming.tailscale_ip = ts_ip.clone();
+        } else if !self.status.tailscale_ip.is_empty() && incoming.tailscale_ip.is_empty() {
+            incoming.tailscale_ip = self.status.tailscale_ip.clone();
+        }
+        if self.boot_wait_sunshine_ready || self.status.sunshine_ready {
+            incoming.sunshine_ready = true;
+        }
+        incoming
+    }
+
+    fn select_active_vm(&mut self, ui: &AppWindow, next_target: Option<String>) -> bool {
+        if self.is_target_switch_busy() {
+            return false;
+        }
+        if self.selected_vm_name == next_target {
+            return false;
+        }
+        self.selected_vm_name = next_target;
+        self.status_generation = self.status_generation.wrapping_add(1);
+        self.status_loaded_generation = None;
+        self.status = BoxStatus::default();
+        self.update_running_since_for_active_target(ui);
+        self.sync_multi_vm_and_inventory(ui);
+        self.sync_hero_metrics(ui);
+        self.sync_cost_estimator(ui);
+        self.request_status_poll();
+        self.schedule_status_poll_timer();
+        true
+    }
+
     fn begin_action(&mut self) -> u64 {
         let action_id = self.allocate_action_id();
         self.active_action_id = Some(action_id);
@@ -2959,8 +3060,13 @@ impl AppController {
         }
         self.provider = provider;
         self.provider_generation = self.provider_generation.wrapping_add(1);
+        self.status_generation = self.status_generation.wrapping_add(1);
+        self.status_loaded_generation = None;
         self.selected_vm_name = None;
         self.status = BoxStatus::default();
+        self.boot_wait_external_ip = None;
+        self.boot_wait_tailscale_ip = None;
+        self.boot_wait_sunshine_ready = false;
         self.stop_session_timer();
         self.quota_report = None;
         self.cloud_synced = false;
@@ -3038,6 +3144,8 @@ impl AppController {
             return;
         }
         self.provider_generation = self.provider_generation.wrapping_add(1);
+        self.status_generation = self.status_generation.wrapping_add(1);
+        self.status_loaded_generation = None;
         self.status_synced = false;
         self.discovery_synced = false;
         self.cloud_syncing = true;
@@ -3111,12 +3219,20 @@ impl AppController {
             return;
         }
         let slot = self.provider.to_index() as usize;
-        if self.status_in_flight_gen[slot] == Some(self.provider_generation) {
+        let gen = self.provider_generation;
+        let status_gen = self.status_generation;
+        if self.status_in_flight_gen[slot] == Some((gen, status_gen)) {
             return;
         }
-        let gen = self.provider_generation;
-        self.status_in_flight_gen[slot] = Some(gen);
-        backend::fetch_status(self.tx.clone(), self.provider, gen);
+        self.status_in_flight_gen[slot] = Some((gen, status_gen));
+        let target_flags = self.active_status_target_flags();
+        backend::fetch_status(
+            self.tx.clone(),
+            self.provider,
+            gen,
+            status_gen,
+            target_flags,
+        );
     }
 
     /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
@@ -3131,7 +3247,8 @@ impl AppController {
         let Some(ctrl_weak) = self.self_weak.clone() else {
             return;
         };
-        let interval = status_poll_interval(self.boot_wait_active, &self.status);
+        let effective = self.effective_status_for_poll_cadence();
+        let interval = status_poll_interval(self.boot_wait_active, &effective);
         self.status_poll_timer
             .start(TimerMode::SingleShot, interval, move || {
                 if let Some(ctrl_rc) = ctrl_weak.upgrade() {
@@ -3165,6 +3282,9 @@ impl AppController {
     fn reset_boot_stepper(&mut self, ui: &AppWindow, active: bool) {
         self.boot_wait_active = active;
         self.boot_wait_started_at = if active { Some(Instant::now()) } else { None };
+        self.boot_wait_external_ip = None;
+        self.boot_wait_tailscale_ip = None;
+        self.boot_wait_sunshine_ready = false;
         let state = ui.global::<AppState>();
         state.set_boot_wait_active(active);
         state.set_boot_elapsed_text("00:00".into());
@@ -3218,6 +3338,7 @@ impl AppController {
                     state.set_boot_step_2_detail("Completed".into());
                     if let Some(ip) = extract_parenthesized_value(text) {
                         state.set_boot_step_2_title(format!("IP Assigned ({ip})").into());
+                        self.boot_wait_external_ip = Some(ip.clone());
                         self.status.external_ip = ip.clone();
                         state.set_vm_public_ip(ip.into());
                     }
@@ -3233,6 +3354,7 @@ impl AppController {
                     state.set_boot_step_3_detail("Connected".into());
                     if text.to_ascii_lowercase().contains("tailscale") {
                         if let Some(ts_ip) = extract_parenthesized_value(text) {
+                            self.boot_wait_tailscale_ip = Some(ts_ip.clone());
                             self.status.tailscale_ip = ts_ip.clone();
                             state.set_vm_tailscale_ip(ts_ip.into());
                         }
@@ -3248,6 +3370,7 @@ impl AppController {
                     state.set_boot_step_4_state("ok".into());
                     state.set_boot_step_4_title("Sunshine Ready (47989)".into());
                     state.set_boot_step_4_detail("Connected".into());
+                    self.boot_wait_sunshine_ready = true;
                     self.status.sunshine_ready = true;
                     state.set_sunshine_ready(true);
                 } else {
@@ -3262,6 +3385,7 @@ impl AppController {
                 state.set_boot_step_4_state("ok".into());
                 state.set_boot_step_4_title("Launching Moonlight...".into());
                 state.set_boot_step_4_detail("Stream starting".into());
+                self.boot_wait_sunshine_ready = true;
                 self.status.sunshine_ready = true;
                 state.set_sunshine_ready(true);
             }
@@ -4665,6 +4789,9 @@ impl AppController {
     }
 
     fn active_vm_is_missing(&self) -> bool {
+        if self.has_live_status_for_active_target() {
+            return self.vm_is_missing();
+        }
         let target = self.active_vm_target();
         if target.is_selected {
             if let Some(vm) = &target.discovered {
@@ -4676,6 +4803,9 @@ impl AppController {
     }
 
     fn active_vm_is_running(&self) -> bool {
+        if self.has_live_status_for_active_target() {
+            return self.status.state.eq_ignore_ascii_case("RUNNING");
+        }
         let target = self.active_vm_target();
         if target.is_selected {
             if let Some(vm) = &target.discovered {
@@ -4688,10 +4818,10 @@ impl AppController {
     fn update_running_since_for_active_target(&mut self, ui: &AppWindow) {
         if self.active_vm_is_running() {
             let target = self.active_vm_target();
-            let matches_default_status = !target.is_selected
+            let matches_status = self.has_live_status_for_active_target()
                 || (!self.status.name.is_empty() && target.name == self.status.name)
                 || target.name == self.configured_vm_name();
-            let parsed_unix = if matches_default_status {
+            let parsed_unix = if matches_status {
                 parse_rfc3339_to_unix_secs(&self.status.last_start_time)
             } else {
                 None
@@ -4711,6 +4841,12 @@ impl AppController {
     }
 
     fn active_target_hourly_usd(&self) -> f64 {
+        if self.has_live_status_for_active_target()
+            && self.status.exists
+            && self.status.est_hourly_usd > 0.0
+        {
+            return self.status.est_hourly_usd;
+        }
         let target = self.active_vm_target();
         if target.is_selected {
             if let Some(vm) = &target.discovered {
@@ -4887,11 +5023,12 @@ impl AppController {
             state.set_vm_spot_rate("—".into());
             state.set_vm_public_ip(SharedString::default());
             state.set_vm_tailscale_ip(SharedString::default());
+            state.set_sunshine_ready(false);
             self.sync_session_timer(ui, true);
             return;
         }
 
-        if target.is_selected {
+        if target.is_selected && !self.has_live_status_for_active_target() {
             if let Some(vm) = &target.discovered {
                 let raw_state = if vm.status.is_empty() {
                     "UNKNOWN"
@@ -4923,13 +5060,19 @@ impl AppController {
                 state.set_vm_shape(vm.machine_type.clone().into());
                 let hr_usd = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
                 state.set_vm_spot_rate(self.format_rate(hr_usd).into());
-                state.set_vm_public_ip(vm.external_ip.clone().into());
-                let ts_ip = if vm.name == self.configured_vm_name() {
+                let public_ip = if self.boot_wait_active && !self.status.external_ip.is_empty() {
+                    self.status.external_ip.clone()
+                } else {
+                    vm.external_ip.clone()
+                };
+                let ts_ip = if self.boot_wait_active && !self.status.tailscale_ip.is_empty() {
                     self.status.tailscale_ip.clone()
                 } else {
                     String::new()
                 };
+                state.set_vm_public_ip(public_ip.into());
                 state.set_vm_tailscale_ip(ts_ip.into());
+                state.set_sunshine_ready(self.boot_wait_active && self.status.sunshine_ready);
                 self.sync_session_timer(ui, true);
                 return;
             }
@@ -4953,6 +5096,8 @@ impl AppController {
             Provider::Gcp => {
                 if !self.status.zone.is_empty() {
                     gcp_zone_label(&self.status.zone)
+                } else if target.is_selected && !target.location.is_empty() {
+                    gcp_zone_label(&target.location)
                 } else {
                     let cfg_zone = self.config.get("GCP_ZONE").map(|s| s.trim()).unwrap_or("");
                     if !cfg_zone.is_empty() && !cfg_zone.eq_ignore_ascii_case("any") {
@@ -4974,6 +5119,8 @@ impl AppController {
             Provider::Aws => {
                 let code = if !self.status.region.is_empty() {
                     self.status.region.as_str()
+                } else if target.is_selected && !target.location.is_empty() {
+                    target.location.as_str()
                 } else {
                     self.config
                         .get("AWS_REGION")
@@ -4991,6 +5138,12 @@ impl AppController {
 
         let shape = if !self.status.machine_type.is_empty() {
             self.status.machine_type.clone()
+        } else if let Some(vm) = target
+            .discovered
+            .as_ref()
+            .filter(|vm| target.is_selected && !vm.machine_type.is_empty())
+        {
+            vm.machine_type.clone()
         } else {
             match self.provider {
                 Provider::Gcp => self
@@ -5006,10 +5159,10 @@ impl AppController {
             }
         };
         state.set_vm_shape(shape.into());
-        state.set_vm_spot_rate(self.format_rate(self.current_spot_usd_per_hr()).into());
+        state.set_vm_spot_rate(self.format_rate(self.active_target_hourly_usd()).into());
         state.set_vm_public_ip(self.status.external_ip.clone().into());
         state.set_vm_tailscale_ip(self.status.tailscale_ip.clone().into());
-        state.set_sunshine_ready(running && self.status.sunshine_ready);
+        state.set_sunshine_ready((running || self.boot_wait_active) && self.status.sunshine_ready);
         self.sync_session_timer(ui, true);
     }
 
@@ -5749,6 +5902,9 @@ impl AppController {
         if let Some(sel) = &self.selected_vm_name {
             if !discovered_names.iter().any(|n| n == sel) {
                 self.selected_vm_name = None;
+                self.status_generation = self.status_generation.wrapping_add(1);
+                self.status_loaded_generation = None;
+                self.request_status_poll();
             }
         }
 
@@ -8671,6 +8827,7 @@ exit /b 0\r\n",
         let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
             provider: ctrl.provider,
             generation: ctrl.provider_generation,
+            status_generation: ctrl.status_generation,
             status: BoxStatus {
                 exists: true,
                 state: "RUNNING".into(),
@@ -10031,6 +10188,338 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn active_status_target_flags_cover_default_and_selected_gcp_and_aws_vms() {
+        let mut ctrl = AppController::new();
+        // Default GCP VM (selected_vm_name = None) omits target flags to preserve .env default behavior.
+        assert!(ctrl.active_status_target_flags().is_empty());
+
+        ctrl.gcp_disc = Some(GcpDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-dev-l4".into(),
+                zone: "asia-southeast1-b".into(),
+                status: "RUNNING".into(),
+                machine_type: "g2-standard-4".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-dev-l4".into());
+        assert_eq!(
+            ctrl.active_status_target_flags(),
+            vec![
+                "--name".to_string(),
+                "cloudrig-dev-l4".to_string(),
+                "--zone".to_string(),
+                "asia-southeast1-b".to_string(),
+            ]
+        );
+
+        // AWS default vs selected VM (--instance-id)
+        ctrl.provider = Provider::Aws;
+        ctrl.selected_vm_name = None;
+        assert!(ctrl.active_status_target_flags().is_empty());
+
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-secondary".into(),
+                instance_id: "i-0abc1234def567890".into(),
+                zone: "ap-southeast-1".into(),
+                status: "STOPPED".into(),
+                machine_type: "g5.xlarge".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-aws-secondary".into());
+        assert_eq!(
+            ctrl.active_status_target_flags(),
+            vec![
+                "--instance-id".to_string(),
+                "i-0abc1234def567890".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn target_switch_resets_sunshine_ready_rejects_stale_status_and_unifies_live_hero() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status_synced = true;
+            ctrl.discovery_synced = true;
+
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![
+                    CloudVmInfo {
+                        name: "cloudrig-box".into(),
+                        zone: "asia-southeast1-a".into(),
+                        status: "RUNNING".into(),
+                        machine_type: "n1-standard-4".into(),
+                        external_ip: "34.10.0.1".into(),
+                        ..Default::default()
+                    },
+                    CloudVmInfo {
+                        name: "cloudrig-dev-l4".into(),
+                        zone: "asia-southeast1-b".into(),
+                        status: "RUNNING".into(),
+                        machine_type: "g2-standard-4".into(),
+                        external_ip: "34.20.0.2".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+
+            // Default VM is running and Sunshine ready.
+            let initial_status_gen = ctrl.status_generation;
+            ctrl.status = BoxStatus {
+                exists: true,
+                name: "cloudrig-box".into(),
+                state: "RUNNING".into(),
+                zone: "asia-southeast1-a".into(),
+                machine_type: "n1-standard-4".into(),
+                external_ip: "34.10.0.1".into(),
+                tailscale_ip: "100.64.0.1".into(),
+                sunshine_ready: true,
+                est_hourly_usd: 0.35,
+                ..Default::default()
+            };
+            ctrl.status_loaded_generation = Some(initial_status_gen);
+            ctrl.sync_hero_metrics(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(state.get_sunshine_ready());
+            assert_eq!(state.get_vm_public_ip().as_str(), "34.10.0.1");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "100.64.0.1");
+
+            // Switching to secondary VM immediately increments status_generation and clears sunshine_ready.
+            assert!(ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            assert_eq!(ctrl.status_generation, initial_status_gen + 1);
+            assert!(
+                !state.get_sunshine_ready(),
+                "sunshine_ready must reset to false immediately on target switch"
+            );
+            assert_eq!(state.get_vm_public_ip().as_str(), "34.20.0.2");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "");
+            assert_eq!(
+                status_poll_interval(false, &ctrl.effective_status_for_poll_cadence()),
+                FAST_POLL_INTERVAL,
+                "unready running secondary VM should adopt 5s fast poll cadence immediately"
+            );
+
+            // Late StatusLoaded and StatusError from the previous target generation must be dropped.
+            tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                status_generation: initial_status_gen,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-box".into(),
+                    state: "RUNNING".into(),
+                    external_ip: "34.10.0.1".into(),
+                    tailscale_ip: "100.64.0.1".into(),
+                    sunshine_ready: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            tx.send(BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                status_generation: initial_status_gen,
+                error: "stale error".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_sunshine_ready());
+            assert_eq!(ctrl.status_loaded_generation, None);
+            assert_eq!(state.get_vm_public_ip().as_str(), "34.20.0.2");
+
+            // Fresh targeted StatusLoaded updates secondary VM live state, IPs, and sunshine_ready.
+            let target_status_gen = ctrl.status_generation;
+            tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                status_generation: target_status_gen,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-dev-l4".into(),
+                    state: "RUNNING".into(),
+                    zone: "asia-southeast1-b".into(),
+                    machine_type: "g2-standard-4".into(),
+                    external_ip: "34.99.88.77".into(),
+                    tailscale_ip: "100.64.0.99".into(),
+                    sunshine_ready: true,
+                    est_hourly_usd: 0.45,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.status_loaded_generation, Some(target_status_gen));
+            assert_eq!(state.get_vm_state().as_str(), "RUNNING");
+            assert!(state.get_vm_running());
+            assert!(state.get_sunshine_ready());
+            assert_eq!(state.get_vm_public_ip().as_str(), "34.99.88.77");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "100.64.0.99");
+            assert_eq!(
+                status_poll_interval(false, &ctrl.effective_status_for_poll_cadence()),
+                STEADY_POLL_INTERVAL,
+                "ready running secondary VM should settle to 30s steady poll cadence"
+            );
+        });
+    }
+
+    #[test]
+    fn boot_wait_preserves_live_stage_ips_and_sunshine_ready_across_status_polls() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status_synced = true;
+            ctrl.discovery_synced = true;
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![CloudVmInfo {
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    status: "TERMINATED".into(),
+                    machine_type: "g2-standard-4".into(),
+                    external_ip: "".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+
+            assert!(ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            ctrl.reset_boot_stepper(&ui, true);
+
+            // Stage events populate live public IP, Tailscale IP, and Sunshine readiness.
+            ctrl.apply_stage_event(&ui, "ip-refresh", "ok", "Public IP assigned (35.198.10.20)");
+            ctrl.apply_stage_event(
+                &ui,
+                "network-wait",
+                "ok",
+                "Tailscale connected (100.64.12.34)",
+            );
+            ctrl.apply_stage_event(&ui, "sunshine-probe", "ok", "Sunshine ready on 47989");
+
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_vm_public_ip().as_str(), "35.198.10.20");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "100.64.12.34");
+            assert!(state.get_sunshine_ready());
+
+            // Poll 1: empty IPs & sunshine_ready=false must NOT overwrite live boot-wait values.
+            tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                status_generation: ctrl.status_generation,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-dev-l4".into(),
+                    state: "STAGING".into(),
+                    zone: "asia-southeast1-b".into(),
+                    machine_type: "g2-standard-4".into(),
+                    external_ip: String::new(),
+                    tailscale_ip: String::new(),
+                    sunshine_ready: false,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.status.external_ip, "35.198.10.20");
+            assert_eq!(ctrl.status.tailscale_ip, "100.64.12.34");
+            assert!(ctrl.status.sunshine_ready);
+            assert_eq!(state.get_vm_public_ip().as_str(), "35.198.10.20");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "100.64.12.34");
+            assert!(state.get_sunshine_ready());
+
+            // Poll 2: older/stale non-empty IPs & sunshine_ready=false must NOT overwrite live stage values.
+            tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                status_generation: ctrl.status_generation,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-dev-l4".into(),
+                    state: "RUNNING".into(),
+                    zone: "asia-southeast1-b".into(),
+                    machine_type: "g2-standard-4".into(),
+                    external_ip: "1.2.3.4".into(),
+                    tailscale_ip: "100.64.0.1".into(),
+                    sunshine_ready: false,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.status.external_ip, "35.198.10.20");
+            assert_eq!(ctrl.status.tailscale_ip, "100.64.12.34");
+            assert!(ctrl.status.sunshine_ready);
+            assert_eq!(state.get_vm_public_ip().as_str(), "35.198.10.20");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "100.64.12.34");
+            assert!(state.get_sunshine_ready());
+        });
+    }
+
+    #[test]
+    fn select_active_vm_is_ignored_while_busy() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![CloudVmInfo {
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    status: "STOPPED".into(),
+                    machine_type: "g2-standard-4".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+
+            let initial_gen = ctrl.status_generation;
+
+            // Busy via action_in_flight
+            ctrl.action_in_flight = true;
+            assert!(!ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            assert_eq!(ctrl.selected_vm_name, None);
+            assert_eq!(ctrl.status_generation, initial_gen);
+            ctrl.action_in_flight = false;
+
+            // Busy via dep_installing
+            ctrl.dep_installing = true;
+            assert!(!ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            assert_eq!(ctrl.selected_vm_name, None);
+            assert_eq!(ctrl.status_generation, initial_gen);
+            ctrl.dep_installing = false;
+
+            // Busy via pending_action
+            ctrl.pending_action = Some(PendingAction {
+                args: vec!["gcp".into(), "start".into()],
+                label: "Start VM".into(),
+            });
+            assert!(!ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            assert_eq!(ctrl.selected_vm_name, None);
+            assert_eq!(ctrl.status_generation, initial_gen);
+            ctrl.pending_action = None;
+
+            // Idle: target switch succeeds
+            assert!(ctrl.select_active_vm(&ui, Some("cloudrig-dev-l4".into())));
+            assert_eq!(ctrl.selected_vm_name.as_deref(), Some("cloudrig-dev-l4"));
+            assert_eq!(ctrl.status_generation, initial_gen + 1);
         });
     }
 }

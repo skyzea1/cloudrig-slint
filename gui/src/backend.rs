@@ -1312,9 +1312,9 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     }
 }
 
-fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+fn run_json_cmd_with_bin<S: AsRef<str>>(bin: &Path, args: &[S]) -> Result<String, String> {
     let mut cmd = hidden_command(bin);
-    cmd.args(args);
+    cmd.args(args.iter().map(AsRef::as_ref));
     let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() && stdout.is_empty() {
@@ -1342,6 +1342,7 @@ enum JsonFetchErrorPolicy {
     Status {
         provider: Provider,
         generation: u64,
+        status_generation: u64,
     },
     GcpDiscover {
         generation: u64,
@@ -1382,10 +1383,12 @@ fn dispatch_json_result<T, F>(
                 JsonFetchErrorPolicy::Status {
                     provider,
                     generation,
+                    status_generation,
                 } => {
                     let _ = tx.send(BackendEvent::StatusError {
                         provider,
                         generation,
+                        status_generation,
                         error: format!("Could not parse status JSON: {e}"),
                     });
                 }
@@ -1438,10 +1441,12 @@ fn dispatch_json_result<T, F>(
             JsonFetchErrorPolicy::Status {
                 provider,
                 generation,
+                status_generation,
             } => {
                 let _ = tx.send(BackendEvent::StatusError {
                     provider,
                     generation,
+                    status_generation,
                     error: clean_log_message(&e),
                 });
             }
@@ -1481,7 +1486,7 @@ fn dispatch_json_result<T, F>(
     }
 }
 
-fn spawn_json_fetch<T, F, A>(
+fn spawn_json_fetch<T, F, A, S>(
     tx: Sender<BackendEvent>,
     pre_log: Option<String>,
     args: A,
@@ -1490,7 +1495,8 @@ fn spawn_json_fetch<T, F, A>(
 ) where
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent + Send + 'static,
-    A: AsRef<[&'static str]> + Send + 'static,
+    S: AsRef<str> + Send + 'static,
+    A: AsRef<[S]> + Send + 'static,
 {
     let bin = find_backend();
     thread::spawn(move || {
@@ -1502,19 +1508,38 @@ fn spawn_json_fetch<T, F, A>(
     });
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+pub(crate) fn build_status_args(provider: Provider, target_flags: &[String]) -> Vec<String> {
+    let mut args = vec![
+        provider.as_str().to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ];
+    args.extend(target_flags.iter().cloned());
+    args
+}
+
+pub fn fetch_status(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    status_generation: u64,
+    target_flags: Vec<String>,
+) {
+    let args = build_status_args(provider, &target_flags);
     spawn_json_fetch(
         tx,
         None,
-        [provider.as_str(), "status", "--json"],
+        args,
         move |status| BackendEvent::StatusLoaded {
             provider,
             generation,
+            status_generation,
             status,
         },
         JsonFetchErrorPolicy::Status {
             provider,
             generation,
+            status_generation,
         },
     );
 }
@@ -1933,11 +1958,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 3,
+                status_generation: 7,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 3,
+                status_generation: 7,
             },
         );
         assert!(matches!(
@@ -1945,6 +1972,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Gcp,
                 generation: 3,
+                status_generation: 7,
                 ..
             }
         ));
@@ -1955,11 +1983,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 4,
+                status_generation: 8,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 4,
+                status_generation: 8,
             },
         );
         assert!(matches!(
@@ -1967,6 +1997,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Aws,
                 generation: 4,
+                status_generation: 8,
                 ..
             }
         ));
@@ -2140,6 +2171,51 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
     }
 
     #[test]
+    fn build_status_args_handles_default_and_targeted_vms() {
+        assert_eq!(
+            build_status_args(Provider::Gcp, &[]),
+            vec!["gcp", "status", "--json"]
+        );
+        assert_eq!(
+            build_status_args(Provider::Aws, &[]),
+            vec!["aws", "status", "--json"]
+        );
+        assert_eq!(
+            build_status_args(
+                Provider::Gcp,
+                &[
+                    "--name".into(),
+                    "cloudrig-dev-l4".into(),
+                    "--zone".into(),
+                    "asia-southeast1-b".into(),
+                ],
+            ),
+            vec![
+                "gcp",
+                "status",
+                "--json",
+                "--name",
+                "cloudrig-dev-l4",
+                "--zone",
+                "asia-southeast1-b",
+            ]
+        );
+        assert_eq!(
+            build_status_args(
+                Provider::Aws,
+                &["--instance-id".into(), "i-0123456789abcdef0".into()],
+            ),
+            vec![
+                "aws",
+                "status",
+                "--json",
+                "--instance-id",
+                "i-0123456789abcdef0",
+            ]
+        );
+    }
+
+    #[test]
     fn dispatch_json_result_sends_parsed_event_on_valid_json() {
         let (tx, rx) = mpsc::channel();
         dispatch_json_result(
@@ -2148,11 +2224,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 1,
+                status_generation: 2,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 1,
+                status_generation: 2,
             },
         );
 
@@ -2160,10 +2238,12 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                status_generation,
                 status: st,
             } => {
                 assert_eq!(provider, Provider::Gcp);
                 assert_eq!(generation, 1);
+                assert_eq!(status_generation, 2);
                 assert!(st.exists);
                 assert_eq!(st.state, "RUNNING");
                 assert_eq!(st.zone, "us-central1-a");
@@ -2182,21 +2262,25 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                status_generation: 9,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                status_generation: 9,
             },
         );
         match rx.try_recv().expect("expected parse StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                status_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(status_generation, 9);
                 assert!(error.starts_with("Could not parse status JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
@@ -2208,21 +2292,25 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                status_generation: 10,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                status_generation: 10,
             },
         );
         match rx.try_recv().expect("expected cmd StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                status_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(status_generation, 10);
                 assert_eq!(error, "auth expired");
             }
             other => panic!("unexpected event: {other:?}"),
