@@ -1178,11 +1178,8 @@ impl AppController {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
                     if trimmed.len() == 4 {
-                        c.start_action(
-                            &ui,
-                            vec!["pair".into(), trimmed],
-                            "Moonlight PIN Pairing",
-                        );
+                        let (args, label) = c.build_pair_sunshine_action(&trimmed);
+                        c.start_action(&ui, args, &label);
                     } else {
                         let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
                         let state = ui.global::<AppState>();
@@ -4739,6 +4736,18 @@ impl AppController {
                 }
             }
         }
+    }
+
+    fn build_pair_sunshine_action(&self, pin: &str) -> (Vec<String>, String) {
+        let target = self.active_vm_target();
+        let mut args = vec!["pair".into(), pin.to_string()];
+        self.append_target_flags(&mut args, &target);
+        let label = if target.name.is_empty() {
+            "Moonlight PIN Pairing".to_string()
+        } else {
+            format!("Moonlight PIN Pairing ({})", target.name)
+        };
+        (args, label)
     }
 
     fn is_spot_enabled(&self) -> bool {
@@ -10032,5 +10041,77 @@ exit /b 0\r\n",
                 "Running Arm GCP Daily Stop..."
             );
         });
+    }
+
+    #[test]
+    fn pair_sunshine_action_appends_target_flags_for_gcp_and_aws() {
+        // GCP secondary VM appends --name and --zone and includes target VM name in label
+        let mut gcp_ctrl = AppController::new();
+        gcp_ctrl.provider = Provider::Gcp;
+        gcp_ctrl
+            .config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+        gcp_ctrl
+            .config
+            .insert("GCP_ZONE".into(), "asia-southeast1-a".into());
+        gcp_ctrl.gcp_disc = Some(GcpDiscovery {
+            instances: vec![
+                CloudVmInfo {
+                    name: "cloudrig-box".into(),
+                    zone: "asia-southeast1-a".into(),
+                    status: "RUNNING".into(),
+                    ..Default::default()
+                },
+                CloudVmInfo {
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    status: "RUNNING".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        gcp_ctrl.selected_vm_name = Some("cloudrig-dev-l4".into());
+
+        let (gcp_args, gcp_label) = gcp_ctrl.build_pair_sunshine_action("4829");
+        assert_eq!(
+            gcp_args,
+            vec![
+                "pair",
+                "4829",
+                "--name",
+                "cloudrig-dev-l4",
+                "--zone",
+                "asia-southeast1-b",
+            ]
+        );
+        assert_eq!(gcp_label, "Moonlight PIN Pairing (cloudrig-dev-l4)");
+
+        // AWS secondary VM appends --instance-id and includes target VM name in label
+        let mut aws_ctrl = AppController::new();
+        aws_ctrl.provider = Provider::Aws;
+        aws_ctrl
+            .config
+            .insert("AWS_INSTANCE_NAME".into(), "cloudrig-box".into());
+        aws_ctrl
+            .config
+            .insert("AWS_REGION".into(), "ap-southeast-1".into());
+        aws_ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-2".into(),
+                instance_id: "i-0abc123def456".into(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        aws_ctrl.selected_vm_name = Some("cloudrig-aws-2".into());
+
+        let (aws_args, aws_label) = aws_ctrl.build_pair_sunshine_action("9137");
+        assert_eq!(
+            aws_args,
+            vec!["pair", "9137", "--instance-id", "i-0abc123def456"]
+        );
+        assert_eq!(aws_label, "Moonlight PIN Pairing (cloudrig-aws-2)");
     }
 }

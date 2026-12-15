@@ -114,21 +114,28 @@ func (c *openSessionConfig) withDefaults() openSessionConfig {
 	return cfg
 }
 
+var openSessionRunner = runOpenSession
+
 func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
 	out *output.Out,
 	vmLabel, fallbackIP string,
 	startedVM bool,
+	explicitSecondaryTarget bool,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
 ) int {
 	bootCfg := defaultBootWaitConfig(env)
-	return runOpenSession(ctx, out, openSessionConfig{
+	tailscaleHost := bootCfg.TailscaleHost
+	if explicitSecondaryTarget {
+		tailscaleHost = ""
+	}
+	return openSessionRunner(ctx, out, openSessionConfig{
 		VMLabel:          vmLabel,
 		FallbackIP:       fallbackIP,
 		StartedVM:        startedVM,
-		TailscaleHost:    bootCfg.TailscaleHost,
+		TailscaleHost:    tailscaleHost,
 		TailscaleKey:     bootCfg.TailscaleAuthKey,
 		AutoStop:         env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
 		ReadinessTimeout: bootCfg.Timeout,

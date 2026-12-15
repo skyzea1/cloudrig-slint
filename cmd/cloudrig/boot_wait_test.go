@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 )
 
@@ -179,4 +180,112 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
+}
+
+func TestWaitForStreamingReadyIgnoresTailscaleWhenHostCleared(t *testing.T) {
+	var stderr bytes.Buffer
+	out := &output.Out{Stderr: &stderr, JSON: true}
+
+	tsCalled := false
+	var probedHosts []string
+	cfg := bootWaitConfig{
+		Timeout:          2 * time.Second,
+		PollInterval:     5 * time.Millisecond,
+		ProbeTimeout:     10 * time.Millisecond,
+		TailscaleHost:    "",
+		TailscaleAuthKey: "tskey-auth-test",
+		ResolveTailscale: func(ctx context.Context, host string) string {
+			tsCalled = true
+			return "100.88.14.9"
+		},
+		ProbeTCPCtx: func(_ context.Context, host, port string, _ time.Duration) bool {
+			probedHosts = append(probedHosts, host+":"+port)
+			return host == "34.124.20.99" && port == "47989"
+		},
+	}
+
+	res, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM secondary-l4", "34.124.20.99")
+	if err != nil {
+		t.Fatalf("waitForStreamingReady() error: %v", err)
+	}
+	if tsCalled {
+		t.Fatal("expected ResolveTailscale not to be called when TailscaleHost is cleared")
+	}
+	if res.TargetHost != "34.124.20.99" || res.ViaTailscale {
+		t.Fatalf("unexpected readiness result: %+v", res)
+	}
+	if len(probedHosts) != 1 || probedHosts[0] != "34.124.20.99:47989" {
+		t.Fatalf("unexpected probed hosts: %v", probedHosts)
+	}
+}
+
+func TestPopulateStreamingReadinessSecondaryTargetBypass(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME": "cloudrig-default",
+	}}
+
+	t.Run("secondary target skips global TAILSCALE_HOSTNAME and probes external IP", func(t *testing.T) {
+		tsCalled := false
+		probedHost := ""
+		tsIP, ready := populateStreamingReadinessWith(
+			context.Background(),
+			env,
+			"35.198.200.12",
+			true,
+			func(_ context.Context, _ string) string {
+				tsCalled = true
+				return "100.64.0.5"
+			},
+			func(_ context.Context, host, port string, _ time.Duration) bool {
+				probedHost = host + ":" + port
+				return true
+			},
+		)
+		if tsCalled {
+			t.Fatal("expected ResolveTailscaleIP to be skipped for secondary target")
+		}
+		if tsIP != "" {
+			t.Fatalf("expected empty tailscaleIP for secondary target, got %q", tsIP)
+		}
+		if !ready {
+			t.Fatal("expected sunshineReady=true")
+		}
+		if probedHost != "35.198.200.12:47989" {
+			t.Fatalf("probedHost = %q, want 35.198.200.12:47989", probedHost)
+		}
+	})
+
+	t.Run("default target preserves global TAILSCALE_HOSTNAME resolution", func(t *testing.T) {
+		tsCalled := false
+		probedHost := ""
+		tsIP, ready := populateStreamingReadinessWith(
+			context.Background(),
+			env,
+			"35.198.200.12",
+			false,
+			func(_ context.Context, host string) string {
+				tsCalled = true
+				if host != "cloudrig-default" {
+					t.Errorf("unexpected Tailscale hostname %q", host)
+				}
+				return "100.64.0.5"
+			},
+			func(_ context.Context, host, port string, _ time.Duration) bool {
+				probedHost = host + ":" + port
+				return true
+			},
+		)
+		if !tsCalled {
+			t.Fatal("expected ResolveTailscaleIP to be called for default target")
+		}
+		if tsIP != "100.64.0.5" {
+			t.Fatalf("tailscaleIP = %q, want 100.64.0.5", tsIP)
+		}
+		if !ready {
+			t.Fatal("expected sunshineReady=true")
+		}
+		if probedHost != "100.64.0.5:47989" {
+			t.Fatalf("probedHost = %q, want 100.64.0.5:47989", probedHost)
+		}
+	})
 }

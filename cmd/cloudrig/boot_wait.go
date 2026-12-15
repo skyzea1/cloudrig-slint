@@ -292,6 +292,19 @@ func formatBootTimeoutError(
 ) error {
 	secs := int(timeout.Seconds())
 	if !viaTailscale {
+		if tsHost == "" {
+			host := target
+			if host == "" {
+				host = fallbackIP
+			}
+			if host == "" {
+				host = vmLabel
+			}
+			return fmt.Errorf(
+				"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). First-boot setup may still be finishing — click 'Check Bootstrap' to monitor progress or 'Stop VM' to halt GPU billing (%s was left running).",
+				secs, host, lastCompleted, vmLabel,
+			)
+		}
 		if tsKey == "" {
 			host := target
 			if host == "" {
@@ -327,19 +340,32 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	if tsHost != "" {
-		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
-		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
-		cancel()
+func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, explicitSecondaryTarget bool) (tailscaleIP string, sunshineReady bool) {
+	return populateStreamingReadinessWith(ctx, env, externalIP, explicitSecondaryTarget, stream.ResolveTailscaleIP, probeTCPContext)
+}
+
+func populateStreamingReadinessWith(
+	ctx context.Context,
+	env *config.Env,
+	externalIP string,
+	explicitSecondaryTarget bool,
+	resolveTailscale func(context.Context, string) string,
+	probeTCP func(context.Context, string, string, time.Duration) bool,
+) (tailscaleIP string, sunshineReady bool) {
+	if !explicitSecondaryTarget {
+		tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		if tsHost != "" && resolveTailscale != nil {
+			tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
+			tailscaleIP = strings.TrimSpace(resolveTailscale(tsCtx, tsHost))
+			cancel()
+		}
 	}
 	target := tailscaleIP
 	if target == "" {
 		target = strings.TrimSpace(externalIP)
 	}
-	if target != "" {
-		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
+	if target != "" && probeTCP != nil {
+		sunshineReady = probeTCP(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

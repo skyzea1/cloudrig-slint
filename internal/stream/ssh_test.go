@@ -236,3 +236,70 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
 	}
 }
+
+func TestOpenSSHSelectsUserByOSMode(t *testing.T) {
+	orig := runInteractiveSSH
+	t.Cleanup(func() { runInteractiveSSH = orig })
+
+	tests := []struct {
+		name       string
+		host       string
+		osMode     string
+		wantTarget string
+	}{
+		{
+			name:       "windows lowercase uses Administrator",
+			host:       "34.124.10.2",
+			osMode:     "windows",
+			wantTarget: "Administrator@34.124.10.2",
+		},
+		{
+			name:       "windows mixed case with whitespace uses Administrator",
+			host:       " 34.124.10.2 ",
+			osMode:     "  Windows  ",
+			wantTarget: "Administrator@34.124.10.2",
+		},
+		{
+			name:       "linux uses gamer",
+			host:       "100.64.0.10",
+			osMode:     "linux",
+			wantTarget: "gamer@100.64.0.10",
+		},
+		{
+			name:       "empty osMode defaults to gamer",
+			host:       "54.169.10.20",
+			osMode:     "",
+			wantTarget: "gamer@54.169.10.20",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotTarget string
+			runInteractiveSSH = func(_ context.Context, target string) error {
+				gotTarget = target
+				return nil
+			}
+			if err := OpenSSH(context.Background(), tc.host, tc.osMode); err != nil {
+				t.Fatalf("OpenSSH(%q, %q) unexpected error: %v", tc.host, tc.osMode, err)
+			}
+			if gotTarget != tc.wantTarget {
+				t.Fatalf("OpenSSH target = %q, want %q", gotTarget, tc.wantTarget)
+			}
+		})
+	}
+
+	t.Run("empty host returns error without launching ssh", func(t *testing.T) {
+		called := false
+		runInteractiveSSH = func(_ context.Context, _ string) error {
+			called = true
+			return nil
+		}
+		if err := OpenSSH(context.Background(), "   ", "windows"); err == nil {
+			t.Fatalf("expected error for empty host")
+		}
+		if called {
+			t.Fatalf("runInteractiveSSH must not be called for empty host")
+		}
+	})
+}

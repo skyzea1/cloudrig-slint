@@ -31,14 +31,23 @@ var runSSHOutput = func(ctx context.Context, target, remoteCmd string) ([]byte, 
 	return cmd.CombinedOutput()
 }
 
+// sshTargetForOS returns the user@host SSH target for the given VM OS mode.
+func sshTargetForOS(host, osMode string) string {
+	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
+		return "Administrator@" + host
+	}
+	return "gamer@" + host
+}
+
 // buildBootstrapLogSSHSpec returns the SSH target user and remote command for
 // inspecting bootstrap readiness and recent log lines on Linux or Windows VMs.
 func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
+	target = sshTargetForOS(host, osMode)
 	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
 		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-failed') { Write-Output '__FAILED__' } elseif (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
-		return "Administrator@" + host, remoteCmd
+		return target, remoteCmd
 	}
-	return "gamer@" + host, bootstrapLogRemoteCmd
+	return target, bootstrapLogRemoteCmd
 }
 
 func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
@@ -84,17 +93,22 @@ func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStat
 	return parseBootstrapLogOutput(host, string(out)), nil
 }
 
-// OpenSSH launches an interactive SSH session to the cloud VM.
-func OpenSSH(ctx context.Context, host string) error {
-	if host == "" {
-		return fmt.Errorf("no host IP found")
-	}
+var runInteractiveSSH = func(ctx context.Context, target string) error {
 	cmd := exec.CommandContext(ctx, toolpath.Command("ssh"),
 		"-o", "StrictHostKeyChecking=accept-new",
-		"gamer@"+host,
+		target,
 	)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// OpenSSH launches an interactive SSH session to the cloud VM.
+func OpenSSH(ctx context.Context, host, osMode string) error {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return fmt.Errorf("no host IP found")
+	}
+	return runInteractiveSSH(ctx, sshTargetForOS(host, osMode))
 }

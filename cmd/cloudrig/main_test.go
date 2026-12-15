@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
@@ -893,4 +894,372 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
 		}
 	}
+}
+
+func TestRunTopLevelStatusAndOpenForwardFlags(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("gcp status forwards name and zone flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		if rc := run(ctx, []string{"status", "--name", "secondary-vm", "--zone", "asia-southeast1-b"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected no AWS calls, got %v", *awsCalls)
+		}
+		want := []string{"status", "--name", "secondary-vm", "--zone", "asia-southeast1-b"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp status args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws status forwards instance-id flag", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		if rc := run(ctx, []string{"status", "--instance-id", "i-0abc1234567890def"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected no GCP calls, got %v", *gcpCalls)
+		}
+		want := []string{"status", "--instance-id", "i-0abc1234567890def"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws status args = %v, want %v", *awsCalls, want)
+		}
+	})
+
+	t.Run("gcp open forwards name and zone flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, _ := stubCloudHandlers(t)
+
+		if rc := run(ctx, []string{"open", "--name", "secondary-vm", "--zone", "us-central1-a"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--name", "secondary-vm", "--zone", "us-central1-a"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp open args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws open forwards instance-id flag", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		_, awsCalls := stubCloudHandlers(t)
+
+		if rc := run(ctx, []string{"open", "--instance-id", "i-0fedcba9876543210"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--instance-id", "i-0fedcba9876543210"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws open args = %v, want %v", *awsCalls, want)
+		}
+	})
+}
+
+func TestIsExplicitSecondaryTargets(t *testing.T) {
+	gcpEnv := &config.Env{Values: map[string]string{
+		"GCP_INSTANCE_NAME": "cloudrig-box",
+		"GCP_ZONE":          "asia-southeast1-a",
+	}}
+	if isExplicitSecondaryGCPTarget(gcpEnv, targetFlags{}) {
+		t.Fatal("empty flags must not be secondary")
+	}
+	if isExplicitSecondaryGCPTarget(gcpEnv, targetFlags{Name: "cloudrig-box", Zone: "asia-southeast1-a"}) {
+		t.Fatal("default name and zone must not be secondary")
+	}
+	if !isExplicitSecondaryGCPTarget(gcpEnv, targetFlags{Name: "cloudrig-l4", Zone: "asia-southeast1-a"}) {
+		t.Fatal("different GCP name must be secondary")
+	}
+	if !isExplicitSecondaryGCPTarget(gcpEnv, targetFlags{Name: "cloudrig-box", Zone: "us-central1-a"}) {
+		t.Fatal("different concrete GCP zone must be secondary")
+	}
+
+	gcpAnyZoneEnv := &config.Env{Values: map[string]string{
+		"GCP_INSTANCE_NAME": "cloudrig-box",
+		"GCP_ZONE":          "any",
+	}}
+	if isExplicitSecondaryGCPTarget(gcpAnyZoneEnv, targetFlags{Name: "cloudrig-box", Zone: "asia-southeast1-b"}) {
+		t.Fatal("default GCP name with GCP_ZONE=any must not be secondary")
+	}
+
+	awsEnv := &config.Env{Values: map[string]string{
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+	if isExplicitSecondaryAWSTarget(awsEnv, targetFlags{}, "cloudrig-box") {
+		t.Fatal("empty AWS flags must not be secondary")
+	}
+	if isExplicitSecondaryAWSTarget(awsEnv, targetFlags{InstanceID: "i-111"}, "cloudrig-box") {
+		t.Fatal("matching AWS_INSTANCE_NAME must not be secondary")
+	}
+	if !isExplicitSecondaryAWSTarget(awsEnv, targetFlags{InstanceID: "i-222"}, "cloudrig-secondary") {
+		t.Fatal("different AWS instance name must be secondary")
+	}
+}
+
+func stubHostResolverDeps(t *testing.T) {
+	t.Helper()
+	origTS := resolveTailscaleIP
+	origAWS := awsGetStatus
+	origAWSByID := awsGetStatusByID
+	origGCP := gcpGetStatus
+	origPair := pairSunshine
+	origSSH := openSSH
+	t.Cleanup(func() {
+		resolveTailscaleIP = origTS
+		awsGetStatus = origAWS
+		awsGetStatusByID = origAWSByID
+		gcpGetStatus = origGCP
+		pairSunshine = origPair
+		openSSH = origSSH
+	})
+}
+
+func TestResolveTargetHost(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("secondary GCP VM bypasses global TAILSCALE_HOSTNAME", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		tsCalled := false
+		resolveTailscaleIP = func(_ context.Context, _ string) string {
+			tsCalled = true
+			return "100.64.0.10"
+		}
+		var gotName, gotZone string
+		gcpGetStatus = func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+			gotName, gotZone = name, zone
+			return &gcp.InstanceStatus{Exists: true, Status: "RUNNING", ExternalIP: "34.124.55.66"}, nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"GCP_INSTANCE_NAME":  "cloudrig-box",
+			"GCP_ZONE":           "asia-southeast1-a",
+			"TAILSCALE_HOSTNAME": "cloudrig-default",
+		}}
+		host, err := resolveTargetHost(ctx, env, targetFlags{Name: "cloudrig-l4", Zone: "asia-southeast1-b"})
+		if err != nil {
+			t.Fatalf("resolveTargetHost error: %v", err)
+		}
+		if tsCalled {
+			t.Fatal("expected global TAILSCALE_HOSTNAME lookup to be bypassed for secondary GCP VM")
+		}
+		if gotName != "cloudrig-l4" || gotZone != "asia-southeast1-b" {
+			t.Fatalf("gcpGetStatus called with (%q, %q), want (cloudrig-l4, asia-southeast1-b)", gotName, gotZone)
+		}
+		if host != "34.124.55.66" {
+			t.Fatalf("host = %q, want 34.124.55.66", host)
+		}
+	})
+
+	t.Run("secondary AWS VM bypasses global TAILSCALE_HOSTNAME", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		tsCalled := false
+		resolveTailscaleIP = func(_ context.Context, _ string) string {
+			tsCalled = true
+			return "100.64.0.10"
+		}
+		var gotRegion, gotID string
+		awsGetStatusByID = func(_ context.Context, region, id string) (*aws.InstanceStatus, error) {
+			gotRegion, gotID = region, id
+			return &aws.InstanceStatus{
+				Exists:     true,
+				Name:       "aws-secondary",
+				Status:     "RUNNING",
+				ExternalIP: "54.169.88.77",
+			}, nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "aws",
+			"AWS_REGION":         "ap-southeast-1",
+			"AWS_INSTANCE_NAME":  "cloudrig-box",
+			"TAILSCALE_HOSTNAME": "cloudrig-default",
+		}}
+		host, err := resolveTargetHost(ctx, env, targetFlags{InstanceID: "i-0secondary123456"})
+		if err != nil {
+			t.Fatalf("resolveTargetHost error: %v", err)
+		}
+		if tsCalled {
+			t.Fatal("expected global TAILSCALE_HOSTNAME lookup to be bypassed for secondary AWS VM")
+		}
+		if gotRegion != "ap-southeast-1" || gotID != "i-0secondary123456" {
+			t.Fatalf("awsGetStatusByID called with (%q, %q)", gotRegion, gotID)
+		}
+		if host != "54.169.88.77" {
+			t.Fatalf("host = %q, want 54.169.88.77", host)
+		}
+	})
+
+	t.Run("default VM preserves Tailscale-first resolution with external IP fallback", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		resolveTailscaleIP = func(_ context.Context, hostname string) string {
+			if hostname == "cloudrig-default" {
+				return "100.64.0.10"
+			}
+			return ""
+		}
+		gcpGetStatus = func(_ context.Context, _ *config.Env, _, _ string) (*gcp.InstanceStatus, error) {
+			return &gcp.InstanceStatus{Exists: true, Status: "RUNNING", ExternalIP: "34.124.1.2"}, nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"GCP_INSTANCE_NAME":  "cloudrig-box",
+			"GCP_ZONE":           "asia-southeast1-a",
+			"TAILSCALE_HOSTNAME": "cloudrig-default",
+		}}
+		host, err := resolveTargetHost(ctx, env, targetFlags{})
+		if err != nil || host != "100.64.0.10" {
+			t.Fatalf("default Tailscale host = (%q, %v), want (100.64.0.10, nil)", host, err)
+		}
+
+		// When Tailscale is offline, fall back to external IP.
+		resolveTailscaleIP = func(_ context.Context, _ string) string { return "" }
+		host, err = resolveTargetHost(ctx, env, targetFlags{})
+		if err != nil || host != "34.124.1.2" {
+			t.Fatalf("default fallback host = (%q, %v), want (34.124.1.2, nil)", host, err)
+		}
+	})
+}
+
+func TestHandlePairParsesTargetFlagsInAnyOrderAndRejectsStoppedVM(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pin before flags and flags before pin both target secondary VM", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"1234", "--name", "cloudrig-l4", "--zone", "asia-southeast1-b"},
+			{"--name", "cloudrig-l4", "--zone", "asia-southeast1-b", "1234"},
+			{"--name=cloudrig-l4", "1234", "--zone=asia-southeast1-b"},
+		} {
+			stubHostResolverDeps(t)
+			resolveTailscaleIP = func(_ context.Context, _ string) string { return "100.64.0.10" }
+			gcpGetStatus = func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				if name != "cloudrig-l4" || zone != "asia-southeast1-b" {
+					t.Errorf("unexpected gcp target (%q, %q)", name, zone)
+				}
+				return &gcp.InstanceStatus{Exists: true, Status: "RUNNING", ExternalIP: "34.124.55.66"}, nil
+			}
+			var gotHost, gotPin string
+			pairSunshine = func(_ context.Context, host, _, _, pin string) error {
+				gotHost, gotPin = host, pin
+				return nil
+			}
+
+			env := &config.Env{Values: map[string]string{
+				"CLOUD_PROVIDER":     "gcp",
+				"GCP_INSTANCE_NAME":  "cloudrig-box",
+				"GCP_ZONE":           "asia-southeast1-a",
+				"TAILSCALE_HOSTNAME": "cloudrig-default",
+				"SUNSHINE_USER":      "cloudrig",
+				"SUNSHINE_PASS":      "secret",
+			}}
+			out, stderr := newTestOut()
+			if rc := handlePair(ctx, env, args, out); rc != 0 {
+				t.Fatalf("handlePair(%v) = %d, stderr=%s", args, rc, stderr.String())
+			}
+			if gotHost != "34.124.55.66" || gotPin != "1234" {
+				t.Fatalf("pairSunshine called with host=%q pin=%q, want 34.124.55.66 / 1234", gotHost, gotPin)
+			}
+		}
+	})
+
+	t.Run("stopped targeted VM returns clear error without calling PairSunshine", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		awsGetStatusByID = func(_ context.Context, _, _ string) (*aws.InstanceStatus, error) {
+			return &aws.InstanceStatus{Exists: true, Name: "aws-secondary", Status: "STOPPED", ExternalIP: ""}, nil
+		}
+		pairCalled := false
+		pairSunshine = func(_ context.Context, _, _, _, _ string) error {
+			pairCalled = true
+			return nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "aws",
+			"AWS_REGION":        "ap-southeast-1",
+			"AWS_INSTANCE_NAME": "cloudrig-box",
+		}}
+		out, stderr := newTestOut()
+		if rc := handlePair(ctx, env, []string{"1234", "--instance-id", "i-0stopped123"}, out); rc != 1 {
+			t.Fatalf("expected rc=1 for stopped VM, got %d", rc)
+		}
+		if pairCalled {
+			t.Fatal("PairSunshine must not be called when VM is stopped")
+		}
+		if !strings.Contains(stderr.String(), "STOPPED") {
+			t.Fatalf("expected clear stopped error, got: %s", stderr.String())
+		}
+	})
+}
+
+func TestHandleSSHResolvesTargetHostAndPassesOSMode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("top-level ssh parses AWS instance-id and passes windows VM_OS_MODE", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		setupTestEnvFile(t, map[string]string{
+			"CLOUD_PROVIDER":     "aws",
+			"AWS_REGION":         "ap-southeast-1",
+			"AWS_INSTANCE_NAME":  "cloudrig-box",
+			"TAILSCALE_HOSTNAME": "cloudrig-default",
+			"VM_OS_MODE":         "windows",
+		})
+		tsCalled := false
+		resolveTailscaleIP = func(_ context.Context, _ string) string {
+			tsCalled = true
+			return "100.64.0.10"
+		}
+		awsGetStatusByID = func(_ context.Context, region, id string) (*aws.InstanceStatus, error) {
+			if region != "ap-southeast-1" || id != "i-0win999" {
+				t.Errorf("unexpected aws lookup (%q, %q)", region, id)
+			}
+			return &aws.InstanceStatus{Exists: true, Name: "win-rig-2", Status: "RUNNING", ExternalIP: "54.169.99.1"}, nil
+		}
+		var gotHost, gotOS string
+		openSSH = func(_ context.Context, host, osMode string) error {
+			gotHost, gotOS = host, osMode
+			return nil
+		}
+
+		if rc := run(ctx, []string{"ssh", "--instance-id", "i-0win999"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if tsCalled {
+			t.Fatal("expected Tailscale lookup to be bypassed for secondary AWS VM")
+		}
+		if gotHost != "54.169.99.1" || gotOS != "windows" {
+			t.Fatalf("openSSH called with (%q, %q), want (54.169.99.1, windows)", gotHost, gotOS)
+		}
+	})
+
+	t.Run("top-level ssh parses GCP name and zone and passes linux VM_OS_MODE", func(t *testing.T) {
+		stubHostResolverDeps(t)
+		setupTestEnvFile(t, map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"GCP_INSTANCE_NAME":  "cloudrig-box",
+			"GCP_ZONE":           "asia-southeast1-a",
+			"TAILSCALE_HOSTNAME": "cloudrig-default",
+			"VM_OS_MODE":         "linux",
+		})
+		gcpGetStatus = func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+			if name != "linux-rig-2" || zone != "us-central1-a" {
+				t.Errorf("unexpected gcp lookup (%q, %q)", name, zone)
+			}
+			return &gcp.InstanceStatus{Exists: true, Status: "RUNNING", ExternalIP: "35.200.1.9"}, nil
+		}
+		var gotHost, gotOS string
+		openSSH = func(_ context.Context, host, osMode string) error {
+			gotHost, gotOS = host, osMode
+			return nil
+		}
+
+		if rc := run(ctx, []string{"ssh", "--name", "linux-rig-2", "--zone", "us-central1-a"}); rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if gotHost != "35.200.1.9" || gotOS != "linux" {
+			t.Fatalf("openSSH called with (%q, %q), want (35.200.1.9, linux)", gotHost, gotOS)
+		}
+	})
 }
