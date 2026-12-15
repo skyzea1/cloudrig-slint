@@ -97,8 +97,60 @@ fn hidden_command(program: &Path) -> Command {
 }
 
 #[cfg(any(all(windows, has_bundled_backend), test))]
+fn file_matches_sha256(path: &Path, expected_len: u64, expected_hash: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !meta.is_file() || meta.len() != expected_len {
+        return false;
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().as_slice() == expected_hash
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn create_staging_file_with_counter(
+    dir: &Path,
+    version: &str,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Option<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".cloudrig-{version}.exe.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Some((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
 fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::AtomicU64;
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -110,26 +162,17 @@ fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<Pat
     let target_name = format!("cloudrig-{version}.exe");
     let target = dir.join(&target_name);
     let expected_len = bytes.len() as u64;
+    let expected_hash = Sha256::digest(bytes);
 
-    let is_size_matched = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.len() == expected_len)
-            .unwrap_or(false)
-    };
+    if !file_matches_sha256(&target, expected_len, expected_hash.as_slice()) {
+        let (tmp_path, mut tmp_file) =
+            create_staging_file_with_counter(dir, version, &TMP_COUNTER)?;
 
-    if !is_size_matched(&target) {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(
-            ".cloudrig-{version}.exe.tmp.{}.{seq}",
-            std::process::id()
-        ));
-
-        let write_ok = std::fs::File::create(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(bytes)?;
-                f.flush()
-            })
+        let write_ok = tmp_file
+            .write_all(bytes)
+            .and_then(|()| tmp_file.flush())
             .is_ok();
+        drop(tmp_file);
         if !write_ok {
             let _ = std::fs::remove_file(&tmp_path);
             return None;
@@ -138,7 +181,8 @@ fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<Pat
         if std::fs::rename(&tmp_path, &target).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             // Another GUI instance may have raced and extracted the exact same version.
-            if !is_size_matched(&target) {
+            // Never execute a cached file whose SHA-256 does not match the embedded payload.
+            if !file_matches_sha256(&target, expected_len, expected_hash.as_slice()) {
                 return None;
             }
         }
@@ -159,12 +203,31 @@ fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<Pat
     Some(target)
 }
 
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn embedded_backend_cache_dir(
+    local_app_data: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(base) = local_app_data.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(base).join("CloudRig").join("bin"));
+    }
+    if let Some(profile) = user_profile.filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("CloudRig")
+                .join("bin"),
+        );
+    }
+    None
+}
+
 #[cfg(all(windows, has_bundled_backend))]
 fn extract_embedded_backend() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("CloudRig").join("bin");
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let user_profile = std::env::var_os("USERPROFILE");
+    let dir = embedded_backend_cache_dir(local_app_data.as_deref(), user_profile.as_deref())?;
     extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
 }
 
@@ -176,28 +239,50 @@ pub fn set_test_backend_override(path: Option<PathBuf>) {
     *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
 }
 
-fn resolve_backend_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "cloudrig.exe"
-            } else {
-                "cloudrig"
-            });
-            if sibling.exists() {
-                return sibling;
-            }
+fn resolve_backend_path_with(
+    exe_dir: Option<&Path>,
+    bundled_backend: Option<PathBuf>,
+    is_bundled_build: bool,
+    bin_name: &str,
+) -> PathBuf {
+    if is_bundled_build {
+        if let Some(extracted) = bundled_backend {
+            return extracted;
+        }
+        return PathBuf::from(bin_name);
+    }
+
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
         }
     }
-    #[cfg(all(windows, has_bundled_backend))]
-    if let Some(extracted) = extract_embedded_backend() {
-        return extracted;
-    }
-    PathBuf::from(if cfg!(windows) {
+
+    PathBuf::from(bin_name)
+}
+
+fn resolve_backend_path() -> PathBuf {
+    let bin_name = if cfg!(windows) {
         "cloudrig.exe"
     } else {
         "cloudrig"
-    })
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+
+    #[cfg(all(windows, has_bundled_backend))]
+    let (is_bundled_build, bundled_backend) = (true, extract_embedded_backend());
+    #[cfg(not(all(windows, has_bundled_backend)))]
+    let (is_bundled_build, bundled_backend) = (false, None);
+
+    resolve_backend_path_with(
+        exe_dir.as_deref(),
+        bundled_backend,
+        is_bundled_build,
+        bin_name,
+    )
 }
 
 pub fn find_backend() -> PathBuf {
@@ -2658,6 +2743,101 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             assert_eq!(path, dir.join("cloudrig-v0.5.0.exe"));
             assert_eq!(std::fs::read(&path).unwrap().len(), payload.len());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_length_tampered_cache_is_replaced_via_sha256() {
+        let dir = make_temp_dir("sha256-tamper");
+        let expected = b"fake-cloudrig-binary-v0.5.0-payload";
+        let tampered = b"INERT-SAME-LEN-TAMPERED-CACHE-ENTRY";
+        assert_eq!(expected.len(), tampered.len());
+
+        let cached = dir.join("cloudrig-v0.5.0.exe");
+        std::fs::write(&cached, tampered).unwrap();
+
+        let returned = extract_backend_to_dir(&dir, "v0.5.0", expected)
+            .expect("extraction should overwrite same-length tampered cache");
+        assert_eq!(returned, cached);
+        assert_eq!(std::fs::read(&returned).unwrap(), expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_build_prefers_embedded_backend_over_sibling() {
+        let dir = make_temp_dir("resolve-precedence");
+        let sibling = dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"planted-sibling-binary").unwrap();
+        let extracted = dir.join("cache").join("cloudrig-v0.5.0.exe");
+
+        // Bundled builds must prefer the extracted embedded backend over a sibling binary.
+        let resolved =
+            resolve_backend_path_with(Some(&dir), Some(extracted.clone()), true, "cloudrig.exe");
+        assert_eq!(resolved, extracted);
+
+        // Bundled builds must not fall back to an unverified sibling binary if extraction fails.
+        let resolved_failed = resolve_backend_path_with(Some(&dir), None, true, "cloudrig.exe");
+        assert_ne!(resolved_failed, sibling);
+        assert_eq!(resolved_failed, PathBuf::from("cloudrig.exe"));
+
+        // Non-bundled development builds continue to resolve sibling binaries and PATH fallback.
+        let dev_sibling = resolve_backend_path_with(Some(&dir), None, false, "cloudrig.exe");
+        assert_eq!(dev_sibling, sibling);
+
+        let empty_dir = make_temp_dir("resolve-empty");
+        let dev_fallback = resolve_backend_path_with(Some(&empty_dir), None, false, "cloudrig.exe");
+        assert_eq!(dev_fallback, PathBuf::from("cloudrig.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn embedded_cache_dir_rejects_unset_user_env_without_temp_fallback() {
+        use std::ffi::OsStr;
+
+        let local = embedded_backend_cache_dir(
+            Some(OsStr::new("/users/alice/AppData/Local")),
+            Some(OsStr::new("/users/alice")),
+        );
+        assert_eq!(
+            local,
+            Some(PathBuf::from("/users/alice/AppData/Local/CloudRig/bin"))
+        );
+
+        let profile_fallback =
+            embedded_backend_cache_dir(Some(OsStr::new("")), Some(OsStr::new("/users/alice")));
+        assert_eq!(
+            profile_fallback,
+            Some(PathBuf::from("/users/alice/AppData/Local/CloudRig/bin"))
+        );
+
+        assert_eq!(embedded_backend_cache_dir(None, None), None);
+        assert_eq!(
+            embedded_backend_cache_dir(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn staging_file_uses_create_new_and_retries_on_collision() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = make_temp_dir("staging-collision");
+        let pid = std::process::id();
+        let pre_existing = dir.join(format!(".cloudrig-v0.5.0.exe.tmp.{pid}.0"));
+        std::fs::write(&pre_existing, b"do-not-overwrite").unwrap();
+
+        let counter = AtomicU64::new(0);
+        let (created_path, _file) = create_staging_file_with_counter(&dir, "v0.5.0", &counter)
+            .expect("should retry past colliding staging file");
+        assert_eq!(
+            created_path,
+            dir.join(format!(".cloudrig-v0.5.0.exe.tmp.{pid}.1"))
+        );
+        assert_eq!(std::fs::read(&pre_existing).unwrap(), b"do-not-overwrite");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
