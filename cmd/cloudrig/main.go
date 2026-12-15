@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -36,9 +37,71 @@ var (
 	awsHandler = handleAWS
 )
 
+// shouldWatchStdinCancel reports whether main should monitor stdin for a
+// cooperative "cancel" command from the GUI runner. Commands that consume
+// stdin directly (config --stdin, interactive ssh) are always excluded.
+func shouldWatchStdinCancel(rawArgs []string, envCancelStdin bool) bool {
+	jsonMode := os.Getenv("CLOUDRIG_JSON") == "1" || os.Getenv("AYIS_JSON") == "1"
+	var positional []string
+	for _, a := range rawArgs {
+		switch a {
+		case "--stdin":
+			return false
+		case "--json":
+			jsonMode = true
+		default:
+			if !strings.HasPrefix(a, "-") {
+				positional = append(positional, a)
+			}
+		}
+	}
+	if len(positional) > 0 {
+		switch positional[0] {
+		case "config", "ssh":
+			return false
+		case "gcp", "aws":
+			if len(positional) > 1 && positional[1] == "ssh" {
+				return false
+			}
+		}
+	}
+	return envCancelStdin || jsonMode
+}
+
+// watchStdinCancel derives a child context that cancels when a "cancel" line is
+// written to r (or when r reaches EOF if cancelOnEOF is true, as when the GUI
+// owns the stdin pipe). This allows clean context cancellation on Windows
+// without sending CTRL_C_EVENT or force-killing with taskkill /F.
+func watchStdinCancel(parent context.Context, r io.Reader, cancelOnEOF bool) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if r == nil {
+		return ctx, cancel
+	}
+	go func() {
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			if strings.EqualFold(strings.TrimSpace(scanner.Text()), "cancel") {
+				cancel()
+				return
+			}
+		}
+		if cancelOnEOF {
+			cancel()
+		}
+	}()
+	return ctx, cancel
+}
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx := sigCtx
+	cancelStdin := func() {}
+	envCancelStdin := os.Getenv("CLOUDRIG_CANCEL_STDIN") == "1"
+	if shouldWatchStdinCancel(os.Args[1:], envCancelStdin) {
+		ctx, cancelStdin = watchStdinCancel(sigCtx, os.Stdin, envCancelStdin)
+	}
 	rc := run(ctx, os.Args[1:])
+	cancelStdin()
 	stop()
 	os.Exit(rc)
 }

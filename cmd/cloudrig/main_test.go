@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -893,4 +895,176 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
 		}
 	}
+}
+
+func TestShouldWatchStdinCancel(t *testing.T) {
+	t.Setenv("CLOUDRIG_JSON", "")
+	t.Setenv("AYIS_JSON", "")
+
+	cases := []struct {
+		name           string
+		args           []string
+		envCancelStdin bool
+		want           bool
+	}{
+		{
+			name:           "gcp open with GUI cancel env",
+			args:           []string{"--json", "gcp", "open"},
+			envCancelStdin: true,
+			want:           true,
+		},
+		{
+			name:           "aws open with json flag only",
+			args:           []string{"--json", "aws", "open"},
+			envCancelStdin: false,
+			want:           true,
+		},
+		{
+			name:           "terminal gcp open without json or cancel env",
+			args:           []string{"gcp", "open"},
+			envCancelStdin: false,
+			want:           false,
+		},
+		{
+			name:           "config set --stdin is excluded even with json and env",
+			args:           []string{"config", "set", "--json", "--stdin"},
+			envCancelStdin: true,
+			want:           false,
+		},
+		{
+			name:           "gcp ssh is excluded",
+			args:           []string{"--json", "gcp", "ssh"},
+			envCancelStdin: true,
+			want:           false,
+		},
+		{
+			name:           "aws ssh is excluded",
+			args:           []string{"--json", "aws", "ssh"},
+			envCancelStdin: true,
+			want:           false,
+		},
+		{
+			name:           "top-level ssh is excluded",
+			args:           []string{"ssh"},
+			envCancelStdin: true,
+			want:           false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldWatchStdinCancel(tc.args, tc.envCancelStdin); got != tc.want {
+				t.Fatalf("shouldWatchStdinCancel(%v, %v) = %v, want %v", tc.args, tc.envCancelStdin, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWatchStdinCancel(t *testing.T) {
+	t.Run("cancels context on cancel line", func(t *testing.T) {
+		r, w := io.Pipe()
+		defer w.Close()
+
+		ctx, cancel := watchStdinCancel(context.Background(), r, false)
+		defer cancel()
+
+		select {
+		case <-ctx.Done():
+			t.Fatal("context should not be cancelled before cancel command")
+		default:
+		}
+
+		if _, err := io.WriteString(w, "cancel\n"); err != nil {
+			t.Fatalf("write cancel: %v", err)
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected context to cancel after writing cancel line")
+		}
+	})
+
+	t.Run("EOF cancels when cancelOnEOF is true", func(t *testing.T) {
+		r, w := io.Pipe()
+		ctx, cancel := watchStdinCancel(context.Background(), r, true)
+		defer cancel()
+
+		_ = w.Close()
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected context to cancel on EOF when cancelOnEOF=true")
+		}
+	})
+
+	t.Run("EOF does not cancel when cancelOnEOF is false", func(t *testing.T) {
+		r, w := io.Pipe()
+		ctx, cancel := watchStdinCancel(context.Background(), r, false)
+		defer cancel()
+
+		_ = w.Close()
+		select {
+		case <-ctx.Done():
+			t.Fatal("context must not cancel on bare EOF when cancelOnEOF=false")
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	t.Run("stdin cancel during boot triggers stopVMDetached and emits auto-stop events", func(t *testing.T) {
+		r, w := io.Pipe()
+		defer w.Close()
+
+		ctx, cancel := watchStdinCancel(context.Background(), r, true)
+		defer cancel()
+
+		out, stderr := newTestOut()
+		stopCalled := false
+		sentCancel := false
+
+		rc := runOpenSession(ctx, out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          true,
+			AutoStop:           true,
+			ReadinessTimeout:   30 * time.Second,
+			PollInterval:       10 * time.Millisecond,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP: func(pctx context.Context, host, port string, timeout time.Duration) bool {
+				if !sentCancel {
+					sentCancel = true
+					_, _ = io.WriteString(w, "cancel\n")
+				}
+				return false
+			},
+			StopVM: func(stopCtx context.Context) error {
+				if stopCtx.Err() != nil {
+					t.Errorf("expected detached stopCtx to remain active, got %v", stopCtx.Err())
+				}
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 130 {
+			t.Fatalf("expected rc=130 on stdin cancellation, got %d", rc)
+		}
+		if !stopCalled {
+			t.Fatal("expected stopVMDetached to stop newly started VM on stdin cancel")
+		}
+		events := parseEvents(t, stderr)
+		sawAutoStopRunning := false
+		sawAutoStopOK := false
+		for _, ev := range events {
+			if ev.ID == "auto-stop" && ev.State == "running" {
+				sawAutoStopRunning = true
+			}
+			if ev.ID == "auto-stop" && ev.State == "ok" {
+				sawAutoStopOK = true
+			}
+		}
+		if !sawAutoStopRunning || !sawAutoStopOK {
+			t.Fatalf("expected auto-stop running and ok NDJSON events, got %+v", events)
+		}
+	})
 }

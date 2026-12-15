@@ -142,6 +142,8 @@ export global AppState {
 
     // Home — Live Boot Readiness Stepper
     in-out property <bool> boot-wait-active: false;
+    in-out property <bool> streaming-active: false;
+    in-out property <bool> cancelling-wait: false;
     in-out property <string> boot-elapsed-text: "00:00";
     in-out property <string> boot-step-1-state: "pending";
     in-out property <string> boot-step-1-detail: "Waiting...";

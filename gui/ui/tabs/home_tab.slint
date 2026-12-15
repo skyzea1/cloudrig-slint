@@ -132,12 +132,18 @@ export component HomeTab inherits VerticalLayout {
                 StatusPill {
                     text: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING")
                         ? AppState.vm-state
-                        : AppState.boot-wait-active
-                            ? "● BOOTING · \{AppState.boot-elapsed-text}"
-                            : (AppState.vm-running && AppState.sunshine-ready)
-                                ? "● ONLINE READY"
-                                : AppState.vm-state;
+                        : AppState.cancelling-wait
+                            ? "● STOPPING..."
+                            : AppState.streaming-active
+                                ? "● STREAMING"
+                                : AppState.boot-wait-active
+                                    ? "● BOOTING · \{AppState.boot-elapsed-text}"
+                                    : (AppState.vm-running && AppState.sunshine-ready)
+                                        ? "● ONLINE READY"
+                                        : AppState.vm-state;
                     accent: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky
+                        : AppState.cancelling-wait ? Theme.accent-amber
+                        : AppState.streaming-active ? Theme.accent-green
                         : AppState.boot-wait-active ? Theme.accent-sky
                         : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green
                         : AppState.vm-running ? Theme.accent-sky
@@ -145,6 +151,8 @@ export component HomeTab inherits VerticalLayout {
                         : AppState.vm-missing ? Theme.text-muted
                         : Theme.accent-sky;
                     bg: (!AppState.cloud-synced || AppState.cloud-syncing || AppState.vm-state == "SYNCING") ? Theme.accent-sky-soft
+                        : AppState.cancelling-wait ? Theme.accent-amber-soft
+                        : AppState.streaming-active ? Theme.accent-green-soft
                         : AppState.boot-wait-active ? Theme.accent-sky-soft
                         : (AppState.vm-running && AppState.sunshine-ready) ? Theme.accent-green-soft
                         : AppState.vm-running ? Theme.accent-sky-soft
@@ -152,7 +160,7 @@ export component HomeTab inherits VerticalLayout {
                         : Theme.bg-input;
                 }
 
-                if AppState.boot-wait-active || AppState.vm-running : StatusPill {
+                if AppState.boot-wait-active || AppState.streaming-active || AppState.vm-running : StatusPill {
                     text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
                     accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
                     bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
@@ -209,7 +217,7 @@ export component HomeTab inherits VerticalLayout {
                 label: "SESSION TIMER";
                 value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
                 value-color: AppState.boot-wait-active ? Theme.accent-sky
-                    : AppState.vm-running ? Theme.accent-green
+                    : (AppState.streaming-active || AppState.vm-running) ? Theme.accent-green
                     : Theme.text-muted;
             }
         }
@@ -457,7 +465,15 @@ export component HomeTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                if AppState.boot-wait-active : VerticalLayout {
+                if AppState.cancelling-wait : VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "Stopping VM...";
+                        variant: "secondary";
+                        enabled: false;
+                    }
+                }
+                if !AppState.cancelling-wait && AppState.boot-wait-active : VerticalLayout {
                     alignment: start;
                     ActionButton {
                         text: "Launching...";
@@ -465,7 +481,7 @@ export component HomeTab inherits VerticalLayout {
                         enabled: false;
                     }
                 }
-                if AppState.boot-wait-active : VerticalLayout {
+                if !AppState.cancelling-wait && AppState.boot-wait-active : VerticalLayout {
                     alignment: start;
                     ActionButton {
                         text: "Cancel Wait";
@@ -474,7 +490,16 @@ export component HomeTab inherits VerticalLayout {
                         clicked => { AppLogic.cancel-wait(); }
                     }
                 }
-                if !AppState.boot-wait-active : VerticalLayout {
+                if !AppState.cancelling-wait && AppState.streaming-active : VerticalLayout {
+                    alignment: start;
+                    ActionButton {
+                        text: "End Session";
+                        variant: "danger";
+                        enabled: true;
+                        clicked => { AppLogic.cancel-wait(); }
+                    }
+                }
+                if !AppState.cancelling-wait && !AppState.boot-wait-active && !AppState.streaming-active : VerticalLayout {
                     spacing: 4px;
                     alignment: start;
 
@@ -492,7 +517,7 @@ export component HomeTab inherits VerticalLayout {
                     }
                 }
 
-                if !AppState.boot-wait-active : VerticalLayout {
+                if !AppState.cancelling-wait && !AppState.boot-wait-active && !AppState.streaming-active : VerticalLayout {
                     alignment: start;
                     ActionButton {
                         text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
@@ -518,7 +543,7 @@ export component HomeTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
                 alignment: start;
 
-                if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
+                if !AppState.boot-wait-active && !AppState.streaming-active && !AppState.cancelling-wait && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
                     text: "Save Custom Image";
                     variant: "secondary";
                     enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;

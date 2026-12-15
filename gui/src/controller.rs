@@ -612,6 +612,8 @@ pub struct AppController {
     running_since: Option<Instant>,
     running_started_unix: Option<i64>,
     boot_wait_active: bool,
+    streaming_active: bool,
+    cancelling_wait: bool,
     boot_wait_started_at: Option<Instant>,
     active_process: Option<Arc<backend::ActiveProcess>>,
     next_action_id: u64,
@@ -688,6 +690,8 @@ impl AppController {
             running_since: None,
             running_started_unix: None,
             boot_wait_active: false,
+            streaming_active: false,
+            cancelling_wait: false,
             boot_wait_started_at: None,
             active_process: None,
             next_action_id: 0,
@@ -2748,6 +2752,8 @@ impl AppController {
                 }
                 self.sync_busy_state(ui);
                 let state = ui.global::<AppState>();
+                state.set_streaming_active(false);
+                state.set_cancelling_wait(false);
                 state.set_dep_installing_name(SharedString::default());
                 state.set_dep_install_progress(0.0);
                 state.set_dep_install_percent(0);
@@ -2942,6 +2948,8 @@ impl AppController {
         self.active_action_id = None;
         self.action_in_flight = false;
         self.dep_installing = false;
+        self.streaming_active = false;
+        self.cancelling_wait = false;
         self.active_process = None;
     }
 
@@ -3196,10 +3204,40 @@ impl AppController {
             state.set_banner_ok(true);
             state.set_banner_text(text.into());
         }
+        let is_ok = step_state.eq_ignore_ascii_case("ok");
+        if id == "moonlight" {
+            if is_ok {
+                self.streaming_active = false;
+                state.set_streaming_active(false);
+            } else {
+                state.set_boot_step_4_state("ok".into());
+                state.set_boot_step_4_title("Launching Moonlight...".into());
+                state.set_boot_step_4_detail("Stream starting".into());
+                self.status.sunshine_ready = true;
+                state.set_sunshine_ready(true);
+                if !self.status.state.eq_ignore_ascii_case("RUNNING") {
+                    self.status.state = "RUNNING".into();
+                    state.set_vm_state("RUNNING".into());
+                    state.set_vm_running(true);
+                }
+                self.streaming_active = true;
+                state.set_streaming_active(true);
+                self.reset_boot_stepper(ui, false);
+                self.update_running_since_for_active_target(ui);
+                self.sync_session_timer(ui, true);
+            }
+            return;
+        }
+        if id == "auto-stop" {
+            if self.streaming_active {
+                self.streaming_active = false;
+                state.set_streaming_active(false);
+            }
+            return;
+        }
         if !self.boot_wait_active {
             return;
         }
-        let is_ok = step_state.eq_ignore_ascii_case("ok");
         match id {
             "vm-start" | "gcp-start" | "aws-start" => {
                 if is_ok {
@@ -3258,13 +3296,6 @@ impl AppController {
                     );
                 }
             }
-            "moonlight" => {
-                state.set_boot_step_4_state("ok".into());
-                state.set_boot_step_4_title("Launching Moonlight...".into());
-                state.set_boot_step_4_detail("Stream starting".into());
-                self.status.sunshine_ready = true;
-                state.set_sunshine_ready(true);
-            }
             _ => {}
         }
     }
@@ -3281,21 +3312,50 @@ impl AppController {
             }
             return;
         }
+        self.streaming_active = false;
+        self.cancelling_wait = false;
+        let state = ui.global::<AppState>();
+        state.set_streaming_active(false);
+        state.set_cancelling_wait(false);
         self.reset_boot_stepper(ui, true);
         self.start_action(ui, args, label);
     }
 
     fn cancel_wait(&mut self, ui: &AppWindow) {
-        // Disassociate the cancelled action immediately so its late ActionFinished
-        // cannot clear `action_in_flight` if the user starts a new action right away.
-        self.active_action_id = None;
-        if let Some(proc_handle) = self.active_process.take() {
-            proc_handle.cancel();
+        if self.cancelling_wait {
+            return;
         }
+        if let Some(proc_handle) = self.active_process.as_ref() {
+            // Keep active_action_id and action_in_flight intact while cloudrig
+            // runs stopVMDetached so "auto-stop" stage events and ActionFinished
+            // are forwarded and cleaned up cleanly.
+            proc_handle.cancel();
+            self.cancelling_wait = true;
+            self.streaming_active = false;
+            self.reset_boot_stepper(ui, false);
+            let state = ui.global::<AppState>();
+            state.set_streaming_active(false);
+            state.set_cancelling_wait(true);
+            state.set_banner_ok(true);
+            state.set_banner_text("Cancelling session — stopping VM...".into());
+            self.push_ui_log(
+                ui,
+                "warn",
+                "User requested graceful cancellation — waiting for VM auto-stop...",
+            );
+            return;
+        }
+
+        // Fallback if no subprocess handle is attached.
+        self.active_action_id = None;
+        self.streaming_active = false;
+        self.cancelling_wait = false;
         self.reset_boot_stepper(ui, false);
         self.action_in_flight = false;
         self.sync_busy_state(ui);
         let state = ui.global::<AppState>();
+        state.set_streaming_active(false);
+        state.set_cancelling_wait(false);
         state.set_banner_ok(true);
         state.set_banner_text("Boot wait cancelled — refreshing VM status...".into());
         self.push_ui_log(ui, "warn", "User cancelled Start & Play boot wait.");
@@ -6485,7 +6545,7 @@ impl AppController {
                     ("--creds", 2usize),
                 ] {
                     let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                    if i + flen < len && bytes[i..i + flen].eq_ignore_ascii_case(flag.as_bytes()) {
                         let sep_start = i + flen;
                         let mut sep_end = sep_start;
                         if bytes[sep_start] == b'=' {
@@ -6530,7 +6590,7 @@ impl AppController {
             if at_word_boundary {
                 for &key in ENV_KEYS {
                     let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                    if i + klen < len && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes()) {
                         let val_start = i + klen;
                         let val_end = Self::consume_value_token(bytes, val_start);
                         if val_end > val_start {
@@ -10031,6 +10091,122 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn moonlight_stage_exits_boot_wait_enters_streaming_and_switches_to_steady_polling() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status.state = "STARTING".into();
+            ctrl.status.sunshine_ready = false;
+            ctrl.reset_boot_stepper(&ui, true);
+            assert!(ctrl.boot_wait_active);
+            assert!(state.get_boot_wait_active());
+            assert!(!ctrl.streaming_active);
+            assert!(!state.get_streaming_active());
+            assert_eq!(
+                status_poll_interval(ctrl.boot_wait_active, &ctrl.status),
+                FAST_POLL_INTERVAL
+            );
+
+            // Moonlight stage event transitions from boot-wait into streaming.
+            ctrl.apply_stage_event(
+                &ui,
+                "moonlight",
+                "running",
+                "Launching Moonlight -> 100.64.0.42 (VM will auto-stop when Moonlight closes)",
+            );
+
+            assert!(!ctrl.boot_wait_active);
+            assert!(!state.get_boot_wait_active());
+            assert!(ctrl.streaming_active);
+            assert!(state.get_streaming_active());
+            assert!(!ctrl.cancelling_wait);
+            assert!(!state.get_cancelling_wait());
+            assert!(ctrl.status.sunshine_ready);
+            assert!(state.get_sunshine_ready());
+            assert_eq!(
+                status_poll_interval(ctrl.boot_wait_active, &ctrl.status),
+                STEADY_POLL_INTERVAL
+            );
+
+            // Moonlight exit + ActionFinished clears streaming_active cleanly.
+            ctrl.apply_stage_event(&ui, "moonlight", "ok", "Moonlight session ended");
+            assert!(!ctrl.streaming_active);
+            assert!(!state.get_streaming_active());
+        });
+    }
+
+    #[test]
+    fn cancel_wait_enters_cancelling_state_forwards_autostop_and_resets_on_action_finished() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            let action_id = ctrl.begin_action();
+            let proc_handle = backend::ActiveProcess::new();
+            ctrl.active_process = Some(Arc::clone(&proc_handle));
+            ctrl.reset_boot_stepper(&ui, true);
+            ctrl.apply_stage_event(
+                &ui,
+                "moonlight",
+                "running",
+                "Launching Moonlight -> 100.64.0.42",
+            );
+            assert!(ctrl.streaming_active);
+            assert!(state.get_streaming_active());
+
+            // Clicking End Session / Cancel Wait triggers cooperative cancel and enters cancelling_wait.
+            ctrl.cancel_wait(&ui);
+            assert!(proc_handle.is_cancelled());
+            assert!(ctrl.cancelling_wait);
+            assert!(state.get_cancelling_wait());
+            assert!(!ctrl.streaming_active);
+            assert!(!state.get_streaming_active());
+            assert!(!ctrl.boot_wait_active);
+            assert!(!state.get_boot_wait_active());
+            assert!(ctrl.is_active_action(action_id));
+            assert!(ctrl.action_in_flight);
+
+            // While cancelling, auto-stop NDJSON events still update the banner.
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::StageEvent {
+                action_id,
+                id: "auto-stop".into(),
+                state: "running".into(),
+                text: "Session interrupted — auto-stopping GCP VM to halt GPU billing...".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Session interrupted — auto-stopping GCP VM to halt GPU billing..."
+            );
+
+            // ActionFinished clears cancelling_wait, streaming_active, and busy.
+            tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: true,
+                message: "Start & Play cancelled.".into(),
+                error_hint: None,
+                error_recovery: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.cancelling_wait);
+            assert!(!state.get_cancelling_wait());
+            assert!(!ctrl.streaming_active);
+            assert!(!state.get_streaming_active());
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_busy());
         });
     }
 }
