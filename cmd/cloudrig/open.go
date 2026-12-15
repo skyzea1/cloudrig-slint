@@ -114,29 +114,34 @@ func (c *openSessionConfig) withDefaults() openSessionConfig {
 	return cfg
 }
 
+var launchMoonlightFn = launchMoonlightForEnv
+
 func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
 	out *output.Out,
 	vmLabel, fallbackIP string,
 	startedVM bool,
+	useTailscale bool,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
 ) int {
-	bootCfg := defaultBootWaitConfig(env)
+	bootCfg := defaultBootWaitConfigForTarget(env, useTailscale)
 	return runOpenSession(ctx, out, openSessionConfig{
-		VMLabel:          vmLabel,
-		FallbackIP:       fallbackIP,
-		StartedVM:        startedVM,
-		TailscaleHost:    bootCfg.TailscaleHost,
-		TailscaleKey:     bootCfg.TailscaleAuthKey,
-		AutoStop:         env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
-		ReadinessTimeout: bootCfg.Timeout,
-		PollInterval:     bootCfg.PollInterval,
-		ProbeTimeout:     bootCfg.ProbeTimeout,
-		RefreshIP:        refreshIP,
+		VMLabel:            vmLabel,
+		FallbackIP:         fallbackIP,
+		StartedVM:          startedVM,
+		TailscaleHost:      bootCfg.TailscaleHost,
+		TailscaleKey:       bootCfg.TailscaleAuthKey,
+		AutoStop:           env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
+		ReadinessTimeout:   bootCfg.Timeout,
+		PollInterval:       bootCfg.PollInterval,
+		ProbeTimeout:       bootCfg.ProbeTimeout,
+		ResolveTailscaleIP: bootCfg.ResolveTailscale,
+		RefreshIP:          refreshIP,
+		ProbeTCP:           bootCfg.ProbeTCPCtx,
 		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
-			return launchMoonlightForEnv(launchCtx, env, target, waitForExit)
+			return launchMoonlightFn(launchCtx, env, target, waitForExit)
 		},
 		StopVM: stopFn,
 	})

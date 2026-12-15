@@ -41,20 +41,35 @@ type bootWaitConfig struct {
 	Now              func() time.Time
 }
 
+var (
+	resolveTailscaleIPFn = stream.ResolveTailscaleIP
+	probeTCPContextFn    = probeTCPContext
+)
+
 func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
+	return defaultBootWaitConfigForTarget(env, true)
+}
+
+func defaultBootWaitConfigForTarget(env *config.Env, useTailscale bool) bootWaitConfig {
 	timeoutSec := env.GetInt("BOOT_WAIT_TIMEOUT_SEC", int(defaultBootWaitTimeout/time.Second))
 	if timeoutSec <= 0 {
 		timeoutSec = int(defaultBootWaitTimeout / time.Second)
+	}
+	tsHost := ""
+	tsKey := ""
+	if useTailscale {
+		tsHost = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		tsKey = strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
 	}
 	return bootWaitConfig{
 		Timeout:          time.Duration(timeoutSec) * time.Second,
 		PollInterval:     defaultBootPollInterval,
 		ProbeTimeout:     defaultTCPProbeTimeout,
 		ProgressInterval: defaultProgressInterval,
-		TailscaleHost:    strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
-		TailscaleAuthKey: strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
-		ResolveTailscale: stream.ResolveTailscaleIP,
-		ProbeTCPCtx:      probeTCPContext,
+		TailscaleHost:    tsHost,
+		TailscaleAuthKey: tsKey,
+		ResolveTailscale: resolveTailscaleIPFn,
+		ProbeTCPCtx:      probeTCPContextFn,
 		Now:              time.Now,
 	}
 }
@@ -292,13 +307,19 @@ func formatBootTimeoutError(
 ) error {
 	secs := int(timeout.Seconds())
 	if !viaTailscale {
-		if tsKey == "" {
+		if tsHost == "" || tsKey == "" {
 			host := target
 			if host == "" {
 				host = fallbackIP
 			}
 			if host == "" {
 				host = vmLabel
+			}
+			if tsHost == "" {
+				return fmt.Errorf(
+					"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). Check bootstrap logs or stop %s to avoid idle GPU charges.",
+					secs, host, lastCompleted, vmLabel,
+				)
 			}
 			return fmt.Errorf(
 				"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). TAILSCALE_AUTH_KEY is not set — add a Tailscale Auth Key in Config, check bootstrap logs, or stop %s to avoid idle GPU charges.",
@@ -327,19 +348,21 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	if tsHost != "" {
-		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
-		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
-		cancel()
+func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, useTailscale bool) (tailscaleIP string, sunshineReady bool) {
+	if useTailscale {
+		tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		if tsHost != "" {
+			tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
+			tailscaleIP = strings.TrimSpace(resolveTailscaleIPFn(tsCtx, tsHost))
+			cancel()
+		}
 	}
 	target := tailscaleIP
 	if target == "" {
 		target = strings.TrimSpace(externalIP)
 	}
 	if target != "" {
-		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
+		sunshineReady = probeTCPContextFn(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

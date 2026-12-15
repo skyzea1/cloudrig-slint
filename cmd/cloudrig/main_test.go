@@ -3,14 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
@@ -892,5 +900,226 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 		if ready || len(lines) != 40 {
 			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
 		}
+	}
+}
+
+func newFakeGCPClient(t *testing.T, srv *httptest.Server, project, region, zone string) *gcp.Client {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	credPath := filepath.Join(t.TempDir(), "sa.json")
+	raw, err := json.Marshal(map[string]string{
+		"client_email": "test@example.iam.gserviceaccount.com",
+		"private_key":  string(pemBytes),
+		"token_uri":    srv.URL + "/oauth/token",
+	})
+	if err != nil {
+		t.Fatalf("marshal sa json: %v", err)
+	}
+	if err := os.WriteFile(credPath, raw, 0o600); err != nil {
+		t.Fatalf("write sa json: %v", err)
+	}
+	return &gcp.Client{
+		Project:      project,
+		Region:       region,
+		Zone:         zone,
+		CredFile:     credPath,
+		HTTP:         srv.Client(),
+		BaseURL:      srv.URL + "/compute/v1",
+		PollInterval: time.Millisecond,
+	}
+}
+
+func TestHandlePairTargetsExplicitGCPVM(t *testing.T) {
+	origPair := pairSunshineFn
+	origResolveTS := resolveTailscaleIPFn
+	origNewGCP := newGCPClientFn
+	t.Cleanup(func() {
+		pairSunshineFn = origPair
+		resolveTailscaleIPFn = origResolveTS
+		newGCPClientFn = origNewGCP
+	})
+
+	tsCalled := false
+	resolveTailscaleIPFn = func(ctx context.Context, host string) string {
+		tsCalled = true
+		return "100.64.0.1"
+	}
+
+	var requestedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/oauth/token" {
+			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":3600}`))
+			return
+		}
+		requestedPath = r.URL.Path
+		_, _ = w.Write([]byte(`{
+			"name": "vm-2",
+			"status": "RUNNING",
+			"zone": "https://www.googleapis.com/compute/v1/projects/demo-project/zones/us-central1-a",
+			"machineType": "zones/us-central1-a/machineTypes/g2-standard-4",
+			"networkInterfaces": [{"accessConfigs": [{"natIP": "34.124.88.19"}]}]
+		}`))
+	}))
+	defer srv.Close()
+
+	newGCPClientFn = func(env *config.Env) (*gcp.Client, error) {
+		return newFakeGCPClient(t, srv, "demo-project", "asia-southeast1", "asia-southeast1-b"), nil
+	}
+
+	var pairedHost, pairedPin string
+	pairSunshineFn = func(ctx context.Context, host, user, pass, pin string) error {
+		pairedHost = host
+		pairedPin = pin
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":     "gcp",
+		"GCP_PROJECT":        "demo-project",
+		"GCP_INSTANCE_NAME":  "vm-1",
+		"GCP_ZONE":           "asia-southeast1-b",
+		"TAILSCALE_HOSTNAME": "vm-1-ts",
+		"SUNSHINE_USER":      "admin",
+		"SUNSHINE_PASS":      "pass",
+	}}
+	stderr := &bytes.Buffer{}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: stderr, JSON: true}
+	rc := handlePair(context.Background(), env, []string{"1234", "--provider", "gcp", "--name", "vm-2", "--zone", "us-central1-a"}, out)
+	if rc != 0 {
+		t.Fatalf("handlePair failed with rc=%d, stderr=%s", rc, stderr.String())
+	}
+	if tsCalled {
+		t.Fatal("expected default TAILSCALE_HOSTNAME not to be queried for secondary VM vm-2")
+	}
+	if !strings.Contains(requestedPath, "/zones/us-central1-a/instances/vm-2") {
+		t.Fatalf("expected GCP status lookup for vm-2 in us-central1-a, got path %q", requestedPath)
+	}
+	if pairedHost != "34.124.88.19" || pairedPin != "1234" {
+		t.Fatalf("expected PairSunshine(34.124.88.19, 1234), got (%q, %q)", pairedHost, pairedPin)
+	}
+}
+
+func TestHandleGCPWatchdogAndSnapshotCreateTargetSecondaryVM(t *testing.T) {
+	origNewGCP := newGCPClientFn
+	t.Cleanup(func() { newGCPClientFn = origNewGCP })
+
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/oauth/token" {
+			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":3600}`))
+			return
+		}
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resourcePolicies/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found"}}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/instances/vm-2"):
+			_, _ = w.Write([]byte(`{"name":"vm-2","status":"RUNNING"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/disks/vm-2-games"):
+			_, _ = w.Write([]byte(`{"name":"vm-2-games","sizeGb":"100","status":"READY"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/resourcePolicies"):
+			_, _ = w.Write([]byte(`{"name":"op-rp","status":"DONE"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/instances/vm-2/addResourcePolicies"):
+			_, _ = w.Write([]byte(`{"name":"op-add","status":"DONE"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/disks/vm-2-games/createSnapshot"):
+			_, _ = w.Write([]byte(`{"name":"op-snap","status":"DONE"}`))
+		case strings.Contains(r.URL.Path, "/operations/"):
+			_, _ = w.Write([]byte(`{"name":"op","status":"DONE"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"unexpected path"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	newGCPClientFn = func(env *config.Env) (*gcp.Client, error) {
+		return newFakeGCPClient(t, srv, "demo-project", "asia-southeast1", "asia-southeast1-b"), nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_PROJECT":         "demo-project",
+		"GCP_INSTANCE_NAME":   "vm-1",
+		"GCP_REGION":          "asia-southeast1",
+		"GCP_ZONE":            "asia-southeast1-b",
+		"GCP_DAILY_STOP_CRON": "0 4 * * *",
+		"GCP_TIMEZONE":        "Asia/Kuala_Lumpur",
+	}}
+	stderr := &bytes.Buffer{}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: stderr, JSON: true}
+
+	if rc := handleGCP(context.Background(), env, []string{"watchdog", "--name", "vm-2", "--zone", "us-central1-a"}, out); rc != 0 {
+		t.Fatalf("handleGCP watchdog failed with rc=%d, stderr=%s, paths=%v", rc, stderr.String(), paths)
+	}
+	foundAttach := false
+	foundRegionalPolicy := false
+	for _, p := range paths {
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/regions/us-central1/resourcePolicies") {
+			foundRegionalPolicy = true
+		}
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/zones/us-central1-a/instances/vm-2/addResourcePolicies") {
+			foundAttach = true
+		}
+	}
+	if !foundRegionalPolicy || !foundAttach {
+		t.Fatalf("expected watchdog to create policy in us-central1 and attach to vm-2 in us-central1-a; paths=%v", paths)
+	}
+
+	paths = nil
+	stderr.Reset()
+	if rc := handleGCP(context.Background(), env, []string{"snapshot", "create", "--name", "vm-2", "--zone", "us-central1-a"}, out); rc != 0 {
+		t.Fatalf("handleGCP snapshot create failed with rc=%d, stderr=%s, paths=%v", rc, stderr.String(), paths)
+	}
+	foundSnap := false
+	for _, p := range paths {
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/zones/us-central1-a/disks/vm-2-games/createSnapshot") {
+			foundSnap = true
+		}
+	}
+	if !foundSnap {
+		t.Fatalf("expected snapshot create on vm-2-games in us-central1-a; paths=%v", paths)
+	}
+}
+
+func TestHandleAWSWatchdogTargetsExplicitInstanceID(t *testing.T) {
+	origAttach := attachAWSDailyStopByIDFn
+	t.Cleanup(func() { attachAWSDailyStopByIDFn = origAttach })
+
+	var capturedID string
+	attachAWSDailyStopByIDFn = func(ctx context.Context, env *config.Env, instanceID string) error {
+		capturedID = instanceID
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "Asia/Kuala_Lumpur",
+	}}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, JSON: true}
+	rc := handleAWS(context.Background(), env, []string{"watchdog", "--instance-id", "i-0abc1234567890def"}, out)
+	if rc != 0 {
+		t.Fatalf("handleAWS watchdog failed with rc=%d", rc)
+	}
+	if capturedID != "i-0abc1234567890def" {
+		t.Fatalf("expected AttachDailyStopScheduleByID(i-0abc1234567890def), got %q", capturedID)
+	}
+
+	// Verify helper treats matching default Name tag as default AWS target and non-matching as secondary.
+	env.Values["AWS_INSTANCE_NAME"] = "cloudrig-box"
+	if !isDefaultAWSTarget(env, &aws.InstanceStatus{Name: "cloudrig-box"}, "i-0111") {
+		t.Fatal("expected matching AWS_INSTANCE_NAME to be treated as default target")
+	}
+	if isDefaultAWSTarget(env, &aws.InstanceStatus{Name: "vm-2"}, "i-0222") {
+		t.Fatal("expected non-matching AWS VM name to be treated as secondary target")
 	}
 }

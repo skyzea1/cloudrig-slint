@@ -32,8 +32,12 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler               = handleGCP
+	awsHandler               = handleAWS
+	pairSunshineFn           = stream.PairSunshine
+	resolveTargetHostF       = resolveTargetHost
+	newGCPClientFn           = gcp.NewClient
+	attachAWSDailyStopByIDFn = aws.AttachDailyStopScheduleByID
 )
 
 func main() {
@@ -203,22 +207,131 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
+func isDefaultGCPTarget(env *config.Env, flagName, flagZone string) bool {
+	defaultName := strings.TrimSpace(env.Get("GCP_INSTANCE_NAME"))
+	name := strings.TrimSpace(flagName)
+	if name != "" && defaultName != "" && !strings.EqualFold(name, defaultName) {
+		return false
+	}
+	defaultZone := strings.TrimSpace(env.Get("GCP_ZONE"))
+	zone := strings.TrimSpace(flagZone)
+	if strings.EqualFold(zone, "any") {
+		zone = ""
+	}
+	if zone != "" && defaultZone != "" && !strings.EqualFold(defaultZone, "any") && !strings.EqualFold(zone, defaultZone) {
+		return false
+	}
+	return true
+}
+
+func isDefaultAWSTarget(env *config.Env, st *aws.InstanceStatus, flagInstanceID string) bool {
+	if strings.TrimSpace(flagInstanceID) == "" {
+		return true
+	}
+	if st == nil {
+		return false
+	}
+	defaultName := strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	return defaultName != "" && strings.EqualFold(strings.TrimSpace(st.Name), defaultName)
+}
+
+func applyGCPZoneFlag(c *gcp.Client, flagZone string) {
+	z := strings.TrimSpace(flagZone)
+	if z == "" {
+		return
+	}
+	if strings.EqualFold(z, "any") {
+		c.Zone = ""
+		return
+	}
+	c.Zone = z
+	if r := gcp.RegionFromZone(z); r != "" {
+		c.Region = r
+	}
+}
+
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
-	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
-		return ip
-	}
-	if env.Get("CLOUD_PROVIDER") == "aws" {
-		if st, err := aws.GetStatus(ctx, env); err == nil && st.ExternalIP != "" {
-			return st.ExternalIP
+	host, _ := resolveTargetHost(ctx, env, targetFlags{})
+	return host
+}
+
+func resolveTargetHost(ctx context.Context, env *config.Env, flags targetFlags) (string, error) {
+	provider := strings.ToLower(strings.TrimSpace(flags.Provider))
+	if provider == "" {
+		switch {
+		case flags.InstanceID != "":
+			provider = "aws"
+		case flags.Name != "" || flags.Zone != "":
+			provider = "gcp"
+		default:
+			provider = strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
+			if provider != "aws" {
+				provider = "gcp"
+			}
 		}
-		return ""
 	}
-	if c, err := gcp.NewClient(env); err == nil {
-		if st, err := c.GetStatus(ctx, env.Get("GCP_INSTANCE_NAME")); err == nil && st.ExternalIP != "" {
-			return st.ExternalIP
+
+	switch provider {
+	case "aws":
+		if flags.InstanceID != "" {
+			st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+			if err != nil {
+				return "", err
+			}
+			if !st.Exists {
+				return "", fmt.Errorf("AWS instance %q does not exist", flags.InstanceID)
+			}
+			if isDefaultAWSTarget(env, st, flags.InstanceID) {
+				if ip := resolveTailscaleIPFn(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+					return ip, nil
+				}
+			}
+			if strings.TrimSpace(st.ExternalIP) == "" {
+				return "", fmt.Errorf("AWS instance %q has no public IP yet", flags.InstanceID)
+			}
+			return strings.TrimSpace(st.ExternalIP), nil
 		}
+		if ip := resolveTailscaleIPFn(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+			return ip, nil
+		}
+		st, err := aws.GetStatus(ctx, env)
+		if err != nil {
+			return "", err
+		}
+		if !st.Exists || strings.TrimSpace(st.ExternalIP) == "" {
+			return "", fmt.Errorf("AWS instance has no reachable IP")
+		}
+		return strings.TrimSpace(st.ExternalIP), nil
+	case "gcp":
+		useTailscale := isDefaultGCPTarget(env, flags.Name, flags.Zone)
+		if useTailscale {
+			if ip := resolveTailscaleIPFn(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+				return ip, nil
+			}
+		}
+		c, err := newGCPClientFn(env)
+		if err != nil {
+			return "", err
+		}
+		targetName := env.Get("GCP_INSTANCE_NAME")
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		applyGCPZoneFlag(c, flags.Zone)
+		st, err := c.GetStatus(ctx, targetName)
+		if err != nil {
+			return "", err
+		}
+		if !st.Exists {
+			return "", fmt.Errorf("GCP instance %q does not exist", targetName)
+		}
+		if strings.TrimSpace(st.ExternalIP) == "" {
+			return "", fmt.Errorf("GCP instance %q has no public IP yet", targetName)
+		}
+		return strings.TrimSpace(st.ExternalIP), nil
+	default:
+		return "", fmt.Errorf("unsupported provider %q (expected gcp or aws)", provider)
 	}
-	return ""
 }
 
 func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
@@ -273,18 +386,51 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	}
 }
 
+func extractPositionalArgs(args []string) []string {
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--provider", "--name", "--zone", "--instance-id", "--image-name":
+			i++
+		case "--include-disks", "--all", "--purge":
+			// boolean flag
+		default:
+			if strings.HasPrefix(args[i], "--provider=") ||
+				strings.HasPrefix(args[i], "--name=") ||
+				strings.HasPrefix(args[i], "--zone=") ||
+				strings.HasPrefix(args[i], "--instance-id=") ||
+				strings.HasPrefix(args[i], "--image-name=") {
+				continue
+			}
+			pos = append(pos, args[i])
+		}
+	}
+	return pos
+}
+
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
-	if len(args) < 1 {
-		out.Die("usage: cloudrig pair <4-digit-PIN>")
+	flags := parseTargetFlags(args)
+	pos := extractPositionalArgs(args)
+	if len(pos) < 1 {
+		out.Die("usage: cloudrig pair <4-digit-PIN> [--provider gcp|aws] [--name <vm>] [--zone <zone>] [--instance-id <id>]")
 		return 1
 	}
-	host := resolveActiveHost(ctx, env)
-	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := stream.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+	pin := strings.TrimSpace(pos[0])
+	host, err := resolveTargetHostF(ctx, env, flags)
+	if err != nil {
 		out.Fail(err)
 		return 1
 	}
-	out.OK("pair", "Moonlight paired with Sunshine!")
+	if strings.TrimSpace(host) == "" {
+		out.Die("could not resolve target VM host for pairing")
+		return 1
+	}
+	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
+	if err := pairSunshineFn(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), pin); err != nil {
+		out.Fail(err)
+		return 1
+	}
+	out.OK("pair", fmt.Sprintf("Moonlight paired with Sunshine on %s!", host))
 	return 0
 }
 
@@ -424,6 +570,7 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 }
 
 type targetFlags struct {
+	Provider   string
 	Name       string
 	Zone       string
 	InstanceID string
@@ -434,28 +581,43 @@ type targetFlags struct {
 func parseTargetFlags(args []string) targetFlags {
 	var f targetFlags
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
+		switch {
+		case args[i] == "--provider":
+			if i+1 < len(args) {
+				f.Provider = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case strings.HasPrefix(args[i], "--provider="):
+			f.Provider = strings.TrimSpace(strings.TrimPrefix(args[i], "--provider="))
+		case args[i] == "--name":
 			if i+1 < len(args) {
 				f.Name = strings.TrimSpace(args[i+1])
 				i++
 			}
-		case "--zone":
+		case strings.HasPrefix(args[i], "--name="):
+			f.Name = strings.TrimSpace(strings.TrimPrefix(args[i], "--name="))
+		case args[i] == "--zone":
 			if i+1 < len(args) {
 				f.Zone = strings.TrimSpace(args[i+1])
 				i++
 			}
-		case "--instance-id":
+		case strings.HasPrefix(args[i], "--zone="):
+			f.Zone = strings.TrimSpace(strings.TrimPrefix(args[i], "--zone="))
+		case args[i] == "--instance-id":
 			if i+1 < len(args) {
 				f.InstanceID = strings.TrimSpace(args[i+1])
 				i++
 			}
-		case "--image-name":
+		case strings.HasPrefix(args[i], "--instance-id="):
+			f.InstanceID = strings.TrimSpace(strings.TrimPrefix(args[i], "--instance-id="))
+		case args[i] == "--image-name":
 			if i+1 < len(args) {
 				f.ImageName = strings.TrimSpace(args[i+1])
 				i++
 			}
-		case "--include-disks", "--all", "--purge":
+		case strings.HasPrefix(args[i], "--image-name="):
+			f.ImageName = strings.TrimSpace(strings.TrimPrefix(args[i], "--image-name="))
+		case args[i] == "--include-disks" || args[i] == "--all" || args[i] == "--purge":
 			f.IncludeAll = true
 		}
 	}
@@ -788,7 +950,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	}
 
-	c, err := gcp.NewClient(env)
+	c, err := newGCPClientFn(env)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -811,16 +973,15 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.Zone != "" {
-			c.Zone = flags.Zone
-		}
+		applyGCPZoneFlag(c, flags.Zone)
 		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			useTailscale := isDefaultGCPTarget(env, flags.Name, flags.Zone)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, useTailscale)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -869,9 +1030,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.Zone != "" {
-			c.Zone = flags.Zone
-		}
+		applyGCPZoneFlag(c, flags.Zone)
 		st, err := c.GetStatus(ctx, targetName)
 		if err != nil {
 			out.Fail(err)
@@ -931,7 +1090,8 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
+			useTailscale := isDefaultGCPTarget(env, flags.Name, flags.Zone)
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, useTailscale, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -1179,16 +1339,22 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			return 0
 		case "create":
+			flags := parseTargetFlags(args[2:])
+			targetName := name
+			if flags.Name != "" {
+				targetName = flags.Name
+			}
+			applyGCPZoneFlag(c, flags.Zone)
 			if c.Zone == "" {
-				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
-					if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(name)); diskErr != nil {
+				if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
+					if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(targetName)); diskErr != nil {
 						out.Fail(err)
 						return 1
 					}
 				}
 			}
-			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", gcp.GamesDiskName(name), c.Zone))
-			snapName, err := c.CreateGamesSnapshot(ctx, name)
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", gcp.GamesDiskName(targetName), c.Zone))
+			snapName, err := c.CreateGamesSnapshot(ctx, targetName)
 			if err != nil {
 				out.Fail(err)
 				return 1
@@ -1212,18 +1378,24 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
+		flags := parseTargetFlags(args[1:])
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		applyGCPZoneFlag(c, flags.Zone)
 		if c.Zone == "" {
-			if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+			if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
 				out.Fail(err)
 				return 1
 			}
 		}
-		out.Step("gcp-watchdog", fmt.Sprintf("Attaching GCP cloud-side daily stop schedule in %s...", c.Zone))
-		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
+		out.Step("gcp-watchdog", fmt.Sprintf("Attaching GCP cloud-side daily stop schedule for %s in %s...", targetName, c.Zone))
+		if err := c.AttachDailyStopSchedule(ctx, targetName, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed for %s in %s (%s %s)", name, c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed for %s in %s (%s %s)", targetName, c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
@@ -1288,7 +1460,8 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			useTailscale := isDefaultAWSTarget(env, st, flags.InstanceID)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, useTailscale)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1426,7 +1599,8 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
+			useTailscale := isDefaultAWSTarget(env, st, flags.InstanceID)
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, useTailscale, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":
@@ -1494,6 +1668,20 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
 		return 0
 	case "watchdog":
+		flags := parseTargetFlags(args[1:])
+		if flags.InstanceID != "" {
+			if err := aws.ValidateInstanceID(flags.InstanceID); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.Step("aws-watchdog", fmt.Sprintf("Arming AWS EventBridge Scheduler daily stop for %s...", flags.InstanceID))
+			if err := attachAWSDailyStopByIDFn(ctx, env, flags.InstanceID); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-watchdog", fmt.Sprintf("AWS cloud-side daily stop armed for %s (%s %s)", flags.InstanceID, env.Get("AWS_DAILY_STOP_CRON"), env.Get("AWS_TIMEZONE")))
+			return 0
+		}
 		out.Step("aws-watchdog", "Arming AWS EventBridge Scheduler daily stop...")
 		if err := aws.AttachDailyStopSchedule(ctx, env); err != nil {
 			out.Fail(err)

@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, TargetBadge, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -129,11 +129,22 @@ export component SafetyTab inherits VerticalLayout {
             spacing: 10px;
             alignment: start;
 
-            Text {
-                text: "Layer 3 — Daily Forced Stop (Cloud Safety Net)";
-                color: Theme.text-primary;
-                font-size: Theme.font-body;
-                font-weight: 700;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                Text {
+                    text: "Layer 3 — Daily Forced Stop (Cloud Safety Net)";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
+                }
             }
             Text {
                 text: AppState.provider-index == 0
