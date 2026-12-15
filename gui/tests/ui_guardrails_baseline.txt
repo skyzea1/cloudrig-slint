@@ -1,0 +1,26 @@
+# Slint UI Guardrails Ratchet Baseline
+# Format: <relative_path>|<rule>|<max_count>
+# Shrink or remove entries as existing violations are cleaned up; never increase counts.
+gui/ui/app.slint|hardcoded_hex_color|2
+gui/ui/app.slint|letter_spacing|2
+gui/ui/app.slint|hardcoded_px_literal|19
+gui/ui/components.slint|hardcoded_hex_color|3
+gui/ui/components.slint|gradient_or_shadow|2
+gui/ui/components.slint|letter_spacing|1
+gui/ui/components.slint|emoji_or_unicode_icon|1
+gui/ui/components.slint|hardcoded_px_literal|52
+gui/ui/tabs/config_tab.slint|emoji_or_unicode_icon|12
+gui/ui/tabs/config_tab.slint|hardcoded_px_literal|25
+gui/ui/tabs/home_tab.slint|hardcoded_hex_color|1
+gui/ui/tabs/home_tab.slint|letter_spacing|1
+gui/ui/tabs/home_tab.slint|emoji_or_unicode_icon|11
+gui/ui/tabs/home_tab.slint|hardcoded_px_literal|27
+gui/ui/tabs/logs_tab.slint|hardcoded_hex_color|1
+gui/ui/tabs/logs_tab.slint|hardcoded_px_literal|13
+gui/ui/tabs/machine_tab.slint|emoji_or_unicode_icon|6
+gui/ui/tabs/machine_tab.slint|hardcoded_px_literal|31
+gui/ui/tabs/safety_tab.slint|emoji_or_unicode_icon|2
+gui/ui/tabs/safety_tab.slint|hardcoded_px_literal|14
+gui/ui/tabs/setup_tab.slint|emoji_or_unicode_icon|3
+gui/ui/tabs/setup_tab.slint|hardcoded_px_literal|5
+gui/ui/tabs/spending_tab.slint|hardcoded_px_literal|6
