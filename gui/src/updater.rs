@@ -945,6 +945,38 @@ fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+pub(crate) fn classify_curl_error(exit_code: Option<i32>, _stderr: &str, context: &str) -> String {
+    match exit_code {
+        Some(5) => format!(
+            "{context}: Could not resolve proxy host. Check your system proxy settings and try again."
+        ),
+        Some(6) => format!(
+            "{context}: Could not resolve GitHub host (DNS error). Check your internet connection or DNS settings."
+        ),
+        Some(7) => format!(
+            "{context}: Could not connect to GitHub (connection refused). Check your internet connection, firewall, or proxy settings."
+        ),
+        Some(22) => format!(
+            "{context}: GitHub returned an HTTP error. Check your network connection or GitHub token permissions in Config."
+        ),
+        Some(28) => format!(
+            "{context}: Request to GitHub timed out. Check your internet connection or proxy settings and try again."
+        ),
+        Some(35 | 51 | 58 | 60 | 77) => format!(
+            "{context}: TLS/SSL handshake or certificate verification failed. Check your system clock, proxy, or CA certificates."
+        ),
+        Some(56) => format!(
+            "{context}: Network connection was interrupted while contacting GitHub. Try again."
+        ),
+        Some(code) => format!(
+            "{context}: Network request to GitHub failed (curl exit {code}). Check your internet connection, proxy, or GitHub token."
+        ),
+        None => format!(
+            "{context}: Network request to GitHub was terminated unexpectedly. Check your internet connection and try again."
+        ),
+    }
+}
+
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
 /// is strictly scoped to `api.github.com`. Returns `Ok(None)` if the response was HTTP 200
 /// (body written to `dest_path`), or `Ok(Some(redirect_url))` if a validated HTTPS redirect
@@ -964,7 +996,11 @@ fn resolve_asset_download(
     if !out.status.success() {
         let _ = fs::remove_file(dest_path);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Asset request failed: {}", stderr.trim()));
+        return Err(classify_curl_error(
+            out.status.code(),
+            &stderr,
+            "Asset request failed",
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1018,7 +1054,11 @@ fn download_small_asset(
         if !out.status.success() {
             let _ = fs::remove_file(dest_path);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Asset download failed: {}", stderr.trim()));
+            return Err(classify_curl_error(
+                out.status.code(),
+                &stderr,
+                "Asset download failed",
+            ));
         }
     }
 
@@ -1147,12 +1187,11 @@ pub fn check_for_updates(
                     ));
                 } else if code.is_empty() || code == "000" || !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    let detail = err.trim();
-                    info.error = Some(if detail.is_empty() {
-                        "Could not reach GitHub API (check internet connection).".to_string()
-                    } else {
-                        format!("Update check failed: {detail}")
-                    });
+                    info.error = Some(classify_curl_error(
+                        out.status.code(),
+                        &err,
+                        "Update check failed",
+                    ));
                 } else {
                     info.error = Some(format!("GitHub API returned HTTP {code}"));
                 }
@@ -1399,7 +1438,11 @@ pub fn apply_update(
                 .unwrap_or_default();
 
             if !status.success() {
-                send_error(format!("Download failed: {}", err_buf.trim()));
+                send_error(classify_curl_error(
+                    status.code(),
+                    &err_buf,
+                    "Download failed",
+                ));
                 return;
             }
         }
@@ -1921,5 +1964,48 @@ mod tests {
         std::env::set_current_dir(&orig_cwd).expect("restore cwd");
         let _ = fs::remove_dir_all(&dir);
         res.expect("relative path test failed");
+    }
+
+    #[test]
+    fn classify_curl_error_maps_exit_codes_without_raw_stderr() {
+        let cases = [
+            (6, "DNS", "curl: (6) Could not resolve host: api.github.com"),
+            (
+                7,
+                "connection refused",
+                "curl: (7) Failed to connect to api.github.com port 443",
+            ),
+            (
+                22,
+                "HTTP error",
+                "curl: (22) The requested URL returned error: 502 ghp_1234567890abcdefghij1234567890abcdef",
+            ),
+            (
+                28,
+                "timed out",
+                "curl: (28) Operation timed out after 15000 milliseconds",
+            ),
+            (
+                60,
+                "TLS/SSL",
+                "curl: (60) SSL certificate problem: self-signed certificate in certificate chain",
+            ),
+        ];
+
+        for (code, expected_substr, raw_stderr) in cases {
+            let msg = classify_curl_error(Some(code), raw_stderr, "Update check failed");
+            assert!(
+                msg.contains(expected_substr),
+                "exit {code}: expected {expected_substr:?} in {msg:?}"
+            );
+            assert!(
+                !msg.contains("curl: ("),
+                "exit {code}: must not leak raw curl stderr: {msg:?}"
+            );
+            assert!(
+                !msg.contains("ghp_"),
+                "exit {code}: must not leak GitHub token: {msg:?}"
+            );
+        }
     }
 }

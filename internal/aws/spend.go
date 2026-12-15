@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
 )
 
@@ -50,8 +51,13 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		"--metrics", "UnblendedCost",
 	)
 	if err != nil {
+		d := formatAWSReportError(err)
 		rep.Available = false
-		rep.Note = "Cost Explorer unavailable (enable Cost Explorer in AWS Billing Console or grant ce:GetCostAndUsage): " + err.Error()
+		if d.Code == diag.CodeAWSCLIError {
+			rep.Note = "Cost Explorer unavailable (enable Cost Explorer in AWS Billing Console or grant ce:GetCostAndUsage): " + d.Summary
+		} else {
+			rep.Note = "Cost Explorer unavailable: " + diag.FormatReportLine(d)
+		}
 		return rep
 	}
 

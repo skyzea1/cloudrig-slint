@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 )
 
 const (
@@ -210,22 +212,118 @@ func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, err)
+		return classifySunshineTransportError(endpoint, err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPairResponseBytes))
 	if err != nil {
-		return fmt.Errorf("read Sunshine response: %w", err)
+		return diag.New(
+			diag.CodeSunshineHTTPError,
+			"Failed to read response from Sunshine",
+			"Check that the VM is running and Tailscale is connected, then retry pairing.",
+			err.Error(),
+			err,
+		)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("sunshine rejected PIN (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return classifySunshineHTTPError(resp.StatusCode, raw)
 	}
 	var parsed struct {
 		Status bool `json:"status"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err == nil && !parsed.Status {
-		return fmt.Errorf("sunshine pairing returned status=false (ensure Moonlight is waiting on the PIN screen)")
+		return diag.New(
+			diag.CodeSunshineHTTPError,
+			"Sunshine rejected the PIN (status=false)",
+			"Ensure Moonlight is open on the 4-digit PIN screen and enter the fresh PIN.",
+			string(raw),
+			nil,
+		)
 	}
 	return nil
+}
+
+func classifySunshineTransportError(endpoint string, err error) *diag.DiagnosticError {
+	if errors.Is(err, errRedirectNotAllowed) {
+		return diag.New(
+			diag.CodeSunshineRedirectBlocked,
+			"Sunshine pairing refused an unexpected HTTP redirect",
+			"Verify the target IP belongs to your CloudRig VM running Sunshine.",
+			err.Error(),
+			err,
+		)
+	}
+	lower := strings.ToLower(err.Error())
+	var netErr net.Error
+	isTimeout := errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "timed out")
+	if isTimeout {
+		return diag.New(
+			diag.CodeSunshineTimeout,
+			fmt.Sprintf("Timed out connecting to Sunshine at %s", endpoint),
+			"Ensure the VM is running, Tailscale is connected, and Sunshine has finished starting.",
+			err.Error(),
+			err,
+		)
+	}
+	if strings.Contains(lower, "connection refused") {
+		return diag.New(
+			diag.CodeSunshineUnreachable,
+			"Could not connect to Sunshine (connection refused)",
+			"First-boot setup may still be in progress. Click Check Bootstrap to confirm Sunshine is running.",
+			err.Error(),
+			err,
+		)
+	}
+	if strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "no such host") {
+		return diag.New(
+			diag.CodeSunshineUnreachable,
+			"Sunshine host is unreachable over the network",
+			"Check that Tailscale is connected on this PC and the VM is running.",
+			err.Error(),
+			err,
+		)
+	}
+	return diag.New(
+		diag.CodeSunshineUnreachable,
+		fmt.Sprintf("Failed to connect to Sunshine at %s", endpoint),
+		"Verify Tailscale is connected and Sunshine is running on port 47990.",
+		err.Error(),
+		err,
+	)
+}
+
+func classifySunshineHTTPError(statusCode int, raw []byte) *diag.DiagnosticError {
+	bounded := diag.SanitizeDetail(string(raw), diag.MaxDetailBytes)
+	switch {
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		return diag.New(
+			diag.CodeSunshineUnauthorized,
+			fmt.Sprintf("Sunshine authentication failed (HTTP %d)", statusCode),
+			"Verify your Sunshine username and password in Config match the credentials configured on the VM.",
+			bounded,
+			nil,
+		)
+	case statusCode >= 500:
+		return diag.New(
+			diag.CodeSunshineServerError,
+			fmt.Sprintf("Sunshine returned a server error (HTTP %d)", statusCode),
+			"Check Sunshine status via Check Bootstrap or restart Sunshine on the VM, then retry pairing.",
+			bounded,
+			nil,
+		)
+	default:
+		return diag.New(
+			diag.CodeSunshineHTTPError,
+			fmt.Sprintf("Sunshine rejected PIN (HTTP %d)", statusCode),
+			"Ensure Moonlight is waiting on the 4-digit PIN screen and try pairing again.",
+			bounded,
+			nil,
+		)
+	}
 }

@@ -1084,6 +1084,74 @@ fn run_action_with_command(
     proc_handle
 }
 
+const MAX_DIAG_DETAIL_BYTES: usize = 512;
+
+fn sanitize_bounded_detail(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_DIAG_DETAIL_BYTES));
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' {
+            if !last_space {
+                cleaned.push(' ');
+                last_space = true;
+            }
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= MAX_DIAG_DETAIL_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_DIAG_DETAIL_BYTES.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", trimmed[..end].trim_end())
+}
+
+fn resolve_action_error_hint(
+    code: &str,
+    hint: &str,
+    last_error_text: &str,
+) -> (Option<String>, Option<ErrorRecovery>) {
+    let is_stockout_code = matches!(code, "GCP_ZONE_STOCKOUT" | "AWS_SPOT_STOCKOUT");
+    let structured_hint = hint.trim();
+    if !structured_hint.is_empty() {
+        let recovery = if is_stockout_code {
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: extract_exhausted_zones(last_error_text),
+            })
+        } else {
+            classify_error_hint(last_error_text).1
+        };
+        return (Some(structured_hint.to_string()), recovery);
+    }
+    if is_stockout_code {
+        let exhausted_zones = extract_exhausted_zones(last_error_text);
+        let fallback_hint = if code == "AWS_SPOT_STOCKOUT" {
+            "AWS Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        } else {
+            "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                .to_string()
+        };
+        return (
+            Some(fallback_hint),
+            Some(ErrorRecovery::SpotStockout { exhausted_zones }),
+        );
+    }
+    classify_error_hint(last_error_text)
+}
+
+#[derive(Default)]
+struct StderrOutcome {
+    last_error_text: String,
+    last_error_code: String,
+    last_error_hint: String,
+}
+
 fn run_action_command_blocking(
     tx: Sender<BackendEvent>,
     action_id: u64,
@@ -1141,7 +1209,7 @@ fn run_action_command_blocking(
     let stderr_tx = tx.clone();
     let stderr_handle = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
-            let mut last_error_text = String::new();
+            let mut outcome = StderrOutcome::default();
             let mut raw_non_ndjson = Vec::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
@@ -1161,7 +1229,9 @@ fn run_action_command_blocking(
                     if !ev.text.is_empty() {
                         let clean = clean_log_message(&ev.text);
                         if ev.t == "error" {
-                            last_error_text = clean.clone();
+                            outcome.last_error_text = clean.clone();
+                            outcome.last_error_code = ev.code.trim().to_string();
+                            outcome.last_error_hint = ev.hint.trim().to_string();
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -1173,21 +1243,37 @@ fn run_action_command_blocking(
                             "[INFO]"
                         };
                         let _ = stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {clean}")));
+                    } else if ev.t == "error" {
+                        if !ev.code.trim().is_empty() {
+                            outcome.last_error_code = ev.code.trim().to_string();
+                        }
+                        if !ev.hint.trim().is_empty() {
+                            outcome.last_error_hint = ev.hint.trim().to_string();
+                        }
+                    }
+                    if ev.t == "error" && !ev.detail.trim().is_empty() {
+                        let bounded = sanitize_bounded_detail(&ev.detail);
+                        if !bounded.is_empty() {
+                            let _ = stderr_tx
+                                .send(BackendEvent::LogLine(format!("[DETAIL] {bounded}")));
+                        }
                     }
                 } else {
                     let clean = clean_log_message(trimmed);
                     raw_non_ndjson.push(line);
-                    last_error_text = clean.clone();
+                    outcome.last_error_text = clean.clone();
+                    outcome.last_error_code.clear();
+                    outcome.last_error_hint.clear();
                     let _ = stderr_tx.send(BackendEvent::LogLine(clean));
                 }
             }
             if !raw_non_ndjson.is_empty() {
                 let joined = raw_non_ndjson.join("\n");
                 if let Some(json_summary) = extract_json_error_summary(&joined) {
-                    last_error_text = json_summary;
+                    outcome.last_error_text = json_summary;
                 }
             }
-            last_error_text
+            outcome
         })
     });
 
@@ -1241,19 +1327,23 @@ fn run_action_command_blocking(
             if let Some(h) = stdout_handle {
                 let _ = h.join();
             }
-            let last_error_text = stderr_handle
+            let stderr_outcome = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
             let ok = status.success();
             let (hint, recovery) = if ok {
                 (None, None)
             } else {
-                classify_error_hint(&last_error_text)
+                resolve_action_error_hint(
+                    &stderr_outcome.last_error_code,
+                    &stderr_outcome.last_error_hint,
+                    &stderr_outcome.last_error_text,
+                )
             };
             let message = if ok {
                 format!("{label} completed.")
-            } else if !last_error_text.is_empty() {
-                format!("{label} failed: {last_error_text}")
+            } else if !stderr_outcome.last_error_text.is_empty() {
+                format!("{label} failed: {}", stderr_outcome.last_error_text)
             } else {
                 format!("{label} failed.")
             };
@@ -2794,6 +2884,107 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(
             err.contains("timed out"),
             "expected timeout error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ndjson_event_deserializes_with_and_without_diagnostic_fields() {
+        let legacy = r#"{"t":"error","text":"Instance not found","ts":"2026-01-01T00:00:00Z"}"#;
+        let ev_legacy = parse_ndjson_line(legacy).expect("legacy NDJSON should parse");
+        assert_eq!(ev_legacy.t, "error");
+        assert_eq!(ev_legacy.text, "Instance not found");
+        assert!(ev_legacy.code.is_empty());
+        assert!(ev_legacy.hint.is_empty());
+        assert!(ev_legacy.detail.is_empty());
+
+        let typed = r#"{"t":"error","text":"AWS CLI is broken","code":"AWS_BROKEN_CLI","hint":"Install AWS CLI v2 from Config -> Tools & Updates.","detail":"ModuleNotFoundError: No module named 'awscli'","ts":"2026-01-01T00:00:00Z"}"#;
+        let ev_typed = parse_ndjson_line(typed).expect("typed NDJSON should parse");
+        assert_eq!(ev_typed.code, "AWS_BROKEN_CLI");
+        assert_eq!(
+            ev_typed.hint,
+            "Install AWS CLI v2 from Config -> Tools & Updates."
+        );
+        assert!(ev_typed.detail.contains("ModuleNotFoundError"));
+    }
+
+    #[test]
+    fn resolve_action_error_hint_prefers_structured_hint_and_keeps_legacy_fallback() {
+        let (hint, recovery) = resolve_action_error_hint(
+            "GCP_AUTH_EXPIRED",
+            "Run `gcloud auth login` to refresh your session.",
+            "GCP gcloud credentials have expired",
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some("Run `gcloud auth login` to refresh your session.")
+        );
+        assert_eq!(recovery, None);
+
+        let (stockout_hint, stockout_recovery) = resolve_action_error_hint(
+            "GCP_ZONE_STOCKOUT",
+            "Retry Spot or launch On-Demand.",
+            "Exhausted zones: asia-southeast1-a, asia-southeast1-b",
+        );
+        assert_eq!(
+            stockout_hint.as_deref(),
+            Some("Retry Spot or launch On-Demand.")
+        );
+        assert!(matches!(
+            stockout_recovery,
+            Some(ErrorRecovery::SpotStockout { .. })
+        ));
+
+        let (legacy_hint, _) =
+            resolve_action_error_hint("", "", "Quota 'GPUS_ALL_REGIONS' exceeded");
+        assert!(legacy_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Check Live GPU Quotas")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_routes_structured_hint_to_banner_and_detail_to_logs() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"printf '%s\n' '{"t":"error","text":"GCP quota exceeded","code":"GCP_QUOTA_EXCEEDED","hint":"Open Safety -> Check Live GPU Quotas.","detail":"raw_detail_payload_only_for_logs","ts":"2026-01-01T00:00:00Z"}' >&2; exit 1"#,
+        ]);
+        let _handle = run_action_with_command(tx, 77, cmd, "Start VM", Duration::from_secs(5));
+
+        let mut logs = Vec::new();
+        let mut finished = None;
+        for ev in rx.iter().take(20) {
+            match ev {
+                BackendEvent::LogLine(l) => logs.push(l),
+                BackendEvent::ActionFinished {
+                    ok,
+                    message,
+                    error_hint,
+                    ..
+                } => {
+                    finished = Some((ok, message, error_hint));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted");
+        assert!(!ok);
+        assert_eq!(message, "Start VM failed: GCP quota exceeded");
+        assert!(
+            !message.contains("raw_detail_payload_only_for_logs"),
+            "banner message must not contain raw detail: {message}"
+        );
+        assert_eq!(
+            error_hint.as_deref(),
+            Some("Open Safety -> Check Live GPU Quotas.")
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("[DETAIL]") && l.contains("raw_detail_payload_only_for_logs")),
+            "expected bounded detail in Logs tab, got: {logs:?}"
         );
     }
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 )
 
 // Out handles stdout data and stderr progress/NDJSON events.
@@ -17,12 +19,15 @@ type Out struct {
 }
 
 type event struct {
-	Type  string `json:"t"`
-	ID    string `json:"id,omitempty"`
-	State string `json:"state,omitempty"`
-	Text  string `json:"text,omitempty"`
-	RC    *int   `json:"rc,omitempty"`
-	TS    string `json:"ts"`
+	Type   string `json:"t"`
+	ID     string `json:"id,omitempty"`
+	State  string `json:"state,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Code   string `json:"code,omitempty"`
+	Hint   string `json:"hint,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	RC     *int   `json:"rc,omitempty"`
+	TS     string `json:"ts"`
 }
 
 func (o *Out) emit(ev event) {
@@ -39,6 +44,9 @@ func (o *Out) emit(ev event) {
 	}
 	if ev.Text != "" {
 		fmt.Fprintf(o.Stderr, "[%s] %s\n", ev.Type, ev.Text)
+	}
+	if ev.Hint != "" {
+		fmt.Fprintf(o.Stderr, "[hint] %s\n", ev.Hint)
 	}
 }
 
@@ -62,12 +70,23 @@ func (o *Out) Warn(text string) {
 	o.emit(event{Type: "warn", Text: text})
 }
 
-// Fail logs an error.
+// Fail logs an error. When err wraps a *diag.DiagnosticError, it emits the
+// concise Summary as text along with structured code, hint, and bounded detail.
 func (o *Out) Fail(err error) {
 	if err == nil {
 		return
 	}
-	o.emit(event{Type: "error", Text: err.Error()})
+	if d, ok := diag.As(err); ok {
+		o.emit(event{
+			Type:   "error",
+			Text:   diag.RedactSecrets(d.Error()),
+			Code:   d.Code,
+			Hint:   diag.RedactSecrets(d.Hint),
+			Detail: diag.SanitizeDetail(d.Detail, diag.MaxDetailBytes),
+		})
+		return
+	}
+	o.emit(event{Type: "error", Text: diag.RedactSecrets(err.Error())})
 }
 
 // Die logs a fatal message.

@@ -3,9 +3,12 @@
 package stream
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -99,17 +103,38 @@ func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 type MoonlightExitError struct {
 	Err       error
 	Cancelled bool
+	Stderr    string
 }
 
 func (e *MoonlightExitError) Error() string {
 	if e.Cancelled {
 		return fmt.Sprintf("moonlight cancelled: %v", e.Err)
 	}
+	if e.Stderr != "" {
+		return fmt.Sprintf("moonlight exited with error: %s", e.Stderr)
+	}
 	return fmt.Sprintf("moonlight exited with error: %v", e.Err)
 }
 
 func (e *MoonlightExitError) Unwrap() error {
 	return e.Err
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 var findMoonlightFunc = FindMoonlight
@@ -125,7 +150,13 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	}
 	bin := findMoonlightFunc()
 	if bin == "" {
-		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
+		return diag.New(
+			diag.CodeMoonlightNotFound,
+			"Moonlight client not found",
+			"Install Moonlight from Config -> Tools & Updates or https://moonlight-stream.org.",
+			"",
+			nil,
+		)
 	}
 	args := []string{"stream", host, "Desktop"}
 	// Forward Alt+Tab and Windows key directly to the cloud gaming PC
@@ -158,33 +189,79 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	}
 	if opts.WaitForExit {
 		cmd := exec.CommandContext(ctx, bin, args...)
+		stderrBuf := &limitedBuffer{max: 4096}
+		cmd.Stderr = stderrBuf
 		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("start moonlight: %w", err)
+			return diag.New(
+				diag.CodeMoonlightLaunchFailed,
+				"Failed to start Moonlight client",
+				"Verify Moonlight is installed properly or reinstall it from Config -> Tools & Updates.",
+				err.Error(),
+				err,
+			)
 		}
 		if err := cmd.Wait(); err != nil {
 			return &MoonlightExitError{
 				Err:       err,
 				Cancelled: ctx.Err() != nil,
+				Stderr:    diag.SanitizeDetail(stderrBuf.buf.String(), diag.MaxDetailBytes),
 			}
 		}
 		return nil
 	}
 	cmd := exec.Command(bin, args...)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return diag.New(
+			diag.CodeMoonlightLaunchFailed,
+			"Failed to start Moonlight client",
+			"Verify Moonlight is installed properly or reinstall it from Config -> Tools & Updates.",
+			err.Error(),
+			err,
+		)
+	}
+	return nil
 }
 
 func summarizeDepFailure(name, raw string, err error) string {
-	if strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'") {
-		return "Broken Python awscli shim — reinstall AWS CLI v2"
+	lower := strings.ToLower(raw)
+	errLower := ""
+	if err != nil {
+		errLower = strings.ToLower(err.Error())
 	}
+
+	switch {
+	case strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'"):
+		return "Broken Python awscli shim — install AWS CLI v2 from Config -> Tools & Updates"
+	case errors.Is(err, context.DeadlineExceeded) ||
+		strings.Contains(errLower, "deadline exceeded") ||
+		strings.Contains(lower, "timed out"):
+		return fmt.Sprintf("%s health check timed out — verify installation or reinstall from Config -> Tools & Updates", name)
+	case errors.Is(err, os.ErrPermission) ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "access is denied") ||
+		strings.Contains(errLower, "permission denied") ||
+		strings.Contains(errLower, "access is denied"):
+		return fmt.Sprintf("%s cannot be executed (permission denied) — check file permissions or antivirus", name)
+	case strings.Contains(raw, "ModuleNotFoundError") ||
+		strings.Contains(raw, "ImportError") ||
+		strings.Contains(raw, "Traceback (most recent call last):") ||
+		strings.Contains(lower, "bad interpreter") ||
+		strings.Contains(lower, "is not recognized as an internal or external command") ||
+		strings.Contains(lower, "cannot execute binary file"):
+		return fmt.Sprintf("%s has a broken CLI shim — reinstall %s from Config -> Tools & Updates", name, name)
+	}
+
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line != "" {
-			return fmt.Sprintf("%s failed health check: %s", name, line)
+			return fmt.Sprintf("%s failed health check: %s", name, diag.SanitizeDetail(line, 180))
 		}
 	}
-	return fmt.Sprintf("%s failed health check: %v", name, err)
+	if err != nil {
+		return fmt.Sprintf("%s failed health check: %s", name, diag.SanitizeDetail(err.Error(), 180))
+	}
+	return fmt.Sprintf("%s failed health check", name)
 }
 
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {

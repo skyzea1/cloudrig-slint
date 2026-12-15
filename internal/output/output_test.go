@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 )
 
 func TestOutHumanMode(t *testing.T) {
@@ -114,6 +116,66 @@ func TestOutNDJSONMatchesSharedFixture(t *testing.T) {
 		gotObj["ts"] = wantObj["ts"]
 		if !reflect.DeepEqual(gotObj, wantObj) {
 			t.Fatalf("line %d mismatch:\ngot:  %#v\nwant: %#v", i, gotObj, wantObj)
+		}
+	}
+}
+
+func TestOutFailDiagnosticErrorNDJSON(t *testing.T) {
+	var stderr bytes.Buffer
+	o := &Out{Stderr: &stderr, JSON: true}
+
+	longDetail := "raw\x00\x07 detail Bearer ya29.secret_token_value_12345 " + strings.Repeat("x", 800)
+	d := diag.New(
+		diag.CodeGCPQuotaExceeded,
+		"GCP GPU quota exceeded",
+		"Open Safety -> Check Live GPU Quotas.",
+		longDetail,
+		errors.New("underlying"),
+	)
+	o.Fail(d)
+
+	var parsed map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &parsed); err != nil {
+		t.Fatalf("invalid NDJSON: %v (%s)", err, stderr.String())
+	}
+	if parsed["t"] != "error" {
+		t.Fatalf("t = %v, want error", parsed["t"])
+	}
+	if parsed["text"] != "GCP GPU quota exceeded" {
+		t.Fatalf("text = %v, want summary", parsed["text"])
+	}
+	if parsed["code"] != diag.CodeGCPQuotaExceeded {
+		t.Fatalf("code = %v, want %s", parsed["code"], diag.CodeGCPQuotaExceeded)
+	}
+	if parsed["hint"] != "Open Safety -> Check Live GPU Quotas." {
+		t.Fatalf("hint = %v, want recovery hint", parsed["hint"])
+	}
+	detail, _ := parsed["detail"].(string)
+	if len(detail) == 0 || len(detail) > diag.MaxDetailBytes {
+		t.Fatalf("detail length = %d, want 1..%d", len(detail), diag.MaxDetailBytes)
+	}
+	if strings.Contains(detail, "ya29.secret_token_value_12345") {
+		t.Fatalf("detail leaked bearer token: %q", detail)
+	}
+	for _, r := range detail {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("detail contained control char %U", r)
+		}
+	}
+}
+
+func TestOutFailPlainErrorOmitsOptionalFields(t *testing.T) {
+	var stderr bytes.Buffer
+	o := &Out{Stderr: &stderr, JSON: true}
+	o.Fail(errors.New("plain failure"))
+
+	var parsed map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stderr.Bytes()), &parsed); err != nil {
+		t.Fatalf("invalid NDJSON: %v", err)
+	}
+	for _, key := range []string{"code", "hint", "detail"} {
+		if _, exists := parsed[key]; exists {
+			t.Fatalf("plain error should omit %q, got %v", key, parsed)
 		}
 	}
 }
