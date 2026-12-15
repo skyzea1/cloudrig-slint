@@ -734,12 +734,15 @@ func TestGetConsoleOutput(t *testing.T) {
 }
 
 func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *testing.T) {
+	var callsMu sync.Mutex
 	var calls []awsCall
 	var capturedUserData string
 	var capturedUserDataPath string
 
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
+		callsMu.Unlock()
 		key := strings.Join(args[:2], " ")
 		switch key {
 		case "ec2 describe-instances":
@@ -873,9 +876,12 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 }
 
 func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
+	var callsMu sync.Mutex
 	var calls []awsCall
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
+		callsMu.Unlock()
 		key := strings.Join(args[:2], " ")
 		switch key {
 		case "ec2 describe-instances":
@@ -1481,9 +1487,12 @@ func assertTagSpecsEqual(t *testing.T, got, want []tagSpecification) {
 }
 
 func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
+	var callsMu sync.Mutex
 	var calls []awsCall
 	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		callsMu.Unlock()
 		return []byte(`{}`), nil
 	})
 
@@ -1525,9 +1534,12 @@ func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
 }
 
 func TestCreateInstanceTagSpecificationsOnDemand(t *testing.T) {
+	var callsMu sync.Mutex
 	var calls []awsCall
 	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		callsMu.Unlock()
 		return []byte(`{}`), nil
 	})
 
@@ -1922,9 +1934,12 @@ func TestCreateInstanceRejectsMalformedInputsBeforeExec(t *testing.T) {
 }
 
 func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
+	var callsMu sync.Mutex
 	var calls [][]string
 	stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		callsMu.Lock()
 		calls = append(calls, slices.Clone(args))
+		callsMu.Unlock()
 		if len(args) >= 2 && args[1] == "get-parameter" {
 			return []byte("ami-0123456789abcdef0\n"), nil
 		}
@@ -2430,5 +2445,388 @@ func TestRedactAWSArgs(t *testing.T) {
 	}
 	if inline[2] != "--user-data=secret-inline-payload" {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
+	}
+}
+
+func TestCreateInstanceRunsIndependentStagesConcurrently(t *testing.T) {
+	origDelay := schedulerRetryDelay
+	schedulerRetryDelay = time.Millisecond
+	t.Cleanup(func() { schedulerRetryDelay = origDelay })
+
+	const (
+		apiDelay  = 40 * time.Millisecond
+		waitDelay = 120 * time.Millisecond
+	)
+
+	var (
+		mu              sync.Mutex
+		inFlight        int
+		maxPreFlight    int
+		maxPostFlight   int
+		inPostLaunch    bool
+		volWaitDone     bool
+		instWaitDone    bool
+		attachBeforeRdy bool
+		watchdogStarted bool
+		watchdogEarly   bool
+		totalSimDelay   time.Duration
+	)
+
+	sleepCtx := func(ctx context.Context, d time.Duration) error {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		key := strings.Join(args[:min(2, len(args))], " ")
+		if key == "ec2 wait" && len(args) >= 3 {
+			key = strings.Join(args[:3], " ")
+		}
+
+		delay := apiDelay
+		if key == "ec2 wait volume-available" || key == "ec2 wait instance-running" {
+			delay = waitDelay
+		}
+
+		mu.Lock()
+		totalSimDelay += delay
+		inFlight++
+		if !inPostLaunch {
+			if inFlight > maxPreFlight {
+				maxPreFlight = inFlight
+			}
+		} else {
+			if inFlight > maxPostFlight {
+				maxPostFlight = inFlight
+			}
+		}
+		if key == "ec2 attach-volume" && (!volWaitDone || !instWaitDone) {
+			attachBeforeRdy = true
+		}
+		if strings.HasPrefix(key, "sts ") || strings.HasPrefix(key, "iam ") || strings.HasPrefix(key, "scheduler ") {
+			watchdogStarted = true
+			if !volWaitDone || !instWaitDone {
+				watchdogEarly = true
+			}
+		}
+		mu.Unlock()
+
+		err := sleepCtx(ctx, delay)
+
+		mu.Lock()
+		inFlight--
+		switch key {
+		case "ec2 run-instances":
+			inPostLaunch = true
+		case "ec2 wait volume-available":
+			volWaitDone = true
+		case "ec2 wait instance-running":
+			instWaitDone = true
+		}
+		mu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+
+		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
+		case "ssm get-parameter":
+			return []byte("ami-0123456789abcdef0\n"), nil
+		case "ec2 describe-volumes":
+			return []byte(`{"Volumes":[]}`), nil
+		case "ec2 describe-instance-type-offerings":
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+		case "ec2 run-instances":
+			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+		case "ec2 create-volume":
+			return []byte(`{"VolumeId":"vol-0123456789abcdef0"}`), nil
+		case "ec2 wait volume-available", "ec2 wait instance-running", "ec2 attach-volume", "ec2 modify-instance-attribute":
+			return []byte(`{}`), nil
+		case "sts get-caller-identity":
+			return []byte(`{"Account":"123456789012"}`), nil
+		case "iam get-role":
+			return []byte(`{"Role":{"Arn":"arn:aws:iam::123456789012:role/CloudRigEventBridgeStopRole"}}`), nil
+		case "iam put-role-policy":
+			return []byte(`{}`), nil
+		case "scheduler get-schedule":
+			return nil, fmt.Errorf("ResourceNotFoundException: Schedule does not exist")
+		case "scheduler create-schedule":
+			return []byte(`{"ScheduleArn":"arn:aws:scheduler:ap-southeast-1:123456789012:schedule/default/cloudrig-box-daily-stop"}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %v", args)
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_INSTANCE_NAME":   "cloudrig-box",
+		"AWS_INSTANCE_TYPE":   "g4dn.xlarge",
+		"AWS_DISK_GB":         "80",
+		"AWS_GAMES_DISK_GB":   "100",
+		"AWS_DISK_TYPE":       "gp3",
+		"AWS_SPOT":            "1",
+		"VM_OS_MODE":          "linux",
+		"AWS_CUSTOM_AMI":      "",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "UTC",
+	}}
+
+	start := time.Now()
+	if err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+		t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if attachBeforeRdy {
+		t.Fatalf("ec2 attach-volume was invoked before both volume-available and instance-running completed")
+	}
+	if maxPreFlight < 3 {
+		t.Fatalf("expected 3 pre-launch reads to run concurrently, got max concurrency %d", maxPreFlight)
+	}
+	if maxPostFlight < 3 {
+		t.Fatalf("expected post-launch volume, instance wait, and watchdog stages to overlap, got max concurrency %d", maxPostFlight)
+	}
+	if !watchdogStarted || !watchdogEarly {
+		t.Fatalf("expected watchdog setup to overlap with post-launch waiters (started=%v early=%v)", watchdogStarted, watchdogEarly)
+	}
+
+	// Verify at least 40% reduction in wall-clock time compared to sequential execution.
+	maxAllowed := time.Duration(float64(totalSimDelay) * 0.60)
+	if elapsed > maxAllowed {
+		t.Fatalf("expected >=40%% wall-clock reduction: elapsed=%v, sequential_sum=%v, max_allowed=%v", elapsed, totalSimDelay, maxAllowed)
+	}
+}
+
+func TestCreateInstanceReuseVolumeSkipsAZLookupAndOverlapsPostLaunch(t *testing.T) {
+	const delay = 40 * time.Millisecond
+
+	var (
+		mu              sync.Mutex
+		azLookupCalled  bool
+		modifyDone      bool
+		instWaitDone    bool
+		attachBeforeRdy bool
+		maxPostFlight   int
+		inFlight        int
+		inPostLaunch    bool
+	)
+
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		key := strings.Join(args[:min(2, len(args))], " ")
+		if key == "ec2 wait" && len(args) >= 3 {
+			key = strings.Join(args[:3], " ")
+		}
+
+		mu.Lock()
+		inFlight++
+		if inPostLaunch && inFlight > maxPostFlight {
+			maxPostFlight = inFlight
+		}
+		if key == "ec2 describe-instance-type-offerings" {
+			azLookupCalled = true
+		}
+		if key == "ec2 attach-volume" && (!modifyDone || !instWaitDone) {
+			attachBeforeRdy = true
+		}
+		mu.Unlock()
+
+		time.Sleep(delay)
+
+		mu.Lock()
+		inFlight--
+		switch key {
+		case "ec2 run-instances":
+			inPostLaunch = true
+		case "ec2 modify-volume":
+			modifyDone = true
+		case "ec2 wait instance-running":
+			instWaitDone = true
+		}
+		mu.Unlock()
+
+		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[]}`), nil
+		case "ssm get-parameter":
+			return []byte("ami-0123456789abcdef0\n"), nil
+		case "ec2 describe-volumes":
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","AvailabilityZone":"ap-southeast-1c","Size":100}]}`), nil
+		case "ec2 run-instances":
+			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef2","Placement":{"AvailabilityZone":"ap-southeast-1c"}}]}`), nil
+		case "ec2 modify-volume", "ec2 wait instance-running", "ec2 attach-volume", "ec2 modify-instance-attribute":
+			return []byte(`{}`), nil
+		case "sts get-caller-identity":
+			return []byte(`{"Account":"123456789012"}`), nil
+		case "iam get-role":
+			return []byte(`{"Role":{"Arn":"arn:aws:iam::123456789012:role/CloudRigEventBridgeStopRole"}}`), nil
+		case "iam put-role-policy":
+			return []byte(`{}`), nil
+		case "scheduler get-schedule":
+			return []byte(`{"Name":"cloudrig-box-daily-stop"}`), nil
+		case "scheduler update-schedule":
+			return []byte(`{}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %v", args)
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_INSTANCE_NAME":   "cloudrig-box",
+		"AWS_INSTANCE_TYPE":   "g4dn.xlarge",
+		"AWS_DISK_GB":         "80",
+		"AWS_GAMES_DISK_GB":   "200",
+		"AWS_DISK_TYPE":       "gp3",
+		"AWS_SPOT":            "1",
+		"VM_OS_MODE":          "linux",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "UTC",
+	}}
+
+	if err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+		t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+	}
+	if azLookupCalled {
+		t.Fatalf("expected listEligibleAvailabilityZones to be skipped when reusing an existing volume")
+	}
+	if attachBeforeRdy {
+		t.Fatalf("ec2 attach-volume ran before modify-volume and instance-running completed")
+	}
+	if maxPostFlight < 3 {
+		t.Fatalf("expected modify-volume, instance-running, and watchdog to overlap, got max concurrency %d", maxPostFlight)
+	}
+}
+
+func TestCreateInstanceDuplicateCancelsPreLaunchSiblings(t *testing.T) {
+	var canceledCount atomic.Int32
+
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		key := strings.Join(args[:min(2, len(args))], " ")
+		switch key {
+		case "ec2 describe-instances":
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef9","InstanceType":"g4dn.xlarge","State":{"Name":"running"}}]}]}`), nil
+		case "ssm get-parameter", "ec2 describe-volumes":
+			select {
+			case <-ctx.Done():
+				canceledCount.Add(1)
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("expected sibling %s to be canceled on duplicate instance", key)
+			}
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %v", args)
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+		"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+		"AWS_DISK_GB":       "80",
+		"AWS_GAMES_DISK_GB": "100",
+		"AWS_DISK_TYPE":     "gp3",
+		"VM_OS_MODE":        "linux",
+	}}
+
+	err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+	if err == nil || !strings.Contains(err.Error(), "already exists") || !strings.Contains(err.Error(), "i-0123456789abcdef9") {
+		t.Fatalf("expected duplicate instance error, got: %v", err)
+	}
+	if got := canceledCount.Load(); got != 2 {
+		t.Fatalf("expected 2 sibling pre-launch lookups to be canceled, got %d", got)
+	}
+}
+
+func TestCreateInstancePostLaunchErrorCancelsSiblings(t *testing.T) {
+	cases := []struct {
+		name        string
+		failKey     string
+		wantErrText string
+	}{
+		{
+			name:        "create-volume failure cancels instance wait and watchdog",
+			failKey:     "ec2 create-volume",
+			wantErrText: "create persistent games volume",
+		},
+		{
+			name:        "instance-running failure cancels volume wait and watchdog",
+			failKey:     "ec2 wait instance-running",
+			wantErrText: "wait for instance i-0123456789abcdef0 to run before attaching games volume",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attachCalled atomic.Bool
+			var canceledSiblings atomic.Int32
+
+			withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+				key := strings.Join(args[:min(2, len(args))], " ")
+				if key == "ec2 wait" && len(args) >= 3 {
+					key = strings.Join(args[:3], " ")
+				}
+				if key == tc.failKey {
+					return nil, errors.New("boom")
+				}
+				switch key {
+				case "ec2 describe-instances":
+					return []byte(`{"Reservations":[]}`), nil
+				case "ssm get-parameter":
+					return []byte("ami-0123456789abcdef0\n"), nil
+				case "ec2 describe-volumes":
+					return []byte(`{"Volumes":[]}`), nil
+				case "ec2 describe-instance-type-offerings":
+					return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+				case "ec2 run-instances":
+					return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+				case "ec2 create-volume":
+					return []byte(`{"VolumeId":"vol-0123456789abcdef0"}`), nil
+				case "ec2 wait volume-available", "ec2 wait instance-running", "sts get-caller-identity", "iam get-role", "scheduler get-schedule":
+					select {
+					case <-ctx.Done():
+						canceledSiblings.Add(1)
+						return nil, ctx.Err()
+					case <-time.After(2 * time.Second):
+						return nil, fmt.Errorf("expected sibling %s to be canceled", key)
+					}
+				case "ec2 attach-volume":
+					attachCalled.Store(true)
+					return []byte(`{}`), nil
+				default:
+					return nil, fmt.Errorf("unexpected aws call: %v", args)
+				}
+			})
+
+			env := &config.Env{Values: map[string]string{
+				"AWS_REGION":          "ap-southeast-1",
+				"AWS_INSTANCE_NAME":   "cloudrig-box",
+				"AWS_INSTANCE_TYPE":   "g4dn.xlarge",
+				"AWS_DISK_GB":         "80",
+				"AWS_GAMES_DISK_GB":   "100",
+				"AWS_DISK_TYPE":       "gp3",
+				"VM_OS_MODE":          "linux",
+				"AWS_DAILY_STOP_CRON": "0 4 * * *",
+				"AWS_TIMEZONE":        "UTC",
+			}}
+
+			err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrText) || !strings.Contains(err.Error(), "boom") {
+				t.Fatalf("expected error containing %q and %q, got: %v", tc.wantErrText, "boom", err)
+			}
+			if attachCalled.Load() {
+				t.Fatalf("ec2 attach-volume must not be called when readiness fails")
+			}
+			if canceledSiblings.Load() == 0 {
+				t.Fatalf("expected sibling post-launch calls to observe context cancellation")
+			}
+		})
 	}
 }
