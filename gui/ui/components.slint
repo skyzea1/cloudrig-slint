@@ -984,6 +984,7 @@ export component ProgressBar inherits Rectangle {
 export component AccessibleToast inherits Rectangle {
     in property <string> message;
     in property <bool> ok: true;
+    out property <bool> has-dismiss-focus: dismiss-btn.has-focus;
     callback dismiss();
     callback paused-changed(bool);
 
@@ -992,14 +993,12 @@ export component AccessibleToast inherits Rectangle {
         root.paused-changed(root.is-paused);
     }
 
-    width: 380px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
     height: max(48px, toast-content.preferred-height);
     background: root.ok ? Theme.accent-green-soft : Theme.accent-red-soft;
     border-color: root.ok ? Theme.accent-green : Theme.accent-red;
     border-width: 1px;
-    border-radius: Theme.radius-md;
-    drop-shadow-blur: 14px;
-    drop-shadow-color: #00000088;
 
     accessible-role: region;
     accessible-label: (root.ok ? "Success: " : "Error: ") + root.message;
@@ -1007,35 +1006,50 @@ export component AccessibleToast inherits Rectangle {
 
     toast-ta := TouchArea { }
 
-    toast-content := HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 10px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 10px;
-        alignment: space-between;
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
 
-        Text {
-            text: (root.ok ? "✓ " : "✕ ") + root.message;
-            color: root.ok ? Theme.accent-green : Theme.accent-red;
-            font-size: Theme.font-sm;
-            font-weight: 700;
-            wrap: word-wrap;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            accessible-label: root.message;
-            accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
         }
 
-        VerticalLayout {
-            alignment: center;
-            dismiss-btn := ActionButton {
-                text: "×";
-                accessible-name: "Dismiss notification";
-                variant: "ghost";
-                height: 28px;
-                compact: true;
-                clicked => { root.dismiss(); }
+        toast-content := HorizontalLayout {
+            padding-left: Theme.space-lg;
+            padding-right: Theme.space-lg;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: Theme.space-md;
+            alignment: space-between;
+
+            Text {
+                text: (root.ok ? "✓ " : "✕ ") + root.message;
+                color: root.ok ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-sm;
+                font-weight: 700;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                accessible-label: root.message;
+                accessible-live-region: root.ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                dismiss-btn := ActionButton {
+                    text: "Dismiss (Esc)";
+                    accessible-name: "Dismiss notification (Escape)";
+                    variant: "secondary";
+                    height: 28px;
+                    compact: true;
+                    clicked => { root.dismiss(); }
+                }
             }
         }
     }

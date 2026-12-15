@@ -247,4 +247,195 @@ mod a11y_tests {
             );
         });
     }
+
+    #[test]
+    fn escape_dismisses_toast_without_moving_focus_and_respects_modal_precedence() {
+        controller::run_on_slint_thread(|ui| {
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            let sync_count = Rc::new(Cell::new(0));
+            let toast_dismissed = Rc::new(Cell::new(false));
+            let unsaved_cancelled = Rc::new(Cell::new(false));
+            let switched_tab = Rc::new(Cell::new(-1));
+
+            {
+                let sync_count = sync_count.clone();
+                logic.on_sync_cloud(move || {
+                    sync_count.set(sync_count.get() + 1);
+                });
+            }
+            {
+                let toast_dismissed = toast_dismissed.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_dismiss_toast(move || {
+                    toast_dismissed.set(true);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_toast_visible(false);
+                    }
+                });
+            }
+            {
+                let unsaved_cancelled = unsaved_cancelled.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_unsaved_modal_cancel(move || {
+                    unsaved_cancelled.set(true);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_unsaved_modal_open(false);
+                    }
+                });
+            }
+            {
+                let switched_tab = switched_tab.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_request_tab_switch(move |idx| {
+                    switched_tab.set(idx);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_active_tab(idx);
+                    }
+                });
+            }
+
+            state.set_backend_ok(true);
+            state.set_busy(false);
+            state.set_active_tab(6);
+
+            // 1. Focus Sync Cloud button via Tab:
+            //    7 sidebar NavItems + 2 provider SegmentedOptions + 2 currency SegmentedOptions + Sync Cloud = 12 Tabs
+            for _ in 0..12 {
+                send_key(win, Key::Tab);
+            }
+            send_key(win, Key::Return);
+            assert_eq!(
+                sync_count.get(),
+                1,
+                "Sync Cloud button should be focused before showing toast"
+            );
+
+            // Show an error toast and press Escape: toast must dismiss while Sync Cloud keeps focus
+            state.set_toast_text("Quota exceeded in asia-southeast1-a".into());
+            state.set_toast_ok(false);
+            state.set_toast_visible(true);
+            toast_dismissed.set(false);
+
+            send_key(win, Key::Escape);
+            assert!(
+                toast_dismissed.get() && !state.get_toast_visible(),
+                "Escape should dismiss an active toast"
+            );
+
+            // Immediately press Return without Tab/Backtab to confirm focus stayed on Sync Cloud
+            send_key(win, Key::Return);
+            assert_eq!(
+                sync_count.get(),
+                2,
+                "Dismissing toast via Escape must preserve focus on the active control"
+            );
+
+            // 2. Confirm Destroy modal precedence: Escape closes modal first without dismissing background toast
+            state.set_toast_text("Background error toast".into());
+            state.set_toast_ok(false);
+            state.set_toast_visible(true);
+            toast_dismissed.set(false);
+            state.set_confirm_destroy_open(true);
+
+            send_key(win, Key::Escape);
+            assert!(
+                !state.get_confirm_destroy_open(),
+                "First Escape should close confirm-destroy-scope modal"
+            );
+            assert!(
+                state.get_toast_visible() && !toast_dismissed.get(),
+                "Escape closing confirm-destroy-scope must not dismiss a visible background toast"
+            );
+
+            // Second Escape (now with modal closed and focus on nav-home) dismisses the toast
+            send_key(win, Key::Escape);
+            assert!(
+                toast_dismissed.get() && !state.get_toast_visible(),
+                "Second Escape after closing confirm-destroy-scope should dismiss the background toast"
+            );
+
+            // 3. UnsavedChangesModal precedence: Escape cancels modal first without dismissing background toast
+            state.set_active_tab(5);
+            state.set_toast_text("Config validation failed".into());
+            state.set_toast_ok(false);
+            state.set_toast_visible(true);
+            toast_dismissed.set(false);
+            unsaved_cancelled.set(false);
+            state.set_unsaved_modal_open(true);
+
+            send_key(win, Key::Escape);
+            assert!(
+                unsaved_cancelled.get() && !state.get_unsaved_modal_open(),
+                "First Escape should cancel UnsavedChangesModal"
+            );
+            assert!(
+                state.get_toast_visible() && !toast_dismissed.get(),
+                "Escape closing UnsavedChangesModal must not dismiss a visible background toast"
+            );
+
+            // Second Escape (now with modal closed and focus on active nav-config) dismisses the toast
+            send_key(win, Key::Escape);
+            assert!(
+                toast_dismissed.get() && !state.get_toast_visible(),
+                "Second Escape after closing UnsavedChangesModal should dismiss the background toast"
+            );
+
+            // 4. Focus restoration when dismissing toast while dismiss-btn itself holds focus
+            //    After step 3, focus is on nav-config (index 5). Backtab 5 times reaches nav-home (0),
+            //    and 1 more Backtab wraps to dismiss-btn (last focusable control in AppWindow).
+            state.set_active_tab(6);
+            state.set_toast_text("Dismiss from focused button".into());
+            state.set_toast_ok(false);
+            state.set_toast_visible(true);
+            toast_dismissed.set(false);
+            switched_tab.set(-1);
+
+            for _ in 0..6 {
+                send_key(win, Key::Backtab);
+            }
+            send_key(win, Key::Return);
+            assert!(
+                toast_dismissed.get() && !state.get_toast_visible(),
+                "Toast dismiss-btn should be reachable via Backtab and activatable via Return"
+            );
+
+            // After dismissal from dismiss-btn, focus should be restored to active sidebar NavItem (Logs = 6)
+            switched_tab.set(-1);
+            send_key(win, Key::Return);
+            assert_eq!(
+                switched_tab.get(),
+                6,
+                "Dismissing toast from focused dismiss-btn via Return should restore focus to active sidebar NavItem"
+            );
+
+            // 5. Focus restoration when pressing Escape while dismiss-btn holds focus
+            //    Focus is currently on nav-logs (index 6). 6 Backtabs reach nav-home (0), 1 more wraps to dismiss-btn.
+            state.set_toast_text("Dismiss from focused button via Escape".into());
+            state.set_toast_ok(false);
+            state.set_toast_visible(true);
+            toast_dismissed.set(false);
+
+            for _ in 0..7 {
+                send_key(win, Key::Backtab);
+            }
+            send_key(win, Key::Escape);
+            assert!(
+                toast_dismissed.get() && !state.get_toast_visible(),
+                "Pressing Escape while dismiss-btn is focused should dismiss the toast"
+            );
+
+            switched_tab.set(-1);
+            send_key(win, Key::Return);
+            assert_eq!(
+                switched_tab.get(),
+                6,
+                "Dismissing toast from focused dismiss-btn via Escape should restore focus to active sidebar NavItem"
+            );
+        });
+    }
 }
