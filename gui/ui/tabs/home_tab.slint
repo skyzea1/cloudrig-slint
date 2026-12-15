@@ -25,7 +25,7 @@ export component HomeTab inherits VerticalLayout {
         actions-enabled: !AppState.busy && AppState.backend-ok;
         show-alert-icon: true;
         accent: Theme.accent-red;
-        text-color: #FFDAD6;
+        text-color: Theme.text-on-danger;
         bg: Theme.accent-red-soft;
         secondary-action-clicked => { AppLogic.retry-spot-create(); }
         primary-action-clicked => { AppLogic.launch-on-demand(); }
@@ -40,8 +40,8 @@ export component HomeTab inherits VerticalLayout {
         border-radius: Theme.radius-md;
 
         HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
+            padding: Theme.space-md;
+            spacing: Theme.space-sm;
             alignment: space-between;
 
             Text {
@@ -55,7 +55,7 @@ export component HomeTab inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
                 alignment: end;
 
                 if AppState.vm-running : ActionButton {
@@ -110,10 +110,10 @@ export component HomeTab inherits VerticalLayout {
                     border-radius: Theme.radius-sm;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        padding-top: 2px;
-                        padding-bottom: 2px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
+                        padding-top: Theme.space-xs;
+                        padding-bottom: Theme.space-xs;
                         alignment: center;
 
                         Text {
@@ -229,7 +229,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 1: VM Started
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -244,7 +244,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "VM Started";
@@ -265,7 +265,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 2: IP Assigned
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -280,7 +280,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-2-title;
@@ -301,7 +301,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 3: Tailscale Online
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -316,7 +316,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: "Tailscale Online";
@@ -337,7 +337,7 @@ export component HomeTab inherits VerticalLayout {
                 // Step 4: Sunshine Ready (47989)
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 8px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Text {
@@ -352,7 +352,7 @@ export component HomeTab inherits VerticalLayout {
                     }
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text {
                             text: AppState.boot-step-4-title;
@@ -381,8 +381,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -408,19 +408,19 @@ export component HomeTab inherits VerticalLayout {
                     spacing: Theme.space-lg;
 
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                     }
                     VerticalLayout {
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         horizontal-stretch: 1;
                         Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
                         Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
@@ -475,7 +475,7 @@ export component HomeTab inherits VerticalLayout {
                     }
                 }
                 if !AppState.boot-wait-active : VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     alignment: start;
 
                     ActionButton {
@@ -570,8 +570,8 @@ export component HomeTab inherits VerticalLayout {
                     vertical-stretch: 0;
 
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
                         Text {
                             text: AppState.own-host != "" ? AppState.own-host : "Not configured";
                             color: AppState.own-host != "" ? Theme.text-secondary : Theme.text-muted;
@@ -634,8 +634,8 @@ export component HomeTab inherits VerticalLayout {
             vertical-stretch: 0;
 
             VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-xs;
 
                 Text {
                     text: "How to pair Moonlight:";
@@ -699,13 +699,13 @@ export component HomeTab inherits VerticalLayout {
             border-radius: Theme.radius-sm;
 
             VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
+                padding: Theme.space-sm;
+                spacing: Theme.space-xs;
                 for line in AppState.bootstrap-lines : Text {
                     text: line;
                     color: Theme.text-muted;
                     font-size: Theme.font-xs;
-                    font-family: "Consolas";
+                    font-family: Theme.font-mono;
                     wrap: word-wrap;
                 }
             }

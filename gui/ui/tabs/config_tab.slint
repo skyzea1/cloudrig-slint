@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, SaveStateBadge, ActionButton, SegmentedBar, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -12,27 +12,18 @@ export component ConfigTab inherits VerticalLayout {
         alignment: space-between;
         height: 40px;
 
-        Rectangle {
-            height: 38px;
-            background: Theme.bg-card;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+        SegmentedBar {
+            surface: Theme.bg-card;
 
-            HorizontalLayout {
-                padding: 4px;
-                spacing: 4px;
-
-                SegmentedOption {
-                    text: "Cloud & Streaming";
-                    active: AppState.config-section == 0;
-                    clicked => { AppLogic.request-config-section(0); }
-                }
-                SegmentedOption {
-                    text: "Tools & Updates";
-                    active: AppState.config-section == 1;
-                    clicked => { AppLogic.request-config-section(1); }
-                }
+            SegmentedOption {
+                text: "Cloud & Streaming";
+                active: AppState.config-section == 0;
+                clicked => { AppLogic.request-config-section(0); }
+            }
+            SegmentedOption {
+                text: "Tools & Updates";
+                active: AppState.config-section == 1;
+                clicked => { AppLogic.request-config-section(1); }
             }
         }
 
@@ -59,7 +50,7 @@ export component ConfigTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     SectionHeading { text: "Google Cloud (GCP)"; level: 3; }
                     Text {
                         text: "Authentication, project ID, instance naming, and network tier for GCP Compute Engine Spot GPU VMs.";
@@ -69,18 +60,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.gcp-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.gcp-dirty && (AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStateBadge {
+                    dirty: AppState.gcp-dirty;
+                    saved: AppState.last-saved-section == "gcp" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -143,7 +125,7 @@ export component ConfigTab inherits VerticalLayout {
 
                     VerticalLayout {
                         width: 220px;
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         alignment: center;
                         Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
                         Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
@@ -169,7 +151,7 @@ export component ConfigTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     SectionHeading { text: "Amazon Web Services (AWS)"; level: 3; }
                     Text {
                         text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential setup.";
@@ -179,18 +161,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.aws-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.aws-dirty && (AppState.last-saved-section == "aws" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStateBadge {
+                    dirty: AppState.aws-dirty;
+                    saved: AppState.last-saved-section == "aws" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -237,7 +210,7 @@ export component ConfigTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     SectionHeading { text: "Windows 11 Pro (Automated Setup)"; level: 3; }
                     Text {
                         text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
@@ -247,18 +220,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.windows-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStateBadge {
+                    dirty: AppState.windows-dirty;
+                    saved: AppState.last-saved-section == "windows" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -302,7 +266,7 @@ export component ConfigTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     SectionHeading { text: "Own PC / Home Server ($0.00/hr Streaming)"; level: 3; }
                     Text {
                         text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
@@ -312,18 +276,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.own-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStateBadge {
+                    dirty: AppState.own-dirty;
+                    saved: AppState.last-saved-section == "own" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -360,7 +315,7 @@ export component ConfigTab inherits VerticalLayout {
                 spacing: Theme.space-sm;
 
                 VerticalLayout {
-                    spacing: 2px;
+                    spacing: Theme.space-xs;
                     SectionHeading { text: "Tailscale & Moonlight Streaming"; level: 3; }
                     Text {
                         text: "Private VPN mesh connection and Moonlight video stream quality (lower bitrate reduces cloud egress cost).";
@@ -370,18 +325,9 @@ export component ConfigTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.streaming-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
+                SaveStateBadge {
+                    dirty: AppState.streaming-dirty;
+                    saved: AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all";
                 }
             }
 
@@ -522,7 +468,7 @@ export component ConfigTab inherits VerticalLayout {
 
                     VerticalLayout {
                         width: 220px;
-                        spacing: 2px;
+                        spacing: Theme.space-xs;
                         alignment: center;
                         Text { text: "Performance Overlay"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
                         Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
@@ -552,7 +498,7 @@ export component ConfigTab inherits VerticalLayout {
                 }
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-sm;
                     if AppState.github-dirty : StatusPill {
                         text: "● Unsaved";
                         accent: Theme.accent-amber;
@@ -621,7 +567,7 @@ export component ConfigTab inherits VerticalLayout {
             accessible-title: "Notifications & Accessibility";
 
             VerticalLayout {
-                spacing: 2px;
+                spacing: Theme.space-xs;
                 SectionHeading {
                     text: "Notifications & Accessibility";
                     level: 3;
@@ -695,7 +641,7 @@ export component ConfigTab inherits VerticalLayout {
                 border-radius: Theme.radius-sm;
 
                 VerticalLayout {
-                    padding: 12px;
+                    padding: Theme.space-md;
                     Text {
                         text: AppState.release-notes;
                         color: Theme.text-secondary;
@@ -706,7 +652,7 @@ export component ConfigTab inherits VerticalLayout {
             }
 
             if AppState.updating : VerticalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -726,7 +672,7 @@ export component ConfigTab inherits VerticalLayout {
 
                 ProgressBar {
                     height: 8px;
-                    border-radius: 4px;
+                    border-radius: Theme.radius-xs;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
                     progress: AppState.update-progress;
@@ -766,7 +712,7 @@ export component ConfigTab inherits VerticalLayout {
             }
 
             if AppState.dep-installing : VerticalLayout {
-                spacing: 6px;
+                spacing: Theme.space-sm;
 
                 HorizontalLayout {
                     alignment: space-between;
@@ -786,7 +732,7 @@ export component ConfigTab inherits VerticalLayout {
 
                 ProgressBar {
                     height: 8px;
-                    border-radius: 4px;
+                    border-radius: Theme.radius-xs;
                     border-color: Theme.border-subtle;
                     border-width: 1px;
                     progress: AppState.dep-install-progress;
@@ -801,8 +747,8 @@ export component ConfigTab inherits VerticalLayout {
                 row-count: AppState.dep-rows.length;
 
                 HorizontalLayout {
-                    padding: 6px;
-                    spacing: 8px;
+                    padding: Theme.space-sm;
+                    spacing: Theme.space-sm;
                     Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
                     Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
                     Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
@@ -811,7 +757,7 @@ export component ConfigTab inherits VerticalLayout {
 
                 for d[idx] in AppState.dep-rows : DataTableRow {
                     row-index: idx;
-                    row-padding: 6px;
+                    row-padding: Theme.space-sm;
                     row-label: "Tool: \{d.name}, Status: \{d.broken ? "Broken" : d.installed ? "Installed" : "Missing"}";
                     row-description: "Location / Notes: \{d.detail}, Action: \{((!d.installed || d.broken) && d.winget-id != "") ? (d.broken ? "Reinstall" : "Install (winget)") : "None"}";
 
@@ -863,8 +809,8 @@ export component ConfigSaveBar inherits Rectangle {
     HorizontalLayout {
         padding-left: Theme.space-lg;
         padding-right: Theme.space-lg;
-        padding-top: 10px;
-        padding-bottom: 10px;
+        padding-top: Theme.space-sm;
+        padding-bottom: Theme.space-sm;
         spacing: Theme.space-md;
         alignment: space-between;
 

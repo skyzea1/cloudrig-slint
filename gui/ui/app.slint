@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, NavItem, SectionHeading, SegmentedBar, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -43,7 +43,7 @@ component UnsavedChangesModal inherits Rectangle {
     y: 0;
     width: 100%;
     height: 100%;
-    background: #000000aa;
+    background: Theme.overlay-scrim;
 
     init => {
         cancel-btn.focus-button();
@@ -201,7 +201,7 @@ export component AppWindow inherits Window {
 
                 // Brand Header
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: Theme.space-sm;
                     alignment: start;
 
                     Image {
@@ -213,7 +213,7 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         alignment: center;
-                        spacing: 1px;
+                        spacing: Theme.space-xs;
                         SectionHeading {
                             text: "CloudRig";
                             level: 1;
@@ -231,7 +231,7 @@ export component AppWindow inherits Window {
 
                 // Navigation Items
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: Theme.space-xs;
                     nav-home := NavItem {
                         label: "Home";
                         badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
@@ -284,8 +284,8 @@ export component AppWindow inherits Window {
                     vertical-stretch: 0;
 
                     VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
+                        padding: Theme.space-sm;
+                        spacing: Theme.space-xs;
                         Text {
                             text: "ACTIVE CLOUD";
                             color: Theme.text-muted;
@@ -300,14 +300,14 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
                         HorizontalLayout {
-                            spacing: 6px;
+                            spacing: Theme.space-sm;
                             alignment: start;
 
                             Rectangle {
                                 width: 6px;
                                 height: 6px;
                                 y: 4px;
-                                border-radius: 3px;
+                                border-radius: Theme.radius-pill;
                                 background: !AppState.backend-ok ? Theme.accent-red
                                     : AppState.setup-incomplete ? Theme.accent-amber
                                     : Theme.accent-green;
@@ -344,32 +344,22 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
-                    padding-top: 11px;
-                    padding-bottom: 11px;
+                    padding-top: Theme.space-sm;
+                    padding-bottom: Theme.space-sm;
                     spacing: Theme.space-md;
                     alignment: space-between;
 
                     // Provider Switcher
-                    Rectangle {
-                        background: Theme.bg-input;
-                        border-color: Theme.border-subtle;
-                        border-width: 1px;
-                        border-radius: Theme.radius-sm;
-                        height: 36px;
-
-                        HorizontalLayout {
-                            padding: 3px;
-                            spacing: 4px;
-                            SegmentedOption {
-                                text: "GCP Spot GPU";
-                                active: AppState.provider-index == 0;
-                                clicked => { AppLogic.select-provider(0); }
-                            }
-                            SegmentedOption {
-                                text: "AWS Spot GPU";
-                                active: AppState.provider-index == 1;
-                                clicked => { AppLogic.select-provider(1); }
-                            }
+                    SegmentedBar {
+                        SegmentedOption {
+                            text: "GCP Spot GPU";
+                            active: AppState.provider-index == 0;
+                            clicked => { AppLogic.select-provider(0); }
+                        }
+                        SegmentedOption {
+                            text: "AWS Spot GPU";
+                            active: AppState.provider-index == 1;
+                            clicked => { AppLogic.select-provider(1); }
                         }
                     }
 
@@ -391,26 +381,16 @@ export component AppWindow inherits Window {
                             clicked => { AppLogic.start-update(); }
                         }
 
-                        Rectangle {
-                            background: Theme.bg-input;
-                            border-color: Theme.border-subtle;
-                            border-width: 1px;
-                            border-radius: Theme.radius-sm;
-                            height: 36px;
-
-                            HorizontalLayout {
-                                padding: 3px;
-                                spacing: 2px;
-                                SegmentedOption {
-                                    text: "RM";
-                                    active: AppState.currency-index == 0;
-                                    clicked => { AppLogic.select-currency(0); }
-                                }
-                                SegmentedOption {
-                                    text: "USD";
-                                    active: AppState.currency-index == 1;
-                                    clicked => { AppLogic.select-currency(1); }
-                                }
+                        SegmentedBar {
+                            SegmentedOption {
+                                text: "RM";
+                                active: AppState.currency-index == 0;
+                                clicked => { AppLogic.select-currency(0); }
+                            }
+                            SegmentedOption {
+                                text: "USD";
+                                active: AppState.currency-index == 1;
+                                clicked => { AppLogic.select-currency(1); }
                             }
                         }
 
@@ -448,7 +428,7 @@ export component AppWindow inherits Window {
                         width: 8px;
                         height: 8px;
                         y: 13px;
-                        border-radius: 4px;
+                        border-radius: Theme.radius-pill;
                         background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
                             ? Theme.accent-sky
                             : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
@@ -465,7 +445,7 @@ export component AppWindow inherits Window {
                     }
 
                     if AppState.updating || AppState.dep-installing : HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Theme.space-sm;
                         alignment: end;
 
                         VerticalLayout {
@@ -473,7 +453,7 @@ export component AppWindow inherits Window {
                             ProgressBar {
                                 width: 120px;
                                 height: 6px;
-                                border-radius: 3px;
+                                border-radius: Theme.radius-xs;
                                 progress: AppState.updating ? AppState.update-progress : AppState.dep-install-progress;
                                 percent: AppState.updating ? AppState.update-progress-percent : AppState.dep-install-percent;
                                 label: AppState.updating
@@ -599,7 +579,7 @@ export component AppWindow inherits Window {
         Rectangle {
             width: 100%;
             height: 100%;
-            background: #000000aa;
+            background: Theme.overlay-scrim;
 
             TouchArea { } // swallow background clicks
 
@@ -636,8 +616,8 @@ export component AppWindow inherits Window {
                                 vertical-stretch: 0;
 
                                 VerticalLayout {
-                                    padding: 10px;
-                                    spacing: 4px;
+                                    padding: Theme.space-sm;
+                                    spacing: Theme.space-xs;
 
                                     Text {
                                         text: "TARGET VM TO DELETE";
@@ -701,7 +681,7 @@ export component AppWindow inherits Window {
                                             text: AppState.active-target-instance-id != "" ? AppState.active-target-instance-id : "—";
                                             color: Theme.text-secondary;
                                             font-size: Theme.font-xs;
-                                            font-family: "Consolas";
+                                            font-family: Theme.font-mono;
                                             horizontal-stretch: 1;
                                             overflow: elide;
                                         }
@@ -726,7 +706,7 @@ export component AppWindow inherits Window {
                                 vertical-stretch: 0;
 
                                 HorizontalLayout {
-                                    padding: 10px;
+                                    padding: Theme.space-sm;
                                     confirm-destroy-checkbox := CheckBox {
                                         text: AppState.provider-index == 0
                                             ? "Include disks and related resources (games disk, snapshots, daily schedule)"
