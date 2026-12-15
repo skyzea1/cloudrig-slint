@@ -168,24 +168,40 @@ func printJSONOrFail(out *output.Out, v any) int {
 
 func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bool)) (res string, fps int) {
 	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
-	fps = config.SanitizeFPS(env.Get("GAME_FPS"), 60)
-	if strings.EqualFold(rawRes, "auto") {
-		if detect != nil {
-			if mode, ok := detect(); ok {
-				if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
-					res = fmt.Sprintf("%dx%d", w, h)
-				}
-				if mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
-					fps = mode.RefreshHz
-				}
+	rawFPS := strings.TrimSpace(env.Get("GAME_FPS"))
+	autoRes := strings.EqualFold(rawRes, "auto")
+	autoFPS := strings.EqualFold(rawFPS, "auto")
+
+	var detected stream.DisplayMode
+	var hasDetected bool
+	if (autoRes || autoFPS) && detect != nil {
+		detected, hasDetected = detect()
+	}
+
+	if autoRes {
+		if hasDetected {
+			if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", detected.Width, detected.Height)); valid {
+				res = fmt.Sprintf("%dx%d", w, h)
 			}
 		}
 		if res == "" {
 			res = "1920x1080"
 		}
-		return res, fps
+	} else {
+		res = config.SanitizeResolution(rawRes, "1920x1080")
 	}
-	return config.SanitizeResolution(rawRes, "1920x1080"), fps
+
+	if autoFPS {
+		if hasDetected && detected.RefreshHz >= config.MinGameFPS && detected.RefreshHz <= config.MaxGameFPS {
+			fps = detected.RefreshHz
+		} else {
+			fps = 60
+		}
+	} else {
+		fps = config.SanitizeFPS(rawFPS, 60)
+	}
+
+	return res, fps
 }
 
 func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool) error {

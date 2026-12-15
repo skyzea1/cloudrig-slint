@@ -116,6 +116,123 @@ eDP-1 connected 1920x1200+0+0
 	}
 }
 
+func TestParseMacOSDisplayJSON(t *testing.T) {
+	sample := `{
+  "SPDisplaysDataType": [
+    {
+      "spdisplays_ndrvs": [
+        {
+          "_name": "DELL U2723QE",
+          "_spdisplays_pixels": "3840 x 2160",
+          "_spdisplays_resolution": "1920 x 1080 @ 60.00Hz"
+        },
+        {
+          "_name": "Color LCD",
+          "spdisplays_main": "spdisplays_yes",
+          "_spdisplays_pixels": "3024 x 1964",
+          "_spdisplays_resolution": "1512 x 982 @ 120.00Hz",
+          "spdisplays_resolution": "3024 x 1964 Retina"
+        }
+      ]
+    }
+  ]
+}`
+	mode, ok := parseMacOSDisplayJSON([]byte(sample))
+	if !ok {
+		t.Fatalf("expected macOS primary display detected")
+	}
+	if mode.Width != 3024 || mode.Height != 1964 || mode.RefreshHz != 120 {
+		t.Fatalf("got %+v, want 3024x1964@120", mode)
+	}
+
+	// Falls back to first display and RefreshHz=0 when refresh is absent.
+	noMainNoHz := `{
+  "SPDisplaysDataType": [
+    {
+      "spdisplays_ndrvs": [
+        {
+          "_name": "Studio Display",
+          "spdisplays_resolution": "5120 x 2880 Retina"
+        }
+      ]
+    }
+  ]
+}`
+	mode, ok = parseMacOSDisplayJSON([]byte(noMainNoHz))
+	if !ok {
+		t.Fatalf("expected macOS fallback display detected")
+	}
+	if mode.Width != 5120 || mode.Height != 2880 || mode.RefreshHz != 0 {
+		t.Fatalf("got %+v, want 5120x2880@0", mode)
+	}
+
+	if _, ok := parseMacOSDisplayJSON([]byte(`not-json`)); ok {
+		t.Fatalf("expected invalid JSON to return ok=false")
+	}
+}
+
+func TestParseWaylandOutputs(t *testing.T) {
+	t.Run("wlr-randr skips disabled output and reads current mode", func(t *testing.T) {
+		sample := `HDMI-A-1 "Disabled Monitor"
+  Enabled: no
+  Modes:
+    1920x1080 px, 60.000000 Hz (current)
+DP-1 "Dell Inc. DELL U3421WE"
+  Enabled: yes
+  Modes:
+    3440x1440 px, 143.998000 Hz (preferred, current)
+    2560x1440 px, 59.951000 Hz
+`
+		mode, ok := parseWlrRandrOutput(sample)
+		if !ok {
+			t.Fatalf("expected wlr-randr display detected")
+		}
+		if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
+			t.Fatalf("got %+v, want 3440x1440@144", mode)
+		}
+	})
+
+	t.Run("hyprctl monitors JSON prefers focused monitor", func(t *testing.T) {
+		sample := `[
+  {"name": "HDMI-A-1", "width": 1920, "height": 1080, "refreshRate": 60.0, "focused": false, "disabled": false},
+  {"name": "DP-1", "width": 2560, "height": 1440, "refreshRate": 164.96, "focused": true, "disabled": false}
+]`
+		mode, ok := parseHyprctlMonitorsJSON([]byte(sample))
+		if !ok {
+			t.Fatalf("expected hyprctl display detected")
+		}
+		if mode.Width != 2560 || mode.Height != 1440 || mode.RefreshHz != 165 {
+			t.Fatalf("got %+v, want 2560x1440@165", mode)
+		}
+	})
+
+	t.Run("swaymsg outputs JSON converts millihertz and prefers focused active output", func(t *testing.T) {
+		sample := `[
+  {"name": "HDMI-A-1", "active": false, "focused": true, "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}},
+  {"name": "DP-1", "active": true, "focused": true, "current_mode": {"width": 3440, "height": 1440, "refresh": 144001}}
+]`
+		mode, ok := parseSwaymsgOutputsJSON([]byte(sample))
+		if !ok {
+			t.Fatalf("expected swaymsg display detected")
+		}
+		if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
+			t.Fatalf("got %+v, want 3440x1440@144", mode)
+		}
+	})
+
+	t.Run("kscreen-doctor strips ANSI and prefers priority 1", func(t *testing.T) {
+		sample := "\x1b[01;32mOutput: \x1b[0;0m1 HDMI-A-1\n\tenabled\n\tpriority 2\n\tModes:  0:1920x1080@60*!  1:1280x720@60\n" +
+			"\x1b[01;32mOutput: \x1b[0;0m2 DP-1\n\tenabled\n\tpriority 1\n\tModes:  0:3840x2160@120*!  1:2560x1440@60\n"
+		mode, ok := parseKscreenDoctorOutput(sample)
+		if !ok {
+			t.Fatalf("expected kscreen-doctor display detected")
+		}
+		if mode.Width != 3840 || mode.Height != 2160 || mode.RefreshHz != 120 {
+			t.Fatalf("got %+v, want 3840x2160@120", mode)
+		}
+	})
+}
+
 const (
 	moonlightHelperModeEnv  = "CLOUDRIG_MOONLIGHT_TEST_HELPER"
 	moonlightHelperReadyEnv = "CLOUDRIG_MOONLIGHT_TEST_READY_FILE"

@@ -279,7 +279,7 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				probe := custom + "\n" + `printf 'RESULT=%s|%s|%s|%s|%s\n' "$GAME_RES" "$GAME_RES_W" "$GAME_RES_H" "$IDLE_MIN" "$MAX_SESSION_HOURS"`
+				probe := custom + "\n" + `printf 'RESULT=%s|%s|%s|%s|%s|%s|%s\n' "$FALLBACK_RES" "$FALLBACK_W" "$FALLBACK_H" "$IDLE_MIN" "$MAX_SESSION_HOURS" "$VIRTUAL_W" "$VIRTUAL_H"`
 				cmd := exec.Command("bash", "-euo", "pipefail", "-c", probe)
 				cmd.Env = append(os.Environ(),
 					"CLOUDRIG_GAME_RES="+tc.res,
@@ -290,7 +290,7 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 				if err != nil {
 					t.Fatalf("bash validation failed: %v\noutput: %s", err, out)
 				}
-				want := "RESULT=" + strings.Join([]string{tc.wantRes, tc.wantW, tc.wantH, tc.wantIdle, tc.wantMaxH}, "|")
+				want := "RESULT=" + strings.Join([]string{tc.wantRes, tc.wantW, tc.wantH, tc.wantIdle, tc.wantMaxH, "7680", "4320"}, "|")
 				if !strings.Contains(string(out), want) {
 					t.Fatalf("expected output to contain %q, got:\n%s", want, out)
 				}
@@ -1392,8 +1392,8 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 		`export CLOUDRIG_GAME_FPS='120'`,
 		`options nvidia-drm modeset=0`,
 		`VertRefresh     30.0 - 240.0`,
-		`VIRTUAL_W=5120`,
-		`VIRTUAL_H=2160`,
+		`VIRTUAL_W=7680`,
+		`VIRTUAL_H=4320`,
 		`global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]`,
 		`SUNSHINE_CLIENT_WIDTH`,
 		`SUNSHINE_CLIENT_HEIGHT`,
@@ -1404,9 +1404,27 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 			t.Errorf("BuildStartupScript missing expected substring %q", s)
 		}
 	}
+	if strings.Contains(script, "GAME_RES_W") || strings.Contains(script, "GAME_RES_H") {
+		t.Errorf("BuildStartupScript must not contain unused GAME_RES_W or GAME_RES_H assignments")
+	}
 
 	if strings.Contains(script, "\r") {
 		t.Errorf("BuildStartupScript must emit Unix LF line endings without CR bytes")
+	}
+
+	// Verify GAME_FPS=auto is sanitized to 60 in static Linux startup scripts.
+	autoFPSEnv := &config.Env{
+		Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		},
+	}
+	autoFPSScript, err := BuildStartupScript(autoFPSEnv)
+	if err != nil {
+		t.Fatalf("BuildStartupScript(auto FPS) failed: %v", err)
+	}
+	if !strings.Contains(autoFPSScript, `export CLOUDRIG_GAME_FPS='60'`) {
+		t.Errorf("expected GAME_FPS=auto to be sanitized to CLOUDRIG_GAME_FPS='60'")
 	}
 
 	// Verify command injection payloads in GAME_RES / GAME_FPS are sanitized.
@@ -1438,6 +1456,10 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	script := BuildWindowsBootstrapScript(env)
 	wantSubstrings := []string{
 		`https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Virtual.Display.Driver-v25.05.03-setup-x64.exe`,
+		`[System.IO.File]::WriteAllText('C:\VirtualDisplayDriver\vdd_settings.xml', $vddXml, (New-Object System.Text.UTF8Encoding($false)))`,
+		`Get-PnpDevice -Class Display`,
+		`Disable-PnpDevice`,
+		`Enable-PnpDevice`,
 		`<g_refresh_rate>240</g_refresh_rate>`,
 		`<g_refresh_rate>75</g_refresh_rate>`,
 		`<width>1920</width><height>1200</height>`,
@@ -1451,6 +1473,33 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 		if !strings.Contains(script, s) {
 			t.Errorf("BuildWindowsBootstrapScript missing expected substring %q", s)
 		}
+	}
+	if strings.Contains(script, `Set-Content -Path 'C:\VirtualDisplayDriver\vdd_settings.xml'`) {
+		t.Errorf("BuildWindowsBootstrapScript must not use Set-Content -Encoding UTF8 (UTF-8 BOM) for vdd_settings.xml")
+	}
+	xmlWriteIdx := strings.Index(script, `[System.IO.File]::WriteAllText('C:\VirtualDisplayDriver\vdd_settings.xml'`)
+	pnpReloadIdx := strings.Index(script, `Disable-PnpDevice`)
+	sunshineRestartIdx := strings.Index(script, `Restart-Service -Name 'SunshineService'`)
+	readyIdx := strings.Index(script, `Set-Content -Path 'C:\cloudrig-ready'`)
+	if xmlWriteIdx == -1 || pnpReloadIdx == -1 || sunshineRestartIdx == -1 || readyIdx == -1 {
+		t.Fatalf("missing expected lifecycle markers (xml=%d pnp=%d sunshine=%d ready=%d)", xmlWriteIdx, pnpReloadIdx, sunshineRestartIdx, readyIdx)
+	}
+	if !(xmlWriteIdx < pnpReloadIdx && pnpReloadIdx < sunshineRestartIdx && sunshineRestartIdx < readyIdx) {
+		t.Fatalf("expected order vdd_settings.xml (%d) < PnP reload (%d) < SunshineService restart (%d) < cloudrig-ready (%d)", xmlWriteIdx, pnpReloadIdx, sunshineRestartIdx, readyIdx)
+	}
+
+	// Verify GAME_FPS=auto is sanitized cleanly in Windows VDD XML.
+	autoScript := BuildWindowsBootstrapScript(&config.Env{
+		Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		},
+	})
+	if !strings.Contains(autoScript, `<g_refresh_rate>60</g_refresh_rate>`) {
+		t.Errorf("expected default 60Hz refresh rate in VDD XML when GAME_FPS=auto")
+	}
+	if strings.Contains(autoScript, `<g_refresh_rate>auto</g_refresh_rate>`) {
+		t.Errorf("VDD XML must not contain literal auto refresh rate")
 	}
 	if strings.Contains(script, "/releases/latest/download/Virtual.Display.Driver") {
 		t.Errorf("BuildWindowsBootstrapScript still uses broken /releases/latest/download/ URL")

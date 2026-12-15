@@ -1930,7 +1930,12 @@ impl AppController {
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
                         c.config.insert("GAME_FPS".into(), val.into());
-                        c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {val} FPS"));
+                        let label = if val == "auto" {
+                            "Auto (Match Client)".to_string()
+                        } else {
+                            format!("{val} FPS")
+                        };
+                        c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {label}"));
                         c.sync_vm_specs(&ui);
                         c.save_entries(
                             &ui,
@@ -3610,23 +3615,25 @@ impl AppController {
 
     fn fps_preset_from_index(idx: i32) -> Option<&'static str> {
         match idx {
-            0 => Some("30"),
-            1 => Some("60"),
-            2 => Some("90"),
-            3 => Some("120"),
-            4 => Some("144"),
+            0 => Some("auto"),
+            1 => Some("30"),
+            2 => Some("60"),
+            3 => Some("90"),
+            4 => Some("120"),
+            5 => Some("144"),
             _ => None,
         }
     }
 
     fn fps_index_from_value(val: &str) -> i32 {
-        match val.trim() {
-            "30" => 0,
-            "60" => 1,
-            "90" => 2,
-            "120" => 3,
-            "144" => 4,
-            _ => 5,
+        match val.trim().to_ascii_lowercase().as_str() {
+            "auto" => 0,
+            "30" => 1,
+            "60" => 2,
+            "90" => 3,
+            "120" => 4,
+            "144" => 5,
+            _ => 6,
         }
     }
 
@@ -5691,15 +5698,21 @@ impl AppController {
         } else {
             raw_res.as_str()
         };
+        let raw_fps = state.get_game_fps();
+        let fps_label = if raw_fps.trim().eq_ignore_ascii_case("auto") {
+            "Auto FPS".to_string()
+        } else {
+            format!("{} FPS", raw_fps.trim())
+        };
         let stream_text = format!(
-            "{} · {} @ {} FPS · {:.1} Mbps ({:.0} kbps)",
+            "{} · {} @ {} · {:.1} Mbps ({:.0} kbps)",
             if self.provider == Provider::Gcp {
                 tier
             } else {
                 "EC2"
             },
             res_label,
-            state.get_game_fps(),
+            fps_label,
             kbps / 1000.0,
             kbps
         );
@@ -9965,12 +9978,40 @@ exit /b 0\r\n",
             // FPS preset also triggers save_entries
             ctrl_rc.borrow_mut().finish_save_settings();
             state.set_streaming_dirty(true);
-            logic.invoke_select_game_fps(3); // 120
+            logic.invoke_select_game_fps(4); // 120
             assert_eq!(
                 ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
                 Some("120")
             );
             assert!(ctrl_rc.borrow().saving_config_count > 0);
+
+            // Auto (Match Client) FPS preset saves GAME_FPS=auto and reloads cleanly
+            ctrl_rc.borrow_mut().finish_save_settings();
+            state.set_streaming_dirty(true);
+            logic.invoke_select_game_fps(0); // Auto (Match Client)
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
+                Some("auto")
+            );
+            assert_eq!(state.get_game_fps().as_str(), "auto");
+            assert_eq!(state.get_game_fps_index(), 0);
+            assert!(ctrl_rc.borrow().saving_config_count > 0);
+
+            // Reloading config with GAME_FPS=auto restores index 0 cleanly
+            ctrl_rc.borrow_mut().finish_save_settings();
+            state.set_streaming_dirty(false);
+            state.set_game_fps_index(2);
+            state.set_game_fps("60".into());
+            ctrl_rc
+                .borrow_mut()
+                .config
+                .insert("GAME_FPS".into(), "auto".into());
+            ctrl_rc.borrow_mut().push_config_to_ui(&ui);
+            assert_eq!(state.get_game_fps().as_str(), "auto");
+            assert_eq!(state.get_game_fps_index(), 0);
+            assert_eq!(AppController::fps_index_from_value("AUTO"), 0);
+            assert_eq!(AppController::fps_index_from_value("60"), 2);
+            assert_eq!(AppController::fps_index_from_value("75"), 6);
         });
     }
 

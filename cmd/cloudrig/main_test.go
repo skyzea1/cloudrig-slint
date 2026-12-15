@@ -75,7 +75,7 @@ func TestParseTargetFlags(t *testing.T) {
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {
-	t.Run("auto uses detected monitor resolution and refresh rate", func(t *testing.T) {
+	t.Run("GAME_RES=auto with explicit GAME_FPS keeps configured FPS on 144 Hz display", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "60",
@@ -83,8 +83,61 @@ func TestResolveLaunchDisplay(t *testing.T) {
 		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
 			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
 		})
+		if res != "3440x1440" || fps != 60 {
+			t.Fatalf("got %s@%d, want 3440x1440@60", res, fps)
+		}
+	})
+
+	t.Run("GAME_RES=auto and GAME_FPS=auto adopts detected resolution and refresh rate once", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		calls := 0
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			calls++
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		})
+		if calls != 1 {
+			t.Fatalf("detect called %d times, want 1", calls)
+		}
 		if res != "3440x1440" || fps != 144 {
 			t.Fatalf("got %s@%d, want 3440x1440@144", res, fps)
+		}
+	})
+
+	t.Run("GAME_FPS=auto adopts detected refresh rate in 24-240 and keeps explicit resolution", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "auto",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 165}, true
+		})
+		if res != "2560x1440" || fps != 165 {
+			t.Fatalf("got %s@%d, want 2560x1440@165", res, fps)
+		}
+	})
+
+	t.Run("GAME_FPS=auto falls back to 60 when detection fails or refresh is out of range", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "auto",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{}, false
+		})
+		if res != "2560x1440" || fps != 60 {
+			t.Fatalf("detection failure: got %s@%d, want 2560x1440@60", res, fps)
+		}
+
+		for _, badHz := range []int{0, 15, 23, 241, 360} {
+			res, fps = resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+				return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: badHz}, true
+			})
+			if res != "2560x1440" || fps != 60 {
+				t.Fatalf("badHz=%d: got %s@%d, want 2560x1440@60", badHz, res, fps)
+			}
 		}
 	})
 
@@ -112,7 +165,7 @@ func TestResolveLaunchDisplay(t *testing.T) {
 			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 60}, true
 		})
 		if called {
-			t.Fatalf("expected detect not to be called for explicit GAME_RES")
+			t.Fatalf("expected detect not to be called for explicit GAME_RES and GAME_FPS")
 		}
 		if res != "1920x1200" || fps != 90 {
 			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
