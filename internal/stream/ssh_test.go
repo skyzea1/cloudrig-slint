@@ -2,10 +2,12 @@ package stream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -44,6 +46,50 @@ func TestParseBootstrapLogOutput(t *testing.T) {
 	}
 	if len(bs2.Lines) != 1 || bs2.Lines[0] != "Waiting for bootstrap log..." {
 		t.Fatalf("unexpected installing lines: %#v", bs2.Lines)
+	}
+}
+
+func TestBootstrapStatusFailedMatchesSharedFixture(t *testing.T) {
+	raw := strings.Join([]string{
+		"__FAILED__",
+		"[cloudrig] Installing virtual-display-driver...",
+		"[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=1603",
+	}, "\r\n") + "\r\n"
+
+	bs := parseBootstrapLogOutput("100.64.0.10", raw)
+	if bs.Ready {
+		t.Fatalf("expected Ready=false on failed bootstrap")
+	}
+	if !bs.Failed {
+		t.Fatalf("expected Failed=true on failed bootstrap")
+	}
+
+	gotRaw, err := json.Marshal(bs)
+	if err != nil {
+		t.Fatalf("marshal BootstrapStatus: %v", err)
+	}
+	fixturePath := filepath.Join("..", "..", "testdata", "fixtures", "bootstrap_status_failed.json")
+	wantRaw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+	var gotObj, wantObj any
+	if err := json.Unmarshal(gotRaw, &gotObj); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal(wantRaw, &wantObj); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if !reflect.DeepEqual(gotObj, wantObj) {
+		t.Fatalf("BootstrapStatus JSON mismatch with shared fixture:\ngot:  %s\nwant: %s", gotRaw, wantRaw)
+	}
+
+	var decoded BootstrapStatus
+	if err := json.Unmarshal(wantRaw, &decoded); err != nil {
+		t.Fatalf("unmarshal fixture into BootstrapStatus: %v", err)
+	}
+	if decoded.Host != "100.64.0.10" || decoded.Ready || !decoded.Failed || len(decoded.Lines) != 2 {
+		t.Fatalf("unexpected round-tripped BootstrapStatus: %+v", decoded)
 	}
 }
 

@@ -652,15 +652,28 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 	if out.JSON {
 		return printJSONOrFail(out, bs)
 	}
-	state := "INSTALLING"
-	if bs.Ready {
-		state = "READY"
-	}
+	state := bootstrapStatusLabel(bs, "")
 	fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
 	for _, l := range bs.Lines {
 		fmt.Println(l)
 	}
 	return 0
+}
+
+func bootstrapStatusLabel(bs *stream.BootstrapStatus, source string) string {
+	if bs != nil && bs.Failed {
+		if source != "" {
+			return fmt.Sprintf("FAILED (%s)", source)
+		}
+		return "FAILED"
+	}
+	if bs != nil && bs.Ready {
+		return "READY"
+	}
+	if source != "" {
+		return fmt.Sprintf("INSTALLING (%s)", source)
+	}
+	return "INSTALLING"
 }
 
 func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.QuotaReport {

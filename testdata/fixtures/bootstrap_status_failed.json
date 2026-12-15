@@ -1,0 +1,9 @@
+{
+  "host": "100.64.0.10",
+  "ready": false,
+  "failed": true,
+  "lines": [
+    "[cloudrig] Installing virtual-display-driver...",
+    "[cloudrig] Bootstrap failed: step=virtual-display-driver exit_code=1603"
+  ]
+}
