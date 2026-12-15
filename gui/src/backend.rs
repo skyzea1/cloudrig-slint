@@ -1,4 +1,4 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider, SessionPhase};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -16,6 +16,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Bounded boot-readiness timeout for `open` sessions before Moonlight launches.
+/// Disarmed as soon as the NDJSON stream reports the streaming phase.
+const SESSION_BOOT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Bounded timeout for short JSON query commands (status, discover, quota, config, etc.).
 const JSON_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -27,6 +30,15 @@ fn configured_action_timeout() -> Duration {
         .filter(|&secs| secs > 0)
         .map(Duration::from_secs)
         .unwrap_or(ACTION_TIMEOUT)
+}
+
+fn configured_session_boot_timeout() -> Duration {
+    std::env::var("CLOUDRIG_SESSION_BOOT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(SESSION_BOOT_TIMEOUT)
 }
 
 /// Tracks an active backend CLI subprocess so the GUI can cancel a slow boot
@@ -1260,6 +1272,308 @@ fn run_action_command_blocking(
 
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
+                ok,
+                cancelled: false,
+                message,
+                error_hint: hint,
+                error_recovery: recovery,
+            });
+        }
+    }
+}
+
+fn extract_session_target(text: &str) -> Option<String> {
+    let after = text
+        .split_once("streaming to ")
+        .map(|(_, rest)| rest)
+        .or_else(|| text.split_once("-> ").map(|(_, rest)| rest))?;
+    let token = after
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | ';' | '—' | '-'));
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn is_streaming_phase_event(ev: &NdjsonEvent) -> bool {
+    ev.t == "step"
+        && (ev.id == "session-live"
+            || (ev.id == "moonlight" && ev.state.eq_ignore_ascii_case("running")))
+}
+
+fn wait_session_child(
+    child: &mut Child,
+    boot_timeout: Duration,
+    streaming_live: &AtomicBool,
+    cancel_handle: &ActiveProcess,
+) -> WaitOutcome {
+    let boot_deadline = Instant::now() + boot_timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return WaitOutcome::Exited(status),
+            Ok(None) => {
+                if cancel_handle.is_cancelled() {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return WaitOutcome::Cancelled;
+                }
+                if !streaming_live.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now >= boot_deadline {
+                        kill_process_tree(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return WaitOutcome::TimedOut;
+                    }
+                    let remaining = boot_deadline.saturating_duration_since(now);
+                    thread::sleep(CHILD_WAIT_POLL_INTERVAL.min(remaining));
+                } else {
+                    // Timeout disarmed once Moonlight streaming is live so multi-hour
+                    // sessions keep Layer 1 auto-stop armed until Moonlight closes.
+                    thread::sleep(CHILD_WAIT_POLL_INTERVAL);
+                }
+            }
+            Err(e) => return WaitOutcome::WaitError(e),
+        }
+    }
+}
+
+pub fn run_session(
+    tx: Sender<BackendEvent>,
+    session_id: u64,
+    args: Vec<String>,
+    label: impl Into<String>,
+) -> Arc<ActiveProcess> {
+    let label = label.into();
+    let boot_timeout = configured_session_boot_timeout();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
+    thread::spawn(move || {
+        let bin = find_backend();
+        let mut cmd = hidden_command(&bin);
+        cmd.arg("--json").args(&args);
+        run_session_command_blocking(tx, session_id, cmd, label, boot_timeout, worker_handle);
+    });
+    proc_handle
+}
+
+#[cfg(all(test, unix))]
+fn run_session_with_command(
+    tx: Sender<BackendEvent>,
+    session_id: u64,
+    cmd: Command,
+    label: impl Into<String>,
+    boot_timeout: Duration,
+) -> Arc<ActiveProcess> {
+    let label = label.into();
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
+    thread::spawn(move || {
+        run_session_command_blocking(tx, session_id, cmd, label, boot_timeout, worker_handle);
+    });
+    proc_handle
+}
+
+fn run_session_command_blocking(
+    tx: Sender<BackendEvent>,
+    session_id: u64,
+    mut cmd: Command,
+    label: String,
+    boot_timeout: Duration,
+    worker_handle: Arc<ActiveProcess>,
+) {
+    if worker_handle.is_cancelled() {
+        let _ = tx.send(BackendEvent::SessionFinished {
+            session_id,
+            ok: false,
+            cancelled: true,
+            message: format!("{label} cancelled."),
+            error_hint: None,
+            error_recovery: None,
+        });
+        return;
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BackendEvent::SessionFinished {
+                session_id,
+                ok: false,
+                cancelled: false,
+                message: format!("Failed to start backend: {e}"),
+                error_hint: Some("Check that cloudrig.exe is available.".to_string()),
+                error_recovery: None,
+            });
+            return;
+        }
+    };
+
+    worker_handle.set_pid(child.id());
+    let streaming_live = Arc::new(AtomicBool::new(false));
+
+    let stdout_tx = tx.clone();
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = stdout_tx.send(BackendEvent::LogLine(trimmed.to_string()));
+                }
+            }
+        })
+    });
+
+    let stderr_tx = tx.clone();
+    let stderr_streaming_live = Arc::clone(&streaming_live);
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut last_error_text = String::new();
+            let mut raw_non_ndjson = Vec::new();
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(ev) = parse_ndjson_line(trimmed) {
+                    if ev.t == "step" && !ev.id.is_empty() {
+                        let _ = stderr_tx.send(BackendEvent::SessionStageEvent {
+                            session_id,
+                            id: ev.id.clone(),
+                            state: ev.state.clone(),
+                            text: ev.text.clone(),
+                        });
+                        if is_streaming_phase_event(&ev)
+                            && !stderr_streaming_live.swap(true, Ordering::SeqCst)
+                        {
+                            let _ = stderr_tx.send(BackendEvent::SessionPhaseChanged {
+                                session_id,
+                                phase: SessionPhase::Streaming,
+                                target: extract_session_target(&ev.text),
+                                text: ev.text.clone(),
+                            });
+                        } else if ev.id == "auto-stop" && ev.state.eq_ignore_ascii_case("running") {
+                            let _ = stderr_tx.send(BackendEvent::SessionPhaseChanged {
+                                session_id,
+                                phase: SessionPhase::Stopping,
+                                target: None,
+                                text: ev.text.clone(),
+                            });
+                        }
+                    }
+                    if !ev.text.is_empty() {
+                        let clean = clean_log_message(&ev.text);
+                        if ev.t == "error" {
+                            last_error_text = clean.clone();
+                        }
+                        let prefix = if ev.t == "error" {
+                            "[ERROR]"
+                        } else if ev.t == "warn" {
+                            "[WARN]"
+                        } else if ev.state == "ok" {
+                            "[OK]"
+                        } else {
+                            "[INFO]"
+                        };
+                        let _ = stderr_tx.send(BackendEvent::LogLine(format!("{prefix} {clean}")));
+                    }
+                } else {
+                    let clean = clean_log_message(trimmed);
+                    raw_non_ndjson.push(line);
+                    last_error_text = clean.clone();
+                    let _ = stderr_tx.send(BackendEvent::LogLine(clean));
+                }
+            }
+            if !raw_non_ndjson.is_empty() {
+                let joined = raw_non_ndjson.join("\n");
+                if let Some(json_summary) = extract_json_error_summary(&joined) {
+                    last_error_text = json_summary;
+                }
+            }
+            last_error_text
+        })
+    });
+
+    match wait_session_child(&mut child, boot_timeout, &streaming_live, &worker_handle) {
+        WaitOutcome::Cancelled => {
+            let _ = tx.send(BackendEvent::SessionFinished {
+                session_id,
+                ok: false,
+                cancelled: true,
+                message: format!("{label} cancelled."),
+                error_hint: None,
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::TimedOut => {
+            let _ = tx.send(BackendEvent::SessionFinished {
+                session_id,
+                ok: false,
+                cancelled: false,
+                message: format!(
+                    "{label} timed out before Moonlight launched (after {}).",
+                    format_timeout(boot_timeout)
+                ),
+                error_hint: Some(format!(
+                    "{label} stalled during startup for {} before Moonlight could launch. Click 'Check Bootstrap' to inspect VM setup logs, or 'Stop VM' if you want to halt billing.",
+                    format_timeout(boot_timeout)
+                )),
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::WaitError(e) => {
+            let _ = tx.send(BackendEvent::SessionFinished {
+                session_id,
+                ok: false,
+                cancelled: worker_handle.is_cancelled(),
+                message: format!("{label} failed: {e}"),
+                error_hint: None,
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::Exited(status) => {
+            let cancelled = worker_handle.is_cancelled();
+            if cancelled {
+                let _ = tx.send(BackendEvent::SessionFinished {
+                    session_id,
+                    ok: false,
+                    cancelled: true,
+                    message: format!("{label} cancelled."),
+                    error_hint: None,
+                    error_recovery: None,
+                });
+                return;
+            }
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let ok = status.success();
+            let (hint, recovery) = if ok {
+                (None, None)
+            } else {
+                classify_error_hint(&last_error_text)
+            };
+            let message = if ok {
+                format!("{label} session ended.")
+            } else if !last_error_text.is_empty() {
+                format!("{label} failed: {last_error_text}")
+            } else {
+                format!("{label} failed.")
+            };
+
+            let _ = tx.send(BackendEvent::SessionFinished {
+                session_id,
                 ok,
                 cancelled: false,
                 message,
@@ -2795,5 +3109,146 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn extract_session_target_parses_streaming_and_moonlight_lines() {
+        assert_eq!(
+            extract_session_target(
+                "Moonlight streaming to 100.84.12.9 — VM will auto-stop when Moonlight closes"
+            ),
+            Some("100.84.12.9".to_string())
+        );
+        assert_eq!(
+            extract_session_target(
+                "Launching Moonlight -> 34.87.1.2 (VM will auto-stop when Moonlight closes)"
+            ),
+            Some("34.87.1.2".to_string())
+        );
+        assert_eq!(extract_session_target("Starting VM..."), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_session_terminates_stalled_boot_before_streaming_phase() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let _handle = run_session_with_command(
+            tx,
+            201,
+            cmd,
+            "Start & Play (test-vm)",
+            Duration::from_millis(200),
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("SessionFinished must be emitted on boot timeout");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        match ev {
+            BackendEvent::SessionFinished {
+                session_id,
+                ok,
+                cancelled,
+                message,
+                error_hint,
+                ..
+            } => {
+                assert_eq!(session_id, 201);
+                assert!(!ok);
+                assert!(!cancelled);
+                assert!(
+                    message.contains("timed out before Moonlight launched"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    error_hint
+                        .as_deref()
+                        .is_some_and(|h| h.contains("Check Bootstrap")),
+                    "expected actionable error hint, got: {error_hint:?}"
+                );
+            }
+            other => panic!("expected SessionFinished on boot timeout, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_session_disarms_boot_timeout_once_streaming_phase_begins() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"
+            printf '{"t":"step","id":"session-live","state":"running","text":"Moonlight streaming to 100.84.12.9 — VM will auto-stop when Moonlight closes"}\n' >&2
+            sleep 0.5
+            printf '{"t":"step","id":"auto-stop","state":"running","text":"Moonlight closed — auto-stopping GCP VM..."}\n' >&2
+            printf '{"t":"step","id":"auto-stop","state":"ok","text":"GCP VM stopped"}\n' >&2
+            "#,
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let _handle = run_session_with_command(
+            tx,
+            202,
+            cmd,
+            "Start & Play (test-vm)",
+            Duration::from_millis(150),
+        );
+
+        let mut saw_streaming = None;
+        let mut saw_stopping = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::SessionPhaseChanged {
+                        session_id,
+                        phase: SessionPhase::Streaming,
+                        target,
+                        ..
+                    } => {
+                        assert_eq!(session_id, 202);
+                        saw_streaming = Some(target);
+                    }
+                    BackendEvent::SessionPhaseChanged {
+                        session_id,
+                        phase: SessionPhase::Stopping,
+                        ..
+                    } => {
+                        assert_eq!(session_id, 202);
+                        saw_stopping = true;
+                    }
+                    BackendEvent::SessionFinished {
+                        session_id,
+                        ok,
+                        cancelled,
+                        message,
+                        ..
+                    } => {
+                        assert_eq!(session_id, 202);
+                        finished = Some((ok, cancelled, message));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(
+            saw_streaming,
+            Some(Some("100.84.12.9".to_string())),
+            "expected Streaming phase with extracted target IP"
+        );
+        assert!(saw_stopping, "expected Stopping phase during auto-stop");
+        let (ok, cancelled, message) = finished.expect("SessionFinished must be emitted");
+        assert!(
+            ok,
+            "session should complete cleanly without timeout: {message}"
+        );
+        assert!(!cancelled);
     }
 }

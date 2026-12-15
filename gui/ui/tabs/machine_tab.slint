@@ -968,7 +968,7 @@ export component MachineTab inherits VerticalLayout {
                 ActionButton {
                     text: "Create Cloud VM";
                     variant: "success";
-                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok;
+                    enabled: !AppState.busy && !AppState.session-active && !AppState.saving-config && AppState.backend-ok;
                     clicked => {
                         AppLogic.save-and-create-box();
                     }

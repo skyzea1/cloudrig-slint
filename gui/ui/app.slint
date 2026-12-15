@@ -162,6 +162,111 @@ component UnsavedChangesModal inherits Rectangle {
     }
 }
 
+component CloseSessionModal inherits Rectangle {
+    callback keep-open();
+    callback close-anyway();
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000aa;
+
+    init => {
+        keep-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!keep-btn.has-focus && !close-btn.has-focus) {
+                keep-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.keep-open();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || event.text == Key.Tab) {
+                    if (keep-btn.has-focus) {
+                        close-btn.focus-button();
+                    } else {
+                        keep-btn.focus-button();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 480px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: Theme.accent-amber;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+
+                    accessible-role: groupbox;
+                    accessible-label: "Active Gaming Session";
+                    accessible-description: "Closing CloudRig will stop monitoring Moonlight for Auto-Stop.";
+
+                    VerticalLayout {
+                        padding: Theme.space-xl;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        SectionHeading {
+                            text: "Active Gaming Session";
+                            level: 2;
+                        }
+
+                        Text {
+                            text: AppState.auto-stop-on-exit
+                                ? "Moonlight is currently active and CloudRig is monitoring it for Auto-Stop. Closing CloudRig now will stop monitoring Moonlight, so your cloud VM will NOT auto-stop when Moonlight exits."
+                                : "A Moonlight streaming session is currently active. Closing CloudRig now will stop monitoring the session.";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-body;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: end;
+
+                            keep-btn := ActionButton {
+                                text: "Keep CloudRig Open";
+                                variant: "primary";
+                                clicked => { root.keep-open(); }
+                            }
+                            close-btn := ActionButton {
+                                text: "Close Anyway";
+                                variant: "danger";
+                                clicked => { root.close-anyway(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <image> window-icon;
     function restore-focus-after-unsaved-modal() {
@@ -234,7 +339,7 @@ export component AppWindow inherits Window {
                     spacing: 4px;
                     nav-home := NavItem {
                         label: "Home";
-                        badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
+                        badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.session-active || AppState.active-vm-count == 1) ? "LIVE" : "");
                         active: AppState.active-tab == 0;
                         clicked => { AppLogic.request-tab-switch(0); }
                     }
@@ -498,6 +603,15 @@ export component AppWindow inherits Window {
                         font-weight: 700;
                         vertical-alignment: center;
                         accessible-live-region: AccessibleLiveness.polite;
+                    }
+
+                    if !AppState.updating && !AppState.dep-installing && !AppState.busy && !AppState.saving-config && !AppState.checking-quota && !AppState.checking-spend && AppState.session-active && AppState.session-target != "" : Text {
+                        text: "\{AppState.session-target}:47989";
+                        color: Theme.accent-green;
+                        font-size: Theme.font-xs;
+                        font-family: "Consolas";
+                        font-weight: 600;
+                        vertical-alignment: center;
                     }
                 }
             }
@@ -779,6 +893,17 @@ export component AppWindow inherits Window {
         save => {
             AppLogic.unsaved-modal-save();
             root.restore-focus-after-unsaved-modal();
+        }
+    }
+
+    // Active Session Close Guard Modal
+    if AppState.close-session-modal-open : CloseSessionModal {
+        keep-open => {
+            AppLogic.cancel-close-with-session();
+            root.restore-focus-after-unsaved-modal();
+        }
+        close-anyway => {
+            AppLogic.confirm-close-with-session();
         }
     }
 }

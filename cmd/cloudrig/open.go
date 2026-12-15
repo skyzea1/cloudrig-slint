@@ -191,6 +191,13 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 	} else {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
 	}
+	if out.JSON {
+		if cfg.AutoStop {
+			out.Step("session-live", fmt.Sprintf("Moonlight streaming to %s — VM will auto-stop when Moonlight closes", target))
+		} else {
+			out.Step("session-live", fmt.Sprintf("Moonlight streaming to %s", target))
+		}
+	}
 
 	startedAt := cfg.Now()
 	err = cfg.LaunchMoonlight(ctx, target, cfg.AutoStop)

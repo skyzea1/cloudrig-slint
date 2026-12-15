@@ -421,6 +421,25 @@ pub struct NdjsonEvent {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPhase {
+    Idle,
+    Booting,
+    Streaming,
+    Stopping,
+}
+
+impl SessionPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionPhase::Idle => "",
+            SessionPhase::Booting => "booting",
+            SessionPhase::Streaming => "streaming",
+            SessionPhase::Stopping => "stopping",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorRecovery {
     SpotStockout { exhausted_zones: Vec<String> },
@@ -461,6 +480,26 @@ pub enum BackendEvent {
         id: String,
         state: String,
         text: String,
+    },
+    SessionStageEvent {
+        session_id: u64,
+        id: String,
+        state: String,
+        text: String,
+    },
+    SessionPhaseChanged {
+        session_id: u64,
+        phase: SessionPhase,
+        target: Option<String>,
+        text: String,
+    },
+    SessionFinished {
+        session_id: u64,
+        ok: bool,
+        cancelled: bool,
+        message: String,
+        error_hint: Option<String>,
+        error_recovery: Option<ErrorRecovery>,
     },
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),

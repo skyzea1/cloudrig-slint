@@ -25,7 +25,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let icon_buf =
         slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(ICON_RGBA_64, 64, 64);
     ui.set_window_icon(slint::Image::from_rgba8(icon_buf));
-    let _controller = controller::AppController::init_and_bind(&ui);
+    let controller = controller::AppController::init_and_bind(&ui);
+    {
+        let ui_weak = ui.as_weak();
+        let ctrl_rc = std::rc::Rc::clone(&controller);
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ctrl_rc.borrow_mut().handle_window_close_requested(&ui)
+            } else {
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
 
     ui.run()
 }
@@ -244,6 +255,48 @@ mod a11y_tests {
             assert!(
                 !state.get_confirm_destroy_open(),
                 "Confirming destroy should close modal"
+            );
+
+            // 5. Active Session Close Guard modal FocusScope:
+            //    initial focus on Keep CloudRig Open, Escape dismissal, and Tab -> Close Anyway.
+            let kept_open_count = Rc::new(Cell::new(0));
+            let force_closed = Rc::new(Cell::new(false));
+            {
+                let kept_open_count = kept_open_count.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_cancel_close_with_session(move || {
+                    kept_open_count.set(kept_open_count.get() + 1);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_close_session_modal_open(false);
+                    }
+                });
+            }
+            {
+                let force_closed = force_closed.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_confirm_close_with_session(move || {
+                    force_closed.set(true);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_close_session_modal_open(false);
+                    }
+                });
+            }
+
+            state.set_close_session_modal_open(true);
+            send_key(win, Key::Escape);
+            assert!(
+                !state.get_close_session_modal_open()
+                    && kept_open_count.get() == 1
+                    && !force_closed.get(),
+                "Escape should keep CloudRig open and dismiss CloseSessionModal"
+            );
+
+            state.set_close_session_modal_open(true);
+            send_key(win, Key::Tab); // Keep CloudRig Open -> Close Anyway
+            send_key(win, Key::Return);
+            assert!(
+                !state.get_close_session_modal_open() && force_closed.get(),
+                "Tab + Return should activate Close Anyway in CloseSessionModal"
             );
         });
     }

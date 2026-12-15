@@ -70,6 +70,10 @@ export global AppState {
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
     in-out property <bool> busy: false;
+    in-out property <bool> session-active: false;
+    in-out property <string> session-phase: "";   // "" | "booting" | "streaming" | "stopping"
+    in-out property <string> session-target: "";
+    in-out property <bool> close-session-modal-open: false;
     in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
@@ -321,6 +325,9 @@ export global AppLogic {
     callback unsaved-modal-discard();
     callback unsaved-modal-cancel();
     callback sync-cloud();
+    callback refresh-status();
+    callback confirm-close-with-session();
+    callback cancel-close-with-session();
     callback start-update();
     callback check-updates();
     callback open-releases();
