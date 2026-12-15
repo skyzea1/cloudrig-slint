@@ -170,9 +170,9 @@ func TestExtractSerialBootstrapLinesAWSConsole(t *testing.T) {
 		"[cloudrig] Bootstrap complete",
 	}, "\r\n")
 
-	ready, lines := extractSerialBootstrapLines(raw)
-	if !ready {
-		t.Fatalf("expected ready=true for AWS console output")
+	ready, failed, lines := parseSerialBootstrapStatus(raw)
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false for AWS console output, got ready=%v failed=%v", ready, failed)
 	}
 	if len(lines) != 4 {
 		t.Fatalf("expected 4 relevant lines, got %d: %#v", len(lines), lines)
@@ -563,9 +563,9 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 		"GCEMetadataScripts: startup-script: [cloudrig] Bootstrap complete",
 	}, "\n")
 
-	ready, extracted := extractSerialBootstrapLines(raw)
-	if !ready {
-		t.Fatalf("expected ready=true when [cloudrig] Bootstrap complete is present")
+	ready, failed, extracted := parseSerialBootstrapStatus(raw)
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false when [cloudrig] Bootstrap complete is present, got ready=%v failed=%v", ready, failed)
 	}
 
 	joined := strings.Join(extracted, "\n")
@@ -578,7 +578,7 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 		"tskey-auth-k222-zyxwvu888",
 	} {
 		if strings.Contains(joined, secret) {
-			t.Errorf("extractSerialBootstrapLines leaked secret %q:\n%s", secret, joined)
+			t.Errorf("parseSerialBootstrapStatus leaked secret %q:\n%s", secret, joined)
 		}
 	}
 
@@ -597,9 +597,9 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 }
 
 func TestExtractSerialBootstrapLinesCloudrigReadyMarker(t *testing.T) {
-	ready, lines := extractSerialBootstrapLines("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
-	if !ready {
-		t.Fatalf("expected ready=true for cloudrig-ready marker")
+	ready, failed, lines := parseSerialBootstrapStatus("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false for cloudrig-ready marker, got ready=%v failed=%v", ready, failed)
 	}
 	if len(lines) == 0 {
 		t.Fatalf("expected non-empty extracted lines")
@@ -670,9 +670,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 
 	t.Run("installing", func(t *testing.T) {
 		raw := "[cloudrig] Downloading nvidia-driver...\n[cloudrig] Installing nvidia-driver...\n"
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("expected ready=false while installing")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("expected ready=false failed=false while installing, got ready=%v failed=%v", ready, failed)
 		}
 		if len(lines) != 2 {
 			t.Fatalf("expected 2 relevant lines, got %d: %v", len(lines), lines)
@@ -703,10 +703,6 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		if !failed {
 			t.Fatalf("expected failed=true on bootstrap failure")
 		}
-		gotReady, _ := extractSerialBootstrapLines(raw)
-		if gotReady {
-			t.Fatalf("extractSerialBootstrapLines must return ready=false when bootstrap failed")
-		}
 		foundFailure := false
 		for _, l := range lines {
 			if strings.Contains(l, "Bootstrap failed") {
@@ -736,9 +732,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 
 	t.Run("empty and whitespace-only inputs", func(t *testing.T) {
 		for _, raw := range []string{"", "   ", "\n\n\r\n  \t \r\n", "\r\r\r"} {
-			ready, lines := extractSerialBootstrapLines(raw)
-			if ready {
-				t.Errorf("raw=%q: got ready=true, want false", raw)
+			ready, failed, lines := parseSerialBootstrapStatus(raw)
+			if ready || failed {
+				t.Errorf("raw=%q: got ready=%v failed=%v, want false/false", raw, ready, failed)
 			}
 			want := []string{waitingMsg}
 			if !slices.Equal(lines, want) {
@@ -759,9 +755,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			{"not ready", "[cloudrig] Installing drivers...\n", false},
 		}
 		for _, tc := range cases {
-			ready, _ := extractSerialBootstrapLines(tc.raw)
-			if ready != tc.want {
-				t.Errorf("%s: got ready=%v, want %v", tc.name, ready, tc.want)
+			ready, failed, _ := parseSerialBootstrapStatus(tc.raw)
+			if ready != tc.want || failed {
+				t.Errorf("%s: got ready=%v failed=%v, want ready=%v failed=false", tc.name, ready, failed, tc.want)
 			}
 		}
 	})
@@ -772,9 +768,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		for i := 1; i <= 50; i++ {
 			fmt.Fprintf(&b, "[cloudrig] step %d\n", i)
 		}
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if !ready {
-			t.Fatalf("got ready=false, want true when marker precedes last 40 relevant lines")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if !ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want true/false when marker precedes last 40 relevant lines", ready, failed)
 		}
 		if len(lines) != 40 {
 			t.Fatalf("got %d lines, want 40", len(lines))
@@ -798,9 +794,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			"more noise",
 		}, "\n")
 
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{
 			"[CloudRig] init",
@@ -821,9 +817,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			"progress\r\rupdate\r\n" +
 			"  NVIDIA\r driver\r installed\r\n\r\n"
 
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{
 			"[cloudrig] downloading 10%50%100%",
@@ -841,9 +837,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		}
 		b.WriteString("\n  \r\n")
 
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		if len(lines) != 40 {
 			t.Fatalf("got %d lines, want 40", len(lines))
@@ -859,9 +855,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		for i := 1; i <= 60; i++ {
 			fmt.Fprintf(&b, "generic kernel line %d\n", i)
 		}
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{"GCEMetadataScripts: starting"}
 		if !slices.Equal(lines, want) {
@@ -888,9 +884,9 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready || len(lines) != 40 {
-			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed || len(lines) != 40 {
+			b.Fatalf("unexpected result: ready=%v failed=%v len=%d", ready, failed, len(lines))
 		}
 	}
 }

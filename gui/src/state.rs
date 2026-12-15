@@ -143,7 +143,6 @@ pub struct GcpPreset {
     pub built_in_gpu: bool,
     #[serde(default)]
     pub gpu_count: f64,
-    #[allow(dead_code)]
     #[serde(default)]
     pub max_gpu_count: i32,
     #[serde(default)]
@@ -333,7 +332,6 @@ pub struct QuotaItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuotaReport {
-    #[allow(dead_code)]
     #[serde(default)]
     pub all_ok: bool,
     #[serde(default)]
@@ -368,16 +366,10 @@ pub struct AwsSpendReport {
 pub struct RegionLatency {
     #[serde(default)]
     pub region: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub endpoint: String,
     #[serde(default)]
     pub reachable: bool,
     #[serde(default)]
     pub median_ms: i32,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
