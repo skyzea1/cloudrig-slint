@@ -869,6 +869,9 @@ export CLOUDRIG_GAME_FPS=%s
 		shellSingleQuote(fallbackRes),
 		shellSingleQuote(strconv.Itoa(fallbackFPS)),
 	)
+	if strings.EqualFold(strings.TrimSpace(env.Get("CLOUD_PROVIDER")), "aws") && env.GetInt("AWS_GAMES_DISK_GB", 100) > 0 {
+		header += "export CLOUDRIG_EXPECT_GAMES_DISK=1\n"
+	}
 	body := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	return header + "\n" + body, nil
 }
@@ -1650,9 +1653,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'steam' -FilePath $steamExe -ArgumentList '/S'\n")
 	b.WriteString("  }\n")
 
-	b.WriteString("  # 10. Initialize or extend persistent secondary Games disk (if attached)\n")
+	b.WriteString("  # 10. Initialize or extend persistent secondary Games disk (if attached; skip AWS ephemeral NVMe)\n")
 	b.WriteString("  $script:CurrentStep = 'games-disk'\n")
-	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {\n")
+	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 -and -not $_.IsBoot -and -not $_.IsSystem -and ($_.Model -notlike '*Amazon EC2 NVMe Instance Storage*') -and ($_.FriendlyName -notlike '*Amazon EC2 NVMe Instance Storage*') } | ForEach-Object {\n")
 	b.WriteString("    if ($_.OperationalStatus -eq 'Offline') { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue }\n")
 	b.WriteString("    if ($_.IsReadOnly) { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue }\n")
 	b.WriteString("    if ($_.PartitionStyle -eq 'RAW') {\n")

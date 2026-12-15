@@ -743,6 +743,9 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 		key := strings.Join(args[:2], " ")
 		switch key {
 		case "ec2 describe-instances":
+			if slices.Contains(args, "--instance-ids") {
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef1","BlockDeviceMappings":[{"DeviceName":"/dev/sda1","Ebs":{"VolumeId":"vol-0123456789abcdef0"}},{"DeviceName":"/dev/sdf","Ebs":{"VolumeId":"vol-0123456789abcdef1"}}]}]}]}`), nil
+			}
 			return []byte(`{"Reservations":[]}`), nil
 		case "ec2 describe-instance-type-offerings":
 			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1b"}]}`), nil
@@ -766,9 +769,7 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 			}
 			capturedUserData = string(b)
 			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef1","Placement":{"AvailabilityZone":"ap-southeast-1b"}}]}`), nil
-		case "ec2 create-volume":
-			return []byte(`{"VolumeId":"vol-0123456789abcdef1"}`), nil
-		case "ec2 wait", "ec2 attach-volume", "ec2 modify-instance-attribute":
+		case "ec2 create-tags":
 			return []byte(`{}`), nil
 		default:
 			t.Fatalf("unexpected aws call: %v", args)
@@ -806,9 +807,15 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 		t.Fatalf("expected AWS Windows user-data to stage first-boot handoff")
 	}
 
-	var sawRun, sawCreateVol, sawAttach, sawNoDelete bool
+	var sawRun, sawDescribeForVol, sawCreateTags bool
 	for _, c := range calls {
 		joined := strings.Join(c.args, " ")
+		if strings.HasPrefix(joined, "ec2 create-volume") {
+			t.Fatalf("fresh launch must not call ec2 create-volume; got %s", joined)
+		}
+		if strings.HasPrefix(joined, "ec2 attach-volume") {
+			t.Fatalf("fresh launch must not call ec2 attach-volume; got %s", joined)
+		}
 		if strings.HasPrefix(joined, "ec2 run-instances") {
 			sawRun = true
 			// Verify --tag-specifications is valid JSON containing instance, volume, and spot-instances-request.
@@ -830,7 +837,7 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 				}
 			}
 
-			// Verify --block-device-mappings is valid JSON.
+			// Verify --block-device-mappings includes both /dev/sda1 and atomic /dev/sdf with DeleteOnTermination=false.
 			bdmIdx := slices.Index(c.args, "--block-device-mappings")
 			if bdmIdx < 0 || bdmIdx+1 >= len(c.args) {
 				t.Fatalf("missing --block-device-mappings")
@@ -839,41 +846,50 @@ func TestCreateInstanceRawTempFileUserDataJSONArgsAndPersistentGamesVolume(t *te
 			if err := json.Unmarshal([]byte(c.args[bdmIdx+1]), &bdms); err != nil {
 				t.Fatalf("--block-device-mappings must be valid JSON: %v", err)
 			}
-			if len(bdms) != 1 || bdms[0].Ebs.VolumeSize != 80 || bdms[0].Ebs.VolumeType != "gp3" {
-				t.Fatalf("unexpected block-device-mappings: %+v", bdms)
+			if len(bdms) != 2 {
+				t.Fatalf("expected 2 block device mappings (/dev/sda1 and /dev/sdf), got %+v", bdms)
+			}
+			if bdms[0].DeviceName != "/dev/sda1" || bdms[0].Ebs.VolumeSize != 80 || bdms[0].Ebs.VolumeType != "gp3" || !bdms[0].Ebs.DeleteOnTermination {
+				t.Fatalf("unexpected root block-device-mapping: %+v", bdms[0])
+			}
+			if bdms[1].DeviceName != "/dev/sdf" || bdms[1].Ebs.VolumeSize != 100 || bdms[1].Ebs.VolumeType != "gp3" || bdms[1].Ebs.DeleteOnTermination {
+				t.Fatalf("unexpected games block-device-mapping: %+v", bdms[1])
 			}
 		}
-		if strings.HasPrefix(joined, "ec2 create-volume") {
-			sawCreateVol = true
-			tagIdx := slices.Index(c.args, "--tag-specifications")
-			if tagIdx < 0 || tagIdx+1 >= len(c.args) {
-				t.Fatalf("missing --tag-specifications in create-volume")
-			}
-			var specs []tagSpecification
-			if err := json.Unmarshal([]byte(c.args[tagIdx+1]), &specs); err != nil {
-				t.Fatalf("create-volume --tag-specifications must be valid JSON: %v", err)
-			}
-			if len(specs) != 1 || specs[0].ResourceType != "volume" || specs[0].Tags[0].Value != "cloudrig-box-games" {
-				t.Fatalf("unexpected create-volume tags: %+v", specs)
-			}
+		if strings.HasPrefix(joined, "ec2 describe-instances --instance-ids i-0123456789abcdef1") {
+			sawDescribeForVol = true
 		}
-		if strings.HasPrefix(joined, "ec2 attach-volume") {
-			sawAttach = true
-			if !strings.Contains(joined, "--volume-id vol-0123456789abcdef1") || !strings.Contains(joined, "--instance-id i-0123456789abcdef1") {
-				t.Fatalf("unexpected attach-volume args: %s", joined)
+		if strings.HasPrefix(joined, "ec2 create-tags") {
+			sawCreateTags = true
+			resIdx := slices.Index(c.args, "--resources")
+			if resIdx < 0 || resIdx+1 >= len(c.args) || c.args[resIdx+1] != "vol-0123456789abcdef1" {
+				t.Fatalf("unexpected create-tags --resources: %v", c.args)
 			}
-		}
-		if strings.HasPrefix(joined, "ec2 modify-instance-attribute") && strings.Contains(joined, `"DeleteOnTermination":false`) {
-			sawNoDelete = true
+			tagsIdx := slices.Index(c.args, "--tags")
+			if tagsIdx < 0 || tagsIdx+1 >= len(c.args) {
+				t.Fatalf("missing --tags in create-tags: %v", c.args)
+			}
+			var tags []ec2Tag
+			if err := json.Unmarshal([]byte(c.args[tagsIdx+1]), &tags); err != nil {
+				t.Fatalf("create-tags --tags must be valid JSON: %v", err)
+			}
+			wantTags := []ec2Tag{
+				{Key: "Name", Value: "cloudrig-box-games"},
+				{Key: "ManagedBy", Value: "cloudrig-slint"},
+			}
+			if !slices.Equal(tags, wantTags) {
+				t.Fatalf("unexpected create-tags tags: got %+v, want %+v", tags, wantTags)
+			}
 		}
 	}
-	if !sawRun || !sawCreateVol || !sawAttach || !sawNoDelete {
-		t.Fatalf("missing expected lifecycle calls: run=%v createVol=%v attach=%v noDelete=%v", sawRun, sawCreateVol, sawAttach, sawNoDelete)
+	if !sawRun || !sawDescribeForVol || !sawCreateTags {
+		t.Fatalf("missing expected lifecycle calls: run=%v describeForVol=%v createTags=%v", sawRun, sawDescribeForVol, sawCreateTags)
 	}
 }
 
 func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 	var calls []awsCall
+	var capturedGzippedUserData []byte
 	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		calls = append(calls, awsCall{region: region, args: append([]string(nil), args...)})
 		key := strings.Join(args[:2], " ")
@@ -885,6 +901,14 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 		case "ec2 describe-volumes":
 			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","AvailabilityZone":"ap-southeast-1c","Size":100}]}`), nil
 		case "ec2 run-instances":
+			udIdx := slices.Index(args, "--user-data")
+			if udIdx >= 0 && udIdx+1 < len(args) && strings.HasPrefix(args[udIdx+1], "fileb://") {
+				b, err := os.ReadFile(strings.TrimPrefix(args[udIdx+1], "fileb://"))
+				if err != nil {
+					t.Fatalf("read user-data: %v", err)
+				}
+				capturedGzippedUserData = b
+			}
 			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef2","Placement":{"AvailabilityZone":"ap-southeast-1c"}}]}`), nil
 		case "ec2 wait", "ec2 attach-volume", "ec2 modify-instance-attribute":
 			return []byte(`{}`), nil
@@ -908,21 +932,121 @@ func TestCreateInstanceReusesExistingGamesVolumeInSameAZ(t *testing.T) {
 		t.Fatalf("CreateInstance error: %v", err)
 	}
 
-	var sawPlacement, sawAttach bool
+	if len(capturedGzippedUserData) == 0 || len(capturedGzippedUserData) >= maxUserDataBytes {
+		t.Fatalf("expected compressed Linux user-data strictly under %d bytes, got %d", maxUserDataBytes, len(capturedGzippedUserData))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(capturedGzippedUserData))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	unpacked, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("decompress user-data: %v", err)
+	}
+	if !strings.Contains(string(unpacked), "export CLOUDRIG_EXPECT_GAMES_DISK=1\n") {
+		t.Fatalf("expected AWS Linux user-data to export CLOUDRIG_EXPECT_GAMES_DISK=1")
+	}
+
+	var sawPlacement, sawAttach, sawNoDelete bool
 	for _, c := range calls {
 		joined := strings.Join(c.args, " ")
 		if strings.HasPrefix(joined, "ec2 create-volume") {
 			t.Fatalf("should reuse existing volume instead of creating a new one")
 		}
-		if strings.HasPrefix(joined, "ec2 run-instances") && strings.Contains(joined, `{"AvailabilityZone":"ap-southeast-1c"}`) {
-			sawPlacement = true
+		if strings.HasPrefix(joined, "ec2 run-instances") {
+			if strings.Contains(joined, `{"AvailabilityZone":"ap-southeast-1c"}`) {
+				sawPlacement = true
+			}
+			bdmIdx := slices.Index(c.args, "--block-device-mappings")
+			if bdmIdx < 0 || bdmIdx+1 >= len(c.args) {
+				t.Fatalf("missing --block-device-mappings")
+			}
+			var bdms []blockDeviceMapping
+			if err := json.Unmarshal([]byte(c.args[bdmIdx+1]), &bdms); err != nil {
+				t.Fatalf("decode --block-device-mappings: %v", err)
+			}
+			if len(bdms) != 1 || bdms[0].DeviceName != "/dev/sda1" {
+				t.Fatalf("existing volume reuse must only include /dev/sda1 in run-instances, got %+v", bdms)
+			}
 		}
 		if strings.HasPrefix(joined, "ec2 attach-volume") && strings.Contains(joined, "--volume-id vol-0123456789abcdef2") {
 			sawAttach = true
 		}
+		if strings.HasPrefix(joined, "ec2 modify-instance-attribute") && strings.Contains(joined, `"DeleteOnTermination":false`) {
+			sawNoDelete = true
+		}
 	}
-	if !sawPlacement || !sawAttach {
-		t.Fatalf("expected placement in existing AZ and reattach: placement=%v attach=%v", sawPlacement, sawAttach)
+	if !sawPlacement || !sawAttach || !sawNoDelete {
+		t.Fatalf("expected placement in existing AZ, reattach, and DeleteOnTermination=false: placement=%v attach=%v noDelete=%v", sawPlacement, sawAttach, sawNoDelete)
+	}
+}
+
+func TestCreateInstanceMultiAZFallbackAtomicGamesVolume(t *testing.T) {
+	origPoll := gamesVolumeTagPollInterval
+	gamesVolumeTagPollInterval = time.Millisecond
+	defer func() { gamesVolumeTagPollInterval = origPoll }()
+
+	var runAttempts int
+	var describeInstCalls int
+	var sawCreateTags bool
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		key := strings.Join(args[:2], " ")
+		switch key {
+		case "ec2 describe-instances":
+			if slices.Contains(args, "--instance-ids") {
+				describeInstCalls++
+				// Simulate eventual consistency: first call has empty BlockDeviceMappings, second has /dev/sdf.
+				if describeInstCalls == 1 {
+					return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef9","BlockDeviceMappings":[]}]}]}`), nil
+				}
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef9","BlockDeviceMappings":[{"DeviceName":"/dev/sda1","Ebs":{"VolumeId":"vol-0123456789abcdef8"}},{"DeviceName":"/dev/sdf","Ebs":{"VolumeId":"vol-0123456789abcdef9"}}]}]}]}`), nil
+			}
+			return []byte(`{"Reservations":[]}`), nil
+		case "ec2 describe-instance-type-offerings":
+			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"},{"Location":"ap-southeast-1b"}]}`), nil
+		case "ssm get-parameter":
+			return []byte("ami-0123456789abcdef0\n"), nil
+		case "ec2 describe-volumes":
+			return []byte(`{"Volumes":[]}`), nil
+		case "ec2 run-instances":
+			runAttempts++
+			bdmIdx := slices.Index(args, "--block-device-mappings")
+			if bdmIdx < 0 || !strings.Contains(args[bdmIdx+1], `"/dev/sdf"`) {
+				t.Fatalf("expected atomic /dev/sdf in run-instances attempt %d: %v", runAttempts, args)
+			}
+			if runAttempts == 1 {
+				return nil, errors.New("InsufficientInstanceCapacity: no capacity in ap-southeast-1a")
+			}
+			return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef9","Placement":{"AvailabilityZone":"ap-southeast-1b"}}]}`), nil
+		case "ec2 create-tags":
+			sawCreateTags = true
+			return []byte(`{}`), nil
+		case "ec2 create-volume":
+			t.Fatalf("must not call ec2 create-volume during multi-AZ fallback")
+			return nil, nil
+		default:
+			t.Fatalf("unexpected aws call: %v", args)
+			return nil, nil
+		}
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":    "aws",
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+		"AWS_INSTANCE_TYPE": "g4dn.xlarge",
+		"AWS_DISK_GB":       "80",
+		"AWS_GAMES_DISK_GB": "100",
+		"AWS_DISK_TYPE":     "gp3",
+		"AWS_SPOT":          "1",
+		"VM_OS_MODE":        "linux",
+	}}
+	if err := CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance multi-AZ fallback failed: %v", err)
+	}
+	if runAttempts != 2 || describeInstCalls != 2 || !sawCreateTags {
+		t.Fatalf("unexpected call counts: runAttempts=%d describeInstCalls=%d sawCreateTags=%v", runAttempts, describeInstCalls, sawCreateTags)
 	}
 }
 

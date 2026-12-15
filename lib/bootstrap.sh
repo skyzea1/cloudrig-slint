@@ -108,15 +108,42 @@ fi
 # Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
 chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
-# 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
+# 3. Mount persistent secondary games disk (GCP disk or secondary AWS EBS; never ephemeral NVMe)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
-GAMES_DEV=""
-for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
-  if [ -b "$candidate" ]; then
-    GAMES_DEV="$candidate"
-    break
+detect_games_dev() {
+  for c in /dev/disk/by-id/google-cloudrig-games /dev/sdb; do
+    [ -b "$c" ] && { echo "$c"; return 0; }
+  done
+  local root_src root_disk m b model dev
+  root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+  root_disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n1 || true)
+  if [ -z "$root_disk" ] && [ -n "$root_src" ]; then
+    root_disk=$(basename "$root_src" | sed -E 's/p[0-9]+$//')
   fi
-done
+  for m in /sys/block/nvme*n1/device/model; do
+    [ -r "$m" ] || continue
+    b=${m%/device/model}; b=${b##*/}
+    [ "$b" = "$root_disk" ] && continue
+    model=$(tr -d '\r\n' < "$m" 2>/dev/null || true)
+    case "$model" in
+      *"Amazon EC2 NVMe Instance Storage"*) continue ;;
+      *"Amazon Elastic Block Store"*)
+        dev="/dev/$b"
+        [ -b "$dev" ] && { echo "$dev"; return 0; }
+        ;;
+    esac
+  done
+  return 1
+}
+GAMES_DEV=$(detect_games_dev || true)
+if [ -z "$GAMES_DEV" ] && [ "${CLOUDRIG_EXPECT_GAMES_DISK:-0}" = "1" ]; then
+  echo "[cloudrig] Waiting for persistent EBS games disk attachment..."
+  for _ in $(seq 1 60); do
+    sleep 2
+    GAMES_DEV=$(detect_games_dev || true)
+    [ -n "$GAMES_DEV" ] && break
+  done
+fi
 if [ -n "$GAMES_DEV" ]; then
   if ! blkid "$GAMES_DEV" >/dev/null 2>&1; then
     echo "[cloudrig] Formatting new persistent games disk $GAMES_DEV as ext4..."
@@ -124,13 +151,19 @@ if [ -n "$GAMES_DEV" ]; then
   fi
   mkdir -p /home/gamer/Games
   mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games || true
-  # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
   resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
   chown -R gamer:gamer /home/gamer/Games
   if ! grep -q "/home/gamer/Games" /etc/fstab; then
-    echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+    GAMES_UUID=$(blkid -s UUID -o value "$GAMES_DEV" 2>/dev/null || true)
+    if [ -n "$GAMES_UUID" ]; then
+      echo "UUID=$GAMES_UUID /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+    else
+      echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+    fi
   fi
   echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games"
+elif [ "${CLOUDRIG_EXPECT_GAMES_DISK:-0}" = "1" ]; then
+  echo "[cloudrig] [WARN] Persistent EBS games disk not detected after timeout — continuing without games mount"
 fi
 
 # 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)

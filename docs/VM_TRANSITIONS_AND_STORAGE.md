@@ -1,6 +1,6 @@
 # VM Transitions & Persistent Disk Upgrades
 
-CloudRig separates the ephemeral **OS boot disk** from your **persistent games library disk** on GCP so you can swap GPU types, switch between Spot and On-Demand, move across zones/regions, or expand storage without re-downloading your games.
+CloudRig separates the ephemeral **OS boot disk** from your **persistent games library disk** on GCP and AWS so you can swap GPU types, switch between Spot and On-Demand, move across zones/regions, or expand storage without re-downloading your games.
 
 ## 1. Storage Layout in CloudRig
 
@@ -8,7 +8,8 @@ CloudRig separates the ephemeral **OS boot disk** from your **persistent games l
 | :--- | :--- | :--- | :--- | :--- |
 | **GCP Boot Disk** | `<GCP_INSTANCE_NAME>` | `GCP_DISK_GB=60` | `true` | OS (Ubuntu 22.04 or Windows 11 Pro), NVIDIA drivers, Tailscale, Sunshine, Steam client. |
 | **GCP Persistent Games Disk** | `<GCP_INSTANCE_NAME>-games` | `GCP_GAMES_DISK_GB=100` | `false` | Secondary disk mounted at `/home/gamer/Games` (Linux) or `G:\` (Windows). Survives VM deletion unless you explicitly opt to purge disks. |
-| **AWS Root EBS Volume** | `/dev/sda1` | `AWS_DISK_GB=80` | `true` | Single EBS volume (`gp3`/`gp2`/`io2`). Persist across transitions via EBS Snapshot/AMI. |
+| **AWS Root EBS Volume** | `/dev/sda1` (`<AWS_INSTANCE_NAME>`) | `AWS_DISK_GB=80` | `true` | OS boot EBS volume (`gp3`/`gp2`/`io2`). Persist across transitions via EBS Snapshot/AMI. |
+| **AWS Persistent Games Volume** | `/dev/sdf` (`<AWS_INSTANCE_NAME>-games`) | `AWS_GAMES_DISK_GB=100` | `false` | Separate persistent EBS volume (`DeleteOnTermination: false`) mounted at `/home/gamer/Games` (Linux, by filesystem `UUID=`) or as the `Games` drive (Windows). Survives VM deletion unless you purge disks. |
 
 ---
 
@@ -110,12 +111,25 @@ After GCP increases the underlying block device size, the guest OS filesystem mu
     Resize-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Size $max
     ```
 
-### AWS EBS Volume Upgrades
+### AWS Persistent Games Volume & EBS Upgrades
 
-On AWS, CloudRig uses a single root EBS volume (`AWS_DISK_GB`). To expand an existing EC2 volume without rebuilding:
+On AWS, CloudRig provisions a root EBS volume (`/dev/sda1`, `AWS_DISK_GB=80`, `DeleteOnTermination: true`) and, when `AWS_GAMES_DISK_GB > 0` (default `100`), a separate persistent EBS games volume at `/dev/sdf` (`DeleteOnTermination: false`, tagged `Name=<AWS_INSTANCE_NAME>-games` and `ManagedBy=cloudrig-slint`):
+
+- **First-time launch:** `/dev/sdf` is included atomically in `ec2 run-instances --block-device-mappings` with `DeleteOnTermination: false` and tagged after launch. If a Spot Availability Zone has no GPU capacity, `run-instances` fails cleanly without creating an orphaned EBS volume and retries the next Availability Zone.
+- **VM rebuilds (same Availability Zone):** When you destroy a VM without purging disks and create a new one, CloudRig finds the existing `available` `<AWS_INSTANCE_NAME>-games` volume, places the new instance in that volume's Availability Zone, and re-attaches it at `/dev/sdf` with `DeleteOnTermination: false` without reformatting it.
+- **Ephemeral NVMe exclusion:** AWS Nitro GPU families (`g4dn.*`, `g5.*`, `g6.*`, `g6e.*`) include local ephemeral `Amazon EC2 NVMe Instance Storage` disks whose contents are wiped on stop/start. Both Linux (`lib/bootstrap.sh`, inspecting `/sys/block/nvme*n1/device/model` and writing a `UUID=` entry to `/etc/fstab` to survive NVMe renumbering) and Windows (`BuildWindowsBootstrapScript`, filtering `Get-Disk`) ignore `Amazon EC2 NVMe Instance Storage` and mount only the persistent `Amazon Elastic Block Store` games volume.
+
+To expand an existing AWS EBS volume (either root or `<AWS_INSTANCE_NAME>-games`):
+
+- **Automatic games volume resize on rebuild:** Increase `AWS_GAMES_DISK_GB` in `.env` (or the **Machine** tab) before creating the rebuilt VM; CloudRig calls `aws ec2 modify-volume` automatically before attaching the existing volume.
+- **Live / online resize without rebuilding:**
 
 ```powershell
 aws ec2 modify-volume --volume-id <vol-id> --size 200
 ```
 
-Then expand the guest partition (`sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1` on Linux, or Disk Management / `Resize-Partition` on Windows). To keep data across EC2 instance-type transitions, stop the instance and change its instance type (`aws ec2 modify-instance-attribute`), or create an AMI/EBS snapshot and set `AWS_CUSTOM_AMI`.
+Then expand the guest filesystem:
+- **Linux:** For the persistent games disk (mounted at `/home/gamer/Games`), run `sudo resize2fs "$(findmnt -n -o SOURCE /home/gamer/Games)"` (or reboot/rebuild, where `lib/bootstrap.sh` runs `resize2fs` automatically). For the root boot volume, run `sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1`.
+- **Windows:** Disk Management or `Resize-Partition` on the `Games` drive (also expanded automatically on rebuild by `BuildWindowsBootstrapScript`).
+
+To keep root OS state across EC2 instance-type transitions, stop the instance and change its instance type (`aws ec2 modify-instance-attribute`), or create an AMI/EBS snapshot and set `AWS_CUSTOM_AMI`.

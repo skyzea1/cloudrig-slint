@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -208,12 +209,14 @@ const (
 var (
 	// runAWSFunc executes the local AWS CLI v2 binary. It is a package variable so
 	// unit tests can substitute a mock runner without adding an AWS SDK dependency.
-	runAWSFunc               = runAWSExec
-	startPollDelay           = defaultStartPollDelay
-	startWaitInterval        = defaultStartPollDelay
-	startWaitTimeout         = defaultStartWaitTimeout
-	volumeDetachTimeout      = 60 * time.Second
-	volumeDetachPollInterval = 2 * time.Second
+	runAWSFunc                 = runAWSExec
+	startPollDelay             = defaultStartPollDelay
+	startWaitInterval          = defaultStartPollDelay
+	startWaitTimeout           = defaultStartWaitTimeout
+	volumeDetachTimeout        = 60 * time.Second
+	volumeDetachPollInterval   = 2 * time.Second
+	gamesVolumeTagTimeout      = 60 * time.Second
+	gamesVolumeTagPollInterval = 2 * time.Second
 
 	terminatedVolumesMu sync.Mutex
 	terminatedVolumes   = map[string][]string{}
@@ -539,6 +542,71 @@ func findAvailableGamesVolume(ctx context.Context, region, volName string) (*exi
 	return nil, nil
 }
 
+func resolveInstanceDeviceVolumeID(ctx context.Context, region, instID, deviceName string) (string, error) {
+	if err := ValidateInstanceID(instID); err != nil {
+		return "", err
+	}
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := gamesVolumeTagTimeout
+		if timeout <= 0 {
+			timeout = 60 * time.Second
+		}
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	pollDelay := gamesVolumeTagPollInterval
+	if pollDelay <= 0 {
+		pollDelay = 2 * time.Second
+	}
+
+	for {
+		raw, err := runAWS(waitCtx, region, "ec2", "describe-instances", "--instance-ids", instID)
+		if err != nil {
+			return "", fmt.Errorf("describe instance %s to resolve %s volume ID: %w", instID, deviceName, err)
+		}
+		var resp struct {
+			Reservations []struct {
+				Instances []struct {
+					BlockDeviceMappings []struct {
+						DeviceName string `json:"DeviceName"`
+						Ebs        struct {
+							VolumeId string `json:"VolumeId"`
+						} `json:"Ebs"`
+					} `json:"BlockDeviceMappings"`
+				} `json:"Instances"`
+			} `json:"Reservations"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return "", fmt.Errorf("decode describe-instances response for %s: %w", instID, err)
+		}
+		for _, r := range resp.Reservations {
+			for _, inst := range r.Instances {
+				for _, bdm := range inst.BlockDeviceMappings {
+					if bdm.DeviceName == deviceName {
+						volID := strings.TrimSpace(bdm.Ebs.VolumeId)
+						if volID != "" {
+							if err := ValidateVolumeID(volID); err != nil {
+								return "", err
+							}
+							return volID, nil
+						}
+					}
+				}
+			}
+		}
+
+		timer := time.NewTimer(pollDelay)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("timed out waiting for %s volume ID on instance %s: %w", deviceName, instID, waitCtx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
 func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
 	if strings.TrimSpace(customAMI) == "" {
 		bootstrapScript := gcp.BuildWindowsBootstrapScript(env)
@@ -658,7 +726,20 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			userDataBytes = []byte(userData)
 		}
 	} else {
-		script, err := gcp.BuildStartupScript(env)
+		scriptEnv := env
+		if gamesDiskGB > 0 && !strings.EqualFold(strings.TrimSpace(env.Get("CLOUD_PROVIDER")), "aws") {
+			clonedValues := maps.Clone(env.Values)
+			if clonedValues == nil {
+				clonedValues = map[string]string{}
+			}
+			clonedValues["CLOUD_PROVIDER"] = "aws"
+			scriptEnv = &config.Env{
+				Path:       env.Path,
+				Values:     clonedValues,
+				LoadErrors: env.LoadErrors,
+			}
+		}
+		script, err := gcp.BuildStartupScript(scriptEnv)
 		if err != nil {
 			return err
 		}
@@ -736,7 +817,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		}
 	}
 
-	blockDevJSON, err := json.Marshal([]blockDeviceMapping{
+	blockDevices := []blockDeviceMapping{
 		{
 			DeviceName: "/dev/sda1",
 			Ebs: ebsBlockDevice{
@@ -745,7 +826,18 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 				DeleteOnTermination: true,
 			},
 		},
-	})
+	}
+	if gamesDiskGB > 0 && existingGamesVol == nil {
+		blockDevices = append(blockDevices, blockDeviceMapping{
+			DeviceName: "/dev/sdf",
+			Ebs: ebsBlockDevice{
+				VolumeSize:          gamesDiskGB,
+				VolumeType:          diskType,
+				DeleteOnTermination: false,
+			},
+		})
+	}
+	blockDevJSON, err := json.Marshal(blockDevices)
 	if err != nil {
 		return fmt.Errorf("encode EC2 block device mappings: %w", err)
 	}
@@ -854,23 +946,18 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		var runResp struct {
 			Instances []struct {
 				InstanceId string `json:"InstanceId"`
-				Placement  struct {
-					AvailabilityZone string `json:"AvailabilityZone"`
-				} `json:"Placement"`
 			} `json:"Instances"`
 		}
 		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 {
 			return fmt.Errorf("parse launched EC2 instance for games volume attachment: %w", err)
 		}
 		instID := strings.TrimSpace(runResp.Instances[0].InstanceId)
-		az := strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
 		if err := ValidateInstanceID(instID); err != nil {
 			return err
 		}
 
-		var volID string
 		if existingGamesVol != nil {
-			volID = strings.TrimSpace(existingGamesVol.VolumeID)
+			volID := strings.TrimSpace(existingGamesVol.VolumeID)
 			if err := ValidateVolumeID(volID); err != nil {
 				return err
 			}
@@ -879,72 +966,51 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 					"--volume-id", volID,
 					"--size", fmt.Sprintf("%d", gamesDiskGB))
 			}
-		} else {
-			if err := ValidateAvailabilityZone(az); err != nil {
-				return fmt.Errorf("launched EC2 instance %s did not report a valid AvailabilityZone for games volume creation: %w", instID, err)
+			if _, err := runAWS(ctx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
+				return fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err)
 			}
-			gamesTagsJSON, err := json.Marshal([]tagSpecification{
+			if _, err := runAWS(ctx, region, "ec2", "attach-volume",
+				"--volume-id", volID,
+				"--instance-id", instID,
+				"--device", "/dev/sdf",
+			); err != nil {
+				return fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
+			}
+			modifyBDMJSON, err := json.Marshal([]blockDeviceMapping{
 				{
-					ResourceType: "volume",
-					Tags: []ec2Tag{
-						{Key: "Name", Value: gamesVolName},
-						{Key: "ManagedBy", Value: "cloudrig-slint"},
+					DeviceName: "/dev/sdf",
+					Ebs: ebsBlockDevice{
+						DeleteOnTermination: false,
 					},
 				},
 			})
 			if err != nil {
-				return fmt.Errorf("encode games volume tag specifications: %w", err)
+				return fmt.Errorf("encode games volume block device mapping: %w", err)
 			}
-			volRaw, err := runAWS(ctx, region, "ec2", "create-volume",
-				"--availability-zone", az,
-				"--size", fmt.Sprintf("%d", gamesDiskGB),
-				"--volume-type", diskType,
-				"--tag-specifications", string(gamesTagsJSON),
-			)
+			if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
+				"--instance-id", instID,
+				"--block-device-mappings", string(modifyBDMJSON),
+			); err != nil {
+				return fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
+			}
+		} else {
+			volID, err := resolveInstanceDeviceVolumeID(ctx, region, instID, "/dev/sdf")
 			if err != nil {
-				return fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err)
+				return fmt.Errorf("resolve persistent games volume %q on %s: %w", gamesVolName, instID, err)
 			}
-			var volResp struct {
-				VolumeId string `json:"VolumeId"`
+			gamesTagsJSON, err := json.Marshal([]ec2Tag{
+				{Key: "Name", Value: gamesVolName},
+				{Key: "ManagedBy", Value: "cloudrig-slint"},
+			})
+			if err != nil {
+				return fmt.Errorf("encode games volume tags: %w", err)
 			}
-			if err := json.Unmarshal(volRaw, &volResp); err != nil || volResp.VolumeId == "" {
-				return fmt.Errorf("parse created games volume %q: %w", gamesVolName, err)
+			if _, err := runAWS(ctx, region, "ec2", "create-tags",
+				"--resources", volID,
+				"--tags", string(gamesTagsJSON),
+			); err != nil {
+				return fmt.Errorf("tag persistent games volume %s: %w", volID, err)
 			}
-			volID = strings.TrimSpace(volResp.VolumeId)
-			if err := ValidateVolumeID(volID); err != nil {
-				return err
-			}
-			if _, err := runAWS(ctx, region, "ec2", "wait", "volume-available", "--volume-ids", volID); err != nil {
-				return fmt.Errorf("wait for games volume %s to become available: %w", volID, err)
-			}
-		}
-
-		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
-			return fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err)
-		}
-		if _, err := runAWS(ctx, region, "ec2", "attach-volume",
-			"--volume-id", volID,
-			"--instance-id", instID,
-			"--device", "/dev/sdf",
-		); err != nil {
-			return fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
-		}
-		modifyBDMJSON, err := json.Marshal([]blockDeviceMapping{
-			{
-				DeviceName: "/dev/sdf",
-				Ebs: ebsBlockDevice{
-					DeleteOnTermination: false,
-				},
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("encode games volume block device mapping: %w", err)
-		}
-		if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
-			"--instance-id", instID,
-			"--block-device-mappings", string(modifyBDMJSON),
-		); err != nil {
-			return fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
 		}
 	}
 

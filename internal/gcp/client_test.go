@@ -3435,3 +3435,287 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
 	}
 }
+
+func TestBuildStartupScriptExpectGamesDiskFlag(t *testing.T) {
+	base := func(overrides map[string]string) *config.Env {
+		vals := map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"GAME_IDLE_MIN":          "30",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "StrongPass123!",
+			"GAME_RES":               "1920x1080",
+		}
+		for k, v := range overrides {
+			vals[k] = v
+		}
+		return &config.Env{Values: vals}
+	}
+
+	awsWithGames, err := BuildStartupScript(base(map[string]string{
+		"CLOUD_PROVIDER":    "aws",
+		"AWS_GAMES_DISK_GB": "100",
+	}))
+	if err != nil {
+		t.Fatalf("BuildStartupScript(aws, 100GB): %v", err)
+	}
+	if !strings.Contains(awsWithGames, "export CLOUDRIG_EXPECT_GAMES_DISK=1\n") {
+		t.Fatalf("expected CLOUDRIG_EXPECT_GAMES_DISK=1 for AWS with AWS_GAMES_DISK_GB=100")
+	}
+
+	awsNoGames, err := BuildStartupScript(base(map[string]string{
+		"CLOUD_PROVIDER":    "aws",
+		"AWS_GAMES_DISK_GB": "0",
+	}))
+	if err != nil {
+		t.Fatalf("BuildStartupScript(aws, 0GB): %v", err)
+	}
+	if strings.Contains(awsNoGames, "export CLOUDRIG_EXPECT_GAMES_DISK=1") {
+		t.Fatalf("did not expect CLOUDRIG_EXPECT_GAMES_DISK=1 when AWS_GAMES_DISK_GB=0")
+	}
+
+	gcpWithGames, err := BuildStartupScript(base(map[string]string{
+		"CLOUD_PROVIDER":    "gcp",
+		"GCP_GAMES_DISK_GB": "100",
+		"AWS_GAMES_DISK_GB": "100",
+	}))
+	if err != nil {
+		t.Fatalf("BuildStartupScript(gcp, 100GB): %v", err)
+	}
+	if strings.Contains(gcpWithGames, "export CLOUDRIG_EXPECT_GAMES_DISK=1") {
+		t.Fatalf("did not expect CLOUDRIG_EXPECT_GAMES_DISK=1 on GCP")
+	}
+}
+
+func TestBuildWindowsBootstrapScriptExcludesEphemeralNVMe(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"TAILSCALE_HOSTNAME":     "cloudrig-box",
+		"GAME_IDLE_MIN":          "30",
+		"GAME_MAX_SESSION_HOURS": "6",
+		"SUNSHINE_USER":          "cloudrig",
+		"SUNSHINE_PASS":          "StrongPass123!",
+		"GAME_RES":               "1920x1080",
+	}}
+	script := BuildWindowsBootstrapScript(env)
+	for _, want := range []string{
+		"$_.Number -gt 0",
+		"-not $_.IsBoot",
+		"-not $_.IsSystem",
+		"$_.Model -notlike '*Amazon EC2 NVMe Instance Storage*'",
+		"$_.FriendlyName -notlike '*Amazon EC2 NVMe Instance Storage*'",
+		"if ($_.PartitionStyle -eq 'RAW')",
+		"Resize-Partition",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("BuildWindowsBootstrapScript missing expected disk filter/handling %q", want)
+		}
+	}
+}
+
+func TestLinuxBootstrapStep3EBSIdentityPollingAndUUIDFstab(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash execution test runs on Unix")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available in PATH")
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":    "aws",
+		"AWS_GAMES_DISK_GB": "100",
+		"SUNSHINE_PASS":     "StrongPass123!",
+	}}
+	fullScript, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+
+	startMarker := "# 3. Mount persistent secondary games disk"
+	endMarker := "# 4. Install full desktop/graphics NVIDIA driver"
+	startIdx := strings.Index(fullScript, startMarker)
+	endIdx := strings.Index(fullScript, endMarker)
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatalf("could not locate Step 3 block in bootstrap.sh")
+	}
+	step3 := fullScript[startIdx:endIdx]
+
+	runScenario := func(t *testing.T, name string, expectGamesDisk string, existingFS bool, delayedAttach bool, gcpDisk bool) (callsLog string, fstabContent string) {
+		t.Helper()
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		sysBlock := filepath.Join(tmp, "sys", "block")
+		devDir := filepath.Join(tmp, "dev")
+		mountDir := filepath.Join(tmp, "home", "gamer", "Games")
+		fstabPath := filepath.Join(tmp, "fstab")
+		logPath := filepath.Join(tmp, "calls.log")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(devDir, "disk", "by-id"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fstabPath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		addDisk := func(devName, model string) {
+			if err := os.MkdirAll(filepath.Join(sysBlock, devName, "device"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sysBlock, devName, "device", "model"), []byte(model+"   \n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(devDir, devName), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Always present on AWS Nitro GPU instances: root EBS (nvme0n1) + ephemeral NVMe (nvme1n1).
+		addDisk("nvme0n1", "Amazon Elastic Block Store")
+		addDisk("nvme1n1", "Amazon EC2 NVMe Instance Storage")
+		if !delayedAttach && !gcpDisk && expectGamesDisk == "1" {
+			addDisk("nvme2n1", "Amazon Elastic Block Store")
+		}
+		if gcpDisk {
+			if err := os.WriteFile(filepath.Join(devDir, "disk", "by-id", "google-cloudrig-games"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeCmd := func(cmdName, body string) {
+			p := filepath.Join(binDir, cmdName)
+			if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeCmd("findmnt", `echo "`+filepath.Join(devDir, "nvme0n1p1")+`"`)
+		writeCmd("lsblk", `echo "nvme0n1"`)
+		writeCmd("mkfs.ext4", `echo "mkfs.ext4 $*" >> "`+logPath+`"; touch "`+filepath.Join(tmp, "formatted")+`"`)
+		writeCmd("mount", `echo "mount $*" >> "`+logPath+`"`)
+		writeCmd("resize2fs", `echo "resize2fs $*" >> "`+logPath+`"`)
+		writeCmd("chown", `echo "chown $*" >> "`+logPath+`"`)
+
+		if existingFS {
+			if err := os.WriteFile(filepath.Join(tmp, "formatted"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeCmd("blkid", `
+if [ "$1" = "-s" ] && [ "$2" = "UUID" ]; then
+  if [ -f "`+filepath.Join(tmp, "formatted")+`" ]; then
+    echo "11111111-2222-3333-4444-555555555555"
+    exit 0
+  fi
+  exit 2
+fi
+if [ -f "`+filepath.Join(tmp, "formatted")+`" ]; then
+  echo "$1: UUID=\"11111111-2222-3333-4444-555555555555\" TYPE=\"ext4\""
+  exit 0
+fi
+exit 2
+`)
+		sleepCounter := filepath.Join(tmp, "sleep_count")
+		if delayedAttach {
+			writeCmd("sleep", `
+c=0
+[ -f "`+sleepCounter+`" ] && c=$(cat "`+sleepCounter+`")
+c=$((c + 1))
+echo "$c" > "`+sleepCounter+`"
+echo "sleep $*" >> "`+logPath+`"
+if [ "$c" -ge 2 ]; then
+  mkdir -p "`+filepath.Join(sysBlock, "nvme2n1", "device")+`"
+  printf 'Amazon Elastic Block Store\n' > "`+filepath.Join(sysBlock, "nvme2n1", "device", "model")+`"
+  touch "`+filepath.Join(devDir, "nvme2n1")+`"
+fi
+`)
+		} else {
+			writeCmd("sleep", `echo "sleep $*" >> "`+logPath+`"`)
+		}
+
+		// Rewrite system paths in Step 3 to temp paths and override `[` so `-b` accepts mock device files.
+		rewritten := step3
+		rewritten = strings.ReplaceAll(rewritten, "/sys/block", sysBlock)
+		rewritten = strings.ReplaceAll(rewritten, "/dev/disk/by-id/google-cloudrig-games", filepath.Join(devDir, "disk", "by-id", "google-cloudrig-games"))
+		rewritten = strings.ReplaceAll(rewritten, "/dev/sdb", filepath.Join(devDir, "sdb"))
+		rewritten = strings.ReplaceAll(rewritten, `dev="/dev/$b"`, `dev="`+devDir+`/$b"`)
+		rewritten = strings.ReplaceAll(rewritten, "/home/gamer/Games", mountDir)
+		rewritten = strings.ReplaceAll(rewritten, "/etc/fstab", fstabPath)
+
+		harness := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			"function [ {\n  if [[ \"${1:-}\" == \"-b\" && \"${3:-}\" == \"]\" ]]; then\n    builtin test -e \"$2\"\n    return $?\n  fi\n  builtin [ \"$@\"\n}\n" +
+			"export CLOUDRIG_EXPECT_GAMES_DISK=" + expectGamesDisk + "\n" +
+			rewritten
+		harnessPath := filepath.Join(tmp, "run.sh")
+		if err := os.WriteFile(harnessPath, []byte(harness), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command(bashPath, harnessPath)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: bash failed: %v\noutput:\n%s", name, err, string(out))
+		}
+		callsBytes, _ := os.ReadFile(logPath)
+		fstabBytes, _ := os.ReadFile(fstabPath)
+		return string(callsBytes), string(fstabBytes)
+	}
+
+	t.Run("aws fresh ebs skips ephemeral nvme and writes UUID fstab", func(t *testing.T) {
+		calls, fstab := runScenario(t, "fresh-ebs", "1", false, false, false)
+		if !strings.Contains(calls, "mkfs.ext4 -F ") || !strings.Contains(calls, "/nvme2n1") {
+			t.Fatalf("expected mkfs.ext4 on nvme2n1, calls:\n%s", calls)
+		}
+		if strings.Contains(calls, "nvme0n1") || strings.Contains(calls, "nvme1n1") {
+			t.Fatalf("must never touch root nvme0n1 or ephemeral nvme1n1, calls:\n%s", calls)
+		}
+		if !strings.Contains(fstab, "UUID=11111111-2222-3333-4444-555555555555 ") {
+			t.Fatalf("expected UUID= entry in fstab, got:\n%s", fstab)
+		}
+		if strings.Contains(fstab, "/nvme2n1") {
+			t.Fatalf("fstab must not contain volatile /dev/nvme* path, got:\n%s", fstab)
+		}
+	})
+
+	t.Run("aws existing ebs polls for attachment and does not reformat", func(t *testing.T) {
+		calls, fstab := runScenario(t, "existing-ebs-delayed", "1", true, true, false)
+		if !strings.Contains(calls, "sleep 2") {
+			t.Fatalf("expected polling sleep before delayed EBS appeared, calls:\n%s", calls)
+		}
+		if strings.Contains(calls, "mkfs.ext4") {
+			t.Fatalf("must not reformat existing EBS volume, calls:\n%s", calls)
+		}
+		if !strings.Contains(calls, "mount -o defaults,noatime ") || !strings.Contains(calls, "/nvme2n1") {
+			t.Fatalf("expected mount of nvme2n1 after polling, calls:\n%s", calls)
+		}
+		if !strings.Contains(fstab, "UUID=11111111-2222-3333-4444-555555555555 ") {
+			t.Fatalf("expected UUID= entry in fstab, got:\n%s", fstab)
+		}
+	})
+
+	t.Run("aws without games disk ignores ephemeral nvme", func(t *testing.T) {
+		calls, fstab := runScenario(t, "no-games-disk", "0", false, false, false)
+		if calls != "" {
+			t.Fatalf("expected no disk operations when only root+ephemeral NVMe exist, calls:\n%s", calls)
+		}
+		if fstab != "" {
+			t.Fatalf("expected empty fstab, got:\n%s", fstab)
+		}
+	})
+
+	t.Run("gcp persistent disk remains preferred", func(t *testing.T) {
+		calls, fstab := runScenario(t, "gcp-disk", "0", true, false, true)
+		if strings.Contains(calls, "mkfs.ext4") {
+			t.Fatalf("must not reformat existing GCP disk, calls:\n%s", calls)
+		}
+		if !strings.Contains(calls, "google-cloudrig-games") {
+			t.Fatalf("expected GCP disk to be selected, calls:\n%s", calls)
+		}
+		if !strings.Contains(fstab, "UUID=11111111-2222-3333-4444-555555555555 ") {
+			t.Fatalf("expected UUID= entry in fstab, got:\n%s", fstab)
+		}
+	})
+}
