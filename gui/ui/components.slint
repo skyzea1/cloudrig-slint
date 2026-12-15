@@ -499,6 +499,7 @@ export component MetricTile inherits Rectangle {
 
 export component CalloutBanner inherits Rectangle {
     in property <string> message;
+    in property <string> code-label: "";
     in property <string> action-label: "";
     in property <string> secondary-action-label: "";
     in property <string> primary-action-label: "";
@@ -512,6 +513,8 @@ export component CalloutBanner inherits Rectangle {
     callback secondary-action-clicked();
     callback primary-action-clicked();
 
+    accessible-role: region;
+    accessible-label: root.code-label != "" ? "Error \{root.code-label}" : "Notice";
     vertical-stretch: 0;
     background: root.bg;
     border-color: root.accent;
@@ -519,45 +522,61 @@ export component CalloutBanner inherits Rectangle {
     border-radius: Theme.radius-md;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 14px;
         alignment: space-between;
 
         HorizontalLayout {
-            spacing: 10px;
+            spacing: 12px;
             horizontal-stretch: 1;
             alignment: start;
 
             if root.show-alert-icon : Rectangle {
-                width: 20px;
-                height: 20px;
-                border-radius: 10px;
+                accessible-role: none;
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
                 border-width: 1.5px;
                 border-color: root.accent;
                 background: transparent;
                 y: (parent.height - self.height) / 2;
 
                 Text {
+                    accessible-role: none;
                     text: "!";
                     color: root.accent;
-                    font-size: Theme.font-xs;
+                    font-size: Theme.font-sm;
                     font-weight: 800;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
             }
 
-            Text {
-                text: root.message;
-                color: root.text-color;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                wrap: word-wrap;
-                vertical-alignment: center;
+            VerticalLayout {
+                spacing: 3px;
+                alignment: center;
                 horizontal-stretch: 1;
+
+                if root.code-label != "" : Text {
+                    text: root.code-label;
+                    color: root.accent;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
+
+                Text {
+                    text: root.message;
+                    color: root.text-color;
+                    font-size: Theme.font-sm;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
             }
         }
 

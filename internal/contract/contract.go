@@ -5,7 +5,55 @@ package contract
 import "encoding/json"
 
 // EventsVersion is the NDJSON event stream version on stderr.
-const EventsVersion = 6
+const EventsVersion = 7
+
+// ErrorField describes one structured NDJSON v7 error metadata field.
+type ErrorField struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Optional    bool   `json:"optional"`
+	Description string `json:"description"`
+}
+
+// ErrorEnvelopeSchema documents the structured error metadata fields emitted
+// on NDJSON v7 `error` and `warn` events.
+type ErrorEnvelopeSchema struct {
+	Events     []string     `json:"events"`
+	Categories []string     `json:"categories"`
+	Fields     []ErrorField `json:"fields"`
+}
+
+// ErrorSchema describes the NDJSON v7 structured error envelope fields.
+var ErrorSchema = ErrorEnvelopeSchema{
+	Events:     []string{"error", "warn"},
+	Categories: []string{"capacity", "quota", "auth", "tool", "network", "pairing", "bootstrap", "timeout"},
+	Fields: []ErrorField{
+		{
+			Name:        "code",
+			Type:        "string",
+			Optional:    true,
+			Description: "Stable machine-readable error code (e.g. GCP_AUTH_EXPIRED, SPOT_STOCKOUT, SSH_CONNECT_FAILED).",
+		},
+		{
+			Name:        "category",
+			Type:        "string",
+			Optional:    true,
+			Description: "High-level failure domain such as auth, capacity, quota, tool, network, pairing, bootstrap, or timeout.",
+		},
+		{
+			Name:        "hint",
+			Type:        "string",
+			Optional:    true,
+			Description: "Actionable, secret-redacted recovery guidance suitable for display in CLI or GUI hint banners.",
+		},
+		{
+			Name:        "recovery",
+			Type:        "string",
+			Optional:    true,
+			Description: "Structured recovery strategy identifier (e.g. spot_stockout, refresh_gcp_auth, check_bootstrap, retry_pair).",
+		},
+	},
+}
 
 // Command describes one CLI command supported by cloudrig.
 type Command struct {
@@ -35,11 +83,13 @@ var Registry = []Command{
 // JSON returns the serialized contract payload for `--contract`.
 func JSON() ([]byte, error) {
 	payload := struct {
-		EventsVersion int       `json:"events_version"`
-		Commands      []Command `json:"commands"`
+		EventsVersion int                 `json:"events_version"`
+		Commands      []Command           `json:"commands"`
+		ErrorSchema   ErrorEnvelopeSchema `json:"error_schema"`
 	}{
 		EventsVersion: EventsVersion,
 		Commands:      Registry,
+		ErrorSchema:   ErrorSchema,
 	}
 	return json.MarshalIndent(payload, "", "  ")
 }

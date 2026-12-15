@@ -1,4 +1,4 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider, StructuredError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -547,11 +547,10 @@ pub fn run_winget_install(
                     ok: false,
                     cancelled: false,
                     message: format!("Could not run winget: {e}"),
-                    error_hint: Some(
-                        "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
-                            .to_string(),
-                    ),
-                    error_recovery: None,
+                    error: Some(StructuredError::with_hint(
+                        format!("Could not run winget: {e}"),
+                        "Make sure Windows App Installer (winget) is installed from the Microsoft Store.",
+                    )),
                 });
                 return;
             }
@@ -642,8 +641,7 @@ pub fn run_winget_install(
                     ok: true,
                     cancelled: false,
                     message: format!("Installed {tool_name}. Refreshing tool check..."),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 });
             }
             Ok(st) if st.success() && skipped_already_installed => {
@@ -654,8 +652,7 @@ pub fn run_winget_install(
                     message: format!(
                         "{tool_name} is already installed via winget. Refreshing tool check..."
                     ),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 });
             }
             Ok(st) => {
@@ -669,25 +666,26 @@ pub fn run_winget_install(
                         .unwrap_or_else(|| format!("exit code {}", st.code().unwrap_or(-1)))
                 };
                 let force_flag = if force_reinstall { " --force" } else { "" };
+                let msg = format!("winget install for {tool_name} failed: {detail}");
+                let hint = format!(
+                    "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
+                );
                 let _ = tx.send(BackendEvent::ActionFinished {
                     action_id,
                     ok: false,
                     cancelled: false,
-                    message: format!("winget install for {tool_name} failed: {detail}"),
-                    error_hint: Some(format!(
-                        "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
-                    )),
-                    error_recovery: None,
+                    message: msg.clone(),
+                    error: Some(StructuredError::with_hint(msg, hint)),
                 });
             }
             Err(e) => {
+                let msg = format!("winget process wait error for {tool_name}: {e}");
                 let _ = tx.send(BackendEvent::ActionFinished {
                     action_id,
                     ok: false,
                     cancelled: false,
-                    message: format!("winget process wait error for {tool_name}: {e}"),
-                    error_hint: None,
-                    error_recovery: None,
+                    message: msg.clone(),
+                    error: Some(StructuredError::from_message(msg)),
                 });
             }
         }
@@ -753,7 +751,7 @@ fn extract_exhausted_zones(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
+pub fn classify_structured_error(raw: &str) -> StructuredError {
     let lower = raw.to_lowercase();
     let is_gcp_stockout = lower.contains("zone_resource_pool_exhausted")
         || lower.contains("resource_exhausted")
@@ -778,60 +776,211 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
             "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
                 .to_string()
         };
-        return (
-            Some(hint),
-            Some(ErrorRecovery::SpotStockout { exhausted_zones }),
-        );
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("SPOT_STOCKOUT".to_string()),
+            category: Some("capacity".to_string()),
+            hint: Some(hint),
+            recovery: Some(ErrorRecovery::SpotStockout { exhausted_zones }),
+        };
     }
     if lower.contains("quota") || lower.contains("vcpu limit") {
-        return (
-            Some(
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("GPU_QUOTA_EXCEEDED".to_string()),
+            category: Some("quota".to_string()),
+            hint: Some(
                 "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
                     .to_string(),
             ),
-            None,
-        );
+            recovery: None,
+        };
+    }
+    if lower.contains("modulenotfounderror: no module named 'awscli'")
+        || lower.contains("broken python awscli shim")
+        || lower.contains("aws cli is broken")
+        || (lower.contains("aws.cmd")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("broken")
+                || lower.contains("not found")))
+    {
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("AWS_CLI_BROKEN".to_string()),
+            category: Some("tool".to_string()),
+            hint: Some(
+                "Your AWS CLI shim is broken (missing Python awscli module). Reinstall AWS CLI v2 in Config -> Tools & Updates."
+                    .to_string(),
+            ),
+            recovery: None,
+        };
+    }
+    if lower.contains("gcp auth failed")
+        || lower.contains("gcloud auth login")
+        || lower.contains("empty access token")
+        || lower.contains("read gcp credentials file")
+        || lower.contains("parse gcp service account json")
+        || lower.contains("missing client_email or private_key")
+        || lower.contains("gcp oauth2 error")
+        || lower.contains("invalid_grant")
+        || lower.contains("token has been expired or revoked")
+        || lower.contains("invalid pem private_key")
+        || lower.contains("gcp private_key")
+        || lower.contains("reauthentication failed")
+    {
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("GCP_AUTH_EXPIRED".to_string()),
+            category: Some("auth".to_string()),
+            hint: Some(
+                "Your GCP credentials expired or are missing. Set a service account JSON key in Config or run gcloud auth login."
+                    .to_string(),
+            ),
+            recovery: None,
+        };
     }
     if lower.contains("tailscale") && (lower.contains("auth") || lower.contains("key")) {
-        return (
-            Some(
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("TAILSCALE_AUTH_EXPIRED".to_string()),
+            category: Some("auth".to_string()),
+            hint: Some(
                 "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
                     .to_string(),
             ),
-            None,
-        );
+            recovery: None,
+        };
     }
     if lower.contains("moonlight") && lower.contains("not found") {
-        return (
-            Some(
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("MOONLIGHT_NOT_FOUND".to_string()),
+            category: Some("tool".to_string()),
+            hint: Some(
                 "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
                     .to_string(),
             ),
-            None,
-        );
+            recovery: None,
+        };
+    }
+    if lower.contains("sunshine rejected pin")
+        || lower.contains("sunshine pairing returned status=false")
+        || lower.contains("connect to sunshine at")
+        || lower.contains("moonlight pin must be 4 digits")
+        || lower.contains("refusing to send sunshine credentials")
+        || lower.contains("read sunshine response")
+        || (lower.contains("target host ip is empty") && lower.contains("tailscale"))
+    {
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("SUNSHINE_PAIR_FAILED".to_string()),
+            category: Some("pairing".to_string()),
+            hint: Some(
+                "Sunshine pairing failed. Ensure the VM is running, Tailscale is connected, and Moonlight is waiting on the 4-digit PIN screen before submitting."
+                    .to_string(),
+            ),
+            recovery: None,
+        };
+    }
+    if (lower.contains("ssh to ") && lower.contains("failed"))
+        || lower.contains("no tailscale/external host ip")
+        || (lower.contains("ssh")
+            && (lower.contains("connection refused")
+                || lower.contains("connection timed out")
+                || lower.contains("permission denied")
+                || lower.contains("could not resolve")
+                || lower.contains("no route to host")))
+    {
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("SSH_CONNECT_FAILED".to_string()),
+            category: Some("network".to_string()),
+            hint: Some(
+                "Could not connect to the VM over SSH. The VM may still be booting or Tailscale is not connected yet — click Check Bootstrap to retry or Stop VM."
+                    .to_string(),
+            ),
+            recovery: None,
+        };
     }
     if lower.contains("timed out after") || lower.contains("last completed stage") {
-        return (Some(raw.trim().to_string()), None);
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("ACTION_TIMEOUT".to_string()),
+            category: Some("timeout".to_string()),
+            hint: Some(raw.trim().to_string()),
+            recovery: None,
+        };
     }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
-        return (
-            Some(
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("SUNSHINE_NOT_READY".to_string()),
+            category: Some("bootstrap".to_string()),
+            hint: Some(
                 "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
                     .to_string(),
             ),
-            None,
-        );
+            recovery: None,
+        };
     }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
-        return (
-            Some(
+        return StructuredError {
+            message: raw.to_string(),
+            code: Some("CLOUD_IAM_DENIED".to_string()),
+            category: Some("auth".to_string()),
+            hint: Some(
                 "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
                     .to_string(),
             ),
-            None,
-        );
+            recovery: None,
+        };
     }
-    (None, None)
+    StructuredError::from_message(raw)
+}
+
+pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
+    let err = classify_structured_error(raw);
+    (err.hint, err.recovery)
+}
+
+fn recovery_from_backend(recovery: &str, text: &str, hint: &str) -> Option<ErrorRecovery> {
+    if recovery.eq_ignore_ascii_case("spot_stockout") {
+        let mut exhausted_zones = extract_exhausted_zones(text);
+        if exhausted_zones.is_empty() {
+            exhausted_zones = extract_exhausted_zones(hint);
+        }
+        return Some(ErrorRecovery::SpotStockout { exhausted_zones });
+    }
+    None
+}
+
+pub fn resolve_structured_error(message: String, ev: Option<&NdjsonEvent>) -> StructuredError {
+    let fallback = classify_structured_error(&message);
+    let Some(ev) = ev else {
+        return fallback;
+    };
+    let code = (!ev.code.trim().is_empty())
+        .then(|| ev.code.trim().to_string())
+        .or(fallback.code);
+    let category = (!ev.category.trim().is_empty())
+        .then(|| ev.category.trim().to_string())
+        .or(fallback.category);
+    let hint = (!ev.hint.trim().is_empty())
+        .then(|| ev.hint.trim().to_string())
+        .or(fallback.hint);
+    let recovery = if !ev.recovery.trim().is_empty() {
+        recovery_from_backend(ev.recovery.trim(), &ev.text, &ev.hint)
+    } else {
+        fallback.recovery
+    };
+    StructuredError {
+        message,
+        code,
+        category,
+        hint,
+        recovery,
+    }
 }
 
 #[allow(dead_code)]
@@ -962,11 +1111,18 @@ pub fn clean_log_message(raw: &str) -> String {
 }
 
 /// Extracts a clean, human-readable error message from backend NDJSON or raw stderr.
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_clean_stderr(raw_stderr: &str) -> String {
+    extract_structured_stderr(raw_stderr).message
+}
+
+fn extract_structured_stderr(raw_stderr: &str) -> StructuredError {
     if let Some(json_summary) = extract_json_error_summary(raw_stderr) {
-        return json_summary;
+        return classify_structured_error(&json_summary);
     }
     let mut messages = Vec::new();
+    let mut last_error_event: Option<NdjsonEvent> = None;
+    let mut last_warn_event: Option<NdjsonEvent> = None;
     for line in raw_stderr.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -974,6 +1130,11 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
         }
         if let Ok(ev) = serde_json::from_str::<NdjsonEvent>(trimmed) {
             if !ev.t.is_empty() {
+                if ev.t == "error" {
+                    last_error_event = Some(ev.clone());
+                } else if ev.t == "warn" && (!ev.hint.is_empty() || !ev.code.is_empty()) {
+                    last_warn_event = Some(ev.clone());
+                }
                 if !ev.text.is_empty() {
                     messages.push(clean_log_message(&ev.text));
                 }
@@ -986,11 +1147,13 @@ fn extract_clean_stderr(raw_stderr: &str) -> String {
             messages.push(clean_log_message(trimmed));
         }
     }
-    if messages.is_empty() {
+    let message = if messages.is_empty() {
         clean_log_message(raw_stderr)
     } else {
         messages.join(" — ")
-    }
+    };
+    let meta_ev = last_error_event.as_ref().or(last_warn_event.as_ref());
+    resolve_structured_error(message, meta_ev)
 }
 
 pub fn parse_ndjson_line(line: &str) -> Option<NdjsonEvent> {
@@ -1098,8 +1261,7 @@ fn run_action_command_blocking(
             ok: false,
             cancelled: true,
             message: format!("{label} cancelled."),
-            error_hint: None,
-            error_recovery: None,
+            error: None,
         });
         return;
     }
@@ -1109,13 +1271,16 @@ fn run_action_command_blocking(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let msg = format!("Failed to start backend: {e}");
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
                 cancelled: false,
-                message: format!("Failed to start backend: {e}"),
-                error_hint: Some("Check that cloudrig.exe is available.".to_string()),
-                error_recovery: None,
+                message: msg.clone(),
+                error: Some(StructuredError::with_hint(
+                    msg,
+                    "Check that cloudrig.exe is available.",
+                )),
             });
             return;
         }
@@ -1142,6 +1307,8 @@ fn run_action_command_blocking(
     let stderr_handle = child.stderr.take().map(|stderr| {
         thread::spawn(move || {
             let mut last_error_text = String::new();
+            let mut last_error_event: Option<NdjsonEvent> = None;
+            let mut last_warn_event: Option<NdjsonEvent> = None;
             let mut raw_non_ndjson = Vec::new();
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
@@ -1157,6 +1324,11 @@ fn run_action_command_blocking(
                             state: ev.state.clone(),
                             text: ev.text.clone(),
                         });
+                    }
+                    if ev.t == "error" {
+                        last_error_event = Some(ev.clone());
+                    } else if ev.t == "warn" && (!ev.hint.is_empty() || !ev.code.is_empty()) {
+                        last_warn_event = Some(ev.clone());
                     }
                     if !ev.text.is_empty() {
                         let clean = clean_log_message(&ev.text);
@@ -1187,7 +1359,7 @@ fn run_action_command_blocking(
                     last_error_text = json_summary;
                 }
             }
-            last_error_text
+            (last_error_text, last_error_event.or(last_warn_event))
         })
     });
 
@@ -1198,31 +1370,37 @@ fn run_action_command_blocking(
                 ok: false,
                 cancelled: true,
                 message: format!("{label} cancelled."),
-                error_hint: None,
-                error_recovery: None,
+                error: None,
             });
         }
         WaitOutcome::TimedOut => {
+            let msg = format!("{label} timed out after {}.", format_timeout(timeout));
+            let hint = format!(
+                "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
+                format_timeout(timeout)
+            );
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
                 cancelled: false,
-                message: format!("{label} timed out after {}.", format_timeout(timeout)),
-                error_hint: Some(format!(
-                    "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
-                    format_timeout(timeout)
-                )),
-                error_recovery: None,
+                message: msg.clone(),
+                error: Some(StructuredError {
+                    message: msg,
+                    code: Some("ACTION_TIMEOUT".to_string()),
+                    category: Some("timeout".to_string()),
+                    hint: Some(hint),
+                    recovery: None,
+                }),
             });
         }
         WaitOutcome::WaitError(e) => {
+            let msg = format!("{label} failed: {e}");
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
                 cancelled: worker_handle.is_cancelled(),
-                message: format!("{label} failed: {e}"),
-                error_hint: None,
-                error_recovery: None,
+                message: msg.clone(),
+                error: Some(StructuredError::from_message(msg)),
             });
         }
         WaitOutcome::Exited(status) => {
@@ -1233,22 +1411,24 @@ fn run_action_command_blocking(
                     ok: false,
                     cancelled: true,
                     message: format!("{label} cancelled."),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 });
                 return;
             }
             if let Some(h) = stdout_handle {
                 let _ = h.join();
             }
-            let last_error_text = stderr_handle
+            let (last_error_text, last_error_event) = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
             let ok = status.success();
-            let (hint, recovery) = if ok {
-                (None, None)
+            let error = if ok {
+                None
             } else {
-                classify_error_hint(&last_error_text)
+                Some(resolve_structured_error(
+                    last_error_text.clone(),
+                    last_error_event.as_ref(),
+                ))
             };
             let message = if ok {
                 format!("{label} completed.")
@@ -1263,8 +1443,7 @@ fn run_action_command_blocking(
                 ok,
                 cancelled: false,
                 message,
-                error_hint: hint,
-                error_recovery: recovery,
+                error,
             });
         }
     }
@@ -1312,24 +1491,24 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
     }
 }
 
-fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
+fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, StructuredError> {
     let mut cmd = hidden_command(bin);
     cmd.args(args);
-    let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)?;
+    let out = run_command_with_timeout(cmd, JSON_CMD_TIMEOUT)
+        .map_err(|msg| classify_structured_error(&msg))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() && stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let clean = extract_clean_stderr(&stderr);
-        return Err(if clean.is_empty() {
-            format!("backend exited with {}", out.status)
-        } else {
-            clean
-        });
+        let mut structured = extract_structured_stderr(&stderr);
+        if structured.message.is_empty() {
+            structured.message = format!("backend exited with {}", out.status);
+        }
+        return Err(structured);
     }
     Ok(stdout)
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
+fn run_json_cmd(args: &[&str]) -> Result<String, StructuredError> {
     let bin = find_backend();
     run_json_cmd_with_bin(&bin, args)
 }
@@ -1359,9 +1538,18 @@ enum JsonFetchErrorPolicy {
     Silent,
 }
 
+fn normalize_structured_error(mut err: StructuredError) -> StructuredError {
+    let cleaned = clean_log_message(&err.message);
+    if err.hint.is_none() && err.code.is_none() && err.recovery.is_none() {
+        return classify_structured_error(&cleaned);
+    }
+    err.message = cleaned;
+    err
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
-    result: Result<String, String>,
+    result: Result<String, StructuredError>,
     on_ok: F,
     error_policy: JsonFetchErrorPolicy,
 ) where
@@ -1386,19 +1574,25 @@ fn dispatch_json_result<T, F>(
                     let _ = tx.send(BackendEvent::StatusError {
                         provider,
                         generation,
-                        error: format!("Could not parse status JSON: {e}"),
+                        error: StructuredError::from_message(format!(
+                            "Could not parse status JSON: {e}"
+                        )),
                     });
                 }
                 JsonFetchErrorPolicy::GcpDiscover { generation } => {
                     let _ = tx.send(BackendEvent::GcpDiscoverError {
                         generation,
-                        error: format!("Could not parse GCP discovery JSON: {e}"),
+                        error: StructuredError::from_message(format!(
+                            "Could not parse GCP discovery JSON: {e}"
+                        )),
                     });
                 }
                 JsonFetchErrorPolicy::AwsDiscover { generation } => {
                     let _ = tx.send(BackendEvent::AwsDiscoverError {
                         generation,
-                        error: format!("Could not parse AWS discovery JSON: {e}"),
+                        error: StructuredError::from_message(format!(
+                            "Could not parse AWS discovery JSON: {e}"
+                        )),
                     });
                 }
                 JsonFetchErrorPolicy::Quota {
@@ -1408,76 +1602,82 @@ fn dispatch_json_result<T, F>(
                     let _ = tx.send(BackendEvent::QuotaError {
                         provider,
                         generation,
-                        error: format!("Could not parse quota JSON: {e}"),
+                        error: StructuredError::from_message(format!(
+                            "Could not parse quota JSON: {e}"
+                        )),
                     });
                 }
                 JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
+                    let _ = tx.send(BackendEvent::AwsSpendError(StructuredError::from_message(
+                        format!("Could not parse AWS spend JSON: {e}"),
                     )));
                 }
                 JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
+                    let _ = tx.send(BackendEvent::BootstrapError(StructuredError::from_message(
+                        format!("Could not parse bootstrap status: {e}"),
                     )));
                 }
                 JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(format!(
-                        "Could not parse latency JSON: {e}"
+                    let _ = tx.send(BackendEvent::LatencyError(StructuredError::from_message(
+                        format!("Could not parse latency JSON: {e}"),
                     )));
                 }
                 JsonFetchErrorPolicy::Silent => {}
             },
         },
-        Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
-                )));
-            }
-            JsonFetchErrorPolicy::Status {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::StatusError {
+        Err(err) => {
+            let structured = normalize_structured_error(err);
+            match error_policy {
+                JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] [BACKEND] {cmd_prefix}: {}",
+                        structured.message
+                    )));
+                }
+                JsonFetchErrorPolicy::Status {
                     provider,
                     generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                let _ = tx.send(BackendEvent::GcpDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                let _ = tx.send(BackendEvent::AwsDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
+                } => {
+                    let _ = tx.send(BackendEvent::StatusError {
+                        provider,
+                        generation,
+                        error: structured,
+                    });
+                }
+                JsonFetchErrorPolicy::GcpDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::GcpDiscoverError {
+                        generation,
+                        error: structured,
+                    });
+                }
+                JsonFetchErrorPolicy::AwsDiscover { generation } => {
+                    let _ = tx.send(BackendEvent::AwsDiscoverError {
+                        generation,
+                        error: structured,
+                    });
+                }
+                JsonFetchErrorPolicy::Quota {
                     provider,
                     generation,
-                    error: clean_log_message(&e),
-                });
+                } => {
+                    let _ = tx.send(BackendEvent::QuotaError {
+                        provider,
+                        generation,
+                        error: structured,
+                    });
+                }
+                JsonFetchErrorPolicy::AwsSpend => {
+                    let _ = tx.send(BackendEvent::AwsSpendError(structured));
+                }
+                JsonFetchErrorPolicy::Bootstrap => {
+                    let _ = tx.send(BackendEvent::BootstrapError(structured));
+                }
+                JsonFetchErrorPolicy::Latency => {
+                    let _ = tx.send(BackendEvent::LatencyError(structured));
+                }
+                JsonFetchErrorPolicy::Silent => {}
             }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Bootstrap => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Latency => {
-                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Silent => {}
-        },
+        }
     }
 }
 
@@ -2197,14 +2397,14 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
-                assert!(error.starts_with("Could not parse status JSON: "));
+                assert!(error.message.starts_with("Could not parse status JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
         }
 
         dispatch_json_result(
             &tx,
-            Err("auth expired".to_string()),
+            Err("auth expired".into()),
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
@@ -2223,7 +2423,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
-                assert_eq!(error, "auth expired");
+                assert_eq!(error.message, "auth expired");
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2241,7 +2441,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         );
         dispatch_json_result(
             &tx,
-            Err("command failed".to_string()),
+            Err("command failed".into()),
             BackendEvent::DepsLoaded,
             JsonFetchErrorPolicy::Silent,
         );
@@ -2258,8 +2458,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             JsonFetchErrorPolicy::Bootstrap,
         );
         match rx.try_recv().expect("expected BootstrapError for parse") {
-            BackendEvent::BootstrapError(msg) => {
-                assert!(msg.starts_with("Could not parse bootstrap status: "));
+            BackendEvent::BootstrapError(err) => {
+                assert!(err
+                    .message
+                    .starts_with("Could not parse bootstrap status: "));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2267,13 +2469,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let traceback = "ssh failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: boom\n";
         dispatch_json_result(
             &tx,
-            Err(traceback.to_string()),
+            Err(traceback.into()),
             BackendEvent::BootstrapLoaded,
             JsonFetchErrorPolicy::Bootstrap,
         );
         match rx.try_recv().expect("expected BootstrapError for cmd") {
-            BackendEvent::BootstrapError(msg) => {
-                assert_eq!(msg, "ssh failed: RuntimeError: boom");
+            BackendEvent::BootstrapError(err) => {
+                assert_eq!(err.message, "ssh failed: RuntimeError: boom");
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2301,7 +2503,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         dispatch_json_result(
             &tx,
-            Err("file missing".to_string()),
+            Err("file missing".into()),
             BackendEvent::ConfigLoaded,
             JsonFetchErrorPolicy::Error {
                 parse_prefix: "Failed to parse config JSON",
@@ -2330,8 +2532,8 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             JsonFetchErrorPolicy::Latency,
         );
         match rx.try_recv().expect("expected LatencyError for parse") {
-            BackendEvent::LatencyError(msg) => {
-                assert!(msg.starts_with("Could not parse latency JSON: "));
+            BackendEvent::LatencyError(err) => {
+                assert!(err.message.starts_with("Could not parse latency JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2339,13 +2541,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let traceback = "probe failed: Traceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: timeout\n";
         dispatch_json_result(
             &tx,
-            Err(traceback.to_string()),
+            Err(traceback.into()),
             BackendEvent::LatencyLoaded,
             JsonFetchErrorPolicy::Latency,
         );
         match rx.try_recv().expect("expected LatencyError for cmd") {
-            BackendEvent::LatencyError(msg) => {
-                assert_eq!(msg, "probe failed: RuntimeError: timeout");
+            BackendEvent::LatencyError(err) => {
+                assert_eq!(err.message, "probe failed: RuntimeError: timeout");
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -2706,12 +2908,9 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
                         }
                     }
                     BackendEvent::ActionFinished {
-                        ok,
-                        message,
-                        error_hint,
-                        ..
+                        ok, message, error, ..
                     } => {
-                        finished = Some((ok, message, error_hint));
+                        finished = Some((ok, message, error.and_then(|e| e.hint)));
                         break;
                     }
                     _ => {}
@@ -2754,11 +2953,8 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let (ok, message, error_hint) = match ev {
             BackendEvent::ActionFinished {
-                ok,
-                message,
-                error_hint,
-                ..
-            } => (ok, message, error_hint),
+                ok, message, error, ..
+            } => (ok, message, error.and_then(|e| e.hint)),
             other => panic!("expected ActionFinished on timeout, got {other:?}"),
         };
         assert!(!ok, "timed-out action must report ok=false");
@@ -2767,6 +2963,68 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             "expected timeout message, got: {message}"
         );
         assert!(error_hint.is_some());
+    }
+
+    #[test]
+    fn parse_ndjson_line_deserializes_v6_and_v7_error_events() {
+        let v6 = r#"{"t":"error","text":"gcp auth failed","ts":"2026-01-01T00:00:00Z"}"#;
+        let ev6 = parse_ndjson_line(v6).expect("v6 error line should parse");
+        assert_eq!(ev6.t, "error");
+        assert_eq!(ev6.text, "gcp auth failed");
+        assert!(ev6.code.is_empty());
+        assert!(ev6.category.is_empty());
+        assert!(ev6.hint.is_empty());
+        assert!(ev6.recovery.is_empty());
+
+        let v7 = r#"{"t":"error","text":"gcp auth failed","code":"GCP_AUTH_EXPIRED","category":"auth","hint":"Backend custom auth hint","recovery":"refresh_gcp_auth","ts":"2026-01-01T00:00:00Z"}"#;
+        let ev7 = parse_ndjson_line(v7).expect("v7 error line should parse");
+        assert_eq!(ev7.t, "error");
+        assert_eq!(ev7.code, "GCP_AUTH_EXPIRED");
+        assert_eq!(ev7.category, "auth");
+        assert_eq!(ev7.hint, "Backend custom auth hint");
+        assert_eq!(ev7.recovery, "refresh_gcp_auth");
+
+        let resolved = extract_structured_stderr(v7);
+        assert_eq!(resolved.code.as_deref(), Some("GCP_AUTH_EXPIRED"));
+        assert_eq!(resolved.category.as_deref(), Some("auth"));
+        assert_eq!(resolved.hint.as_deref(), Some("Backend custom auth hint"));
+    }
+
+    #[test]
+    fn classify_error_hint_covers_new_fallback_failure_modes() {
+        let gcp_auth = classify_structured_error(
+            "gcp auth failed: set GCP_CREDENTIALS_FILE to a service account JSON key or run `gcloud auth login`",
+        );
+        assert_eq!(gcp_auth.code.as_deref(), Some("GCP_AUTH_EXPIRED"));
+        assert!(gcp_auth
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("gcloud auth login")));
+
+        let aws_shim = classify_structured_error(
+            "aws.cmd failed: ModuleNotFoundError: No module named 'awscli'",
+        );
+        assert_eq!(aws_shim.code.as_deref(), Some("AWS_CLI_BROKEN"));
+        assert!(aws_shim
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("AWS CLI v2")));
+
+        let ssh_err = classify_structured_error(
+            "ssh to gamer@100.64.0.10 failed (VM may still be booting): Connection refused",
+        );
+        assert_eq!(ssh_err.code.as_deref(), Some("SSH_CONNECT_FAILED"));
+        assert!(ssh_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Check Bootstrap")));
+
+        let pair_err = classify_structured_error("sunshine rejected PIN (401): unauthorized");
+        assert_eq!(pair_err.code.as_deref(), Some("SUNSHINE_PAIR_FAILED"));
+        assert!(pair_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Sunshine pairing failed")));
     }
 
     #[cfg(unix)]

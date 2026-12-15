@@ -2362,13 +2362,15 @@ impl AppController {
                 if !self.is_current_provider_event(provider, generation) {
                     return logs_dirty;
                 }
-                let msg = format!("{} status sync failed: {error}", provider.short_label());
+                let msg = format!(
+                    "{} status sync failed: {}",
+                    provider.short_label(),
+                    error.message
+                );
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
                 self.status_synced = true;
@@ -2416,12 +2418,13 @@ impl AppController {
                 logs_dirty |=
                     self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
             }
-            BackendEvent::BootstrapError(err) => {
+            BackendEvent::BootstrapError(error) => {
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
-                let msg = format!("Bootstrap check failed: {err}");
+                let msg = format!("Bootstrap check failed: {}", error.message);
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2471,13 +2474,11 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let msg = format!("GCP sync failed: {error}");
+                let msg = format!("GCP sync failed: {}", error.message);
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2526,13 +2527,11 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let msg = format!("AWS sync failed: {error}");
+                let msg = format!("AWS sync failed: {}", error.message);
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2558,12 +2557,14 @@ impl AppController {
                 }
                 let state = ui.global::<AppState>();
                 state.set_checking_quota(false);
-                let msg = format!("{} quota check failed: {error}", provider.short_label());
+                let msg = format!(
+                    "{} quota check failed: {}",
+                    provider.short_label(),
+                    error.message
+                );
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2576,12 +2577,10 @@ impl AppController {
             BackendEvent::AwsSpendError(error) => {
                 let state = ui.global::<AppState>();
                 state.set_checking_spend(false);
-                let msg = format!("AWS spend check failed: {error}");
+                let msg = format!("AWS spend check failed: {}", error.message);
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2625,15 +2624,16 @@ impl AppController {
                 logs_dirty |=
                     self.append_ui_log(if reachable_count > 0 { "ok" } else { "warn" }, msg);
             }
-            BackendEvent::LatencyError(err) => {
+            BackendEvent::LatencyError(error) => {
                 self.testing_latency = false;
                 let state = ui.global::<AppState>();
                 state.set_testing_latency(false);
-                let msg = format!("Latency test failed: {err}");
+                let msg = format!("Latency test failed: {}", error.message);
                 if !self.is_action_busy() {
                     state.set_banner_ok(false);
                     state.set_banner_text(msg.clone().into());
                 }
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
@@ -2733,8 +2733,7 @@ impl AppController {
                 ok,
                 cancelled,
                 message,
-                error_hint,
-                error_recovery,
+                error,
             } => {
                 // Ignore late ActionFinished events from previously cancelled actions
                 // so they cannot clobber `action_in_flight` or state for a newly started action.
@@ -2754,22 +2753,10 @@ impl AppController {
                 state.set_dep_install_text(SharedString::default());
                 state.set_banner_ok(ok || cancelled);
                 state.set_banner_text(message.clone().into());
-                match (!ok && !cancelled).then_some(error_recovery).flatten() {
-                    Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
-                        let banner_msg = self.format_stockout_message(&exhausted_zones, error_hint);
-                        let ondemand_label = self.current_ondemand_button_label();
-                        state.set_error_hint(banner_msg.into());
-                        state.set_error_hint_is_stockout(true);
-                        state.set_error_hint_ondemand_label(ondemand_label.into());
-                    }
-                    None => {
-                        state.set_error_hint(if cancelled {
-                            SharedString::default()
-                        } else {
-                            error_hint.unwrap_or_default().into()
-                        });
-                        state.set_error_hint_is_stockout(false);
-                        state.set_error_hint_ondemand_label(SharedString::default());
+                self.clear_error_hint(ui);
+                if !ok && !cancelled {
+                    if let Some(err) = error.as_ref() {
+                        self.apply_structured_error_hint(ui, err);
                     }
                 }
                 if was_dep_install {
@@ -3395,9 +3382,52 @@ impl AppController {
         self.active_process = Some(backend::run_action(self.tx.clone(), action_id, args, label));
     }
 
+    fn apply_structured_error_hint(&self, ui: &AppWindow, err: &crate::state::StructuredError) {
+        let fallback = if err.hint.is_none() || err.code.is_none() || err.recovery.is_none() {
+            Some(backend::classify_structured_error(&err.message))
+        } else {
+            None
+        };
+        let hint = err
+            .hint
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.hint.clone()));
+        let code = err
+            .code
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.code.clone()));
+        let recovery = err
+            .recovery
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.recovery.clone()));
+
+        let state = ui.global::<AppState>();
+        match recovery {
+            Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
+                let banner_msg = self.format_stockout_message(&exhausted_zones, hint);
+                let ondemand_label = self.current_ondemand_button_label();
+                state.set_error_hint(banner_msg.into());
+                state.set_error_hint_code(
+                    code.unwrap_or_else(|| "SPOT_STOCKOUT".to_string()).into(),
+                );
+                state.set_error_hint_is_stockout(true);
+                state.set_error_hint_ondemand_label(ondemand_label.into());
+            }
+            None => {
+                if let Some(hint_text) = hint.filter(|h| !h.trim().is_empty()) {
+                    state.set_error_hint(hint_text.into());
+                    state.set_error_hint_code(code.unwrap_or_default().into());
+                    state.set_error_hint_is_stockout(false);
+                    state.set_error_hint_ondemand_label(SharedString::default());
+                }
+            }
+        }
+    }
+
     fn clear_error_hint(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         state.set_error_hint(SharedString::default());
+        state.set_error_hint_code(SharedString::default());
         state.set_error_hint_is_stockout(false);
         state.set_error_hint_ondemand_label(SharedString::default());
     }
@@ -10031,6 +10061,81 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn bootstrap_latency_and_quota_errors_populate_and_dismiss_global_hint() {
+        run_on_slint_thread(|_| {
+            let ui = AppWindow::new().expect("AppWindow::new");
+            let mut ctrl = AppController::new();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            // 1. BootstrapError with SSH failure populates error-hint and error-hint-code
+            tx.send(BackendEvent::BootstrapError(
+                crate::state::StructuredError {
+                    message: "ssh to gamer@100.64.0.2 failed (VM may still be booting): Connection refused"
+                        .to_string(),
+                    code: Some("SSH_CONNECT_FAILED".to_string()),
+                    category: Some("network".to_string()),
+                    hint: Some(
+                        "Could not connect to the VM over SSH. Click Check Bootstrap to retry or Stop VM."
+                            .to_string(),
+                    ),
+                    recovery: None,
+                },
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_code().as_str(), "SSH_CONNECT_FAILED");
+            assert!(state.get_error_hint().as_str().contains("Check Bootstrap"));
+            assert!(!state.get_error_hint_is_stockout());
+
+            // 2. LatencyError falls back to classifier when backend metadata is absent
+            ctrl.clear_error_hint(&ui);
+            tx.send(BackendEvent::LatencyError(
+                crate::state::StructuredError::from_message("latency probe timed out after 15s"),
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_code().as_str(), "ACTION_TIMEOUT");
+            assert!(state
+                .get_error_hint()
+                .as_str()
+                .contains("timed out after 15s"));
+
+            // 3. QuotaError on Safety tab (tab 3) sets GCP_AUTH_EXPIRED and clears on Dismiss
+            state.set_active_tab(3);
+            let gen = ctrl.provider_generation;
+            tx.send(BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: gen,
+                error: crate::state::StructuredError {
+                    message: "gcp auth failed".to_string(),
+                    code: Some("GCP_AUTH_EXPIRED".to_string()),
+                    category: Some("auth".to_string()),
+                    hint: Some(
+                        "Your GCP credentials expired or are missing. Set a service account JSON key in Config or run gcloud auth login."
+                            .to_string(),
+                    ),
+                    recovery: None,
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 3);
+            assert_eq!(state.get_error_hint_code().as_str(), "GCP_AUTH_EXPIRED");
+            assert!(state
+                .get_error_hint()
+                .as_str()
+                .contains("gcloud auth login"));
+
+            // Dismiss clears error hint and code
+            ctrl.clear_error_hint(&ui);
+            assert!(state.get_error_hint().is_empty());
+            assert!(state.get_error_hint_code().is_empty());
         });
     }
 }

@@ -72,6 +72,18 @@ func TestRedactSecrets(t *testing.T) {
 			wantSub:   `[cloudrig] Bootstrap complete at 2026-01-01T00:00:00Z C:\cloudrig-ready`,
 			forbidden: nil,
 		},
+		{
+			name:      "PEM private key block",
+			in:        "parse key failed: -----BEGIN RSA PRIVATE KEY-----\nSUPERSECRETKEYDATA\n-----END RSA PRIVATE KEY-----",
+			wantSub:   "[REDACTED_PRIVATE_KEY]",
+			forbidden: []string{"SUPERSECRETKEYDATA"},
+		},
+		{
+			name:      "bearer token and env secrets",
+			in:        "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.secret AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI GITHUB_TOKEN=ghp_secret123",
+			wantSub:   "Bearer [REDACTED]",
+			forbidden: []string{"eyJhbGciOiJSUzI1NiJ9.secret", "wJalrXUtnFEMI", "ghp_secret123"},
+		},
 	}
 
 	for _, tc := range cases {

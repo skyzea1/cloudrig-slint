@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, CalloutBanner, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -503,6 +503,130 @@ export component AppWindow inherits Window {
             }
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Global Error Recovery Hint Banner (visible across all tabs including Logs)
+            if AppState.error-hint != "" : VerticalLayout {
+                vertical-stretch: 0;
+                padding-left: Theme.space-lg;
+                padding-right: Theme.space-lg;
+                padding-top: Theme.space-md;
+
+                if AppState.error-hint-is-stockout : CalloutBanner {
+                    code-label: AppState.error-hint-code != "" ? AppState.error-hint-code : "SPOT_STOCKOUT";
+                    message: AppState.error-hint;
+                    secondary-action-label: "Retry Spot";
+                    primary-action-label: AppState.error-hint-ondemand-label;
+                    action-label: "Dismiss";
+                    action-ghost: true;
+                    actions-enabled: !AppState.busy && AppState.backend-ok;
+                    show-alert-icon: true;
+                    accent: Theme.accent-red;
+                    text-color: #FFDAD6;
+                    bg: Theme.accent-red-soft;
+                    secondary-action-clicked => { AppLogic.retry-spot-create(); }
+                    primary-action-clicked => { AppLogic.launch-on-demand(); }
+                    action-clicked => { AppLogic.dismiss-error-hint(); }
+                }
+
+                if !AppState.error-hint-is-stockout : Rectangle {
+                    vertical-stretch: 0;
+                    background: Theme.accent-red-soft;
+                    border-color: Theme.accent-red;
+                    border-width: 1px;
+                    border-radius: Theme.radius-md;
+                    accessible-role: region;
+                    accessible-label: AppState.error-hint-code != "" ? "Error \{AppState.error-hint-code}" : "Error recovery hint";
+                    accessible-live-region: AccessibleLiveness.assertive;
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 14px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            horizontal-stretch: 1;
+                            alignment: start;
+
+                            Rectangle {
+                                accessible-role: none;
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                border-width: 1.5px;
+                                border-color: Theme.accent-red;
+                                background: transparent;
+                                y: (parent.height - self.height) / 2;
+
+                                Text {
+                                    accessible-role: none;
+                                    text: "!";
+                                    color: Theme.accent-red;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+
+                                if AppState.error-hint-code != "" : Text {
+                                    text: AppState.error-hint-code;
+                                    color: Theme.accent-red;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 700;
+                                    letter-spacing: 0.6px;
+                                }
+
+                                Text {
+                                    text: AppState.error-hint;
+                                    color: #FFDAD6;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            if AppState.vm-running : ActionButton {
+                                text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                                variant: "secondary";
+                                compact: true;
+                                enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                                clicked => { AppLogic.check-bootstrap(); }
+                            }
+
+                            if AppState.vm-running : ActionButton {
+                                text: "Stop VM";
+                                variant: "danger";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => { AppLogic.stop-box(); }
+                            }
+
+                            ActionButton {
+                                text: "Dismiss";
+                                variant: "secondary";
+                                compact: true;
+                                clicked => { AppLogic.dismiss-error-hint(); }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
             if AppState.active-tab != 6 : content-scroll := ScrollView {
