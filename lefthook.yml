@@ -36,6 +36,20 @@ pre-commit:
       glob: "{gui/*.rs,gui/**/*.rs,gui/Cargo.toml,gui/Cargo.lock,gui/ui/*.slint,gui/ui/**/*.slint}"
       run: cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
 
+    shell-check:
+      glob: "{*.sh,**/*.sh}"
+      run: |
+        set -e
+        for f in {staged_files}; do
+          bash -n "$f"
+        done
+        if ! command -v shellcheck >/dev/null 2>&1; then
+          echo "shellcheck is not installed. Install it on Windows with:"
+          echo "  winget install --id koalaman.shellcheck"
+          exit 1
+        fi
+        shellcheck --severity=warning {staged_files}
+
     secret-files:
       run: |
         blocked=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR | while IFS= read -r path; do

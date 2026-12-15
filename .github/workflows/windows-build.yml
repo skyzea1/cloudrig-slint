@@ -78,6 +78,19 @@ jobs:
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Validate embedded bootstrap script
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n lib/bootstrap.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            choco install shellcheck -y --no-progress
+            export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+            hash -r
+          fi
+          shellcheck --version
+          shellcheck --severity=warning lib/bootstrap.sh
+
   build-windows:
     name: Build Windows Release Artifacts
     needs: [verify]

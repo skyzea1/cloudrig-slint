@@ -88,6 +88,23 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
      ```
   3. Commit the updated `gui/Cargo.lock` alongside `gui/Cargo.toml`. CI runs Cargo with `--locked` and will fail fast if `gui/Cargo.lock` is out of date.
 
+### Embedded Bootstrap Script (`lib/bootstrap.sh`)
+
+`lib/bootstrap.sh` is embedded into every `cloudrig` binary via `embed.go` and executed on GCP and AWS Linux GPU VMs. Validate it with Git Bash and ShellCheck (no WSL or Docker required):
+
+- **Install ShellCheck on native Windows:**
+  ```powershell
+  winget install --id koalaman.shellcheck
+  ```
+- **Check shell syntax (Git Bash):**
+  ```sh
+  bash -n lib/bootstrap.sh
+  ```
+- **Lint in strict warning mode:**
+  ```sh
+  shellcheck --severity=warning lib/bootstrap.sh
+  ```
+
 ### Pre-Commit Hooks (Lefthook)
 
 Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by staged file globs.
@@ -129,7 +146,7 @@ Every push to `main` cuts an automated versioned Windows release (with patch/min
 
 ## Guardrails
 
-- **Strict mode only:** Do not weaken, disable, or bypass `gofmt`, `go vet`, `go test`, `cargo fmt --check`, or `cargo clippy --all-targets -- -D warnings`.
+- **Strict mode only:** Do not weaken, disable, or bypass `gofmt`, `go vet`, `go test`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `bash -n`, or `shellcheck --severity=warning`.
 - **Strict PowerShell native errors (PowerShell 7.4+):** Both `verify` and `build-windows` in `.github/workflows/windows-build.yml` enforce `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` via job-level `defaults.run.shell`. Do not override the job default with a plain `shell: pwsh`, enable the same preference variables in local PowerShell build scripts, and materialize native command output into an array (`@(...)`) before piping to early-terminating cmdlets such as `Select-Object -First 1`.
 - **Preserve existing lint directives:** Keep intentional lint attributes such as `#[allow(clippy::too_many_arguments)]` in `gui/build.rs`.
 - **Never commit secrets:** The `secret-files` pre-commit hook blocks staged paths matching `.gitignore` credential patterns (`.env`, `*.pem`, `*.key`, `*service-account*.json`, `gcp-key.json`). Keep `.env.example` sanitized.
