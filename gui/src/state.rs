@@ -426,6 +426,12 @@ pub enum ErrorRecovery {
     SpotStockout { exhausted_zones: Vec<String> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCopyKind {
+    FullLogs,
+    SingleLine,
+}
+
 #[derive(Debug)]
 pub enum BackendEvent {
     BackendChecked {
@@ -433,6 +439,7 @@ pub enum BackendEvent {
         bin_path: String,
     },
     ClipboardCopied {
+        kind: ClipboardCopyKind,
         ok: bool,
         line_count: usize,
         error: Option<String>,

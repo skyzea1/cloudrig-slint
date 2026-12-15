@@ -1,4 +1,4 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{BackendEvent, ClipboardCopyKind, ErrorRecovery, NdjsonEvent, Provider};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -43,10 +43,17 @@ impl ActiveProcess {
     }
 
     pub fn set_pid(&self, pid: u32) {
-        if let Ok(mut guard) = self.pid.lock() {
-            *guard = Some(pid);
-        }
-        if self.is_cancelled() {
+        let should_kill = if let Ok(mut guard) = self.pid.lock() {
+            if self.is_cancelled() {
+                true
+            } else {
+                *guard = Some(pid);
+                false
+            }
+        } else {
+            self.is_cancelled()
+        };
+        if should_kill {
             kill_process_tree(pid);
         }
     }
@@ -57,10 +64,11 @@ impl ActiveProcess {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.pid.lock() {
-            if let Some(pid) = *guard {
+        let pid = self.pid.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(pid) = pid {
+            thread::spawn(move || {
                 kill_process_tree(pid);
-            }
+            });
         }
     }
 }
@@ -294,10 +302,16 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
-pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line_count: usize) {
+pub fn copy_text_to_clipboard_async(
+    tx: Sender<BackendEvent>,
+    text: String,
+    line_count: usize,
+    kind: ClipboardCopyKind,
+) {
     thread::spawn(move || match copy_text_to_clipboard(&text) {
         Ok(()) => {
             let _ = tx.send(BackendEvent::ClipboardCopied {
+                kind,
                 ok: true,
                 line_count,
                 error: None,
@@ -305,6 +319,7 @@ pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line
         }
         Err(err) => {
             let _ = tx.send(BackendEvent::ClipboardCopied {
+                kind,
                 ok: false,
                 line_count,
                 error: Some(err),
@@ -1807,7 +1822,12 @@ mod tests {
     fn copy_text_to_clipboard_async_returns_non_blocking_and_emits_event() {
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
-        copy_text_to_clipboard_async(tx, "line1\nline2\n".to_string(), 2);
+        copy_text_to_clipboard_async(
+            tx,
+            "line1\nline2\n".to_string(),
+            2,
+            ClipboardCopyKind::FullLogs,
+        );
         let call_elapsed = start.elapsed();
         assert!(
             call_elapsed < Duration::from_millis(200),
@@ -1820,11 +1840,52 @@ mod tests {
             .expect("expected ClipboardCopied event");
         match ev {
             BackendEvent::ClipboardCopied {
+                kind,
                 ok,
                 line_count,
                 error,
             } => {
+                assert_eq!(kind, ClipboardCopyKind::FullLogs);
                 assert_eq!(line_count, 2);
+                if ok {
+                    assert!(error.is_none());
+                } else {
+                    assert!(error.is_some());
+                }
+            }
+            other => panic!("expected ClipboardCopied, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn copy_text_to_clipboard_async_single_line_returns_non_blocking_and_emits_kind() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        copy_text_to_clipboard_async(
+            tx,
+            "single log entry".to_string(),
+            1,
+            ClipboardCopyKind::SingleLine,
+        );
+        let call_elapsed = start.elapsed();
+        assert!(
+            call_elapsed < Duration::from_millis(200),
+            "single-line copy_text_to_clipboard_async blocked caller for {:?}",
+            call_elapsed
+        );
+
+        let ev = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected ClipboardCopied event");
+        match ev {
+            BackendEvent::ClipboardCopied {
+                kind,
+                ok,
+                line_count,
+                error,
+            } => {
+                assert_eq!(kind, ClipboardCopyKind::SingleLine);
+                assert_eq!(line_count, 1);
                 if ok {
                     assert!(error.is_none());
                 } else {
@@ -2388,6 +2449,84 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(!handle.is_cancelled());
         handle.cancel();
         assert!(handle.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_process_cancel_returns_quickly_and_terminates_child() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+
+        let handle = ActiveProcess::new();
+        handle.set_pid(child.id());
+
+        let start = Instant::now();
+        handle.cancel();
+        let cancel_elapsed = start.elapsed();
+        let cancelled = handle.is_cancelled();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !exited {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+
+        assert!(
+            cancel_elapsed < Duration::from_millis(100),
+            "ActiveProcess::cancel blocked caller for {:?}",
+            cancel_elapsed
+        );
+        assert!(cancelled);
+        assert!(exited, "expected cancelled child process to terminate");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_process_cancel_before_set_pid_terminates_child() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+
+        let handle = ActiveProcess::new();
+        handle.cancel();
+        let cancelled = handle.is_cancelled();
+
+        handle.set_pid(child.id());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !exited {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+
+        assert!(cancelled);
+        assert!(
+            exited,
+            "expected child to terminate immediately when set_pid runs after cancel"
+        );
     }
 
     #[cfg(unix)]
