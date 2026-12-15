@@ -177,6 +177,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           New-Item -ItemType Directory -Force -Path gui/assets | Out-Null
           go build -ldflags="-s -w -X main.version=$env:RELEASE_TAG" -o dist/cloudrig.exe ./cmd/cloudrig
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
 
       - name: Set up Rust
@@ -194,19 +195,12 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RELEASE_SIGNING_KEY)) {
-            if ($env:GITHUB_REF -like "refs/tags/v*") {
-              throw "RELEASE_SIGNING_KEY secret is required for tagged releases (v*). Generate an Ed25519 private key (32-byte seed hex/base64, 64-byte private key hex/base64, or PKCS#8 PEM) and add it to repository Actions secrets as RELEASE_SIGNING_KEY."
-            }
-            Write-Host "::warning::RELEASE_SIGNING_KEY secret is not configured; building without an embedded Ed25519 release public key and skipping SHA256SUMS.txt.sig signing. Configure RELEASE_SIGNING_KEY in GitHub Actions secrets before cutting a signed release."
-            "has_key=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "pubkey=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            return
+            throw "RELEASE_SIGNING_KEY secret is required for all release builds (main, v* tags, and workflow_dispatch with publish_release=true). Generate an Ed25519 private key (32-byte seed hex/base64, 64-byte private key hex/base64, or PKCS#8 PEM) and add it to repository Actions secrets as RELEASE_SIGNING_KEY."
           }
           $pubkey = (go run ./scripts/release-sign pubkey).Trim()
           if ($LASTEXITCODE -ne 0 -or $pubkey.Length -ne 64) {
             throw "Failed to derive 64-char Ed25519 public key hex from RELEASE_SIGNING_KEY."
           }
-          "has_key=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "pubkey=$pubkey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Embedded Ed25519 release public key: $pubkey"
 
@@ -217,7 +211,9 @@ jobs:
           CLOUDRIG_RELEASE_PUBKEY: ${{ steps.signing_key.outputs.pubkey }}
         run: |
           cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets
@@ -270,7 +266,6 @@ jobs:
         if: steps.release_mode.outputs.is_release == 'true'
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
-          HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           $tag = $env:RELEASE_TAG
@@ -296,10 +291,6 @@ jobs:
           Write-Host "Generated SHA256SUMS.txt:"
           Get-Content $manifestPath
 
-          if ($env:HAS_SIGNING_KEY -ne "true") {
-            Write-Host "::warning::Skipping Ed25519 signature generation because RELEASE_SIGNING_KEY is not configured."
-            return
-          }
           go run ./scripts/release-sign sign $manifestPath $sigPath
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sigPath)) {
             throw "Failed to sign SHA256SUMS.txt."
@@ -333,7 +324,6 @@ jobs:
         if: steps.release_mode.outputs.is_release == 'true'
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
-          HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
         run: |
           $tag = $env:RELEASE_TAG
           $repo = $env:GITHUB_REPOSITORY
@@ -382,11 +372,7 @@ jobs:
           $lines += '- **Portable Single-File Slint GUI:** `cloudrig-slint-gui-' + $tag + '.exe` (bundles `cloudrig.exe` automatically)'
           $lines += '- **CLI Only:** `cloudrig-slint-cli-' + $tag + '.exe`'
           $lines += '- **Zip Bundle:** `cloudrig-slint-x64-' + $tag + '.zip`'
-          if ($env:HAS_SIGNING_KEY -eq 'true') {
-            $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
-          } else {
-            $lines += '- **SHA-256 Checksums:** `SHA256SUMS.txt`'
-          }
+          $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
           $lines += ''
           $lines += '### Verification'
           $lines += 'Verify a downloaded file against `SHA256SUMS.txt` in PowerShell:'
@@ -417,7 +403,8 @@ jobs:
             release/cloudrig-slint-gui-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ steps.ver.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ steps.ver.outputs.tag }}.zip
-            release/SHA256SUMS.txt*
+            release/SHA256SUMS.txt
+            release/SHA256SUMS.txt.sig
             release_notes.txt
           retention-days: 1
           if-no-files-found: error
@@ -447,10 +434,12 @@ jobs:
           name: CloudRig Slint ${{ needs.build-windows.outputs.tag }}
           prerelease: false
           make_latest: true
+          fail_on_unmatched_files: true
           body_path: release_notes.txt
           files: |
             release/cloudrig-setup-${{ needs.build-windows.outputs.tag }}.exe
             release/cloudrig-slint-gui-${{ needs.build-windows.outputs.tag }}.exe
             release/cloudrig-slint-cli-${{ needs.build-windows.outputs.tag }}.exe
             release/cloudrig-slint-x64-${{ needs.build-windows.outputs.tag }}.zip
-            release/SHA256SUMS.txt*
+            release/SHA256SUMS.txt
+            release/SHA256SUMS.txt.sig
