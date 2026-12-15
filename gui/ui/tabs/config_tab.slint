@@ -340,6 +340,15 @@ export component ConfigTab inherits VerticalLayout {
                     edited => { AppState.own-dirty = true; }
                 }
                 LabeledLineEdit {
+                    label: "LAN Fallback IP";
+                    hint: "Optional direct LAN IP preferred at home; falls back to Tailscale remotely.";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "192.168.1.50 (optional)";
+                    text <=> AppState.own-lan-ip;
+                    edited => { AppState.own-dirty = true; }
+                }
+                LabeledLineEdit {
                     label: "Wake-on-LAN MAC";
                     hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
                     label-width: 220px;

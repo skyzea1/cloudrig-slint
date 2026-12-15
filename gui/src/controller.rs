@@ -2242,7 +2242,13 @@ impl AppController {
                         "gcp" => state.set_gcp_dirty(false),
                         "aws" => state.set_aws_dirty(false),
                         "windows" => state.set_windows_dirty(false),
-                        "own" => state.set_own_dirty(false),
+                        "own" => {
+                            state.set_own_dirty(false);
+                            let entries = settings::serialize_own_pc_settings(
+                                &Self::own_pc_settings_from_state(&state),
+                            );
+                            self.apply_config_entries(&entries);
+                        }
                         "streaming" => {
                             state.set_streaming_dirty(false);
                             let saved_ts = self
@@ -2268,6 +2274,11 @@ impl AppController {
                     state.set_last_saved_section(section.clone().into());
                     self.update_setup_incomplete(ui);
                 } else {
+                    if state.get_last_saved_section().as_str() == section
+                        || (section == "own" && state.get_last_saved_section() == "all")
+                    {
+                        state.set_last_saved_section("".into());
+                    }
                     self.pending_nav = None;
                     if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
                     {
@@ -3318,7 +3329,7 @@ impl AppController {
             "AWS_INSTANCE_NAME" | "AWS_CUSTOM_AMI" | "AWS_DISK_GB" | "AWS_DISK_TYPE"
             | "AWS_SPOT" => Some(ConfigSection::Aws),
             "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
-            "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
+            "OWN_HOST" | "OWN_LAN_IP" | "OWN_MAC" => Some(ConfigSection::Own),
             "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "GAME_RES" | "GAME_FPS"
             | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE" | "GAME_VIDEO_CODEC"
             | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
@@ -4134,6 +4145,7 @@ impl AppController {
     fn own_pc_settings_from_state(state: &AppState<'_>) -> settings::OwnPcSettings {
         settings::OwnPcSettings {
             host: state.get_own_host().to_string(),
+            lan_ip: state.get_own_lan_ip().to_string(),
             mac: state.get_own_mac().to_string(),
         }
     }
@@ -4207,7 +4219,6 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
@@ -4420,6 +4431,7 @@ impl AppController {
 
         if !dirty.own {
             state.set_own_host(get("OWN_HOST", "").into());
+            state.set_own_lan_ip(get("OWN_LAN_IP", "").into());
             state.set_own_mac(get("OWN_MAC", "").into());
         }
 
@@ -10030,6 +10042,84 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn save_own_pc_settings_surfaces_backend_validation_error_without_marking_saved() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.config
+                .insert("OWN_HOST".into(), "home-rig.ts.net".into());
+            ctrl.config
+                .insert("OWN_LAN_IP".into(), "192.168.1.50".into());
+            ctrl.config
+                .insert("OWN_MAC".into(), "AA:BB:CC:DD:EE:FF".into());
+
+            let state = ui.global::<AppState>();
+            state.set_own_host("home-rig.ts.net".into());
+            state.set_own_lan_ip("192.168.1.50".into());
+            state.set_own_mac("ZZ:11:22".into());
+            state.set_own_dirty(true);
+            state.set_last_saved_section("own".into());
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.save_own_pc_settings(&ui);
+            ctrl.rx = Some(rx);
+
+            assert_eq!(ctrl.saving_config_count, 1);
+            // In-memory config must remain at previous valid MAC until backend confirms save.
+            assert_eq!(
+                ctrl.config.get("OWN_MAC").map(String::as_str),
+                Some("AA:BB:CC:DD:EE:FF")
+            );
+
+            // Simulate backend rejecting invalid OWN_MAC.
+            tx.send(BackendEvent::SettingsSaved {
+                section: "own".into(),
+                ok: false,
+                message:
+                    "Failed to save Own PC settings: OWN_MAC: must be a 6-byte Ethernet MAC address"
+                        .into(),
+                detail: "OWN_MAC validation failed".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("OWN_MAC"),
+                "expected banner to show OWN_MAC error, got: {}",
+                state.get_banner_text()
+            );
+            assert!(state.get_own_dirty());
+            assert_eq!(state.get_last_saved_section().as_str(), "");
+            assert_eq!(
+                ctrl.config.get("OWN_MAC").map(String::as_str),
+                Some("AA:BB:CC:DD:EE:FF")
+            );
+
+            // Now fix OWN_MAC and confirm success marks section saved and updates config.
+            state.set_own_mac("00:11:22:33:44:55".into());
+            ctrl.save_own_pc_settings(&ui);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "own".into(),
+                ok: true,
+                message: "Own PC settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_banner_ok());
+            assert!(!state.get_own_dirty());
+            assert_eq!(state.get_last_saved_section().as_str(), "own");
+            assert_eq!(
+                ctrl.config.get("OWN_MAC").map(String::as_str),
+                Some("00:11:22:33:44:55")
             );
         });
     }

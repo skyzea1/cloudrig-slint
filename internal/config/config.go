@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -84,7 +85,9 @@ var Registry = []Setting{
 
 	// Own PC / Home Server (zero cloud cost)
 	{Key: "OWN_HOST", Kind: "text", Default: "", Label: "Own PC Host / Tailscale Name", Group: "Own PC", Note: "Tailscale hostname or LAN IP of your own PC running Sunshine (zero cloud cost)."},
-	{Key: "OWN_MAC", Kind: "text", Default: "", Label: "Own PC MAC (Optional WoL)", Group: "Own PC", Note: "Optional MAC address of your home PC for Wake-on-LAN (e.g. AA:BB:CC:DD:EE:FF)."},
+	{Key: "OWN_LAN_IP", Kind: "text", Default: "", Label: "Own PC LAN IP (Optional Fallback)", Group: "Own PC", Note: "Optional direct LAN IP address of your home PC (preferred on home LAN; falls back to Tailscale remotely)."},
+	{Key: "OWN_MAC", Kind: "text", Default: "", Label: "Own PC MAC (Optional WoL)", Group: "Own PC", Note: "Optional Ethernet MAC address of your home PC for Wake-on-LAN (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)."},
+	{Key: "OWN_WOL_TIMEOUT_SEC", Kind: "number", Default: "60", Rule: "1-600", Label: "Own PC Wake Timeout (sec)", Group: "Own PC", Note: "Maximum seconds to wait for Sunshine on TCP 47989 after sending Wake-on-LAN (default 60)."},
 
 	// Streaming & Guards
 	{Key: "TAILSCALE_AUTH_KEY", Kind: "secret", Default: "", Label: "Tailscale Auth Key", Group: "Streaming", Note: "Reusable or ephemeral Tailscale auth key so the cloud VM joins your tailnet automatically."},
@@ -483,6 +486,15 @@ func validateKeySpecific(key, value string) string {
 		if !isValidHostOrIP(value) {
 			return "must be a valid hostname or IP address"
 		}
+	case "OWN_LAN_IP":
+		if strings.HasPrefix(value, "-") {
+			return "must not start with '-'"
+		}
+		if !isValidHostOrIP(value) {
+			return "must be a valid LAN IP address or hostname"
+		}
+	case "OWN_MAC":
+		return ValidateMAC(value)
 	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
 		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
 			return ""
@@ -497,6 +509,31 @@ func validateKeySpecific(key, value string) string {
 		if strings.HasPrefix(value, "-") {
 			return "must not start with '-'"
 		}
+	}
+	return ""
+}
+
+// ValidateMAC validates an optional 6-byte Ethernet MAC address in colon
+// (AA:BB:CC:DD:EE:FF) or hyphen (AA-BB-CC-DD-EE-FF) notation.
+func ValidateMAC(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) != 17 {
+		return "must be a 6-byte Ethernet MAC address in colon or hyphen notation (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
+	}
+	sep := raw[2]
+	if sep != ':' && sep != '-' {
+		return "must be a 6-byte Ethernet MAC address in colon or hyphen notation (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
+	}
+	for _, idx := range []int{5, 8, 11, 14} {
+		if raw[idx] != sep {
+			return "must be a 6-byte Ethernet MAC address in colon or hyphen notation (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
+		}
+	}
+	hw, err := net.ParseMAC(raw)
+	if err != nil || len(hw) != 6 {
+		return "must be a 6-byte Ethernet MAC address in colon or hyphen notation (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
 	}
 	return ""
 }

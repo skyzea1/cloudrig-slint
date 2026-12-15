@@ -248,6 +248,7 @@ pub struct WindowsSettings {
 #[derive(Debug, Clone)]
 pub struct OwnPcSettings {
     pub host: String,
+    pub lan_ip: String,
     pub mac: String,
 }
 
@@ -336,6 +337,7 @@ pub fn serialize_windows_settings(s: &WindowsSettings) -> Vec<(String, String)> 
 pub fn serialize_own_pc_settings(s: &OwnPcSettings) -> Vec<(String, String)> {
     vec![
         ("OWN_HOST".into(), s.host.trim().into()),
+        ("OWN_LAN_IP".into(), s.lan_ip.trim().into()),
         ("OWN_MAC".into(), s.mac.trim().into()),
     ]
 }
@@ -405,7 +407,7 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(37);
+    let mut entries = Vec::with_capacity(38);
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -617,12 +619,14 @@ mod tests {
 
         let own = serialize_own_pc_settings(&OwnPcSettings {
             host: " 192.168.1.50 ".into(),
+            lan_ip: " 192.168.1.51 ".into(),
             mac: " AA:BB:CC:DD:EE:FF ".into(),
         });
         assert_eq!(
             own,
             vec![
                 ("OWN_HOST".into(), "192.168.1.50".into()),
+                ("OWN_LAN_IP".into(), "192.168.1.51".into()),
                 ("OWN_MAC".into(), "AA:BB:CC:DD:EE:FF".into()),
             ]
         );
@@ -721,6 +725,7 @@ mod tests {
             },
             own_pc: OwnPcSettings {
                 host: " pc.local ".into(),
+                lan_ip: " 192.168.1.50 ".into(),
                 mac: " 00:11:22:33:44:55 ".into(),
             },
             streaming: StreamingSettings {
@@ -769,6 +774,7 @@ mod tests {
                 ("WIN_DD_IMAGE_URL".into(), "https://img".into()),
                 ("WIN_PASSWORD".into(), "pw".into()),
                 ("OWN_HOST".into(), "pc.local".into()),
+                ("OWN_LAN_IP".into(), "192.168.1.50".into()),
                 ("OWN_MAC".into(), "00:11:22:33:44:55".into()),
                 ("TAILSCALE_AUTH_KEY".into(), "ts".into()),
                 ("TAILSCALE_HOSTNAME".into(), "host".into()),

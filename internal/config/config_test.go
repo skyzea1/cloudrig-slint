@@ -566,3 +566,94 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
 	}
 }
+
+func TestValidateOwnPCSettings(t *testing.T) {
+	validCases := [][2]string{
+		{"OWN_MAC", ""},
+		{"OWN_MAC", "AA:BB:CC:DD:EE:FF"},
+		{"OWN_MAC", "aa:bb:cc:dd:ee:ff"},
+		{"OWN_MAC", "00-11-22-33-44-55"},
+		{"OWN_MAC", "Aa-Bb-Cc-Dd-Ee-Ff"},
+		{"OWN_LAN_IP", ""},
+		{"OWN_LAN_IP", "192.168.1.50"},
+		{"OWN_LAN_IP", "fd00::10"},
+		{"OWN_LAN_IP", "[fd00::10]"},
+		{"OWN_LAN_IP", "home-pc.local"},
+		{"OWN_WOL_TIMEOUT_SEC", "60"},
+		{"OWN_WOL_TIMEOUT_SEC", "1"},
+		{"OWN_WOL_TIMEOUT_SEC", "600"},
+	}
+	for _, tc := range validCases {
+		if msg := Validate(tc[0], tc[1]); msg != "" {
+			t.Errorf("Validate(%q, %q) = %q, want empty", tc[0], tc[1], msg)
+		}
+	}
+
+	invalidCases := [][2]string{
+		{"OWN_MAC", "ZZ:11:22"},
+		{"OWN_MAC", "ZZ:11:22:33:44:55"},
+		{"OWN_MAC", "AA:BB:CC:DD:EE"},
+		{"OWN_MAC", "AA:BB:CC:DD:EE:FF:00:11"},
+		{"OWN_MAC", "AABB.CCDD.EEFF"},
+		{"OWN_MAC", "AABBCCDDEEFF"},
+		{"OWN_MAC", "AA:BB-CC:DD:EE:FF"},
+		{"OWN_MAC", " AA:BB:CC:DD:EE:FF "},
+		{"OWN_LAN_IP", "--help"},
+		{"OWN_LAN_IP", "192.168.1.50;id"},
+		{"OWN_LAN_IP", "bad host"},
+		{"OWN_WOL_TIMEOUT_SEC", "0"},
+		{"OWN_WOL_TIMEOUT_SEC", "601"},
+		{"OWN_WOL_TIMEOUT_SEC", "abc"},
+	}
+	for _, tc := range invalidCases {
+		if msg := Validate(tc[0], tc[1]); msg == "" {
+			t.Errorf("Validate(%q, %q) = empty, want validation error", tc[0], tc[1])
+		}
+	}
+}
+
+func TestSetInvalidOwnMACLeavesEnvUnchanged(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+	if err := env.SetBatch([][2]string{
+		{"OWN_HOST", "my-pc.ts.net"},
+		{"OWN_LAN_IP", "192.168.1.50"},
+		{"OWN_MAC", "AA:BB:CC:DD:EE:FF"},
+	}); err != nil {
+		t.Fatalf("seed valid Own PC config: %v", err)
+	}
+	before, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read seeded .env: %v", err)
+	}
+
+	if err := env.Set("OWN_MAC", "ZZ:11:22"); err == nil {
+		t.Fatalf("expected Set(OWN_MAC, ZZ:11:22) to fail")
+	}
+	if err := env.SetBatch([][2]string{
+		{"OWN_HOST", "other-pc.ts.net"},
+		{"OWN_MAC", "ZZ:11:22"},
+	}); err == nil {
+		t.Fatalf("expected SetBatch with invalid OWN_MAC to fail")
+	}
+
+	after, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read .env after failed saves: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf(".env was modified after invalid OWN_MAC save:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+
+	// Clearing OWN_MAC to empty string succeeds.
+	if err := env.Set("OWN_MAC", ""); err != nil {
+		t.Fatalf("expected clearing OWN_MAC to succeed: %v", err)
+	}
+	reloaded := Load(envPath)
+	if got := reloaded.Get("OWN_MAC"); got != "" {
+		t.Fatalf("reloaded OWN_MAC = %q, want empty", got)
+	}
+	if got := reloaded.Get("OWN_WOL_TIMEOUT_SEC"); got != "60" {
+		t.Fatalf("default OWN_WOL_TIMEOUT_SEC = %q, want 60", got)
+	}
+}
