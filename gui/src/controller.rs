@@ -2115,6 +2115,7 @@ impl AppController {
             BackendEvent::BackendChecked {
                 available,
                 bin_path,
+                error,
             } => {
                 self.backend_ok = available;
                 self.backend_bin_path = bin_path;
@@ -2124,9 +2125,11 @@ impl AppController {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
                     state.set_banner_ok(false);
-                    state.set_banner_text(
-                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
-                    );
+                    let banner_msg = error.clone().unwrap_or_else(|| {
+                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH."
+                            .to_string()
+                    });
+                    state.set_banner_text(banner_msg.into());
                 } else {
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
@@ -2145,13 +2148,23 @@ impl AppController {
                     }
                 }
                 let startup_level = if self.backend_ok { "ui" } else { "error" };
-                let startup_msg = format!(
-                    "CloudRig {} started (provider={}, backend={}, bin={})",
-                    APP_VERSION,
-                    self.provider.short_label(),
-                    if self.backend_ok { "ready" } else { "missing" },
-                    self.backend_bin_path
-                );
+                let startup_msg = if let Some(err) = error {
+                    format!(
+                        "CloudRig {} started (provider={}, backend=incompatible, bin={}): {}",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        self.backend_bin_path,
+                        err
+                    )
+                } else {
+                    format!(
+                        "CloudRig {} started (provider={}, backend={}, bin={})",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        if self.backend_ok { "ready" } else { "missing" },
+                        self.backend_bin_path
+                    )
+                };
                 logs_dirty |= self.append_ui_log(startup_level, startup_msg);
             }
             BackendEvent::ClipboardCopied {
@@ -9898,6 +9911,42 @@ exit /b 0\r\n",
             assert!(
                 state.get_windows_dirty(),
                 "dirty flag remains true after failed save"
+            );
+        });
+    }
+
+    #[test]
+    fn backend_checked_contract_mismatch_sets_backend_ok_false_and_shows_banner() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            ctrl.backend_ok = true;
+            state.set_backend_ok(true);
+            ctrl.cloud_syncing = true;
+            state.set_cloud_syncing(true);
+
+            let mismatch = "Incompatible cloudrig CLI binary (/usr/local/bin/cloudrig): events_version=99 does not match GUI expected events_version=6. Rebuild or reinstall matching CLI and GUI binaries.";
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BackendChecked {
+                    available: false,
+                    bin_path: "/usr/local/bin/cloudrig".into(),
+                    error: Some(mismatch.into()),
+                },
+            );
+
+            assert!(!ctrl.backend_ok);
+            assert!(!state.get_backend_ok());
+            assert!(!ctrl.cloud_syncing);
+            assert!(!state.get_cloud_syncing());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state
+                    .get_banner_text()
+                    .as_str()
+                    .contains("events_version=99"),
+                "banner should show explicit mismatch error, got: {}",
+                state.get_banner_text()
             );
         });
     }

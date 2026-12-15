@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+#[cfg(test)]
+mod contract_tests;
 mod controller;
 mod regions;
 mod settings;

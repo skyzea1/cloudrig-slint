@@ -99,15 +99,17 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "own":
 		return handleOwn(ctx, env, rest, out)
 	case "status":
+		subArgs := append([]string{"status"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return awsHandler(ctx, env, []string{"status"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return gcpHandler(ctx, env, []string{"status"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "open":
+		subArgs := append([]string{"open"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return awsHandler(ctx, env, []string{"open"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return gcpHandler(ctx, env, []string{"open"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "stop":
 		subArgs := append([]string{"stop"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {

@@ -1,0 +1,7 @@
+{
+  "CLOUD_PROVIDER": "gcp",
+  "GAME_RES": "auto",
+  "GCP_INSTANCE_NAME": "cloudrig-gcp-l4",
+  "GCP_PROJECT": "demo-proj",
+  "GCP_ZONE": "asia-southeast1-b"
+}

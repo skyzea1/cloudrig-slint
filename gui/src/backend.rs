@@ -1,4 +1,6 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{
+    BackendEvent, ContractPayload, ErrorRecovery, NdjsonEvent, Provider, EXPECTED_EVENTS_VERSION,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -208,32 +210,79 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
+/// Bounded timeout for the startup `--contract` handshake.
+const CONTRACT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn check_backend_contract(bin: &Path) -> Result<ContractPayload, String> {
+    let mut cmd = hidden_command(bin);
+    cmd.arg("--contract");
+    let out = match run_command_with_timeout(cmd, CONTRACT_HANDSHAKE_TIMEOUT) {
+        Ok(out) => out,
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("os error 2")
+                || lower.contains("cannot find the file")
+            {
+                return Err(
+                    "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".to_string(),
+                );
+            }
+            return Err(format!(
+                "Failed to run backend contract handshake ({}): {err}",
+                bin.display()
+            ));
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let clean = extract_clean_stderr(&stderr);
+        let detail = if clean.is_empty() {
+            format!("exit status {}", out.status)
+        } else {
+            clean
+        };
+        return Err(format!(
+            "Incompatible cloudrig CLI binary ({}): `--contract` failed ({detail}). Rebuild or reinstall matching CLI and GUI binaries.",
+            bin.display()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let contract: ContractPayload = serde_json::from_str(stdout.trim()).map_err(|e| {
+        format!(
+            "Incompatible cloudrig CLI binary ({}): invalid `--contract` JSON (expected events_version={EXPECTED_EVENTS_VERSION}): {e}",
+            bin.display()
+        )
+    })?;
+    if contract.events_version != EXPECTED_EVENTS_VERSION {
+        return Err(format!(
+            "Incompatible cloudrig CLI binary ({}): events_version={} does not match GUI expected events_version={EXPECTED_EVENTS_VERSION}. Rebuild or reinstall matching CLI and GUI binaries.",
+            bin.display(),
+            contract.events_version
+        ));
+    }
+    Ok(contract)
+}
+
 #[allow(dead_code)]
 pub fn backend_is_available() -> bool {
     let bin = find_backend();
-    hidden_command(&bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    check_backend_contract(&bin).is_ok()
 }
 
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         let bin = find_backend();
         let bin_path = bin.display().to_string();
-        let available = hidden_command(&bin)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let (available, error) = match check_backend_contract(&bin) {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
         let _ = tx.send(BackendEvent::BackendChecked {
             available,
             bin_path,
+            error,
         });
     });
 }
@@ -2795,5 +2844,88 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn check_backend_contract_reports_missing_binary() {
+        let missing = PathBuf::from("/nonexistent/cloudrig-missing-binary-for-test");
+        let err = check_backend_contract(&missing).expect_err("missing binary must fail");
+        assert!(
+            err.contains("not found"),
+            "expected not found error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_temp_contract_script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cloudrig-contract-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("cloudrig");
+        std::fs::write(&script, body).expect("write mock cloudrig script");
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_accepts_matching_events_version() {
+        let script = write_temp_contract_script(
+            "match",
+            &format!(
+                "#!/bin/sh\necho '{{\"events_version\":{EXPECTED_EVENTS_VERSION},\"commands\":[]}}'\n"
+            ),
+        );
+        let payload = check_backend_contract(&script).expect("matching contract should succeed");
+        assert_eq!(payload.events_version, EXPECTED_EVENTS_VERSION);
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_rejects_mismatched_events_version() {
+        let script = write_temp_contract_script(
+            "mismatch",
+            "#!/bin/sh\necho '{\"events_version\":99,\"commands\":[]}'\n",
+        );
+        let err = check_backend_contract(&script).expect_err("mismatched version must fail");
+        assert!(
+            err.contains("events_version=99"),
+            "error should report backend version, got: {err}"
+        );
+        assert!(
+            err.contains(&format!("events_version={EXPECTED_EVENTS_VERSION}")),
+            "error should report expected version, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_backend_contract_rejects_invalid_json_and_nonzero_exit() {
+        let invalid = write_temp_contract_script("invalid", "#!/bin/sh\necho 'not-json'\n");
+        let err = check_backend_contract(&invalid).expect_err("invalid JSON must fail");
+        assert!(
+            err.contains("invalid `--contract` JSON"),
+            "expected invalid JSON error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(invalid.parent().unwrap());
+
+        let failing = write_temp_contract_script(
+            "failing",
+            "#!/bin/sh\necho 'unknown flag --contract' >&2\nexit 1\n",
+        );
+        let err = check_backend_contract(&failing).expect_err("non-zero exit must fail");
+        assert!(
+            err.contains("`--contract` failed"),
+            "expected contract failed error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(failing.parent().unwrap());
     }
 }
