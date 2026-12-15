@@ -213,18 +213,23 @@ pub fn find_backend() -> PathBuf {
 /// Bounded timeout for the startup `--contract` handshake.
 const CONTRACT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn is_missing_binary_spawn_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("no such file")
+        || lower.contains("os error 2")
+        || lower.contains("os error 3")
+        || lower.contains("cannot find the file")
+        || lower.contains("cannot find the path")
+}
+
 pub fn check_backend_contract(bin: &Path) -> Result<ContractPayload, String> {
     let mut cmd = hidden_command(bin);
     cmd.arg("--contract");
     let out = match run_command_with_timeout(cmd, CONTRACT_HANDSHAKE_TIMEOUT) {
         Ok(out) => out,
         Err(err) => {
-            let lower = err.to_ascii_lowercase();
-            if lower.contains("not found")
-                || lower.contains("no such file")
-                || lower.contains("os error 2")
-                || lower.contains("cannot find the file")
-            {
+            if is_missing_binary_spawn_error(&err) {
                 return Err(
                     "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".to_string(),
                 );
@@ -2847,12 +2852,41 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
     }
 
     #[test]
+    fn is_missing_binary_spawn_error_matches_unix_and_windows_not_found_errors() {
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: No such file or directory (os error 2)"
+        ));
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: The system cannot find the file specified. (os error 2)"
+        ));
+        assert!(is_missing_binary_spawn_error(
+            "spawn backend: The system cannot find the path specified. (os error 3)"
+        ));
+        assert!(!is_missing_binary_spawn_error(
+            "spawn backend: Permission denied (os error 13)"
+        ));
+        assert!(!is_missing_binary_spawn_error(
+            "command timed out after 10s"
+        ));
+    }
+
+    #[test]
     fn check_backend_contract_reports_missing_binary() {
-        let missing = PathBuf::from("/nonexistent/cloudrig-missing-binary-for-test");
-        let err = check_backend_contract(&missing).expect_err("missing binary must fail");
+        // Missing parent directory triggers ERROR_PATH_NOT_FOUND (os error 3) on Windows
+        // and ENOENT (os error 2) on Unix.
+        let missing_dir = PathBuf::from("/nonexistent/cloudrig-missing-binary-for-test");
+        let err = check_backend_contract(&missing_dir).expect_err("missing binary must fail");
         assert!(
             err.contains("not found"),
-            "expected not found error, got: {err}"
+            "expected not found error for missing dir, got: {err}"
+        );
+
+        // Missing file in an existing directory triggers ERROR_FILE_NOT_FOUND (os error 2) on Windows.
+        let missing_file = std::env::temp_dir().join("cloudrig-missing-binary-for-test.exe");
+        let err = check_backend_contract(&missing_file).expect_err("missing binary must fail");
+        assert!(
+            err.contains("not found"),
+            "expected not found error for missing file, got: {err}"
         );
     }
 
