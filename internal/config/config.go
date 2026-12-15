@@ -702,3 +702,19 @@ func (e *Env) EnsureProvisioningCredentials(needWinPassword bool) error {
 	}
 	return nil
 }
+
+// ValidateSafetySettings validates GAME_IDLE_MIN and GAME_MAX_SESSION_HOURS
+// when set to non-blank values.
+func (e *Env) ValidateSafetySettings() error {
+	if e == nil {
+		return fmt.Errorf("config env is nil")
+	}
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if val := strings.TrimSpace(e.Get(key)); val != "" {
+			if msg := Validate(key, val); msg != "" {
+				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+			}
+		}
+	}
+	return nil
+}

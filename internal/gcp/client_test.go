@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
@@ -998,8 +999,8 @@ func TestHelpers(t *testing.T) {
 	if got := shortName("https://compute.googleapis.com/compute/v1/projects/p/zones/z/machineTypes/g2-standard-4"); got != "g2-standard-4" {
 		t.Fatalf("shortName got %q, want g2-standard-4", got)
 	}
-	if got := GamesDiskName("cloudrig-box"); got != "cloudrig-box-games" {
-		t.Fatalf("GamesDiskName got %q", got)
+	if got := cloudutil.GamesStorageName("cloudrig-box"); got != "cloudrig-box-games" {
+		t.Fatalf("GamesStorageName got %q", got)
 	}
 	if got := SchedulePolicyName("cloudrig-box"); got != "cloudrig-box-daily-stop" {
 		t.Fatalf("SchedulePolicyName got %q", got)
@@ -1536,7 +1537,7 @@ func newFakeGCPServer(t *testing.T, opts fakeGCPOpts) (*httptest.Server, *fakeGC
 		disksPresent: make(map[string]bool),
 	}
 	if opts.existingDiskZone != "" {
-		st.disksPresent[opts.existingDiskZone+"/"+GamesDiskName(opts.instanceName)] = true
+		st.disksPresent[opts.existingDiskZone+"/"+cloudutil.GamesStorageName(opts.instanceName)] = true
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
