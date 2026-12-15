@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CloudRig Ubuntu LTS GPU VM Bootstrap Script (NVIDIA + X11/DFP-0 + Sunshine + Tailscale + Steam + Watchdog)
-set -euo pipefail
+set -Eeuo pipefail
 
 LOG="/var/log/cloudrig-bootstrap.log"
 (umask 077 && touch "$LOG")
@@ -18,6 +18,57 @@ if [ -f "$READY_FILE" ]; then
 fi
 
 echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"
+
+FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
+rm -f "$FAILED_FILE"
+
+CURRENT_STEP="init"
+CURRENT_INDEX=0
+CURRENT_TOTAL=8
+CURRENT_ERROR=""
+
+emit_stage() {
+  local id="$1" idx="$2" total="$3" state="$4" msg="$5"
+  msg="${msg//$'\r'/ }"
+  msg="${msg//$'\n'/ }"
+  echo "[cloudrig:stage] id=${id} index=${idx} total=${total} state=${state} msg=${msg}"
+}
+
+begin_stage() {
+  CURRENT_STEP="$1"
+  CURRENT_INDEX="$2"
+  CURRENT_TOTAL="$3"
+  CURRENT_ERROR=""
+  emit_stage "$1" "$2" "$3" "running" "$4"
+}
+
+on_bootstrap_err() {
+  local rc="${1:-1}"
+  local line="${2:-0}"
+  trap - ERR
+  local step="${CURRENT_STEP:-unknown}"
+  local idx="${CURRENT_INDEX:-0}"
+  local total="${CURRENT_TOTAL:-8}"
+  local msg="${CURRENT_ERROR:-Command failed at line ${line} (exit code ${rc})}"
+  msg="${msg//$'\r'/ }"
+  msg="${msg//$'\n'/ }"
+  mkdir -p "$(dirname "$FAILED_FILE")"
+  cat << FAIL_EOF > "$FAILED_FILE"
+timestamp=$(date -u +%FT%TZ)
+step=${step}
+index=${idx}
+total=${total}
+exit_code=${rc}
+error=${msg}
+FAIL_EOF
+  chmod 0644 "$FAILED_FILE" 2>/dev/null || true
+  rm -f "$READY_FILE" /var/run/cloudrig-ready
+  emit_stage "$step" "$idx" "$total" "failed" "$msg"
+  echo "[cloudrig] Bootstrap failed: step=${step} exit_code=${rc} error=${msg}"
+  exit "$rc"
+}
+
+trap 'on_bootstrap_err $? $LINENO' ERR
 
 TS_AUTH_KEY="${CLOUDRIG_TS_AUTH_KEY:-}"
 TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
@@ -79,37 +130,48 @@ run_tailscale_up() {
 }
 
 # 1. Install Tailscale FIRST so private VPN & SSH come online within ~1 minute
+begin_stage "tailscale" 1 8 "Installing Tailscale VPN"
 echo "[cloudrig] [1/8] Installing Tailscale VPN..."
 apt-get update -y
 apt-get install -y --no-install-recommends curl wget ca-certificates gnupg lsb-release jq
 if ! command -v tailscale >/dev/null 2>&1; then
+  CURRENT_ERROR="Failed to install Tailscale package"
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
 if [ -n "$TS_AUTH_KEY" ]; then
-  if ! run_tailscale_up; then
-    echo "[cloudrig] [WARN] tailscale up failed — verify TAILSCALE_AUTH_KEY is reusable and not expired"
-  fi
+  CURRENT_ERROR="Tailscale join failed -- verify TAILSCALE_AUTH_KEY is reusable and not expired"
+  run_tailscale_up
+  CURRENT_ERROR=""
+  emit_stage "tailscale" 1 8 "ok" "Tailscale VPN connected"
 else
   echo "[cloudrig] [WARN] CLOUDRIG_TS_AUTH_KEY is empty — skipping Tailscale auto-join"
+  emit_stage "tailscale" 1 8 "warn" "CLOUDRIG_TS_AUTH_KEY is empty -- skipped Tailscale auto-join"
 fi
 
 # 2. Desktop, audio, and system packages
+begin_stage "desktop-audio" 2 8 "Installing desktop, audio, and system packages"
 echo "[cloudrig] [2/8] Installing desktop, audio, and system packages..."
 dpkg --add-architecture i386 || true
+CURRENT_ERROR="Failed to install desktop and audio packages"
 apt-get install -y --no-install-recommends \
   xorg x11-xserver-utils xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
+emit_stage "desktop-audio" 2 8 "ok" "Desktop and audio packages installed"
 
-# 2. Create gaming user if missing (restricted to non-root desktop/streaming groups)
-echo "[cloudrig] [2/8] Configuring gamer user..."
+# 3. Create gaming user if missing (restricted to non-root desktop/streaming groups)
+begin_stage "gamer-user" 3 8 "Configuring gamer user and log permissions"
+echo "[cloudrig] [3/8] Configuring gamer user..."
 if ! id -u gamer >/dev/null 2>&1; then
+  CURRENT_ERROR="Failed to create gamer user"
   useradd -m -s /bin/bash -G video,audio,render,input gamer
 fi
 # Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
 chown root:gamer "$LOG" && chmod 0640 "$LOG"
+emit_stage "gamer-user" 3 8 "ok" "Gamer user and permissions configured"
 
-# 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
-echo "[cloudrig] [3/8] Checking for persistent games disk..."
+# 4. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
+begin_stage "games-disk" 4 8 "Checking for persistent games disk"
+echo "[cloudrig] [4/8] Checking for persistent games disk..."
 GAMES_DEV=""
 for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
   if [ -b "$candidate" ]; then
@@ -117,29 +179,50 @@ for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
     break
   fi
 done
+GAMES_DISK_WARN=""
 if [ -n "$GAMES_DEV" ]; then
   if ! blkid "$GAMES_DEV" >/dev/null 2>&1; then
     echo "[cloudrig] Formatting new persistent games disk $GAMES_DEV as ext4..."
-    mkfs.ext4 -F "$GAMES_DEV"
+    if ! mkfs.ext4 -F "$GAMES_DEV"; then
+      GAMES_DISK_WARN="Failed to format persistent games disk"
+    fi
   fi
   mkdir -p /home/gamer/Games
-  mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games || true
-  # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
-  resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
-  chown -R gamer:gamer /home/gamer/Games
-  if ! grep -q "/home/gamer/Games" /etc/fstab; then
-    echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  if [ -z "$GAMES_DISK_WARN" ]; then
+    if ! mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games; then
+      GAMES_DISK_WARN="Failed to mount persistent games disk"
+    else
+      # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
+      if ! resize2fs "$GAMES_DEV" >/dev/null 2>&1; then
+        GAMES_DISK_WARN="Mounted persistent games disk but online resize2fs failed"
+      fi
+      chown -R gamer:gamer /home/gamer/Games
+      if ! grep -q "/home/gamer/Games" /etc/fstab; then
+        echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+      fi
+      echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games"
+    fi
   fi
-  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games"
+fi
+if [ -n "$GAMES_DISK_WARN" ]; then
+  echo "[cloudrig] [WARN] $GAMES_DISK_WARN"
+  emit_stage "games-disk" 4 8 "warn" "$GAMES_DISK_WARN"
+elif [ -n "$GAMES_DEV" ]; then
+  emit_stage "games-disk" 4 8 "ok" "Persistent games disk mounted at /home/gamer/Games"
+else
+  emit_stage "games-disk" 4 8 "ok" "No secondary games disk attached"
 fi
 
-# 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)
-echo "[cloudrig] [4/8] Configuring NVIDIA desktop driver and headless virtual display..."
+# 5. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)
+begin_stage "nvidia-display" 5 8 "Configuring NVIDIA desktop driver and headless virtual display"
+echo "[cloudrig] [5/8] Configuring NVIDIA desktop driver and headless virtual display..."
 NEED_REBOOT=0
 if lspci | grep -qi nvidia; then
   if ! command -v nvidia-smi >/dev/null 2>&1; then
     echo "[cloudrig] Installing full NVIDIA desktop graphics driver (nvidia-driver-550)..."
+    CURRENT_ERROR="NVIDIA desktop driver installation failed (nvidia-driver-550)"
     apt-get install -y nvidia-driver-550 libnvidia-gl-550:i386 || apt-get install -y nvidia-driver-550
+    CURRENT_ERROR=""
     NEED_REBOOT=1
   fi
 
@@ -211,22 +294,32 @@ autologin-user-timeout=0
 user-session=xfce
 LDM_EOF
 systemctl enable lightdm || true
-
-# 5. Re-verify Tailscale connection before installing Sunshine
-echo "[cloudrig] [5/8] Verifying Tailscale VPN connection..."
-if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
-  run_tailscale_up || echo "[cloudrig] [WARN] Tailscale still offline"
-fi
+emit_stage "nvidia-display" 5 8 "ok" "NVIDIA driver and headless virtual display configured"
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service
+begin_stage "sunshine" 6 8 "Installing Sunshine streaming server"
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
+if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
+  CURRENT_ERROR="Tailscale VPN went offline before Sunshine setup"
+  run_tailscale_up
+  CURRENT_ERROR=""
+fi
 if ! command -v sunshine >/dev/null 2>&1; then
   SUNSHINE_DEB="/tmp/sunshine.deb"
-  curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true
-  if [ -s "$SUNSHINE_DEB" ]; then
-    apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
-    rm -f "$SUNSHINE_DEB"
+  CURRENT_ERROR="Download failed for sunshine"
+  curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB"
+  if [ ! -s "$SUNSHINE_DEB" ]; then
+    CURRENT_ERROR="Downloaded Sunshine package is missing or empty"
+    false
   fi
+  CURRENT_ERROR="Failed to install Sunshine package"
+  apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  rm -f "$SUNSHINE_DEB"
+  if ! command -v sunshine >/dev/null 2>&1; then
+    CURRENT_ERROR="Sunshine binary missing after package installation"
+    false
+  fi
+  CURRENT_ERROR=""
 fi
 
 if command -v sunshine >/dev/null 2>&1; then
@@ -289,7 +382,9 @@ SUNCONF_EOF
   # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
   # runuser avoids intermediate shell parsing/quoting issues.
   if [ -n "$SUNSHINE_PASS" ]; then
-    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
+    CURRENT_ERROR="Sunshine credential configuration failed"
+    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1
+    CURRENT_ERROR=""
   else
     echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
   fi
@@ -317,17 +412,29 @@ WantedBy=multi-user.target
 SUN_EOF
   systemctl daemon-reload
   systemctl enable cloudrig-sunshine.service
+  emit_stage "sunshine" 6 8 "ok" "Sunshine streaming server configured"
 fi
 
-# 7. Install Steam
+# 7. Install Steam (optional -- non-blocking warning on failure)
+begin_stage "steam" 7 8 "Installing Steam client"
 echo "[cloudrig] [7/8] Installing Steam..."
+STEAM_WARN=""
 if ! command -v steam >/dev/null 2>&1; then
-  echo steam steam/question select "I AGREE" | debconf-set-selections
-  echo steam steam/license note '' | debconf-set-selections
-  apt-get install -y steam-installer || true
+  echo steam steam/question select "I AGREE" | debconf-set-selections || true
+  echo steam steam/license note '' | debconf-set-selections || true
+  if ! apt-get install -y steam-installer; then
+    STEAM_WARN="Steam install failed (optional)"
+  fi
+fi
+if [ -n "$STEAM_WARN" ]; then
+  echo "[cloudrig] [WARN] $STEAM_WARN"
+  emit_stage "steam" 7 8 "warn" "$STEAM_WARN"
+else
+  emit_stage "steam" 7 8 "ok" "Steam client installed"
 fi
 
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
+begin_stage "watchdog" 8 8 "Installing 3-signal idle and session cost watchdog"
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
 cat << CONF_EOF > /etc/cloudrig-watchdog.conf
 IDLE_LIMIT='${IDLE_MIN}'
@@ -506,7 +613,10 @@ TMR_EOF
 
 systemctl daemon-reload
 systemctl enable --now cloudrig-watchdog.timer
+emit_stage "watchdog" 8 8 "ok" "Idle and session watchdog installed"
 
+trap - ERR
+rm -f "$FAILED_FILE"
 mkdir -p "$(dirname "$READY_FILE")"
 touch "$READY_FILE"
 touch /var/run/cloudrig-ready

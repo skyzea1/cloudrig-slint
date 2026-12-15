@@ -16,16 +16,16 @@ func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
 	if winTarget != "Administrator@100.64.0.10" {
 		t.Fatalf("windows SSH target = %q, want Administrator@100.64.0.10", winTarget)
 	}
-	if !strings.Contains(winCmd, `C:\cloudrig-ready`) || !strings.Contains(winCmd, `C:\cloudrig-bootstrap.log`) {
-		t.Fatalf("windows SSH cmd missing Windows paths: %s", winCmd)
+	if !strings.Contains(winCmd, `C:\cloudrig-failed`) || !strings.Contains(winCmd, `C:\cloudrig-ready`) || !strings.Contains(winCmd, `C:\cloudrig-bootstrap.log`) || !strings.Contains(winCmd, `[cloudrig:stage]`) {
+		t.Fatalf("windows SSH cmd missing Windows paths or stage extraction: %s", winCmd)
 	}
 
 	linTarget, linCmd := buildBootstrapLogSSHSpec("100.64.0.10", "linux")
 	if linTarget != "gamer@100.64.0.10" {
 		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
 	}
-	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
-		t.Fatalf("linux SSH cmd missing Linux paths: %s", linCmd)
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") || !strings.Contains(linCmd, "[cloudrig:stage]") {
+		t.Fatalf("linux SSH cmd missing Linux paths or stage extraction: %s", linCmd)
 	}
 }
 
@@ -189,14 +189,16 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
+	failedFile := filepath.Join(tmpDir, "lib-failed")
 	persistent := filepath.Join(tmpDir, "lib-ready")
 	legacy := filepath.Join(tmpDir, "run-ready")
 	logFile := filepath.Join(tmpDir, "bootstrap.log")
-	if err := os.WriteFile(logFile, []byte("[cloudrig] ok\n"), 0o600); err != nil {
+	if err := os.WriteFile(logFile, []byte("[cloudrig:stage] id=tailscale index=1 total=8 state=ok msg=Tailscale VPN connected\n[cloudrig] ok\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-ready", persistent)
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failedFile)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/lib/cloudrig/cloudrig-ready", persistent)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
 
@@ -234,5 +236,21 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
+	}
+
+	// Failed marker takes precedence and includes structured failure metadata
+	if err := os.WriteFile(failedFile, []byte("step=sunshine\nindex=6\ntotal=8\nexit_code=22\nerror=Download failed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	bs := parseBootstrapLogOutput("100.64.0.10", string(out))
+	if !bs.Failed || bs.Ready || bs.OverallState != "failed" {
+		t.Fatalf("expected failed status from cloudrig-failed marker, got ready=%v failed=%v overall=%q", bs.Ready, bs.Failed, bs.OverallState)
+	}
+	if bs.FailureReason != "Download failed" {
+		t.Fatalf("FailureReason = %q, want Download failed", bs.FailureReason)
 	}
 }
