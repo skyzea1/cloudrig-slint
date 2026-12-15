@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	maxGCPResponseBytes    = 8 << 20 // 8 MiB
-	defaultOpTimeout       = 15 * time.Minute
-	managedByLabelValue    = "cloudrig-slint"
-	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+	maxGCPResponseBytes      = 8 << 20 // 8 MiB
+	maxAggregatedLookupPages = 10
+	defaultOpTimeout         = 15 * time.Minute
+	managedByLabelValue      = "cloudrig-slint"
+	tailscaleRemoteAddress   = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 
 	// Explicit Compute Engine partial-response field projections matching the
 	// exact JSON fields decoded by each caller.
@@ -34,10 +35,14 @@ const (
 	fieldsItemsNameOnly              = "items(name)"
 	fieldsOperation                  = "name,status,error(errors(code,message))"
 	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsAggregatedInstanceStatus   = "items/*/instances(" + fieldsInstanceStatus + "),nextPageToken"
+	fieldsAggregatedInstanceName     = "items/*/instances(name),nextPageToken"
 	fieldsSerialPortOutput           = "contents"
 	fieldsAggregatedInstances        = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsZoneInstances              = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsAggregatedDisks            = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsAggregatedDiskSize         = "items/*/disks(name,sizeGb),nextPageToken"
+	fieldsAggregatedDiskName         = "items/*/disks(name),nextPageToken"
 	fieldsZoneDisks                  = "items(name,sizeGb,type,status,users)"
 	fieldsFirewallsList              = "items(name,network,allowed(IPProtocol,ports))"
 	fieldsAcceleratorType            = "name,description,maximumCardsPerInstance"
@@ -176,22 +181,186 @@ func selectSingleZone(resourceKind, name, region string, zones []string) (string
 	return "", false, fmt.Errorf("multiple GCP %ss named %q found across zones (%s); pass --zone or set GCP_ZONE to disambiguate", resourceKind, name, strings.Join(unique, ", "))
 }
 
+type aggregatedInstanceMatch struct {
+	zone     string
+	instance gceInstanceResp
+}
+
+type aggregatedDiskMatch struct {
+	zone string
+	disk gceDiskResp
+}
+
+func (c *Client) findAggregatedInstances(ctx context.Context, name, fields string) ([]aggregatedInstanceMatch, error) {
+	if err := validateGCPName("instance", name); err != nil {
+		return nil, err
+	}
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(name))
+	byZone := make(map[string]gceInstanceResp)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	for page := 0; page < maxAggregatedLookupPages; page++ {
+		q := url.Values{
+			"filter":     {filter},
+			"fields":     {fields},
+			"maxResults": {"500"},
+		}
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "instances")
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Items map[string]struct {
+				Instances []gceInstanceResp `json:"instances"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			return nil, err
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.Instances {
+				if it.Name != name {
+					continue
+				}
+				if _, exists := byZone[zone]; !exists {
+					byZone[zone] = it
+				}
+			}
+		}
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+	matches := make([]aggregatedInstanceMatch, 0, len(byZone))
+	for zone, inst := range byZone {
+		matches = append(matches, aggregatedInstanceMatch{zone: zone, instance: inst})
+	}
+	slices.SortFunc(matches, func(a, b aggregatedInstanceMatch) int {
+		return cmp.Compare(a.zone, b.zone)
+	})
+	return matches, nil
+}
+
+func (c *Client) lookupAggregatedInstance(ctx context.Context, name, fields string) (gceInstanceResp, string, bool, error) {
+	matches, err := c.findAggregatedInstances(ctx, name, fields)
+	if err != nil {
+		return gceInstanceResp{}, "", false, err
+	}
+	zones := make([]string, 0, len(matches))
+	byZone := make(map[string]gceInstanceResp, len(matches))
+	for _, m := range matches {
+		zones = append(zones, m.zone)
+		byZone[m.zone] = m.instance
+	}
+	zone, found, err := selectSingleZone("instance", name, c.Region, zones)
+	if err != nil || !found {
+		return gceInstanceResp{}, "", found, err
+	}
+	return byZone[zone], zone, true, nil
+}
+
+func (c *Client) findAggregatedDisks(ctx context.Context, diskName, fields string) ([]aggregatedDiskMatch, error) {
+	if err := validateGCPName("disk", diskName); err != nil {
+		return nil, err
+	}
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(diskName))
+	byZone := make(map[string]gceDiskResp)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	for page := 0; page < maxAggregatedLookupPages; page++ {
+		q := url.Values{
+			"filter":     {filter},
+			"fields":     {fields},
+			"maxResults": {"500"},
+		}
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "disks")
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Items map[string]struct {
+				Disks []gceDiskResp `json:"disks"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			return nil, err
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, d := range scoped.Disks {
+				if d.Name != diskName {
+					continue
+				}
+				if _, exists := byZone[zone]; !exists {
+					byZone[zone] = d
+				}
+			}
+		}
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+	matches := make([]aggregatedDiskMatch, 0, len(byZone))
+	for zone, disk := range byZone {
+		matches = append(matches, aggregatedDiskMatch{zone: zone, disk: disk})
+	}
+	slices.SortFunc(matches, func(a, b aggregatedDiskMatch) int {
+		return cmp.Compare(a.zone, b.zone)
+	})
+	return matches, nil
+}
+
+func (c *Client) lookupAggregatedDisk(ctx context.Context, diskName, fields string) (gceDiskResp, string, bool, error) {
+	matches, err := c.findAggregatedDisks(ctx, diskName, fields)
+	if err != nil {
+		return gceDiskResp{}, "", false, err
+	}
+	zones := make([]string, 0, len(matches))
+	byZone := make(map[string]gceDiskResp, len(matches))
+	for _, m := range matches {
+		zones = append(zones, m.zone)
+		byZone[m.zone] = m.disk
+	}
+	zone, found, err := selectSingleZone("disk", diskName, c.Region, zones)
+	if err != nil || !found {
+		return gceDiskResp{}, "", found, err
+	}
+	return byZone[zone], zone, true, nil
+}
+
 func (c *Client) resolveInstanceZone(ctx context.Context, name string) (string, bool, error) {
 	if z := strings.TrimSpace(c.Zone); z != "" {
 		c.Zone = z
 		return z, true, nil
 	}
-	vms, err := c.listAllInstances(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	var matches []string
-	for _, vm := range vms {
-		if vm.Name == name {
-			matches = append(matches, vm.Zone)
-		}
-	}
-	zone, found, err := selectSingleZone("instance", name, c.Region, matches)
+	_, zone, found, err := c.lookupAggregatedInstance(ctx, name, fieldsAggregatedInstanceName)
 	if err != nil || !found {
 		return "", found, err
 	}
@@ -204,17 +373,7 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 		c.Zone = z
 		return z, true, nil
 	}
-	disks, err := c.listAllDisks(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	var matches []string
-	for _, d := range disks {
-		if d.Name == diskName {
-			matches = append(matches, d.Zone)
-		}
-	}
-	zone, found, err := selectSingleZone("disk", diskName, c.Region, matches)
+	_, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskName)
 	if err != nil || !found {
 		return "", found, err
 	}
@@ -576,12 +735,12 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 	}
 
 	var (
-		zones      []string
-		mtZones    map[string]bool
-		accelZones map[string]accelInfo
-		allDisks   []DiskInfo
-		disksErr   error
-		wg         sync.WaitGroup
+		zones        []string
+		mtZones      map[string]bool
+		accelZones   map[string]accelInfo
+		matchedDisks []aggregatedDiskMatch
+		disksErr     error
+		wg           sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
@@ -606,7 +765,7 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			allDisks, disksErr = c.listAllDisks(ctx)
+			matchedDisks, disksErr = c.findAggregatedDisks(ctx, diskName, fieldsAggregatedDiskName)
 		}()
 	}
 	wg.Wait()
@@ -647,9 +806,9 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 
 	existingDiskZone := ""
 	if diskName != "" && disksErr == nil {
-		for _, d := range allDisks {
-			if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
-				existingDiskZone = d.Zone
+		for _, m := range matchedDisks {
+			if m.disk.Name == diskName && m.zone != "" && (region == "" || RegionFromZone(m.zone) == region) {
+				existingDiskZone = m.zone
 				break
 			}
 		}
@@ -705,23 +864,24 @@ func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType
 // ResolveInstanceZone resolves the concrete zone of an existing GCP instance
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, error) {
-	if c.Zone != "" {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
 		return c.Zone, nil
 	}
-	vms, err := c.listAllInstances(ctx)
+	matches, err := c.findAggregatedInstances(ctx, name, fieldsAggregatedInstanceName)
 	if err != nil {
 		return "", err
 	}
 	region := c.EffectiveRegion()
-	for _, vm := range vms {
-		if vm.Name == name && (region == "" || RegionFromZone(vm.Zone) == region) {
-			c.Zone = vm.Zone
+	for _, m := range matches {
+		if m.instance.Name == name && (region == "" || RegionFromZone(m.zone) == region) {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
-	for _, vm := range vms {
-		if vm.Name == name {
-			c.Zone = vm.Zone
+	for _, m := range matches {
+		if m.instance.Name == name {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
@@ -731,23 +891,24 @@ func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, 
 // ResolveDiskZone resolves the concrete zone of an existing GCP persistent disk
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveDiskZone(ctx context.Context, diskName string) (string, error) {
-	if c.Zone != "" {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
 		return c.Zone, nil
 	}
-	disks, err := c.listAllDisks(ctx)
+	matches, err := c.findAggregatedDisks(ctx, diskName, fieldsAggregatedDiskName)
 	if err != nil {
 		return "", err
 	}
 	region := c.EffectiveRegion()
-	for _, d := range disks {
-		if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
-			c.Zone = d.Zone
+	for _, m := range matches {
+		if m.disk.Name == diskName && m.zone != "" && (region == "" || RegionFromZone(m.zone) == region) {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
-	for _, d := range disks {
-		if d.Name == diskName && d.Zone != "" {
-			c.Zone = d.Zone
+	for _, m := range matches {
+		if m.disk.Name == diskName && m.zone != "" {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
@@ -759,37 +920,43 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	if err := validateGCPName("instance", name); err != nil {
 		return nil, err
 	}
-	_, found, err := c.resolveInstanceZone(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return &InstanceStatus{
-			Provider: "gcp",
-			Exists:   false,
-			Name:     name,
-			Project:  c.Project,
-			Zone:     "",
-			Status:   "NOT_FOUND",
-		}, nil
-	}
-	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
-	if err != nil {
-		return nil, err
-	}
 	var inst gceInstanceResp
-	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &inst); err != nil {
-		if IsNotFound(err) {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
+		reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &inst); err != nil {
+			if IsNotFound(err) {
+				return &InstanceStatus{
+					Provider: "gcp",
+					Exists:   false,
+					Name:     name,
+					Project:  c.Project,
+					Zone:     c.Zone,
+					Status:   "NOT_FOUND",
+				}, nil
+			}
+			return nil, err
+		}
+	} else {
+		resolved, zone, found, err := c.lookupAggregatedInstance(ctx, name, fieldsAggregatedInstanceStatus)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
 			return &InstanceStatus{
 				Provider: "gcp",
 				Exists:   false,
 				Name:     name,
 				Project:  c.Project,
-				Zone:     c.Zone,
+				Zone:     "",
 				Status:   "NOT_FOUND",
 			}, nil
 		}
-		return nil, err
+		c.Zone = zone
+		inst = resolved
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""

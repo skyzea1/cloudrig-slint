@@ -3435,3 +3435,196 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
 	}
 }
+
+func TestAggregatedLookupPaginationAndDisambiguation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("match on second nextPageToken page resolves GetStatus and ResizeDisk without zonal GET", func(t *testing.T) {
+		var instPages, diskPages, zonalGETs int
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/instances":
+				instPages++
+				if r.URL.Query().Get("filter") != `name="rig-page2"` {
+					t.Errorf("unexpected instance filter: %q", r.URL.Query().Get("filter"))
+				}
+				switch r.URL.Query().Get("pageToken") {
+				case "":
+					// Page 1 has a regions/ scope and a non-matching name (defensive check) plus nextPageToken.
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"regions/us-central1": map[string]any{
+								"instances": []map[string]any{{"name": "rig-page2", "status": "RUNNING"}},
+							},
+							"zones/us-central1-a": map[string]any{
+								"instances": []map[string]any{{"name": "rig-page2-other", "status": "RUNNING"}},
+							},
+						},
+						"nextPageToken": "inst-p2",
+					})
+				case "inst-p2":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"zones/asia-southeast1-b": map[string]any{
+								"instances": []map[string]any{{
+									"name":        "rig-page2",
+									"status":      "RUNNING",
+									"machineType": "zones/asia-southeast1-b/machineTypes/g2-standard-4",
+								}},
+							},
+						},
+					})
+				default:
+					http.Error(w, "unexpected token", http.StatusBadRequest)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/disks":
+				diskPages++
+				if r.URL.Query().Get("filter") != `name="rig-page2-games"` {
+					t.Errorf("unexpected disk filter: %q", r.URL.Query().Get("filter"))
+				}
+				switch r.URL.Query().Get("pageToken") {
+				case "":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"regions/asia-southeast1": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "500"}},
+							},
+							"zones/us-central1-a": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games-other", "sizeGb": "500"}},
+							},
+						},
+						"nextPageToken": "disk-p2",
+					})
+				case "disk-p2":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"zones/asia-southeast1-c": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "150"}},
+							},
+						},
+					})
+				default:
+					http.Error(w, "unexpected token", http.StatusBadRequest)
+				}
+			case r.Method == http.MethodGet && (strings.Contains(r.URL.Path, "/instances/") || strings.Contains(r.URL.Path, "/disks/")):
+				zonalGETs++
+				http.Error(w, "unexpected zonal GET", http.StatusInternalServerError)
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/disks/rig-page2-games/resize":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/operations/op-resize":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+
+		c.Zone = ""
+		c.Region = ""
+		st, err := c.GetStatus(ctx, "rig-page2")
+		if err != nil {
+			t.Fatalf("GetStatus page2: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-b" || st.MachineType != "g2-standard-4" || c.Zone != "asia-southeast1-b" {
+			t.Fatalf("unexpected GetStatus page2 result: st=%+v c.Zone=%q", st, c.Zone)
+		}
+		if instPages != 2 || zonalGETs != 0 {
+			t.Fatalf("expected 2 instance pages and 0 zonal GETs, got pages=%d zonal=%d", instPages, zonalGETs)
+		}
+
+		c.Zone = ""
+		if err := c.ResizeDisk(ctx, "rig-page2-games", 250); err != nil {
+			t.Fatalf("ResizeDisk page2: %v", err)
+		}
+		if c.Zone != "asia-southeast1-c" || diskPages != 2 || zonalGETs != 0 {
+			t.Fatalf("ResizeDisk page2: zone=%q diskPages=%d zonalGETs=%d", c.Zone, diskPages, zonalGETs)
+		}
+	})
+
+	t.Run("duplicate matches across pages respect regional preference and return ambiguity error", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/projects/test-proj/aggregated/instances" {
+				http.Error(w, "unexpected: "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/us-central1-a": map[string]any{
+							"instances": []map[string]any{{"name": "dup-paged", "status": "TERMINATED"}},
+						},
+					},
+					"nextPageToken": "p2",
+				})
+			case "p2":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-b": map[string]any{
+							"instances": []map[string]any{{"name": "dup-paged", "status": "RUNNING"}},
+						},
+					},
+				})
+			default:
+				http.Error(w, "unexpected token", http.StatusBadRequest)
+			}
+		})
+
+		// Regional preference selects page 2 match and reuses its RUNNING status.
+		c.Zone = ""
+		c.Region = "asia-southeast1"
+		st, err := c.GetStatus(ctx, "dup-paged")
+		if err != nil {
+			t.Fatalf("GetStatus regional preference across pages: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-b" || st.Status != "RUNNING" || c.Zone != "asia-southeast1-b" {
+			t.Fatalf("expected asia-southeast1-b RUNNING, got st=%+v c.Zone=%q", st, c.Zone)
+		}
+
+		// Without region, duplicate across pages returns ambiguity error listing both zones.
+		c.Zone = ""
+		c.Region = ""
+		if _, err := c.GetStatus(ctx, "dup-paged"); err == nil {
+			t.Fatalf("expected ambiguity error across pages")
+		} else if !strings.Contains(err.Error(), "asia-southeast1-b") || !strings.Contains(err.Error(), "us-central1-a") {
+			t.Fatalf("ambiguity error missing both zones: %v", err)
+		}
+	})
+
+	t.Run("pagination loop is bounded on repeating or endless nextPageToken", func(t *testing.T) {
+		var endlessCalls int
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			endlessCalls++
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items":         map[string]any{},
+				"nextPageToken": fmt.Sprintf("tok-%d", endlessCalls),
+			})
+		})
+		c.Zone = ""
+		st, err := c.GetStatus(ctx, "never-found")
+		if err != nil {
+			t.Fatalf("GetStatus endless pagination error: %v", err)
+		}
+		if st.Exists || st.Status != "NOT_FOUND" {
+			t.Fatalf("expected NOT_FOUND, got %+v", st)
+		}
+		if endlessCalls != maxAggregatedLookupPages {
+			t.Fatalf("expected pagination capped at %d pages, got %d", maxAggregatedLookupPages, endlessCalls)
+		}
+
+		var repeatCalls int
+		c2, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			repeatCalls++
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items":         map[string]any{},
+				"nextPageToken": "same-token",
+			})
+		})
+		c2.Zone = ""
+		if _, err := c2.GetStatus(ctx, "never-found"); err != nil {
+			t.Fatalf("GetStatus repeating token error: %v", err)
+		}
+		if repeatCalls != 2 {
+			t.Fatalf("expected repeating token to stop after 2 requests, got %d", repeatCalls)
+		}
+	})
+}
