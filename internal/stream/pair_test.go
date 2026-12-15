@@ -190,3 +190,28 @@ func TestPairSunshineValidHostSuccess(t *testing.T) {
 		t.Fatalf("unexpected basic auth credentials: user=%q pass=%q", gotUser, gotPass)
 	}
 }
+
+func TestPairSunshineUnauthorized401(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("Unauthorized"))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split test server host:port: %v", err)
+	}
+
+	err = pairSunshine(context.Background(), host, portStr, "wrong-user", "wrong-pass", "1234")
+	if err == nil {
+		t.Fatal("expected HTTP 401 error, got nil")
+	}
+	if !strings.Contains(err.Error(), "sunshine rejected PIN (401)") {
+		t.Fatalf("expected 401 rejection message, got %q", err.Error())
+	}
+}

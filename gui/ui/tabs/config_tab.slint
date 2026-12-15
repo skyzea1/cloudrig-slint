@@ -412,6 +412,33 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.tailscale-hostname;
                     edited => { AppState.streaming-dirty = true; }
                 }
+                LabeledLineEdit {
+                    label: "Sunshine Username";
+                    hint: "Sunshine web UI username used for Moonlight PIN pairing (default: cloudrig).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    input-width: 240px;
+                    placeholder-text: "cloudrig";
+                    text <=> AppState.sunshine-user;
+                    edited => { AppState.streaming-dirty = true; }
+                }
+                LabeledLineEdit {
+                    label: "Sunshine Password";
+                    hint: "Sunshine web UI password for pairing (leave empty on cloud VMs to auto-generate).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    input-width: 240px;
+                    placeholder-text: "Sunshine password";
+                    input-type: AppState.show-sunshine-pass ? InputType.text : InputType.password;
+                    text <=> AppState.sunshine-pass;
+                    edited => { AppState.streaming-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-sunshine-pass ? "Hide" : "Show";
+                        compact: true;
+                        clicked => { AppState.show-sunshine-pass = !AppState.show-sunshine-pass; }
+                    }
+                }
                 LabeledComboBox {
                     label: "Resolution";
                     hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";

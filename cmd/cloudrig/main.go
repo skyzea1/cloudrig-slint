@@ -32,8 +32,11 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler          = handleGCP
+	awsHandler          = handleAWS
+	resolveTailscaleIP  = stream.ResolveTailscaleIP
+	pairSunshineFn      = stream.PairSunshine
+	resolveActiveHostFn = resolveActiveHost
 )
 
 func main() {
@@ -204,7 +207,7 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 }
 
 func resolveActiveHost(ctx context.Context, env *config.Env) string {
-	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+	if ip := resolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
 	}
 	if env.Get("CLOUD_PROVIDER") == "aws" {
@@ -221,26 +224,64 @@ func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	return ""
 }
 
+func resolveOwnHost(ctx context.Context, env *config.Env) (rawHost, target, via string, err error) {
+	rawHost = strings.TrimSpace(env.Get("OWN_HOST"))
+	if rawHost == "" {
+		return "", "", "", fmt.Errorf("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+	}
+	if err := stream.ValidateHost(rawHost); err != nil {
+		return "", "", "", fmt.Errorf("invalid OWN_HOST: %v", err)
+	}
+	resolved := resolveTailscaleIP(ctx, rawHost)
+	target = rawHost
+	via = "direct"
+	if resolved != "" {
+		target = resolved
+		via = "tailscale"
+	}
+	return rawHost, target, via, nil
+}
+
+func parsePairArgs(args []string) (pin, target string, err error) {
+	target = "cloud"
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--target":
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("usage: cloudrig pair <4-digit-PIN> [--target cloud|own]")
+			}
+			i++
+			target = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--target="):
+			target = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--target=")))
+		case strings.HasPrefix(arg, "-"):
+			return "", "", fmt.Errorf("unknown pair flag %q (usage: cloudrig pair <4-digit-PIN> [--target cloud|own])", arg)
+		default:
+			if pin != "" {
+				return "", "", fmt.Errorf("usage: cloudrig pair <4-digit-PIN> [--target cloud|own]")
+			}
+			pin = strings.TrimSpace(arg)
+		}
+	}
+	if target != "cloud" && target != "own" {
+		return "", "", fmt.Errorf("unsupported pair target %q (expected cloud or own)", target)
+	}
+	if pin == "" {
+		return "", "", fmt.Errorf("usage: cloudrig pair <4-digit-PIN> [--target cloud|own]")
+	}
+	return pin, target, nil
+}
+
 func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
 	}
-	rawHost := strings.TrimSpace(env.Get("OWN_HOST"))
-	if rawHost == "" {
-		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+	rawHost, target, via, err := resolveOwnHost(ctx, env)
+	if err != nil {
+		out.Die(err.Error())
 		return 1
-	}
-	if err := stream.ValidateHost(rawHost); err != nil {
-		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
-		return 1
-	}
-	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
-	target := rawHost
-	via := "direct"
-	if resolved != "" {
-		target = resolved
-		via = "tailscale"
 	}
 
 	switch sub {
@@ -267,20 +308,47 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		out.OK("own-moonlight", "Moonlight launched for Own PC")
 		return 0
+	case "pair":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			out.Die("usage: cloudrig own pair <4-digit-PIN>")
+			return 1
+		}
+		out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on Own PC %s (%s)...", target, via))
+		if err := pairSunshineFn(ctx, target, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[1]); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("pair", "Moonlight paired with Own PC Sunshine!")
+		return 0
 	default:
-		out.Die("usage: cloudrig own [status|open]")
+		out.Die("usage: cloudrig own [status|open|pair <4-digit-PIN>]")
 		return 1
 	}
 }
 
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
-	if len(args) < 1 {
-		out.Die("usage: cloudrig pair <4-digit-PIN>")
+	pin, pairTarget, err := parsePairArgs(args)
+	if err != nil {
+		out.Die(err.Error())
 		return 1
 	}
-	host := resolveActiveHost(ctx, env)
+	if pairTarget == "own" {
+		_, target, via, err := resolveOwnHost(ctx, env)
+		if err != nil {
+			out.Die(err.Error())
+			return 1
+		}
+		out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on Own PC %s (%s)...", target, via))
+		if err := pairSunshineFn(ctx, target, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), pin); err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("pair", "Moonlight paired with Own PC Sunshine!")
+		return 0
+	}
+	host := resolveActiveHostFn(ctx, env)
 	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := stream.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+	if err := pairSunshineFn(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), pin); err != nil {
 		out.Fail(err)
 		return 1
 	}

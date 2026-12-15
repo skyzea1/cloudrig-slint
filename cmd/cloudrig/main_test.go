@@ -894,3 +894,180 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 		}
 	}
 }
+
+func TestParsePairArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantPin    string
+		wantTarget string
+		wantErr    bool
+	}{
+		{name: "pin only defaults to cloud", args: []string{"1234"}, wantPin: "1234", wantTarget: "cloud"},
+		{name: "pin then target own", args: []string{"1234", "--target", "own"}, wantPin: "1234", wantTarget: "own"},
+		{name: "pin then target=own", args: []string{"1234", "--target=own"}, wantPin: "1234", wantTarget: "own"},
+		{name: "target own before pin", args: []string{"--target", "own", "5678"}, wantPin: "5678", wantTarget: "own"},
+		{name: "target cloud uppercase normalized", args: []string{"1234", "--target=CLOUD"}, wantPin: "1234", wantTarget: "cloud"},
+		{name: "missing pin", args: []string{"--target", "own"}, wantErr: true},
+		{name: "empty args", args: nil, wantErr: true},
+		{name: "missing target value", args: []string{"1234", "--target"}, wantErr: true},
+		{name: "invalid target value", args: []string{"1234", "--target", "staging"}, wantErr: true},
+		{name: "unknown flag", args: []string{"1234", "--host", "foo"}, wantErr: true},
+		{name: "extra positional arg", args: []string{"1234", "5678"}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pin, target, err := parsePairArgs(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parsePairArgs(%v) expected error, got pin=%q target=%q", tc.args, pin, target)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parsePairArgs(%v) unexpected error: %v", tc.args, err)
+			}
+			if pin != tc.wantPin || target != tc.wantTarget {
+				t.Fatalf("parsePairArgs(%v) = (%q, %q), want (%q, %q)", tc.args, pin, target, tc.wantPin, tc.wantTarget)
+			}
+		})
+	}
+}
+
+func TestHandleOwnPairAndHandlePairTarget(t *testing.T) {
+	origResolveTS := resolveTailscaleIP
+	origPair := pairSunshineFn
+	origResolveActive := resolveActiveHostFn
+	t.Cleanup(func() {
+		resolveTailscaleIP = origResolveTS
+		pairSunshineFn = origPair
+		resolveActiveHostFn = origResolveActive
+	})
+
+	t.Run("own pair resolves OWN_HOST via Tailscale without needing cloud VM", func(t *testing.T) {
+		var gotHost, gotUser, gotPass, gotPin string
+		resolveTailscaleIP = func(_ context.Context, name string) string {
+			if name == "home-pc.ts.net" {
+				return "100.88.1.9"
+			}
+			return ""
+		}
+		resolveActiveHostFn = func(context.Context, *config.Env) string {
+			t.Fatal("resolveActiveHost should not be called for own pair")
+			return ""
+		}
+		pairSunshineFn = func(_ context.Context, host, user, pass, pin string) error {
+			gotHost, gotUser, gotPass, gotPin = host, user, pass, pin
+			return nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST":      "home-pc.ts.net",
+			"SUNSHINE_USER": "custom-user",
+			"SUNSHINE_PASS": "custom-pass",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleOwn(context.Background(), env, []string{"pair", "4321"}, out)
+		if rc != 0 {
+			t.Fatalf("handleOwn pair rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if gotHost != "100.88.1.9" || gotUser != "custom-user" || gotPass != "custom-pass" || gotPin != "4321" {
+			t.Fatalf("pairSunshine called with (%q, %q, %q, %q)", gotHost, gotUser, gotPass, gotPin)
+		}
+	})
+
+	t.Run("own pair falls back to direct LAN IP when Tailscale returns empty", func(t *testing.T) {
+		var gotHost string
+		resolveTailscaleIP = func(context.Context, string) string { return "" }
+		pairSunshineFn = func(_ context.Context, host, _, _, _ string) error {
+			gotHost = host
+			return nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleOwn(context.Background(), env, []string{"pair", "1234"}, out)
+		if rc != 0 {
+			t.Fatalf("handleOwn pair rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if gotHost != "192.168.1.50" {
+			t.Fatalf("got host=%q, want 192.168.1.50", gotHost)
+		}
+	})
+
+	t.Run("own pair fails when OWN_HOST is unset", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleOwn(context.Background(), env, []string{"pair", "1234"}, out)
+		if rc == 0 {
+			t.Fatalf("expected non-zero exit when OWN_HOST is empty")
+		}
+		if !strings.Contains(stderr.String(), "OWN_HOST is not set") {
+			t.Fatalf("expected OWN_HOST error, got %q", stderr.String())
+		}
+	})
+
+	t.Run("pair --target own pairs against OWN_HOST without cloud VM", func(t *testing.T) {
+		var gotHost, gotPin string
+		resolveTailscaleIP = func(_ context.Context, name string) string {
+			if name == "my-desktop" {
+				return "100.77.2.3"
+			}
+			return ""
+		}
+		resolveActiveHostFn = func(context.Context, *config.Env) string {
+			t.Fatal("resolveActiveHost should not be called for --target own")
+			return ""
+		}
+		pairSunshineFn = func(_ context.Context, host, _, _, pin string) error {
+			gotHost, gotPin = host, pin
+			return nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "my-desktop",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handlePair(context.Background(), env, []string{"9876", "--target", "own"}, out)
+		if rc != 0 {
+			t.Fatalf("handlePair --target own rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if gotHost != "100.77.2.3" || gotPin != "9876" {
+			t.Fatalf("pairSunshine called with host=%q pin=%q", gotHost, gotPin)
+		}
+	})
+
+	t.Run("pair without target continues to pair against active cloud VM", func(t *testing.T) {
+		var gotHost, gotPin string
+		resolveActiveHostFn = func(context.Context, *config.Env) string { return "100.64.0.42" }
+		pairSunshineFn = func(_ context.Context, host, _, _, pin string) error {
+			gotHost, gotPin = host, pin
+			return nil
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handlePair(context.Background(), env, []string{"2468"}, out)
+		if rc != 0 {
+			t.Fatalf("handlePair default rc=%d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.42" || gotPin != "2468" {
+			t.Fatalf("pairSunshine called with host=%q pin=%q, want 100.64.0.42 / 2468", gotHost, gotPin)
+		}
+	})
+}

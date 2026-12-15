@@ -822,6 +822,17 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
             None,
         );
     }
+    if lower.contains("sunshine")
+        && (lower.contains("(401)") || lower.contains("401") || lower.contains("unauthorized"))
+    {
+        return (
+            Some(
+                "Sunshine rejected your username or password (HTTP 401). Update Sunshine Username and Sunshine Password in Config -> Tailscale & Moonlight Streaming, then try pairing again."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
         return (
             Some(
@@ -2380,6 +2391,30 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let raw = "Timed out after 180s waiting for Sunshine on 100.88.14.9:47989 (last completed stage: Tailscale Online (100.88.14.9)).";
         let hint = translate_error_hint(raw).expect("timeout error should produce hint");
         assert!(hint.contains("last completed stage: Tailscale Online"));
+    }
+
+    #[test]
+    fn translate_sunshine_401_shows_credentials_hint_instead_of_iam() {
+        for raw in [
+            "sunshine rejected PIN (401): Unauthorized",
+            "sunshine rejected PIN (401):",
+            "Sunshine returned 401 Unauthorized",
+        ] {
+            let hint =
+                translate_error_hint(raw).expect("Sunshine 401 should produce a credentials hint");
+            assert!(
+                hint.contains("Sunshine Username") && hint.contains("Sunshine Password"),
+                "expected Sunshine credentials hint for {raw:?}, got {hint:?}"
+            );
+            assert!(
+                !hint.contains("IAM") && !hint.contains("Service Account"),
+                "Sunshine 401 must not fall back to cloud IAM hint, got {hint:?}"
+            );
+        }
+
+        let iam_hint = translate_error_hint("Error 403: AccessDenied Unauthorized")
+            .expect("cloud IAM error should still produce IAM hint");
+        assert!(iam_hint.contains("IAM") || iam_hint.contains("Service Account"));
     }
 
     #[test]

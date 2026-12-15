@@ -1176,16 +1176,33 @@ impl AppController {
             logic.on_pair_sunshine(move |pin| {
                 if let Some(ui) = weak.upgrade() {
                     let trimmed = pin.trim().to_string();
+                    let state = ui.global::<AppState>();
+                    let pair_own = state.get_pair_target_index() == 1;
                     let mut c = ctrl.borrow_mut();
+                    if pair_own && state.get_own_host().trim().is_empty() {
+                        let msg =
+                            "Configure Own PC Host / IP in Config before pairing with Own PC.";
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                        return;
+                    }
                     if trimmed.len() == 4 {
-                        c.start_action(
-                            &ui,
-                            vec!["pair".into(), trimmed],
-                            "Moonlight PIN Pairing",
-                        );
+                        if pair_own {
+                            c.start_action(
+                                &ui,
+                                vec!["own".into(), "pair".into(), trimmed],
+                                "Moonlight PIN Pairing (Own PC)",
+                            );
+                        } else {
+                            c.start_action(
+                                &ui,
+                                vec!["pair".into(), trimmed],
+                                "Moonlight PIN Pairing",
+                            );
+                        }
                     } else {
                         let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
-                        let state = ui.global::<AppState>();
                         state.set_banner_ok(false);
                         state.set_banner_text(msg.into());
                         c.show_toast(&ui, false, msg);
@@ -3319,9 +3336,9 @@ impl AppController {
             | "AWS_SPOT" => Some(ConfigSection::Aws),
             "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
             "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
-            "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "GAME_RES" | "GAME_FPS"
-            | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE" | "GAME_VIDEO_CODEC"
-            | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
+            "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "SUNSHINE_USER" | "SUNSHINE_PASS"
+            | "GAME_RES" | "GAME_FPS" | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE"
+            | "GAME_VIDEO_CODEC" | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
             "GAME_AUTO_STOP_ON_EXIT"
             | "GAME_IDLE_MIN"
             | "GAME_MAX_SESSION_HOURS"
@@ -4142,6 +4159,8 @@ impl AppController {
         settings::StreamingSettings {
             tailscale_auth_key: state.get_tailscale_auth_key().to_string(),
             tailscale_hostname: state.get_tailscale_hostname().to_string(),
+            sunshine_user: state.get_sunshine_user().to_string(),
+            sunshine_pass: state.get_sunshine_pass().to_string(),
             game_res: state.get_game_res().to_string(),
             game_fps: state.get_game_fps().to_string(),
             game_bitrate_kbps: state.get_game_bitrate_kbps().to_string(),
@@ -4428,6 +4447,8 @@ impl AppController {
         if !dirty.streaming {
             state.set_tailscale_auth_key(saved_ts_key.into());
             state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
+            state.set_sunshine_user(get("SUNSHINE_USER", "cloudrig").into());
+            state.set_sunshine_pass(get("SUNSHINE_PASS", "").into());
             let res_val = get("GAME_RES", "1920x1080");
             state.set_game_res(res_val.clone().into());
             state.set_game_res_index(Self::res_index_from_value(&res_val));
@@ -10030,6 +10051,79 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn push_config_hydrates_sunshine_credentials_and_respects_streaming_dirty() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.config
+                .insert("SUNSHINE_USER".into(), "home-admin".into());
+            ctrl.config
+                .insert("SUNSHINE_PASS".into(), "s3cr3t-pass".into());
+
+            ctrl.push_config_to_ui(&ui);
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_sunshine_user().as_str(), "home-admin");
+            assert_eq!(state.get_sunshine_pass().as_str(), "s3cr3t-pass");
+            assert!(!state.get_show_sunshine_pass());
+
+            // Dirty streaming section must not be overwritten by background config refresh
+            state.set_sunshine_user("edited-user".into());
+            state.set_sunshine_pass("edited-pass".into());
+            state.set_streaming_dirty(true);
+            ctrl.config
+                .insert("SUNSHINE_USER".into(), "stale-user".into());
+            ctrl.push_config_to_ui(&ui);
+            assert_eq!(state.get_sunshine_user().as_str(), "edited-user");
+            assert_eq!(state.get_sunshine_pass().as_str(), "edited-pass");
+
+            // Streaming settings serialization includes both keys
+            let serialized = settings::serialize_streaming_settings(
+                &AppController::streaming_settings_from_state(&state),
+            );
+            assert!(serialized.contains(&("SUNSHINE_USER".into(), "edited-user".into())));
+            assert!(serialized.contains(&("SUNSHINE_PASS".into(), "edited-pass".into())));
+        });
+    }
+
+    #[test]
+    fn pair_sunshine_routes_cloud_and_own_pc_targets() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Own PC selected without OWN_HOST configured warns and does not start action
+            state.set_pair_target_index(1);
+            state.set_own_host("".into());
+            logic.invoke_pair_sunshine("1234".into());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("Own PC Host"));
+
+            // Own PC selected with OWN_HOST configured starts Own PC pairing action
+            state.set_own_host("192.168.1.50".into());
+            logic.invoke_pair_sunshine("4321".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Moonlight PIN Pairing (Own PC)..."
+            );
+
+            // Reset action state and test Cloud VM target
+            ctrl_rc.borrow_mut().action_in_flight = false;
+            ctrl_rc.borrow_mut().active_process = None;
+            state.set_busy(false);
+            state.set_pair_target_index(0);
+            logic.invoke_pair_sunshine("5678".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Moonlight PIN Pairing..."
             );
         });
     }
