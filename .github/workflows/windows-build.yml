@@ -7,13 +7,19 @@ on:
     branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a signed GitHub Release (requires running on main)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.ref) || 'windows-release' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true)) && 'windows-release' || format('ci-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ !((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true)) }}
 
 jobs:
   verify:
@@ -87,8 +93,29 @@ jobs:
       attestations: write
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
+      is_release: ${{ steps.release_mode.outputs.is_release }}
 
     steps:
+      - name: Determine release mode
+        id: release_mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.ref }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release == true }}
+        run: |
+          if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:PUBLISH_RELEASE -eq 'true' -and $env:WORKFLOW_REF -cne 'refs/heads/main') {
+            throw "publish_release=true is only allowed on refs/heads/main (got '$env:WORKFLOW_REF'). Re-run with publish_release=false for a dry-run build or dispatch from main."
+          }
+
+          $isRelease = (
+            ($env:EVENT_NAME -eq 'push' -and ($env:WORKFLOW_REF -ceq 'refs/heads/main' -or ($env:WORKFLOW_REF -and $env:WORKFLOW_REF.StartsWith('refs/tags/v')))) -or
+            ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:WORKFLOW_REF -ceq 'refs/heads/main' -and $env:PUBLISH_RELEASE -eq 'true')
+          )
+
+          $isReleaseStr = if ($isRelease) { 'true' } else { 'false' }
+          "is_release=$isReleaseStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release mode: is_release=$isReleaseStr (event=$env:EVENT_NAME, ref=$env:WORKFLOW_REF, publish_release=$env:PUBLISH_RELEASE)"
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -162,6 +189,7 @@ jobs:
 
       - name: Derive Ed25519 release public key
         id: signing_key
+        if: steps.release_mode.outputs.is_release == 'true'
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -239,6 +267,7 @@ jobs:
           }
 
       - name: Generate and sign SHA256SUMS.txt
+        if: steps.release_mode.outputs.is_release == 'true'
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
@@ -277,6 +306,7 @@ jobs:
           }
 
       - name: Attest build provenance
+        if: steps.release_mode.outputs.is_release == 'true'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
@@ -300,6 +330,7 @@ jobs:
           retention-days: 30
 
       - name: Generate Release Summary
+        if: steps.release_mode.outputs.is_release == 'true'
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
@@ -377,6 +408,7 @@ jobs:
           Get-Content release_notes.txt
 
       - name: Upload release handoff artifact
+        if: steps.release_mode.outputs.is_release == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-assets-${{ steps.ver.outputs.tag }}
@@ -393,7 +425,9 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows]
-    if: github.event_name != 'pull_request'
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

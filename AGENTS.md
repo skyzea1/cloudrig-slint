@@ -117,7 +117,7 @@ Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by s
 
 ## Release Documentation Workflow (Permanent)
 
-Every push to `main` cuts an automated versioned Windows release (with patch/minor rollover at `9`, e.g., `v0.7.9` → `v0.8.0`). Before merging any release or wave PR into `main`, always complete these documentation updates:
+Every push to `main` cuts an automated versioned Windows release (with patch/minor rollover at `9`, e.g., `v0.7.9` → `v0.8.0`). Manual `workflow_dispatch` runs perform dry-run artifact builds by default (`publish_release: false`) — skipping signing, provenance attestation, and release publication — and only publish a release when dispatched on `main` with `publish_release: true` (setting `publish_release: true` on any other branch fails fast). Before merging any release or wave PR into `main`, always complete these documentation updates:
 
 1. **Update `CHANGELOG.md` (Required for every release):**
    - Add a dated top entry matching the upcoming release tag (`## [vX.Y.Z](https://github.com/skyzea1/cloudrig-slint/releases/tag/vX.Y.Z) — YYYY-MM-DD`) summarizing all new features, security fixes, refactors, and CI/build changes included in the release.
