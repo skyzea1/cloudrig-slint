@@ -529,7 +529,7 @@ export component HomeTab inherits VerticalLayout {
                     text: "Delete VM";
                     variant: "danger";
                     enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
-                    clicked => { AppState.confirm-destroy-open = true; }
+                    clicked => { AppLogic.request-destroy-box(); }
                 }
             }
         }
@@ -674,7 +674,9 @@ export component HomeTab inherits VerticalLayout {
             input-width: 110px;
             input-height: 32px;
             placeholder-text: "1234";
+            error-text: AppState.pair-pin-error;
             text <=> AppState.pair-pin;
+            edited => { AppLogic.validate-pair-pin(); }
 
             ActionButton {
                 text: "Pair Moonlight";

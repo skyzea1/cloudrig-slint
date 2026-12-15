@@ -336,8 +336,12 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "192.168.1.50 or my-pc.ts.net";
+                    error-text: AppState.own-host-error;
                     text <=> AppState.own-host;
-                    edited => { AppState.own-dirty = true; }
+                    edited => {
+                        AppState.own-dirty = true;
+                        AppLogic.validate-form-fields();
+                    }
                 }
                 LabeledLineEdit {
                     label: "Wake-on-LAN MAC";
@@ -345,8 +349,12 @@ export component ConfigTab inherits VerticalLayout {
                     label-width: 220px;
                     label-color: Theme.text-primary;
                     placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                    error-text: AppState.own-mac-error;
                     text <=> AppState.own-mac;
-                    edited => { AppState.own-dirty = true; }
+                    edited => {
+                        AppState.own-dirty = true;
+                        AppLogic.validate-form-fields();
+                    }
                 }
             }
         }
@@ -395,8 +403,12 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     placeholder-text: "tskey-auth-...";
                     input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+                    error-text: AppState.tailscale-auth-key-error;
                     text <=> AppState.tailscale-auth-key;
-                    edited => { AppState.streaming-dirty = true; }
+                    edited => {
+                        AppState.streaming-dirty = true;
+                        AppLogic.validate-form-fields();
+                    }
 
                     ActionButton {
                         text: AppState.show-tailscale-key ? "Hide" : "Show";
@@ -437,8 +449,12 @@ export component ConfigTab inherits VerticalLayout {
                         show-hint: false;
                         input-width: 150px;
                         placeholder-text: "e.g. 1920x1200";
+                        error-text: AppState.game-res-error;
                         text <=> AppState.game-res;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
+                        }
                     }
                 }
                 LabeledComboBox {
@@ -457,8 +473,12 @@ export component ConfigTab inherits VerticalLayout {
                         show-hint: false;
                         input-width: 110px;
                         placeholder-text: "e.g. 75";
+                        error-text: AppState.game-fps-error;
                         text <=> AppState.game-fps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
+                        }
                     }
                 }
                 LabeledComboBox {
@@ -488,8 +508,12 @@ export component ConfigTab inherits VerticalLayout {
                         show-hint: false;
                         input-width: 120px;
                         placeholder-text: "kbps (e.g. 25000)";
+                        error-text: AppState.game-bitrate-kbps-error;
                         text <=> AppState.game-bitrate-kbps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => {
+                            AppState.streaming-dirty = true;
+                            AppLogic.validate-form-fields();
+                        }
                     }
                     if AppState.game-bitrate-index == 9 : Text {
                         text: AppState.game-bitrate-mbps-label;
@@ -900,7 +924,7 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !AppState.has-form-errors;
                 clicked => { AppLogic.save-all-settings(); }
             }
         }

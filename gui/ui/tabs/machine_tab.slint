@@ -252,8 +252,12 @@ export component MachineTab inherits VerticalLayout {
                 show-hint: false;
                 label-width: 146px;
                 placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
+                error-text: AppState.win-dd-image-url-error;
                 text <=> AppState.win-dd-image-url;
-                edited => { AppState.windows-dirty = true; }
+                edited => {
+                    AppState.windows-dirty = true;
+                    AppLogic.validate-form-fields();
+                }
             }
 
             Text {
@@ -303,8 +307,12 @@ export component MachineTab inherits VerticalLayout {
                 show-hint: false;
                 label-width: 110px;
                 input-width: 84px;
+                error-text: AppState.gcp-disk-gb-error;
                 text <=> AppState.gcp-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
+                edited => {
+                    AppState.gcp-dirty = true;
+                    AppLogic.validate-form-fields();
+                }
             }
 
             LabeledLineEdit {
@@ -315,8 +323,12 @@ export component MachineTab inherits VerticalLayout {
                 label-font-weight: 400;
                 row-spacing: Theme.space-sm;
                 input-width: 84px;
+                error-text: AppState.gcp-games-disk-gb-error;
                 text <=> AppState.gcp-games-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
+                edited => {
+                    AppState.gcp-dirty = true;
+                    AppLogic.validate-form-fields();
+                }
 
                 Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
             }
@@ -333,8 +345,12 @@ export component MachineTab inherits VerticalLayout {
                 show-hint: false;
                 label-width: 110px;
                 input-width: 84px;
+                error-text: AppState.aws-disk-gb-error;
                 text <=> AppState.aws-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+                edited => {
+                    AppState.aws-dirty = true;
+                    AppLogic.validate-form-fields();
+                }
             }
 
             LabeledLineEdit {
@@ -345,8 +361,12 @@ export component MachineTab inherits VerticalLayout {
                 label-font-weight: 400;
                 row-spacing: Theme.space-sm;
                 input-width: 84px;
+                error-text: AppState.aws-games-disk-gb-error;
                 text <=> AppState.aws-games-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+                edited => {
+                    AppState.aws-dirty = true;
+                    AppLogic.validate-form-fields();
+                }
 
                 Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
             }
@@ -360,7 +380,7 @@ export component MachineTab inherits VerticalLayout {
             ActionButton {
                 text: "Save OS & Storage";
                 compact: true;
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !AppState.has-form-errors;
                 clicked => { AppLogic.save-all-settings(); }
             }
 
@@ -962,13 +982,13 @@ export component MachineTab inherits VerticalLayout {
                 ActionButton {
                     text: "Save Machine Settings";
                     variant: "primary";
-                    enabled: !AppState.busy;
+                    enabled: !AppState.busy && !AppState.has-form-errors;
                     clicked => { AppLogic.save-all-settings(); }
                 }
                 ActionButton {
                     text: "Create Cloud VM";
                     variant: "success";
-                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok;
+                    enabled: !AppState.busy && !AppState.saving-config && AppState.backend-ok && !AppState.has-form-errors;
                     clicked => {
                         AppLogic.save-and-create-box();
                     }

@@ -305,6 +305,22 @@ struct PendingAction {
     label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingConfirmAction {
+    StartAndPlay,
+    CreateOrStartBox,
+    SaveAndCreateBox,
+    StopBox,
+    StopSpecificVm {
+        name: String,
+        location: String,
+        instance_id: String,
+    },
+    BakeGcpImage,
+    DestroyBox,
+    CreateGcpSnapshot,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingNav {
     Tab(i32),
@@ -581,6 +597,7 @@ pub struct AppController {
     post_save_action: PostSaveAction,
     pending_action: Option<PendingAction>,
     pending_action_boot_wait: bool,
+    pending_confirm_action: Option<PendingConfirmAction>,
     updating: bool,
     testing_latency: bool,
     update_check_manual: bool,
@@ -659,6 +676,7 @@ impl AppController {
             post_save_action: PostSaveAction::None,
             pending_action: None,
             pending_action_boot_wait: false,
+            pending_confirm_action: None,
             updating: false,
             testing_latency: false,
             update_check_manual: false,
@@ -834,6 +852,15 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     ui.global::<AppState>().set_unsaved_modal_open(false);
+                    if !c.validate_all_inputs(&ui) {
+                        c.pending_nav = None;
+                        let msg = "Fix invalid settings before saving.";
+                        let state = ui.global::<AppState>();
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                        return;
+                    }
                     if c.backend_ok {
                         c.save_all_settings(&ui);
                     } else {
@@ -1034,13 +1061,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_start_and_play(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "open".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Start & Play ({})", target.name);
-                    c.start_boot_wait_action(&ui, args, &label);
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::StartAndPlay);
                 }
             });
         }
@@ -1060,13 +1082,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_stop_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "stop".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Stop VM ({})", target.name);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::StopBox);
                 }
             });
         }
@@ -1076,7 +1093,39 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().create_or_start_box(&ui);
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::CreateOrStartBox);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_request_destroy_box(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::DestroyBox);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_action_confirm(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().execute_confirmed_action(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_action_cancel(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().cancel_confirm_action(&ui);
                 }
             });
         }
@@ -1086,18 +1135,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_confirm_destroy_box(move |include_resources| {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "destroy".into()];
-                    let label = if include_resources {
-                        args.push("--include-disks".into());
-                        format!("Delete VM & Related Resources ({})", target.name)
-                    } else {
-                        format!("Delete VM ({})", target.name)
-                    };
-                    c.append_target_flags(&mut args, &target);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut()
+                        .dispatch_destroy_box(&ui, include_resources);
                 }
             });
         }
@@ -1107,31 +1146,14 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_stop_specific_vm(move |name, location, instance_id| {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let args = match c.provider {
-                        Provider::Gcp => {
-                            let mut a = vec![
-                                "gcp".into(),
-                                "stop".into(),
-                                "--name".into(),
-                                name.to_string(),
-                            ];
-                            if !location.is_empty() {
-                                a.push("--zone".into());
-                                a.push(location.to_string());
-                            }
-                            a
-                        }
-                        Provider::Aws => {
-                            let mut a = vec!["aws".into(), "stop".into()];
-                            if !instance_id.is_empty() {
-                                a.push("--instance-id".into());
-                                a.push(instance_id.to_string());
-                            }
-                            a
-                        }
-                    };
-                    c.start_action(&ui, args, &format!("Stop VM {name}"));
+                    ctrl.borrow_mut().open_confirm_modal(
+                        &ui,
+                        PendingConfirmAction::StopSpecificVm {
+                            name: name.to_string(),
+                            location: location.to_string(),
+                            instance_id: instance_id.to_string(),
+                        },
+                    );
                 }
             });
         }
@@ -1177,18 +1199,31 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
-                    if trimmed.len() == 4 {
-                        c.start_action(
-                            &ui,
-                            vec!["pair".into(), trimmed],
-                            "Moonlight PIN Pairing",
-                        );
-                    } else {
-                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
-                        let state = ui.global::<AppState>();
+                    let state = ui.global::<AppState>();
+                    if let Some(err) = validation::validate_pair_pin(&trimmed) {
+                        state.set_pair_pin_error(err.clone().into());
                         state.set_banner_ok(false);
-                        state.set_banner_text(msg.into());
-                        c.show_toast(&ui, false, msg);
+                        state.set_banner_text(err.clone().into());
+                        c.show_toast(&ui, false, &err);
+                    } else {
+                        state.set_pair_pin_error("".into());
+                        c.start_action(&ui, vec!["pair".into(), trimmed], "Moonlight PIN Pairing");
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_validate_pair_pin(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    let pin = state.get_pair_pin().to_string();
+                    if pin.trim().is_empty() {
+                        state.set_pair_pin_error("".into());
+                    } else {
+                        let err = validation::validate_pair_pin(&pin).unwrap_or_default();
+                        state.set_pair_pin_error(err.into());
                     }
                 }
             });
@@ -1224,12 +1259,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_bake_gcp_image(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let target = c.active_vm_target();
-                    let mut args = vec!["gcp".into(), "image".into(), "create".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Save Custom GCP Image ({})", target.name);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::BakeGcpImage);
                 }
             });
         }
@@ -1354,6 +1385,7 @@ impl AppController {
                     };
                     c.config.insert("VM_OS_MODE".into(), val.into());
                     ui.global::<AppState>().set_vm_os_mode_index(idx);
+                    c.validate_all_inputs(&ui);
                     c.push_ui_log(&ui, "ui", format!("Operating system set to {os_label}"));
                     c.sync_vm_specs(&ui);
                     c.save_entries(
@@ -1442,7 +1474,16 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_and_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_and_create_box(&ui);
+                    let mut c = ctrl.borrow_mut();
+                    if !c.validate_all_inputs(&ui) {
+                        let msg = "Fix invalid settings before creating a Cloud VM.";
+                        let state = ui.global::<AppState>();
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                        return;
+                    }
+                    c.open_confirm_modal(&ui, PendingConfirmAction::SaveAndCreateBox);
                 }
             });
         }
@@ -1603,6 +1644,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_form_fields(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().validate_all_inputs(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_safety_settings(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_safety_settings(&ui);
@@ -1742,11 +1793,8 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_create_gcp_snapshot(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "snapshot".into(), "create".into()],
-                        "Create GCP Snapshot",
-                    );
+                    ctrl.borrow_mut()
+                        .open_confirm_modal(&ui, PendingConfirmAction::CreateGcpSnapshot);
                 }
             });
         }
@@ -1915,6 +1963,7 @@ impl AppController {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
                         c.sync_vm_specs(&ui);
                     }
+                    c.validate_streaming_inputs(&ui);
                 }
             });
         }
@@ -1943,6 +1992,7 @@ impl AppController {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
                         c.sync_vm_specs(&ui);
                     }
+                    c.validate_streaming_inputs(&ui);
                 }
             });
         }
@@ -1987,6 +2037,7 @@ impl AppController {
                         c.sync_vm_specs(&ui);
                         c.sync_cost_estimator(&ui);
                     }
+                    c.validate_streaming_inputs(&ui);
                 }
             });
         }
@@ -2879,6 +2930,7 @@ impl AppController {
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.sync_safety_schedule_controls(ui);
+        self.validate_all_inputs(ui);
         self.show_toast(ui, true, "Unsaved changes discarded.");
         self.push_ui_log(ui, "ui", "Discarded unsaved configuration edits.");
     }
@@ -3029,6 +3081,7 @@ impl AppController {
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
         self.sync_safety_schedule_controls(ui);
+        self.validate_all_inputs(ui);
         self.refresh_all(ui);
         self.schedule_status_poll_timer();
     }
@@ -3070,6 +3123,361 @@ impl AppController {
                 backend::fetch_aws_discover(self.tx.clone(), gen);
             }
         }
+    }
+
+    fn open_confirm_modal(&mut self, ui: &AppWindow, action: PendingConfirmAction) {
+        let state = ui.global::<AppState>();
+        let provider_short = self.provider.short_label();
+        let loc_label = if self.provider == Provider::Gcp {
+            "Zone:"
+        } else {
+            "Region:"
+        };
+        let target = self.active_vm_target();
+        let target_name = if !target.name.is_empty() {
+            target.name.clone()
+        } else {
+            state.get_active_target_name().to_string()
+        };
+        let target_location = if !target.location.is_empty() {
+            target.location.clone()
+        } else {
+            let loc = state.get_active_target_location().to_string();
+            if !loc.is_empty() {
+                loc
+            } else {
+                state.get_vm_location().to_string()
+            }
+        };
+        let target_source = state.get_active_target_source().to_string();
+        let target_is_selected = state.get_active_target_is_selected();
+        let target_instance_id = if !target.instance_id.is_empty() {
+            target.instance_id.clone()
+        } else {
+            state.get_active_target_instance_id().to_string()
+        };
+        let shape = state.get_vm_shape().to_string();
+        let spot_rate = state.get_vm_spot_rate().to_string();
+        let rate_summary =
+            if !shape.is_empty() && shape != "—" && !spot_rate.is_empty() && spot_rate != "—" {
+                format!("{shape} · {spot_rate}")
+            } else if !spot_rate.is_empty() && spot_rate != "—" {
+                spot_rate.clone()
+            } else if !shape.is_empty() && shape != "—" {
+                shape.clone()
+            } else {
+                "Hourly cloud GPU compute rate".to_string()
+            };
+
+        // Reset optional fields
+        state.set_confirm_action_target_source("".into());
+        state.set_confirm_action_target_is_selected(false);
+        state.set_confirm_action_target_location_label(loc_label.into());
+        state.set_confirm_action_target_location(target_location.clone().into());
+        state.set_confirm_action_target_rate_label("Estimated Rate:".into());
+        state.set_confirm_action_target_rate("".into());
+        state.set_confirm_action_target_instance_id("".into());
+        state.set_confirm_action_impact_checked("".into());
+        state.set_confirm_action_confirm_label_checked("".into());
+        state.set_confirm_action_show_checkbox(false);
+        state.set_confirm_action_checkbox_label("".into());
+        state.set_confirm_action_checkbox_checked(false);
+
+        match &action {
+            PendingConfirmAction::StartAndPlay => {
+                let is_missing = self.active_vm_is_missing();
+                state.set_confirm_action_title(
+                    if is_missing {
+                        "Confirm Create & Play Cloud VM"
+                    } else {
+                        "Confirm Start Cloud VM"
+                    }
+                    .into(),
+                );
+                state.set_confirm_action_target_header("TARGET CLOUD VM".into());
+                state.set_confirm_action_target_name(target_name.into());
+                state.set_confirm_action_target_source(target_source.into());
+                state.set_confirm_action_target_is_selected(target_is_selected);
+                let auto_stop_note = if state.get_auto_stop_on_exit() {
+                    format!("{rate_summary} (Layer 1 auto-stop enabled)")
+                } else {
+                    rate_summary
+                };
+                state.set_confirm_action_target_rate(auto_stop_note.into());
+                state.set_confirm_action_impact(
+                    "Starting this cloud VM begins hourly GPU compute billing until stopped. CloudRig will wait for Sunshine and launch Moonlight automatically."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Start & Play".into());
+                state.set_confirm_action_variant("success".into());
+            }
+            PendingConfirmAction::CreateOrStartBox => {
+                let is_missing = self.active_vm_is_missing();
+                state.set_confirm_action_title(
+                    if is_missing {
+                        "Confirm Create Cloud VM"
+                    } else {
+                        "Confirm Start Cloud VM"
+                    }
+                    .into(),
+                );
+                state.set_confirm_action_target_header("TARGET CLOUD VM".into());
+                state.set_confirm_action_target_name(target_name.into());
+                state.set_confirm_action_target_source(target_source.into());
+                state.set_confirm_action_target_is_selected(target_is_selected);
+                state.set_confirm_action_target_rate(rate_summary.into());
+                state.set_confirm_action_impact(
+                    "This begins hourly cloud GPU compute billing until the VM is stopped.".into(),
+                );
+                state.set_confirm_action_confirm_label(
+                    if is_missing {
+                        "Yes, Create VM"
+                    } else {
+                        "Yes, Start VM"
+                    }
+                    .into(),
+                );
+                state.set_confirm_action_variant("success".into());
+            }
+            PendingConfirmAction::SaveAndCreateBox => {
+                let configured_name = match self.provider {
+                    Provider::Gcp => state.get_gcp_instance_name().to_string(),
+                    Provider::Aws => state.get_aws_instance_name().to_string(),
+                };
+                let display_name = if !configured_name.trim().is_empty() {
+                    configured_name
+                } else {
+                    target_name
+                };
+                state.set_confirm_action_title("Confirm Create Cloud VM".into());
+                state.set_confirm_action_target_header("TARGET CLOUD VM".into());
+                state.set_confirm_action_target_name(display_name.into());
+                state.set_confirm_action_target_rate(rate_summary.into());
+                state.set_confirm_action_impact(
+                    "CloudRig will save your machine configuration to .env and create/start this cloud VM, starting hourly GPU compute billing until stopped."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Save & Create VM".into());
+                state.set_confirm_action_variant("success".into());
+            }
+            PendingConfirmAction::StopBox => {
+                state.set_confirm_action_title("Confirm Stop Cloud VM".into());
+                state.set_confirm_action_target_header("TARGET CLOUD VM".into());
+                state.set_confirm_action_target_name(target_name.into());
+                state.set_confirm_action_target_source(target_source.into());
+                state.set_confirm_action_target_is_selected(target_is_selected);
+                state.set_confirm_action_target_rate_label("Billing Impact:".into());
+                state.set_confirm_action_target_rate(
+                    "Halts hourly GPU compute billing (disks remain stored)".into(),
+                );
+                if self.provider == Provider::Aws || !target_instance_id.is_empty() {
+                    state.set_confirm_action_target_instance_id(target_instance_id.into());
+                }
+                state.set_confirm_action_impact(
+                    "Stopping this VM ends your active Moonlight stream and halts hourly GPU compute billing. Unsaved in-VM work may be lost."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Stop VM".into());
+                state.set_confirm_action_variant("danger".into());
+            }
+            PendingConfirmAction::StopSpecificVm {
+                name,
+                location,
+                instance_id,
+            } => {
+                state.set_confirm_action_title("Confirm Stop Cloud VM".into());
+                state.set_confirm_action_target_header("TARGET CLOUD VM".into());
+                state.set_confirm_action_target_name(name.clone().into());
+                state.set_confirm_action_target_location(location.clone().into());
+                state.set_confirm_action_target_rate_label("Billing Impact:".into());
+                state.set_confirm_action_target_rate(
+                    "Halts hourly GPU compute billing (disks remain stored)".into(),
+                );
+                if !instance_id.is_empty() {
+                    state.set_confirm_action_target_instance_id(instance_id.clone().into());
+                }
+                state.set_confirm_action_impact(
+                    "Stopping this VM disconnects any active session on it and halts hourly GPU compute billing."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Stop VM".into());
+                state.set_confirm_action_variant("danger".into());
+            }
+            PendingConfirmAction::BakeGcpImage => {
+                state.set_confirm_action_title("Confirm Save Custom Image".into());
+                state.set_confirm_action_target_header("TARGET GCP VM".into());
+                state.set_confirm_action_target_name(target_name.into());
+                state.set_confirm_action_target_source(target_source.into());
+                state.set_confirm_action_target_is_selected(target_is_selected);
+                state.set_confirm_action_target_rate_label("Storage Cost:".into());
+                state.set_confirm_action_target_rate(
+                    "Billable GCP custom image storage (~$0.05/GB/mo)".into(),
+                );
+                state.set_confirm_action_impact(
+                    "Saving a custom GCP image stops the VM (if running) to capture its boot disk and incurs monthly GCP image storage charges."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Save Custom Image".into());
+                state.set_confirm_action_variant("primary".into());
+            }
+            PendingConfirmAction::DestroyBox => {
+                state.set_confirm_action_title("Confirm Delete Cloud VM".into());
+                state.set_confirm_action_target_header("TARGET VM TO DELETE".into());
+                state.set_confirm_action_target_name(target_name.into());
+                state.set_confirm_action_target_source(target_source.into());
+                state.set_confirm_action_target_is_selected(target_is_selected);
+                if self.provider == Provider::Aws || !target_instance_id.is_empty() {
+                    state.set_confirm_action_target_instance_id(target_instance_id.into());
+                }
+                state.set_confirm_action_impact(
+                    format!(
+                        "This permanently deletes your {provider_short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below."
+                    )
+                    .into(),
+                );
+                state.set_confirm_action_impact_checked(
+                    format!(
+                        "This permanently deletes your {provider_short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
+                    )
+                    .into(),
+                );
+                state.set_confirm_action_show_checkbox(true);
+                state.set_confirm_action_checkbox_label(
+                    if self.provider == Provider::Gcp {
+                        "Include disks and related resources (games disk, snapshots, daily schedule)"
+                    } else {
+                        "Include detached CloudRig EBS volumes and related resources"
+                    }
+                    .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Delete VM".into());
+                state.set_confirm_action_confirm_label_checked("Yes, Delete VM & Resources".into());
+                state.set_confirm_action_variant("danger".into());
+            }
+            PendingConfirmAction::CreateGcpSnapshot => {
+                let disk_name = if !target_name.is_empty() {
+                    format!("{target_name}-games")
+                } else {
+                    "cloudrig-games".to_string()
+                };
+                state.set_confirm_action_title("Confirm Create GCP Snapshot".into());
+                state.set_confirm_action_target_header("TARGET GCP DISK".into());
+                state.set_confirm_action_target_name(disk_name.into());
+                state.set_confirm_action_target_rate_label("Storage Cost:".into());
+                state.set_confirm_action_target_rate(
+                    "Billable GCP snapshot storage (~$0.026/GB/mo)".into(),
+                );
+                state.set_confirm_action_impact(
+                    "Creating an on-demand GCP disk snapshot incurs monthly snapshot storage charges in GCP until deleted."
+                        .into(),
+                );
+                state.set_confirm_action_confirm_label("Yes, Create Snapshot".into());
+                state.set_confirm_action_variant("primary".into());
+            }
+        }
+
+        self.pending_confirm_action = Some(action);
+        state.set_confirm_action_open(true);
+    }
+
+    fn cancel_confirm_action(&mut self, ui: &AppWindow) {
+        self.pending_confirm_action = None;
+        let state = ui.global::<AppState>();
+        state.set_confirm_action_open(false);
+        state.set_confirm_action_checkbox_checked(false);
+    }
+
+    fn execute_confirmed_action(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let include_resources = state.get_confirm_action_checkbox_checked();
+        state.set_confirm_action_open(false);
+        state.set_confirm_action_checkbox_checked(false);
+
+        let Some(action) = self.pending_confirm_action.take() else {
+            return;
+        };
+
+        match action {
+            PendingConfirmAction::StartAndPlay => {
+                let p = self.provider.as_str().to_string();
+                let target = self.active_vm_target();
+                let mut args = vec![p, "open".into()];
+                self.append_target_flags(&mut args, &target);
+                let label = format!("Start & Play ({})", target.name);
+                self.start_boot_wait_action(ui, args, &label);
+            }
+            PendingConfirmAction::CreateOrStartBox => {
+                self.create_or_start_box(ui);
+            }
+            PendingConfirmAction::SaveAndCreateBox => {
+                self.save_and_create_box(ui);
+            }
+            PendingConfirmAction::StopBox => {
+                let p = self.provider.as_str().to_string();
+                let target = self.active_vm_target();
+                let mut args = vec![p, "stop".into()];
+                self.append_target_flags(&mut args, &target);
+                let label = format!("Stop VM ({})", target.name);
+                self.start_action(ui, args, &label);
+            }
+            PendingConfirmAction::StopSpecificVm {
+                name,
+                location,
+                instance_id,
+            } => {
+                let args = match self.provider {
+                    Provider::Gcp => {
+                        let mut a =
+                            vec!["gcp".into(), "stop".into(), "--name".into(), name.clone()];
+                        if !location.is_empty() {
+                            a.push("--zone".into());
+                            a.push(location);
+                        }
+                        a
+                    }
+                    Provider::Aws => {
+                        let mut a = vec!["aws".into(), "stop".into()];
+                        if !instance_id.is_empty() {
+                            a.push("--instance-id".into());
+                            a.push(instance_id);
+                        }
+                        a
+                    }
+                };
+                self.start_action(ui, args, &format!("Stop VM {name}"));
+            }
+            PendingConfirmAction::BakeGcpImage => {
+                let target = self.active_vm_target();
+                let mut args = vec!["gcp".into(), "image".into(), "create".into()];
+                self.append_target_flags(&mut args, &target);
+                let label = format!("Save Custom GCP Image ({})", target.name);
+                self.start_action(ui, args, &label);
+            }
+            PendingConfirmAction::DestroyBox => {
+                self.dispatch_destroy_box(ui, include_resources);
+            }
+            PendingConfirmAction::CreateGcpSnapshot => {
+                self.start_action(
+                    ui,
+                    vec!["gcp".into(), "snapshot".into(), "create".into()],
+                    "Create GCP Snapshot",
+                );
+            }
+        }
+    }
+
+    fn dispatch_destroy_box(&mut self, ui: &AppWindow, include_resources: bool) {
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "destroy".into()];
+        let label = if include_resources {
+            args.push("--include-disks".into());
+            format!("Delete VM & Related Resources ({})", target.name)
+        } else {
+            format!("Delete VM ({})", target.name)
+        };
+        self.append_target_flags(&mut args, &target);
+        self.start_action(ui, args, &label);
     }
 
     fn create_or_start_box(&mut self, ui: &AppWindow) {
@@ -4163,7 +4571,130 @@ impl AppController {
         }
     }
 
+    fn sync_has_form_errors(&self, state: &AppState<'_>) -> bool {
+        let provider_disk_err = match self.provider {
+            Provider::Gcp => {
+                !state.get_gcp_disk_gb_error().is_empty()
+                    || !state.get_gcp_games_disk_gb_error().is_empty()
+            }
+            Provider::Aws => {
+                !state.get_aws_disk_gb_error().is_empty()
+                    || !state.get_aws_games_disk_gb_error().is_empty()
+            }
+        };
+        let win_err =
+            state.get_vm_os_mode_index() == 1 && !state.get_win_dd_image_url_error().is_empty();
+        let has_errors = provider_disk_err
+            || win_err
+            || !state.get_own_host_error().is_empty()
+            || !state.get_own_mac_error().is_empty()
+            || !state.get_tailscale_auth_key_error().is_empty()
+            || !state.get_game_res_error().is_empty()
+            || !state.get_game_fps_error().is_empty()
+            || !state.get_game_bitrate_kbps_error().is_empty()
+            || state.get_safety_has_errors();
+        state.set_has_form_errors(has_errors);
+        has_errors
+    }
+
+    fn validate_gcp_inputs(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let boot_err = validation::validate_gcp_disk_gb(&state.get_gcp_disk_gb());
+        let games_err = validation::validate_gcp_games_disk_gb(&state.get_gcp_games_disk_gb());
+        let ok = boot_err.is_none() && games_err.is_none();
+        state.set_gcp_disk_gb_error(boot_err.unwrap_or_default().into());
+        state.set_gcp_games_disk_gb_error(games_err.unwrap_or_default().into());
+        self.sync_has_form_errors(&state);
+        ok
+    }
+
+    fn validate_aws_inputs(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let boot_err = validation::validate_aws_disk_gb(&state.get_aws_disk_gb());
+        let games_err = validation::validate_aws_games_disk_gb(&state.get_aws_games_disk_gb());
+        let ok = boot_err.is_none() && games_err.is_none();
+        state.set_aws_disk_gb_error(boot_err.unwrap_or_default().into());
+        state.set_aws_games_disk_gb_error(games_err.unwrap_or_default().into());
+        self.sync_has_form_errors(&state);
+        ok
+    }
+
+    fn validate_windows_inputs(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let url_err = if state.get_vm_os_mode_index() == 1 {
+            validation::validate_custom_image_url(&state.get_win_dd_image_url())
+        } else {
+            None
+        };
+        let ok = url_err.is_none();
+        state.set_win_dd_image_url_error(url_err.unwrap_or_default().into());
+        self.sync_has_form_errors(&state);
+        ok
+    }
+
+    fn validate_own_pc_inputs(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let host_err = validation::validate_own_host(&state.get_own_host());
+        let mac_err = validation::validate_mac_address(&state.get_own_mac());
+        let ok = host_err.is_none() && mac_err.is_none();
+        state.set_own_host_error(host_err.unwrap_or_default().into());
+        state.set_own_mac_error(mac_err.unwrap_or_default().into());
+        self.sync_has_form_errors(&state);
+        ok
+    }
+
+    fn validate_streaming_inputs(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let ts_err = validation::validate_tailscale_auth_key(&state.get_tailscale_auth_key());
+        let res_err = if state.get_game_res_index() == 7 {
+            validation::validate_game_res(&state.get_game_res())
+        } else {
+            None
+        };
+        let fps_err = if state.get_game_fps_index() == 5 {
+            validation::validate_game_fps(&state.get_game_fps())
+        } else {
+            None
+        };
+        let bitrate_err = if state.get_game_bitrate_index() == 9 {
+            validation::validate_game_bitrate_kbps(&state.get_game_bitrate_kbps())
+        } else {
+            None
+        };
+        let ok =
+            ts_err.is_none() && res_err.is_none() && fps_err.is_none() && bitrate_err.is_none();
+        state.set_tailscale_auth_key_error(ts_err.unwrap_or_default().into());
+        state.set_game_res_error(res_err.unwrap_or_default().into());
+        state.set_game_fps_error(fps_err.unwrap_or_default().into());
+        state.set_game_bitrate_kbps_error(bitrate_err.unwrap_or_default().into());
+        self.sync_has_form_errors(&state);
+        ok
+    }
+
+    fn validate_all_inputs(&self, ui: &AppWindow) -> bool {
+        let provider_ok = match self.provider {
+            Provider::Gcp => self.validate_gcp_inputs(ui),
+            Provider::Aws => self.validate_aws_inputs(ui),
+        };
+        let win_ok = self.validate_windows_inputs(ui);
+        let own_ok = self.validate_own_pc_inputs(ui);
+        let stream_ok = self.validate_streaming_inputs(ui);
+        let safety_ok = self.validate_safety_inputs(ui);
+        provider_ok && win_ok && own_ok && stream_ok && safety_ok
+    }
+
+    fn reject_invalid_save(&mut self, ui: &AppWindow, msg: &str) {
+        let state = ui.global::<AppState>();
+        state.set_banner_ok(false);
+        state.set_banner_text(msg.into());
+        self.show_toast(ui, false, msg);
+    }
+
     fn save_gcp_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_gcp_inputs(ui) {
+            self.reject_invalid_save(ui, "Fix invalid GCP disk settings before saving.");
+            return;
+        }
         let state = ui.global::<AppState>();
         let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
         self.apply_config_entries(&entries);
@@ -4180,6 +4711,10 @@ impl AppController {
     }
 
     fn save_aws_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_aws_inputs(ui) {
+            self.reject_invalid_save(ui, "Fix invalid AWS disk settings before saving.");
+            return;
+        }
         let state = ui.global::<AppState>();
         let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
         self.apply_config_entries(&entries);
@@ -4195,6 +4730,10 @@ impl AppController {
     }
 
     fn save_windows_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_windows_inputs(ui) {
+            self.reject_invalid_save(ui, "Fix invalid Windows image settings before saving.");
+            return;
+        }
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
@@ -4204,6 +4743,10 @@ impl AppController {
     }
 
     fn save_own_pc_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_own_pc_inputs(ui) {
+            self.reject_invalid_save(ui, "Fix invalid Own PC settings before saving.");
+            return;
+        }
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
@@ -4212,6 +4755,13 @@ impl AppController {
     }
 
     fn save_streaming_settings(&mut self, ui: &AppWindow) {
+        if !self.validate_streaming_inputs(ui) {
+            self.reject_invalid_save(
+                ui,
+                "Fix invalid Tailscale or streaming settings before saving.",
+            );
+            return;
+        }
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
@@ -4247,6 +4797,7 @@ impl AppController {
         state.set_safety_cron_error(cron_err.unwrap_or_default().into());
         state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
         state.set_safety_has_errors(has_errors);
+        self.sync_has_form_errors(&state);
         !has_errors
     }
 
@@ -4315,12 +4866,8 @@ impl AppController {
     }
 
     fn save_all_settings_with_action(&mut self, ui: &AppWindow, post_action: PostSaveAction) {
-        if !self.validate_safety_inputs(ui) {
-            let msg = "Fix invalid Safety settings before saving.";
-            let state = ui.global::<AppState>();
-            state.set_banner_ok(false);
-            state.set_banner_text(msg.into());
-            self.show_toast(ui, false, msg);
+        if !self.validate_all_inputs(ui) {
+            self.reject_invalid_save(ui, "Fix invalid settings before saving.");
             return;
         }
         let state = ui.global::<AppState>();
@@ -8018,14 +8565,15 @@ exit /b 0\r\n",
 
             // 3. Verify Confirm Delete Cloud VM modal focus & Escape close
             state.set_active_tab(0);
-            state.set_confirm_destroy_open(true);
+            logic.invoke_request_destroy_box();
+            assert!(state.get_confirm_action_open());
             slint::platform::update_timers_and_animations();
 
             ui.window().dispatch_event(WindowEvent::KeyPressed {
                 text: Key::Escape.into(),
             });
             assert!(
-                !state.get_confirm_destroy_open(),
+                !state.get_confirm_action_open(),
                 "Pressing Escape must close Confirm Delete Cloud VM modal"
             );
         });
@@ -10031,6 +10579,430 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn validation_blocks_save_populates_errors_and_clears_on_valid_edit() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Establish a clean baseline across all fields
+            state.set_vm_os_mode_index(1); // Windows 11 Pro so win_dd_image_url is active
+            state.set_win_dd_image_url("https://example.com/win11.img.gz".into());
+            state.set_gcp_disk_gb("100".into());
+            state.set_gcp_games_disk_gb("200".into());
+            state.set_aws_disk_gb("100".into());
+            state.set_aws_games_disk_gb("200".into());
+            state.set_own_host("192.168.1.50".into());
+            state.set_own_mac("AA:BB:CC:DD:EE:FF".into());
+            state.set_tailscale_auth_key("tskey-auth-k123456".into());
+            state.set_game_res_index(7); // Custom
+            state.set_game_res("1920x1080".into());
+            state.set_game_fps_index(5); // Custom
+            state.set_game_fps("60".into());
+            state.set_game_bitrate_index(9); // Custom
+            state.set_game_bitrate_kbps("20000".into());
+            state.set_game_idle_min("30".into());
+            state.set_game_max_session_hours("4".into());
+            state.set_gcp_daily_stop_cron("0 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            logic.invoke_validate_form_fields();
+            assert!(
+                !state.get_has_form_errors(),
+                "clean baseline must have no errors"
+            );
+
+            // 1. Machine (GCP): invalid boot disk and games disk block save_gcp_settings & save_all_settings
+            state.set_gcp_disk_gb("10".into());
+            state.set_gcp_games_disk_gb("5".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_gcp_disk_gb_error().is_empty());
+            assert!(!state.get_gcp_games_disk_gb_error().is_empty());
+            assert!(state.get_has_form_errors());
+
+            ctrl_rc.borrow_mut().save_gcp_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            ctrl_rc.borrow_mut().save_all_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            logic.invoke_unsaved_modal_save();
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            // Fix GCP disk fields -> errors clear immediately on edit
+            state.set_gcp_disk_gb("120".into());
+            state.set_gcp_games_disk_gb("0".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_gcp_disk_gb_error().is_empty());
+            assert!(state.get_gcp_games_disk_gb_error().is_empty());
+            assert!(!state.get_has_form_errors());
+
+            // 2. Machine (Windows): invalid custom image URL blocks save_windows_settings
+            state.set_win_dd_image_url("ftp://bad-scheme.example/img".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_win_dd_image_url_error().is_empty());
+            assert!(state.get_has_form_errors());
+            ctrl_rc.borrow_mut().save_windows_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_win_dd_image_url("".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_win_dd_image_url_error().is_empty());
+            assert!(!state.get_has_form_errors());
+
+            // 3. Machine (AWS): invalid root/games EBS blocks save_aws_settings
+            ctrl_rc.borrow_mut().provider = Provider::Aws;
+            state.set_aws_disk_gb("99999".into());
+            state.set_aws_games_disk_gb("abc".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_aws_disk_gb_error().is_empty());
+            assert!(!state.get_aws_games_disk_gb_error().is_empty());
+            assert!(state.get_has_form_errors());
+            ctrl_rc.borrow_mut().save_aws_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_aws_disk_gb("100".into());
+            state.set_aws_games_disk_gb("200".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_aws_disk_gb_error().is_empty());
+            assert!(state.get_aws_games_disk_gb_error().is_empty());
+            assert!(!state.get_has_form_errors());
+            ctrl_rc.borrow_mut().provider = Provider::Gcp;
+
+            // 4. Config (Own PC & Setup Tailscale key): invalid host, MAC, Tailscale key block save
+            state.set_own_host("bad host with spaces".into());
+            state.set_own_mac("not-a-mac".into());
+            state.set_tailscale_auth_key("bad-key-123".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_own_host_error().is_empty());
+            assert!(!state.get_own_mac_error().is_empty());
+            assert!(!state.get_tailscale_auth_key_error().is_empty());
+            assert!(state.get_has_form_errors());
+            ctrl_rc.borrow_mut().save_own_pc_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_own_host("gaming-pc.local".into());
+            state.set_own_mac("AA:BB:CC:DD:EE:FF".into());
+            state.set_tailscale_auth_key("tskey-auth-valid999".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_own_host_error().is_empty());
+            assert!(state.get_own_mac_error().is_empty());
+            assert!(state.get_tailscale_auth_key_error().is_empty());
+            assert!(!state.get_has_form_errors());
+
+            // 5. Config (Streaming custom fields): invalid res, fps, bitrate block save_streaming_settings
+            state.set_game_res("1920by1080".into());
+            state.set_game_fps("5".into());
+            state.set_game_bitrate_kbps("100".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_game_res_error().is_empty());
+            assert!(!state.get_game_fps_error().is_empty());
+            assert!(!state.get_game_bitrate_kbps_error().is_empty());
+            assert!(state.get_has_form_errors());
+            ctrl_rc.borrow_mut().save_streaming_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_game_res("2560x1440".into());
+            state.set_game_fps("120".into());
+            state.set_game_bitrate_kbps("35000".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_game_res_error().is_empty());
+            assert!(state.get_game_fps_error().is_empty());
+            assert!(state.get_game_bitrate_kbps_error().is_empty());
+            assert!(!state.get_has_form_errors());
+
+            // 6. Safety fields: invalid game_idle_min blocks save_all_settings and sets has_form_errors
+            state.set_game_idle_min("-5".into());
+            logic.invoke_validate_form_fields();
+            assert!(!state.get_safety_idle_error().is_empty());
+            assert!(state.get_safety_has_errors());
+            assert!(state.get_has_form_errors());
+            ctrl_rc.borrow_mut().save_all_settings(&ui);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_game_idle_min("30".into());
+            logic.invoke_validate_form_fields();
+            assert!(state.get_safety_idle_error().is_empty());
+            assert!(!state.get_safety_has_errors());
+            assert!(!state.get_has_form_errors());
+        });
+    }
+
+    #[test]
+    fn pair_sunshine_validates_four_digit_pin_inline() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Reject non-numeric 4-char PIN "abcd"
+            state.set_pair_pin("abcd".into());
+            logic.invoke_pair_sunshine("abcd".into());
+            assert!(
+                !state.get_pair_pin_error().is_empty(),
+                "PIN 'abcd' must set inline pair_pin_error"
+            );
+            assert!(!ctrl_rc.borrow().action_in_flight);
+
+            // Reject too-short numeric PIN "123"
+            state.set_pair_pin("123".into());
+            logic.invoke_pair_sunshine("123".into());
+            assert!(
+                !state.get_pair_pin_error().is_empty(),
+                "PIN '123' must set inline pair_pin_error"
+            );
+            assert!(!ctrl_rc.borrow().action_in_flight);
+
+            // Typing a valid 4-digit PIN clears inline error immediately via validate_pair_pin
+            state.set_pair_pin("0429".into());
+            logic.invoke_validate_pair_pin();
+            assert!(
+                state.get_pair_pin_error().is_empty(),
+                "valid PIN '0429' must clear inline error on edit"
+            );
+
+            // Submitting valid PIN "0429" dispatches Pair Moonlight action
+            logic.invoke_pair_sunshine("0429".into());
+            assert!(state.get_pair_pin_error().is_empty());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Moonlight PIN Pairing..."
+            );
+        });
+    }
+
+    #[test]
+    fn confirm_action_modal_gates_all_eight_cloud_actions_and_dispatches_on_confirm() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Populate a clean valid form state and VM identity
+            state.set_selected_vm_name("cloudrig-gcp-l4".into());
+            state.set_vm_location("asia-southeast1-b".into());
+            state.set_gcp_disk_gb("100".into());
+            state.set_gcp_games_disk_gb("0".into());
+            state.set_game_idle_min("30".into());
+            state.set_game_max_session_hours("4".into());
+            state.set_gcp_daily_stop_cron("0 3 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+            logic.invoke_validate_form_fields();
+
+            let reset_action = |ctrl_rc: &Rc<RefCell<AppController>>, state: &AppState<'_>| {
+                let mut c = ctrl_rc.borrow_mut();
+                c.action_in_flight = false;
+                c.saving_config_count = 0;
+                c.pending_action = None;
+                c.pending_confirm_action = None;
+                state.set_busy(false);
+                state.set_saving_config(false);
+                state.set_confirm_action_open(false);
+            };
+
+            // 1. Start & Play
+            logic.invoke_start_and_play();
+            assert!(state.get_confirm_action_open());
+            assert_eq!(
+                state.get_confirm_action_title().as_str(),
+                "Confirm Create & Play Cloud VM"
+            );
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            // Cancel dismisses without dispatching
+            logic.invoke_confirm_action_cancel();
+            assert!(!state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            // Re-open and confirm -> dispatches Start & Play
+            logic.invoke_start_and_play();
+            assert!(state.get_confirm_action_open());
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_banner_text().as_str().contains("Start & Play"));
+            reset_action(&ctrl_rc, &state);
+
+            // 2. Create/Start VM Only
+            logic.invoke_create_box();
+            assert!(state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_banner_text().as_str().contains("VM"));
+            reset_action(&ctrl_rc, &state);
+
+            // 3. Machine Create Cloud VM
+            logic.invoke_save_and_create_box();
+            assert!(state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight || ctrl_rc.borrow().saving_config_count > 0);
+            reset_action(&ctrl_rc, &state);
+
+            // 4. Stop VM
+            logic.invoke_stop_box();
+            assert!(state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_banner_text().as_str().contains("Stop VM"));
+            reset_action(&ctrl_rc, &state);
+
+            // 5. Per-VM Stop
+            logic.invoke_stop_specific_vm(
+                "cloudrig-vm-2".into(),
+                "asia-southeast1-b".into(),
+                "gcp".into(),
+            );
+            assert!(state.get_confirm_action_open());
+            assert_eq!(
+                state.get_confirm_action_target_name().as_str(),
+                "cloudrig-vm-2"
+            );
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Stop VM cloudrig-vm-2"));
+            reset_action(&ctrl_rc, &state);
+
+            // 6. Save Custom Image
+            logic.invoke_bake_gcp_image();
+            assert!(state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Save Custom GCP Image"));
+            reset_action(&ctrl_rc, &state);
+
+            // 7. Delete VM (with resource checkbox)
+            logic.invoke_request_destroy_box();
+            assert!(state.get_confirm_action_open());
+            assert!(state.get_confirm_action_show_checkbox());
+            assert!(!state.get_confirm_action_checkbox_checked());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            state.set_confirm_action_checkbox_checked(true);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_banner_text().as_str().contains("Delete"));
+            reset_action(&ctrl_rc, &state);
+
+            // 8. Create Snapshot Now
+            logic.invoke_create_gcp_snapshot();
+            assert!(state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            logic.invoke_confirm_action_confirm();
+            assert!(!state.get_confirm_action_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Create GCP Snapshot"));
+            reset_action(&ctrl_rc, &state);
+        });
+    }
+
+    #[test]
+    fn confirm_action_modal_keyboard_focus_trap_and_escape() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+            let window = ui.window();
+
+            // 2-button modal (Start & Play): Escape dismisses without dispatching
+            logic.invoke_start_and_play();
+            assert!(state.get_confirm_action_open());
+            assert!(!state.get_confirm_action_show_checkbox());
+
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                text: slint::platform::Key::Escape.into(),
+            });
+            assert!(
+                !state.get_confirm_action_open(),
+                "Escape must dismiss modal"
+            );
+            assert!(!ctrl_rc.borrow().action_in_flight);
+
+            // Re-open 2-button modal: Cancel focused -> Tab focuses Confirm -> Space confirms
+            logic.invoke_start_and_play();
+            assert!(state.get_confirm_action_open());
+            // Tab -> Confirm
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Tab.into(),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                text: slint::platform::Key::Tab.into(),
+            });
+            // Shift+Tab (Backtab) -> back to Cancel
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Backtab.into(),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                text: slint::platform::Key::Backtab.into(),
+            });
+            // Tab -> Confirm again, then Tab wraps back to Cancel, then Tab -> Confirm
+            for _ in 0..3 {
+                window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Tab.into(),
+                });
+                window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                    text: slint::platform::Key::Tab.into(),
+                });
+            }
+            // Activate Confirm via Space
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: " ".into() });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: " ".into() });
+            assert!(!state.get_confirm_action_open());
+            assert!(
+                ctrl_rc.borrow().action_in_flight,
+                "Tab-wrapped Confirm button must dispatch action on Space"
+            );
+
+            // 3-control modal (Delete VM with checkbox): Cancel -> Tab (Confirm) -> Tab (Checkbox) -> Space toggles checkbox
+            ctrl_rc.borrow_mut().action_in_flight = false;
+            state.set_busy(false);
+            logic.invoke_request_destroy_box();
+            assert!(state.get_confirm_action_open());
+            assert!(state.get_confirm_action_show_checkbox());
+            assert!(!state.get_confirm_action_checkbox_checked());
+
+            // Backtab from Cancel goes directly to Checkbox
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Backtab.into(),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                text: slint::platform::Key::Backtab.into(),
+            });
+            // Escape still closes cleanly without dispatching
+            window.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                text: slint::platform::Key::Escape.into(),
+            });
+            assert!(!state.get_confirm_action_open());
+            assert!(!ctrl_rc.borrow().action_in_flight);
         });
     }
 }

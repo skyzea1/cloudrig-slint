@@ -241,8 +241,12 @@ export component SetupTab inherits VerticalLayout {
             show-hint: false;
             placeholder-text: "tskey-auth-...";
             input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
+            error-text: AppState.tailscale-auth-key-error;
             text <=> AppState.tailscale-auth-key;
-            edited => { AppState.streaming-dirty = true; }
+            edited => {
+                AppState.streaming-dirty = true;
+                AppLogic.validate-form-fields();
+            }
 
             ActionButton {
                 text: AppState.show-tailscale-key ? "Hide" : "Show";
@@ -262,7 +266,7 @@ export component SetupTab inherits VerticalLayout {
             ActionButton {
                 text: "Save & Sync Cloud";
                 variant: "success";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !AppState.has-form-errors;
                 clicked => { AppLogic.save-and-sync-cloud(); }
             }
             if AppState.has-unsaved-changes : ActionButton {

@@ -86,6 +86,7 @@ export component SafetyTab inherits VerticalLayout {
                     label-font-weight: 400;
                     row-spacing: Theme.space-sm;
                     input-width: 84px;
+                    error-text: AppState.safety-idle-error;
                     text <=> AppState.game-idle-min;
                     edited => {
                         AppState.safety-dirty = true;
@@ -101,24 +102,13 @@ export component SafetyTab inherits VerticalLayout {
                     label-font-weight: 400;
                     row-spacing: Theme.space-sm;
                     input-width: 84px;
+                    error-text: AppState.safety-max-session-error;
                     text <=> AppState.game-max-session-hours;
                     edited => {
                         AppState.safety-dirty = true;
                         AppLogic.validate-safety-fields();
                     }
                 }
-            }
-            if AppState.safety-idle-error != "" : Text {
-                text: AppState.safety-idle-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-max-session-error != "" : Text {
-                text: AppState.safety-max-session-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
             }
         }
 
@@ -225,6 +215,7 @@ export component SafetyTab inherits VerticalLayout {
                         input-width: 220px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -242,6 +233,7 @@ export component SafetyTab inherits VerticalLayout {
                         input-width: 220px;
                         input-height: 32px;
                         placeholder-text: "e.g. Europe/Paris";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -266,6 +258,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.gcp-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -280,6 +273,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "5-field cron schedule (minute hour day month weekday), e.g. 0 4 * * * for 4:00 AM daily.";
                         show-hint: false;
                         placeholder-text: "0 4 * * *";
+                        error-text: AppState.safety-cron-error;
                         text <=> AppState.aws-daily-stop-cron;
                         edited => {
                             AppState.safety-dirty = true;
@@ -294,6 +288,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.gcp-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -307,6 +302,7 @@ export component SafetyTab inherits VerticalLayout {
                         hint: "IANA timezone identifier used for the daily stop cron schedule.";
                         show-hint: false;
                         placeholder-text: "Asia/Kuala_Lumpur";
+                        error-text: AppState.safety-timezone-error;
                         text <=> AppState.aws-timezone;
                         edited => {
                             AppState.safety-dirty = true;
@@ -364,18 +360,6 @@ export component SafetyTab inherits VerticalLayout {
                 text: "Use custom cron schedule (advanced)";
                 checked <=> AppState.use-custom-cron;
                 toggled => { AppLogic.toggle-custom-cron(self.checked); }
-            }
-            if AppState.safety-cron-error != "" : Text {
-                text: AppState.safety-cron-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-            if AppState.safety-timezone-error != "" : Text {
-                text: AppState.safety-timezone-error;
-                color: Theme.accent-red;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
             }
         }
 
