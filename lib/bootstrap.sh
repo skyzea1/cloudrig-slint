@@ -67,6 +67,17 @@ VIRTUAL_H=2160
 
 export DEBIAN_FRONTEND=noninteractive
 
+FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
+rm -f "$FAILED_FILE"
+
+fail_bootstrap() {
+  echo "[cloudrig] [ERROR] $1"
+  mkdir -p "$(dirname "$FAILED_FILE")"
+  printf '%s\n' "$1" > "$FAILED_FILE"
+  rm -f "$READY_FILE" /var/run/cloudrig-ready
+  exit 1
+}
+
 run_tailscale_up() {
   (
     umask 077
@@ -222,22 +233,33 @@ fi
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
 if ! command -v sunshine >/dev/null 2>&1; then
   SUNSHINE_DEB="/tmp/sunshine.deb"
-  curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true
-  if [ -s "$SUNSHINE_DEB" ]; then
-    apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  if ! curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB"; then
     rm -f "$SUNSHINE_DEB"
+    fail_bootstrap "Failed to download Sunshine .deb package"
   fi
+  if [ ! -s "$SUNSHINE_DEB" ]; then
+    rm -f "$SUNSHINE_DEB"
+    fail_bootstrap "Downloaded Sunshine .deb package is empty"
+  fi
+  if ! (apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y); then
+    rm -f "$SUNSHINE_DEB"
+    fail_bootstrap "Failed to install Sunshine .deb package"
+  fi
+  rm -f "$SUNSHINE_DEB"
 fi
 
-if command -v sunshine >/dev/null 2>&1; then
-  cat << DISPCONF_EOF > /etc/cloudrig-display.conf
+if ! command -v sunshine >/dev/null 2>&1; then
+  fail_bootstrap "Sunshine binary missing after installation"
+fi
+
+cat << DISPCONF_EOF > /etc/cloudrig-display.conf
 FALLBACK_WIDTH=${FALLBACK_W}
 FALLBACK_HEIGHT=${FALLBACK_H}
 FALLBACK_FPS=${FALLBACK_FPS}
 DISPLAY_OUTPUT=DFP-0
 DISPCONF_EOF
 
-  cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
+cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
 #!/usr/bin/env bash
 set -u
 export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
@@ -271,30 +293,42 @@ case "${1:-start}" in
 esac
 exit 0
 DISPSWITCH_EOF
-  chmod +x /usr/local/bin/cloudrig-display-switch.sh
+chmod +x /usr/local/bin/cloudrig-display-switch.sh
 
-  # Tune Sunshine for Tailscale MTU + dynamic display switching
-  mkdir -p /home/gamer/.config/sunshine
-  if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
-    cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
+# Tune Sunshine for Tailscale MTU + dynamic display switching
+if ! mkdir -p /home/gamer/.config/sunshine; then
+  fail_bootstrap "Failed to create Sunshine config directory"
+fi
+if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
+  if ! cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
 capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = lan
 global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]
 SUNCONF_EOF
+  then
+    fail_bootstrap "Failed to write /home/gamer/.config/sunshine/sunshine.conf"
   fi
-  chown -R gamer:gamer /home/gamer/.config/sunshine
+fi
+if [ ! -s /home/gamer/.config/sunshine/sunshine.conf ]; then
+  fail_bootstrap "Sunshine config /home/gamer/.config/sunshine/sunshine.conf is missing or empty"
+fi
+if ! chown -R gamer:gamer /home/gamer/.config/sunshine; then
+  fail_bootstrap "Failed to set ownership on /home/gamer/.config/sunshine"
+fi
 
-  # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
-  # runuser avoids intermediate shell parsing/quoting issues.
-  if [ -n "$SUNSHINE_PASS" ]; then
-    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
-  else
-    echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+# Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
+# runuser avoids intermediate shell parsing/quoting issues.
+if [ -n "$SUNSHINE_PASS" ]; then
+  if ! runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1; then
+    fail_bootstrap "Failed to configure Sunshine credentials"
   fi
-  GAMER_UID=$(id -u gamer)
-  cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
+else
+  echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+fi
+GAMER_UID=$(id -u gamer)
+cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
 Description=CloudRig Sunshine Game Streaming Host
 After=display-manager.service network-online.target tailscaled.service
@@ -315,9 +349,8 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 SUN_EOF
-  systemctl daemon-reload
-  systemctl enable cloudrig-sunshine.service
-fi
+systemctl daemon-reload
+systemctl enable cloudrig-sunshine.service
 
 # 7. Install Steam
 echo "[cloudrig] [7/8] Installing Steam..."
@@ -507,7 +540,11 @@ TMR_EOF
 systemctl daemon-reload
 systemctl enable --now cloudrig-watchdog.timer
 
+if ! command -v sunshine >/dev/null 2>&1 || [ ! -s /home/gamer/.config/sunshine/sunshine.conf ]; then
+  fail_bootstrap "Sunshine verification failed before marking bootstrap ready"
+fi
 mkdir -p "$(dirname "$READY_FILE")"
+rm -f "$FAILED_FILE"
 touch "$READY_FILE"
 touch /var/run/cloudrig-ready
 echo "[cloudrig] Bootstrap complete at $(date -u +%FT%TZ)"

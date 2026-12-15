@@ -18,7 +18,7 @@ type BootstrapStatus struct {
 	Lines  []string `json:"lines"`
 }
 
-const bootstrapLogRemoteCmd = "if [ -f /var/lib/cloudrig/cloudrig-ready ] || [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
+const bootstrapLogRemoteCmd = "if [ -f /var/lib/cloudrig/cloudrig-failed ]; then echo __FAILED__; elif [ -f /var/lib/cloudrig/cloudrig-ready ] || [ -f /var/run/cloudrig-ready ]; then echo __READY__; else echo __INSTALLING__; fi; tail -n 40 /var/log/cloudrig-bootstrap.log 2>/dev/null || echo 'Waiting for bootstrap log...'"
 
 var runSSHOutput = func(ctx context.Context, target, remoteCmd string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, toolpath.Command("ssh"),
@@ -70,8 +70,9 @@ func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
 // FetchBootstrapLog queries the cloud VM over Tailscale SSH for bootstrap
 // readiness and recent log lines. When osMode is "windows", it inspects
 // C:\cloudrig-failed, C:\cloudrig-ready, and C:\cloudrig-bootstrap.log;
-// otherwise it inspects /var/lib/cloudrig/cloudrig-ready (or legacy
-// /var/run/cloudrig-ready) and /var/log/cloudrig-bootstrap.log.
+// otherwise it inspects /var/lib/cloudrig/cloudrig-failed,
+// /var/lib/cloudrig/cloudrig-ready (or legacy /var/run/cloudrig-ready),
+// and /var/log/cloudrig-bootstrap.log.
 func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStatus, error) {
 	if host == "" {
 		return nil, fmt.Errorf("no Tailscale/external host IP found — is the VM running?")

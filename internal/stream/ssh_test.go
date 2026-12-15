@@ -24,8 +24,13 @@ func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
 	if linTarget != "gamer@100.64.0.10" {
 		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
 	}
-	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
 		t.Fatalf("linux SSH cmd missing Linux paths: %s", linCmd)
+	}
+	failedIdx := strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-failed")
+	readyIdx := strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-ready")
+	if failedIdx >= readyIdx {
+		t.Fatalf("linux SSH cmd must check cloudrig-failed before cloudrig-ready: %s", linCmd)
 	}
 }
 
@@ -39,11 +44,19 @@ func TestParseBootstrapLogOutput(t *testing.T) {
 	}
 
 	bs2 := parseBootstrapLogOutput("100.64.0.10", "__INSTALLING__\nWaiting for bootstrap log...\n")
-	if bs2.Ready {
-		t.Fatalf("expected Ready=false")
+	if bs2.Ready || bs2.Failed {
+		t.Fatalf("expected Ready=false, Failed=false, got Ready=%v Failed=%v", bs2.Ready, bs2.Failed)
 	}
 	if len(bs2.Lines) != 1 || bs2.Lines[0] != "Waiting for bootstrap log..." {
 		t.Fatalf("unexpected installing lines: %#v", bs2.Lines)
+	}
+
+	bs3 := parseBootstrapLogOutput("100.64.0.10", "__FAILED__\n__READY__\n[cloudrig] [ERROR] Failed to download Sunshine .deb package\n")
+	if bs3.Ready || !bs3.Failed {
+		t.Fatalf("expected Ready=false, Failed=true when __FAILED__ is present, got Ready=%v Failed=%v", bs3.Ready, bs3.Failed)
+	}
+	if len(bs3.Lines) != 1 || !strings.Contains(bs3.Lines[0], "Failed to download Sunshine") {
+		t.Fatalf("unexpected failed lines: %#v", bs3.Lines)
 	}
 }
 
@@ -189,6 +202,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
+	failed := filepath.Join(tmpDir, "lib-failed")
 	persistent := filepath.Join(tmpDir, "lib-ready")
 	legacy := filepath.Join(tmpDir, "run-ready")
 	logFile := filepath.Join(tmpDir, "bootstrap.log")
@@ -196,7 +210,8 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-ready", persistent)
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failed)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/lib/cloudrig/cloudrig-ready", persistent)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
 
@@ -219,6 +234,21 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when persistent marker exists, got: %q", string(out))
+	}
+
+	// Failed marker takes precedence over ready markers -> __FAILED__
+	if err := os.WriteFile(failed, []byte("sunshine failed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__FAILED__\n") {
+		t.Fatalf("expected __FAILED__ when failed marker exists alongside ready marker, got: %q", string(out))
+	}
+	if err := os.Remove(failed); err != nil {
+		t.Fatal(err)
 	}
 
 	// Only legacy exists -> __READY__

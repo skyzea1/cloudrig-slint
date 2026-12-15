@@ -183,12 +183,17 @@ func waitForStreamingReady(
 
 		// 1. Resolve Tailscale IP if not yet resolved and a hostname is configured.
 		if !viaTailscale && tsHost != "" {
-			if resolved := strings.TrimSpace(cfg.ResolveTailscale(ctx, tsHost)); resolved != "" {
-				target = resolved
-				viaTailscale = true
-				networkDone = true
-				lastCompleted = fmt.Sprintf("Tailscale Online (%s)", target)
-				out.OK("network-wait", lastCompleted)
+			if remaining := deadline.Sub(cfg.Now()); remaining > 0 {
+				tsCtx, cancel := context.WithTimeout(ctx, remaining)
+				resolved := strings.TrimSpace(cfg.ResolveTailscale(tsCtx, tsHost))
+				cancel()
+				if resolved != "" {
+					target = resolved
+					viaTailscale = true
+					networkDone = true
+					lastCompleted = fmt.Sprintf("Tailscale Online (%s)", target)
+					out.OK("network-wait", lastCompleted)
+				}
 			}
 		}
 		if ctx.Err() != nil {

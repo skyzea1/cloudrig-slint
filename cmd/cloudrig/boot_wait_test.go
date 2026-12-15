@@ -180,3 +180,46 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }
+
+func TestWaitForStreamingReadyBoundsResolveTailscaleToDeadline(t *testing.T) {
+	var stderr bytes.Buffer
+	out := &output.Out{Stderr: &stderr, JSON: true}
+
+	var sawDeadline bool
+	cfg := bootWaitConfig{
+		Timeout:          120 * time.Millisecond,
+		PollInterval:     10 * time.Millisecond,
+		ProbeTimeout:     10 * time.Millisecond,
+		TailscaleHost:    "cloudrig-box",
+		TailscaleAuthKey: "tskey-auth-test",
+		ResolveTailscale: func(ctx context.Context, host string) string {
+			if _, ok := ctx.Deadline(); ok {
+				sawDeadline = true
+			}
+			<-ctx.Done()
+			return ""
+		},
+		ProbeTCP: func(host, port string, timeout time.Duration) bool {
+			return false
+		},
+	}
+
+	start := time.Now()
+	_, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM cloudrig-box", "")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected boot timeout error when ResolveTailscale stalls, got nil")
+	}
+	if !sawDeadline {
+		t.Fatal("expected ResolveTailscale to receive a deadline-bounded context")
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("expected boot timeout error, not context.Canceled: %v", err)
+	}
+	if !strings.Contains(err.Error(), "Tailscale peer \"cloudrig-box\" is not online yet") {
+		t.Fatalf("unexpected timeout error: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("waitForStreamingReady took %v, expected it to respect 120ms timeout", elapsed)
+	}
+}

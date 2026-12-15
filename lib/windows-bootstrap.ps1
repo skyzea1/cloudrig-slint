@@ -44,11 +44,25 @@ Write-Host "`n[2/5] Installing Sunshine Game Streaming Host..." -ForegroundColor
 if (-not (Test-Path "C:\Program Files\Sunshine\sunshine.exe")) {
     winget install --id LizardByte.Sunshine -e --accept-source-agreements --accept-package-agreements
 }
-if (Test-Path "C:\Program Files\Sunshine\sunshine.exe") {
-    & "C:\Program Files\Sunshine\sunshine.exe" --creds $SunshineUser $SunshinePass
-    Set-Service -Name "SunshineService" -StartupType Automatic -ErrorAction SilentlyContinue
-    Start-Service -Name "SunshineService" -ErrorAction SilentlyContinue
+if (-not (Test-Path "C:\Program Files\Sunshine\sunshine.exe")) {
+    throw "Sunshine binary missing after installation at C:\Program Files\Sunshine\sunshine.exe"
 }
+$sunConfDir = "C:\Program Files\Sunshine\config"
+New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null
+$sunConfPath = Join-Path $sunConfDir "sunshine.conf"
+if (-not (Test-Path $sunConfPath)) {
+    Set-Content -Path $sunConfPath -Value @(
+        "origin_web_ui_allowed = lan",
+        "packet_size = 1024",
+        "adapter_name = NVIDIA"
+    ) -Encoding Ascii
+}
+& "C:\Program Files\Sunshine\sunshine.exe" --creds $SunshineUser $SunshinePass *>$null
+if ($LASTEXITCODE -ne 0) {
+    throw "Sunshine credential configuration failed with exit code $LASTEXITCODE"
+}
+Set-Service -Name "SunshineService" -StartupType Automatic -ErrorAction SilentlyContinue
+Restart-Service -Name "SunshineService" -ErrorAction SilentlyContinue
 
 # 3. Allow Sunshine ports through Windows Firewall (scoped to Tailscale CGNAT IPv4/IPv6 + RFC 1918 private LAN)
 Write-Host "`n[3/5] Configuring Windows Firewall for Sunshine/Moonlight..." -ForegroundColor Yellow

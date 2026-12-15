@@ -3435,3 +3435,130 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
 	}
 }
+
+func TestBuildStartupScriptSunshineHardening(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "StrongPass!2026",
+			"GAME_RES":               "1920x1080",
+		},
+	}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+
+	required := []string{
+		`FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`,
+		`fail_bootstrap()`,
+		`fail_bootstrap "Failed to download Sunshine .deb package"`,
+		`fail_bootstrap "Failed to install Sunshine .deb package"`,
+		`fail_bootstrap "Sunshine binary missing after installation"`,
+		`if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then`,
+		`fail_bootstrap "Failed to configure Sunshine credentials"`,
+		`runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1`,
+		`fail_bootstrap "Sunshine verification failed before marking bootstrap ready"`,
+	}
+	for _, want := range required {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildStartupScript missing expected Sunshine hardening snippet %q", want)
+		}
+	}
+
+	forbidden := []string{
+		`sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true`,
+		`sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true`,
+	}
+	for _, bad := range forbidden {
+		if strings.Contains(script, bad) {
+			t.Errorf("BuildStartupScript must not swallow Sunshine errors with %q", bad)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		return
+	}
+
+	// Behavioral test: verify fail_bootstrap writes FAILED_FILE, removes READY_FILE, and exits non-zero.
+	helperStart := strings.Index(script, `FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`)
+	helperEnd := strings.Index(script, "run_tailscale_up()")
+	if helperStart == -1 || helperEnd == -1 || helperStart >= helperEnd {
+		t.Fatalf("failed to locate fail_bootstrap helper in bootstrap.sh")
+	}
+	helper := script[helperStart:helperEnd]
+
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+	legacyReady := filepath.Join(tmpDir, "run-cloudrig-ready")
+	failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+	if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyReady, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	custom := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+		strings.ReplaceAll(
+			strings.ReplaceAll(helper, `/var/lib/cloudrig/cloudrig-failed`, failedFile),
+			`/var/run/cloudrig-ready`, legacyReady,
+		) +
+		"\nfail_bootstrap \"Failed to configure Sunshine credentials\"\n"
+	out, err := exec.Command("bash", "-euo", "pipefail", "-c", custom).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected fail_bootstrap to exit non-zero, output:\n%s", string(out))
+	}
+	failedData, readErr := os.ReadFile(failedFile)
+	if readErr != nil {
+		t.Fatalf("expected failed marker %s to exist: %v", failedFile, readErr)
+	}
+	if !strings.Contains(string(failedData), "Failed to configure Sunshine credentials") {
+		t.Fatalf("unexpected failed marker contents: %q", string(failedData))
+	}
+	if _, statErr := os.Stat(readyFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected ready marker to be removed on failure, stat err = %v", statErr)
+	}
+	if _, statErr := os.Stat(legacyReady); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected legacy ready marker to be removed on failure, stat err = %v", statErr)
+	}
+}
+
+func TestWindowsBootstrapScriptSunshineConfig(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "lib", "windows-bootstrap.ps1"))
+	if err != nil {
+		t.Fatalf("read lib/windows-bootstrap.ps1: %v", err)
+	}
+	ps1 := string(raw)
+
+	required := []string{
+		`if (-not (Test-Path "C:\Program Files\Sunshine\sunshine.exe"))`,
+		`throw "Sunshine binary missing after installation`,
+		`$sunConfDir = "C:\Program Files\Sunshine\config"`,
+		`New-Item -ItemType Directory -Force -Path $sunConfDir`,
+		`$sunConfPath = Join-Path $sunConfDir "sunshine.conf"`,
+		`if (-not (Test-Path $sunConfPath))`,
+		`"origin_web_ui_allowed = lan"`,
+		`"packet_size = 1024"`,
+		`"adapter_name = NVIDIA"`,
+		`-Encoding Ascii`,
+		`--creds $SunshineUser $SunshinePass *>$null`,
+		`if ($LASTEXITCODE -ne 0)`,
+		`Restart-Service -Name "SunshineService"`,
+	}
+	for _, want := range required {
+		if !strings.Contains(ps1, want) {
+			t.Errorf("lib/windows-bootstrap.ps1 missing expected Sunshine setup snippet %q", want)
+		}
+	}
+	if strings.Contains(ps1, `Start-Service -Name "SunshineService"`) {
+		t.Errorf("lib/windows-bootstrap.ps1 should use Restart-Service rather than Start-Service for SunshineService")
+	}
+}

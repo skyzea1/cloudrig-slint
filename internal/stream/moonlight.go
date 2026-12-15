@@ -76,15 +76,28 @@ func FindMoonlight() string {
 	return toolpath.Resolve("Moonlight")
 }
 
+var (
+	tailscaleResolveTimeout = 5 * time.Second
+	resolveTailscaleBin     = func() string { return toolpath.Resolve("tailscale") }
+)
+
 // ResolveTailscaleIP asks the local Tailscale client for a peer's IPv4 address.
 func ResolveTailscaleIP(ctx context.Context, hostname string) string {
 	hostname = strings.TrimSpace(hostname)
 	if err := ValidateHost(hostname); err != nil {
 		return ""
 	}
-	bin := toolpath.Resolve("tailscale")
+	bin := resolveTailscaleBin()
 	if bin == "" {
 		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout := tailscaleResolveTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, bin, "ip", "-4", "--", hostname)
 	out, err := cmd.Output()

@@ -2432,3 +2432,32 @@ func TestRedactAWSArgs(t *testing.T) {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
 	}
 }
+
+func TestLinuxStartupScriptGzippedUnderEC2Limit(t *testing.T) {
+	env := baseAWSEnv(map[string]string{
+		"VM_OS_MODE":         "linux",
+		"TAILSCALE_AUTH_KEY": "tskey-auth-k1234567890CNTRL-abcdefghijklmnopqrstuvwxyz0123456789",
+		"TAILSCALE_HOSTNAME": "cloudrig-aws-box",
+		"SUNSHINE_USER":      "cloudrig",
+		"SUNSHINE_PASS":      "Str0ng-Sunshine-Pass!2026",
+		"GAME_RES":           "2560x1440",
+		"GAME_FPS":           "120",
+	})
+	script, err := gcp.BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	compressed, err := gzipUserData(script)
+	if err != nil {
+		t.Fatalf("gzipUserData: %v", err)
+	}
+	if len(compressed) > maxUserDataBytes {
+		t.Fatalf("gzipped Linux user-data is %d bytes, exceeding EC2 limit %d", len(compressed), maxUserDataBytes)
+	}
+	if !strings.Contains(script, `/var/lib/cloudrig/cloudrig-failed`) {
+		t.Errorf("expected Linux startup script to write /var/lib/cloudrig/cloudrig-failed on Sunshine failure")
+	}
+	if strings.Contains(script, `sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true`) {
+		t.Errorf("expected Linux startup script not to swallow Sunshine download errors")
+	}
+}

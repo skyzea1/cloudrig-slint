@@ -381,3 +381,66 @@ printf '\n' >> "$MOCK_ML_LOG"
 		t.Fatalf("unexpected moonlight argv log:\n%s", string(rawLog))
 	}
 }
+
+func TestResolveTailscaleIPTimesOutAndHandlesNilContext(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+	t.Setenv(moonlightHelperModeEnv, "sleep")
+
+	origTimeout := tailscaleResolveTimeout
+	origBin := resolveTailscaleBin
+	t.Cleanup(func() {
+		tailscaleResolveTimeout = origTimeout
+		resolveTailscaleBin = origBin
+	})
+	tailscaleResolveTimeout = 100 * time.Millisecond
+	resolveTailscaleBin = func() string { return exe }
+
+	start := time.Now()
+	if got := ResolveTailscaleIP(context.Background(), "cloudrig-box"); got != "" {
+		t.Fatalf("expected empty IP on timeout, got %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ResolveTailscaleIP took %v, expected prompt timeout around 100ms", elapsed)
+	}
+
+	// Nil context must default to context.Background() and still time out cleanly.
+	start = time.Now()
+	//nolint:staticcheck // intentionally testing nil context handling
+	if got := ResolveTailscaleIP(nil, "cloudrig-box"); got != "" {
+		t.Fatalf("expected empty IP on nil-context timeout, got %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ResolveTailscaleIP(nil) took %v, expected prompt timeout around 100ms", elapsed)
+	}
+}
+
+func TestResolveTailscaleIPPreservesShorterParentDeadline(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+	t.Setenv(moonlightHelperModeEnv, "sleep")
+
+	origTimeout := tailscaleResolveTimeout
+	origBin := resolveTailscaleBin
+	t.Cleanup(func() {
+		tailscaleResolveTimeout = origTimeout
+		resolveTailscaleBin = origBin
+	})
+	tailscaleResolveTimeout = 5 * time.Second
+	resolveTailscaleBin = func() string { return exe }
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if got := ResolveTailscaleIP(parentCtx, "cloudrig-box"); got != "" {
+		t.Fatalf("expected empty IP when shorter parent deadline expires, got %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ResolveTailscaleIP did not honor shorter parent deadline (took %v)", elapsed)
+	}
+}
