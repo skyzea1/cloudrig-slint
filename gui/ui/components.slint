@@ -591,13 +591,19 @@ export component CalloutBanner inherits Rectangle {
     }
 }
 
+export component RequiredFieldsLegend inherits Text {
+    text: "* Required field";
+    color: Theme.text-muted;
+    font-size: Theme.font-xs;
+    wrap: word-wrap;
+}
+
 export component LabeledLineEdit inherits VerticalLayout {
     in property <string> label;
     in property <string> hint: "";
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -624,7 +630,7 @@ export component LabeledLineEdit inherits VerticalLayout {
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
+    if root.stacked && root.label != "" : VerticalLayout {
         spacing: 2px;
         alignment: start;
 
@@ -643,10 +649,10 @@ export component LabeledLineEdit inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
+        spacing: (!root.stacked && root.label != "") ? root.row-spacing : 0px;
+        alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width > 0px : VerticalLayout {
             width: root.label-width;
             spacing: 2px;
             alignment: center;
@@ -666,7 +672,7 @@ export component LabeledLineEdit inherits VerticalLayout {
             }
         }
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width <= 0px : VerticalLayout {
             spacing: 2px;
             alignment: center;
 
@@ -687,7 +693,7 @@ export component LabeledLineEdit inherits VerticalLayout {
 
         HorizontalLayout {
             spacing: Theme.space-sm;
-            alignment: start;
+            alignment: root.input-width > 0px ? LayoutAlignment.start : LayoutAlignment.stretch;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
             LineEdit {
@@ -717,7 +723,6 @@ export component LabeledComboBox inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -743,7 +748,7 @@ export component LabeledComboBox inherits VerticalLayout {
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
+    if root.stacked && root.label != "" : VerticalLayout {
         spacing: 2px;
         alignment: start;
 
@@ -772,10 +777,10 @@ export component LabeledComboBox inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
+        spacing: (!root.stacked && root.label != "") ? root.row-spacing : 0px;
         alignment: start;
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width > 0px : VerticalLayout {
             width: root.label-width;
             spacing: 2px;
             alignment: center;
@@ -795,7 +800,7 @@ export component LabeledComboBox inherits VerticalLayout {
             }
         }
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width <= 0px : VerticalLayout {
             spacing: 2px;
             alignment: center;
 
@@ -843,7 +848,6 @@ export component LabeledSlider inherits VerticalLayout {
     in property <bool> required: false;
     in property <string> accessible-name-override: "";
     in property <bool> stacked: false;
-    in property <bool> hide-visual-label: false;
     in property <bool> show-hint: true;
     in property <length> label-width: 0px;
     in property <color> label-color: Theme.text-secondary;
@@ -868,7 +872,7 @@ export component LabeledSlider inherits VerticalLayout {
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
+    if root.stacked && root.label != "" : VerticalLayout {
         spacing: 2px;
         alignment: start;
 
@@ -887,10 +891,10 @@ export component LabeledSlider inherits VerticalLayout {
     }
 
     HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
+        spacing: (!root.stacked && root.label != "") ? root.row-spacing : 0px;
         alignment: start;
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width > 0px : VerticalLayout {
             width: root.label-width;
             spacing: 2px;
             alignment: center;
@@ -910,7 +914,7 @@ export component LabeledSlider inherits VerticalLayout {
             }
         }
 
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
+        if !root.stacked && root.label != "" && root.label-width <= 0px : VerticalLayout {
             spacing: 2px;
             alignment: center;
 

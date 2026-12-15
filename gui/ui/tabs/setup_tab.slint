@@ -235,10 +235,12 @@ export component SetupTab inherits VerticalLayout {
         }
 
         LabeledLineEdit {
+            stacked: true;
             label: "Tailscale Auth Key";
-            hide-visual-label: true;
             hint: "Reusable Tailscale auth key from your Tailscale admin console.";
-            show-hint: false;
+            show-hint: true;
+            label-color: Theme.text-primary;
+            label-font-size: Theme.font-sm;
             placeholder-text: "tskey-auth-...";
             input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
             text <=> AppState.tailscale-auth-key;
