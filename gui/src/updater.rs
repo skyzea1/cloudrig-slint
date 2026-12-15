@@ -405,7 +405,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-fn hidden_cmd(program: &str) -> Command {
+fn hidden_cmd(program: &Path) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -492,7 +492,8 @@ fn run_curl_output(
     args: &[String],
     auth_config: Option<&str>,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = hidden_cmd(curl_bin());
+    let curl_path = curl_bin().map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    let mut cmd = hidden_cmd(&curl_path);
     cmd.args(args);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -561,12 +562,9 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(windows) {
-        "curl.exe"
-    } else {
-        "curl"
-    }
+fn curl_bin() -> Result<PathBuf, String> {
+    let name = if cfg!(windows) { "curl.exe" } else { "curl" };
+    crate::sysbin::resolve_system_binary(name)
 }
 
 /// Removes any leftover `*.exe.old` left behind after an in-app self-update.
@@ -994,7 +992,8 @@ fn download_small_asset(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if let Some(redirect_url) = resolve_asset_download(asset_api_url, token, dest_path)? {
-        let mut cmd = hidden_cmd(curl_bin());
+        let curl_path = curl_bin().map_err(|e| format!("Failed to locate curl: {e}"))?;
+        let mut cmd = hidden_cmd(&curl_path);
         cmd.args([
             "-fsSL",
             "--proto",
@@ -1322,7 +1321,14 @@ pub fn apply_update(
         };
 
         if let Some(redirect_url) = redirect_opt {
-            let mut cmd = hidden_cmd(curl_bin());
+            let curl_path = match curl_bin() {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(format!("Failed to locate curl: {e}"));
+                    return;
+                }
+            };
+            let mut cmd = hidden_cmd(&curl_path);
             cmd.args([
                 "-fsSL",
                 "--proto",
