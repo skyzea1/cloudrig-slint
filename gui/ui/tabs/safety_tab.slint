@@ -204,7 +204,7 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.busy-or-saving && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -320,7 +320,7 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.busy-or-saving && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -384,7 +384,7 @@ export component SafetyTab inherits VerticalLayout {
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy && !AppState.safety-has-errors;
+                enabled: !AppState.busy-or-saving && !AppState.safety-has-errors;
                 clicked => { AppLogic.save-safety-settings(); }
             }
         }

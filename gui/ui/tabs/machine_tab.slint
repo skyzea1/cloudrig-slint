@@ -360,7 +360,7 @@ export component MachineTab inherits VerticalLayout {
             ActionButton {
                 text: "Save OS & Storage";
                 compact: true;
-                enabled: !AppState.busy;
+                enabled: !AppState.busy-or-saving;
                 clicked => { AppLogic.save-all-settings(); }
             }
 
@@ -962,7 +962,7 @@ export component MachineTab inherits VerticalLayout {
                 ActionButton {
                     text: "Save Machine Settings";
                     variant: "primary";
-                    enabled: !AppState.busy;
+                    enabled: !AppState.busy-or-saving;
                     clicked => { AppLogic.save-all-settings(); }
                 }
                 ActionButton {

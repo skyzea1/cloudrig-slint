@@ -3269,8 +3269,37 @@ impl AppController {
         }
     }
 
+    fn report_blocked_action(&mut self, ui: &AppWindow, label: &str) {
+        let msg = if self.saving_config_count > 0
+            && !self.is_action_busy()
+            && self.pending_action.is_none()
+        {
+            format!(
+                "Settings are still saving; wait for the save to finish before running {label}."
+            )
+        } else {
+            format!(
+                "Cannot run {label}: another cloud action, config save, or dependency install is already running."
+            )
+        };
+        let state = ui.global::<AppState>();
+        state.set_banner_ok(false);
+        state.set_banner_text(msg.clone().into());
+        self.show_toast(ui, false, msg.clone());
+        self.push_ui_log(ui, "warn", format!("Ignored action '{label}': {msg}"));
+    }
+
     fn start_boot_wait_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
-        if !self.backend_ok || self.effective_busy() || self.pending_action.is_some() {
+        if !self.backend_ok {
+            self.push_ui_log(
+                ui,
+                "warn",
+                format!("Ignored action '{label}': backend binary is not available."),
+            );
+            return;
+        }
+        if self.effective_busy() || self.pending_action.is_some() {
+            self.report_blocked_action(ui, label);
             return;
         }
         if DirtySections::from_state(&ui.global::<AppState>()).any() {
@@ -3355,13 +3384,7 @@ impl AppController {
             return;
         }
         if self.effective_busy() || self.pending_action.is_some() {
-            self.push_ui_log(
-                ui,
-                "warn",
-                format!(
-                    "Ignored action '{label}': another cloud action, config save, or dependency install is already running."
-                ),
-            );
+            self.report_blocked_action(ui, label);
             return;
         }
         if ui.global::<AppState>().get_has_unsaved_changes() {
@@ -4282,11 +4305,20 @@ impl AppController {
             self.show_toast(ui, false, msg);
             return;
         }
-        if !self.backend_ok || self.effective_busy() || self.pending_action.is_some() {
+        let label = format!("Arm {} Daily Stop", self.provider.short_label());
+        if !self.backend_ok {
+            self.push_ui_log(
+                ui,
+                "warn",
+                format!("Ignored action '{label}': backend binary is not available."),
+            );
+            return;
+        }
+        if self.effective_busy() || self.pending_action.is_some() {
+            self.report_blocked_action(ui, &label);
             return;
         }
         let args = vec![self.provider.as_str().to_string(), "watchdog".into()];
-        let label = format!("Arm {} Daily Stop", self.provider.short_label());
         let entries = self.collect_safety_entries(ui);
         let state = ui.global::<AppState>();
         let has_unsaved_diff = state.get_safety_dirty()
@@ -10031,6 +10063,119 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn busy_or_saving_derived_flag_tracks_busy_and_saving_config_independently() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
+
+            // Active config save sets saving-config and busy-or-saving while keeping busy false
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // Active action sets busy and busy-or-saving even after save completes
+            ctrl.action_in_flight = true;
+            ctrl.finish_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // Clearing both resets busy-or-saving
+            ctrl.action_in_flight = false;
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
+        });
+    }
+
+    #[test]
+    fn blocked_actions_during_config_save_show_warning_toast_and_banner() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            state.set_gcp_daily_stop_cron("0 4 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+
+            // Simulate an in-flight config save
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(ctrl.effective_busy());
+            assert!(state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // 1. start_action must show warning toast & banner
+            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("Stop VM"),
+                "banner should name blocked action, got: {}",
+                state.get_banner_text()
+            );
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(state.get_toast_text().as_str().contains("saving"));
+
+            // Reset toast/banner state before checking start_boot_wait_action
+            state.set_toast_visible(false);
+            state.set_banner_ok(true);
+            state.set_banner_text("Ready".into());
+
+            // 2. start_boot_wait_action must show warning toast & banner
+            ctrl.start_boot_wait_action(&ui, vec!["gcp".into(), "play".into()], "Start & Play");
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_boot_wait_active());
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("Start & Play"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+
+            // Reset toast/banner state before checking arm_daily_stop
+            state.set_toast_visible(false);
+            state.set_banner_ok(true);
+            state.set_banner_text("Ready".into());
+
+            // 3. arm_daily_stop must show warning toast & banner
+            ctrl.arm_daily_stop(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Arm GCP Daily Stop"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+
+            // Failed SettingsSaved must decrement saving_config_count and clear busy-or-saving
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: false,
+                message: "Failed to save settings".into(),
+                detail: "disk full".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(!ctrl.effective_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
         });
     }
 }

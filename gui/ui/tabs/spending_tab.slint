@@ -203,7 +203,7 @@ export component SpendingTab inherits VerticalLayout {
                         text: "Stop";
                         variant: "danger";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.busy-or-saving && AppState.backend-ok;
                         clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
                     }
                 }
@@ -341,7 +341,7 @@ export component SpendingTab inherits VerticalLayout {
             if AppState.provider-index == 0 : ActionButton {
                 text: "Create Snapshot Now";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.busy-or-saving && AppState.backend-ok;
                 clicked => { AppLogic.create-gcp-snapshot(); }
             }
         }

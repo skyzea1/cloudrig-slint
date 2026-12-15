@@ -262,13 +262,13 @@ export component SetupTab inherits VerticalLayout {
             ActionButton {
                 text: "Save & Sync Cloud";
                 variant: "success";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy-or-saving;
                 clicked => { AppLogic.save-and-sync-cloud(); }
             }
             if AppState.has-unsaved-changes : ActionButton {
                 text: "Discard";
                 variant: "secondary";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy-or-saving;
                 clicked => { AppLogic.discard-unsaved-changes(); }
             }
         }

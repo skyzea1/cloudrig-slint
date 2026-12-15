@@ -71,6 +71,7 @@ export global AppState {
     in-out property <bool> backend-ok: true;
     in-out property <bool> busy: false;
     in-out property <bool> saving-config: false;
+    out property <bool> busy-or-saving: root.busy || root.saving-config;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
     in-out property <bool> checking-spend: false;

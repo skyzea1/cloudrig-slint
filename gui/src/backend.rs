@@ -1699,6 +1699,129 @@ fn run_config_set_stdin(
     child.wait_with_output().map_err(|e| format!("{e}"))
 }
 
+struct ConfigSaveJob {
+    tx: Sender<BackendEvent>,
+    section: String,
+    section_label: String,
+    entries: Vec<(String, String)>,
+    refresh_cloud: bool,
+}
+
+struct ConfigSaveWorker {
+    tx: Sender<ConfigSaveJob>,
+}
+
+impl ConfigSaveWorker {
+    fn spawn<F>(runner: F) -> Self
+    where
+        F: Fn(&Path, &[(String, String)]) -> Result<Output, String> + Send + 'static,
+    {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ConfigSaveJob>();
+        thread::Builder::new()
+            .name("cloudrig-config-save-worker".into())
+            .spawn(move || {
+                for job in job_rx {
+                    execute_config_save_job(job, &runner);
+                }
+            })
+            .expect("failed to spawn config save worker thread");
+        Self { tx: job_tx }
+    }
+
+    fn enqueue(&self, job: ConfigSaveJob) {
+        if let Err(err) = self.tx.send(job) {
+            let job = err.0;
+            let _ = job.tx.send(BackendEvent::SettingsSaved {
+                section: job.section,
+                ok: false,
+                message: format!(
+                    "Failed to queue save for {}: save worker unavailable",
+                    job.section_label
+                ),
+                detail: "Config save worker channel closed unexpectedly.".into(),
+                refresh_cloud: false,
+            });
+        }
+    }
+}
+
+fn config_save_worker() -> &'static ConfigSaveWorker {
+    static SAVE_WORKER: OnceLock<ConfigSaveWorker> = OnceLock::new();
+    SAVE_WORKER.get_or_init(|| ConfigSaveWorker::spawn(run_config_set_stdin))
+}
+
+fn execute_config_save_job<F>(job: ConfigSaveJob, runner: &F)
+where
+    F: Fn(&Path, &[(String, String)]) -> Result<Output, String>,
+{
+    let bin = find_backend();
+    let key_summary: Vec<String> = job
+        .entries
+        .iter()
+        .map(|(k, v)| {
+            if is_secret_key(k) {
+                if v.is_empty() {
+                    format!("{k}=(empty)")
+                } else {
+                    format!("{k}=***")
+                }
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect();
+
+    match runner(&bin, &job.entries) {
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let clean = extract_clean_stderr(&stderr);
+            if out.status.success() {
+                let detail = if clean.is_empty() {
+                    format!(
+                        "Saved {} key(s) [{}]",
+                        job.entries.len(),
+                        key_summary.join(", ")
+                    )
+                } else {
+                    format!("{clean} [{}]", key_summary.join(", "))
+                };
+                let _ = job.tx.send(BackendEvent::SettingsSaved {
+                    section: job.section,
+                    ok: true,
+                    message: format!("{} saved to .env", job.section_label),
+                    detail,
+                    refresh_cloud: job.refresh_cloud,
+                });
+            } else {
+                let reason = if clean.is_empty() {
+                    format!("exit status {}", out.status)
+                } else {
+                    clean
+                };
+                let _ = job.tx.send(BackendEvent::SettingsSaved {
+                    section: job.section,
+                    ok: false,
+                    message: format!("Failed to save {}: {reason}", job.section_label),
+                    detail: format!(
+                        "Save failed ({reason}) for keys: {}",
+                        key_summary.join(", ")
+                    ),
+                    refresh_cloud: false,
+                });
+            }
+        }
+        Err(e) => {
+            let _ = job.tx.send(BackendEvent::SettingsSaved {
+                section: job.section,
+                ok: false,
+                message: format!("Failed to run backend for {}: {e}", job.section_label),
+                detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
+                refresh_cloud: false,
+            });
+        }
+    }
+}
+
 pub fn save_config_batch(
     tx: Sender<BackendEvent>,
     section: String,
@@ -1706,72 +1829,12 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
-    thread::spawn(move || {
-        let bin = find_backend();
-        let key_summary: Vec<String> = entries
-            .iter()
-            .map(|(k, v)| {
-                if is_secret_key(k) {
-                    if v.is_empty() {
-                        format!("{k}=(empty)")
-                    } else {
-                        format!("{k}=***")
-                    }
-                } else {
-                    format!("{k}={v}")
-                }
-            })
-            .collect();
-
-        match run_config_set_stdin(&bin, &entries) {
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let clean = extract_clean_stderr(&stderr);
-                if out.status.success() {
-                    let detail = if clean.is_empty() {
-                        format!(
-                            "Saved {} key(s) [{}]",
-                            entries.len(),
-                            key_summary.join(", ")
-                        )
-                    } else {
-                        format!("{clean} [{}]", key_summary.join(", "))
-                    };
-                    let _ = tx.send(BackendEvent::SettingsSaved {
-                        section,
-                        ok: true,
-                        message: format!("{section_label} saved to .env"),
-                        detail,
-                        refresh_cloud,
-                    });
-                } else {
-                    let reason = if clean.is_empty() {
-                        format!("exit status {}", out.status)
-                    } else {
-                        clean
-                    };
-                    let _ = tx.send(BackendEvent::SettingsSaved {
-                        section,
-                        ok: false,
-                        message: format!("Failed to save {section_label}: {reason}"),
-                        detail: format!(
-                            "Save failed ({reason}) for keys: {}",
-                            key_summary.join(", ")
-                        ),
-                        refresh_cloud: false,
-                    });
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::SettingsSaved {
-                    section,
-                    ok: false,
-                    message: format!("Failed to run backend for {section_label}: {e}"),
-                    detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
-                    refresh_cloud: false,
-                });
-            }
-        }
+    config_save_worker().enqueue(ConfigSaveJob {
+        tx,
+        section,
+        section_label,
+        entries,
+        refresh_cloud,
     });
 }
 
@@ -2795,5 +2858,186 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    fn fake_exit_status(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn fake_exit_status(code: i32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code as u32)
+    }
+
+    #[test]
+    fn config_save_worker_executes_jobs_strictly_sequentially_in_fifo_order() {
+        use std::sync::atomic::AtomicUsize;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let executed_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let in_flight_cb = Arc::clone(&in_flight);
+        let max_in_flight_cb = Arc::clone(&max_in_flight);
+        let executed_keys_cb = Arc::clone(&executed_keys);
+
+        let worker = ConfigSaveWorker::spawn(move |_bin, entries| {
+            let current = in_flight_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_cb.fetch_max(current, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(20));
+            if let Ok(mut guard) = executed_keys_cb.lock() {
+                for (k, v) in entries {
+                    guard.push(format!("{k}={v}"));
+                }
+            }
+            in_flight_cb.fetch_sub(1, Ordering::SeqCst);
+            Ok(Output {
+                status: fake_exit_status(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        });
+
+        let (tx, rx) = mpsc::channel();
+        for idx in 1..=4 {
+            worker.enqueue(ConfigSaveJob {
+                tx: tx.clone(),
+                section: format!("sec-{idx}"),
+                section_label: format!("Section {idx}"),
+                entries: vec![(format!("KEY_{idx}"), format!("val-{idx}"))],
+                refresh_cloud: idx == 4,
+            });
+        }
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            let ev = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected SettingsSaved event");
+            match ev {
+                BackendEvent::SettingsSaved {
+                    section,
+                    ok,
+                    refresh_cloud,
+                    ..
+                } => received.push((section, ok, refresh_cloud)),
+                other => panic!("expected SettingsSaved, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "save worker must never run two config saves concurrently"
+        );
+        assert_eq!(
+            executed_keys.lock().unwrap().as_slice(),
+            &["KEY_1=val-1", "KEY_2=val-2", "KEY_3=val-3", "KEY_4=val-4"]
+        );
+        assert_eq!(
+            received,
+            vec![
+                ("sec-1".to_string(), true, false),
+                ("sec-2".to_string(), true, false),
+                ("sec-3".to_string(), true, false),
+                ("sec-4".to_string(), true, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn config_save_worker_continues_after_spawn_error_and_nonzero_exit() {
+        let worker = ConfigSaveWorker::spawn(|_bin, entries| {
+            let key = entries.first().map(|(k, _)| k.as_str()).unwrap_or("");
+            match key {
+                "SPAWN_ERR" => Err("simulated spawn failure".into()),
+                "NONZERO_EXIT" => Ok(Output {
+                    status: fake_exit_status(1),
+                    stdout: Vec::new(),
+                    stderr: b"invalid config value".to_vec(),
+                }),
+                _ => Ok(Output {
+                    status: fake_exit_status(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }),
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        worker.enqueue(ConfigSaveJob {
+            tx: tx.clone(),
+            section: "first".into(),
+            section_label: "First".into(),
+            entries: vec![("SPAWN_ERR".into(), "1".into())],
+            refresh_cloud: true,
+        });
+        worker.enqueue(ConfigSaveJob {
+            tx: tx.clone(),
+            section: "second".into(),
+            section_label: "Second".into(),
+            entries: vec![("NONZERO_EXIT".into(), "2".into())],
+            refresh_cloud: true,
+        });
+        worker.enqueue(ConfigSaveJob {
+            tx: tx.clone(),
+            section: "third".into(),
+            section_label: "Third".into(),
+            entries: vec![("GOOD_KEY".into(), "ok".into())],
+            refresh_cloud: true,
+        });
+
+        let ev1 = rx.recv_timeout(Duration::from_secs(5)).expect("event 1");
+        let ev2 = rx.recv_timeout(Duration::from_secs(5)).expect("event 2");
+        let ev3 = rx.recv_timeout(Duration::from_secs(5)).expect("event 3");
+
+        match ev1 {
+            BackendEvent::SettingsSaved {
+                section,
+                ok,
+                message,
+                refresh_cloud,
+                ..
+            } => {
+                assert_eq!(section, "first");
+                assert!(!ok);
+                assert!(!refresh_cloud);
+                assert!(message.contains("simulated spawn failure"));
+            }
+            other => panic!("expected SettingsSaved for job 1, got {other:?}"),
+        }
+
+        match ev2 {
+            BackendEvent::SettingsSaved {
+                section,
+                ok,
+                message,
+                refresh_cloud,
+                ..
+            } => {
+                assert_eq!(section, "second");
+                assert!(!ok);
+                assert!(!refresh_cloud);
+                assert!(message.contains("invalid config value"));
+            }
+            other => panic!("expected SettingsSaved for job 2, got {other:?}"),
+        }
+
+        match ev3 {
+            BackendEvent::SettingsSaved {
+                section,
+                ok,
+                refresh_cloud,
+                ..
+            } => {
+                assert_eq!(section, "third");
+                assert!(ok);
+                assert!(refresh_cloud);
+            }
+            other => panic!("expected SettingsSaved for job 3, got {other:?}"),
+        }
     }
 }
