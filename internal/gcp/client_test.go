@@ -3435,3 +3435,115 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
 	}
 }
+
+func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
+	t.Run("SetupComplete_restricts_ACLs_and_deletes_bootstrap_when_ready", func(t *testing.T) {
+		cmd := BuildWindowsSetupCompleteCmd()
+
+		mkdirSnippet := `if not exist "%CLOUDRIG_DIR%" mkdir "%CLOUDRIG_DIR%"`
+		dirACL := `icacls "%CLOUDRIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+		stagedACL := `if exist "%CLOUDRIG_DIR%\bootstrap.ps1" icacls "%CLOUDRIG_DIR%\bootstrap.ps1" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"`
+		setupDirACL := `if exist "%~dp0bootstrap.ps1" icacls "%~dp0bootstrap.ps1" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"`
+		runPS := `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CLOUDRIG_DIR%\bootstrap.ps1"`
+		readyCheck := `if exist "C:\cloudrig-ready" (`
+		delStaged := `if exist "%CLOUDRIG_DIR%\bootstrap.ps1" del /F /Q "%CLOUDRIG_DIR%\bootstrap.ps1"`
+		delSetupDir := `if exist "%~dp0bootstrap.ps1" del /F /Q "%~dp0bootstrap.ps1"`
+
+		for _, want := range []string{mkdirSnippet, dirACL, stagedACL, setupDirACL, runPS, readyCheck, delStaged, delSetupDir} {
+			if !strings.Contains(cmd, want) {
+				t.Fatalf("SetupComplete.cmd missing %q:\n%s", want, cmd)
+			}
+		}
+
+		mkdirIdx := strings.Index(cmd, mkdirSnippet)
+		dirACLIdx := strings.Index(cmd, dirACL)
+		stagedACLIdx := strings.Index(cmd, stagedACL)
+		setupDirACLIdx := strings.Index(cmd, setupDirACL)
+		runPSIdx := strings.Index(cmd, runPS)
+		readyIdx := strings.Index(cmd, readyCheck)
+		delStagedIdx := strings.Index(cmd, delStaged)
+		delSetupDirIdx := strings.Index(cmd, delSetupDir)
+
+		if !(mkdirIdx < dirACLIdx && dirACLIdx < stagedACLIdx && stagedACLIdx < runPSIdx && setupDirACLIdx < runPSIdx) {
+			t.Fatalf("expected icacls ACL restrictions after mkdir and before powershell.exe:\n%s", cmd)
+		}
+		if !(runPSIdx < readyIdx && readyIdx < delStagedIdx && readyIdx < delSetupDirIdx) {
+			t.Fatalf("expected bootstrap.ps1 deletion only inside if exist C:\\cloudrig-ready after powershell.exe:\n%s", cmd)
+		}
+	})
+
+	t.Run("BootstrapScript_restricts_dir_ACL_and_deletes_bootstrap_only_after_ready", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY": "tskey-auth-secret-acl",
+				"TAILSCALE_HOSTNAME": "cloudrig-win",
+				"SUNSHINE_USER":      "cloudrig",
+				"SUNSHINE_PASS":      "sunshine-secret-acl",
+			},
+		}
+		script := BuildWindowsBootstrapScript(env)
+
+		mkdirLine := "New-Item -ItemType Directory -Force -Path $crDir | Out-Null"
+		dirACL := "icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null"
+		readyLine := "Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o) -Encoding UTF8"
+		rmProgramData := "Remove-Item -LiteralPath 'C:\\ProgramData\\CloudRig\\bootstrap.ps1' -Force -ErrorAction SilentlyContinue"
+		rmSetupScripts := "Remove-Item -LiteralPath 'C:\\Windows\\Setup\\Scripts\\bootstrap.ps1' -Force -ErrorAction SilentlyContinue"
+		catchLine := "\n} catch {\n"
+
+		for _, want := range []string{mkdirLine, dirACL, readyLine, rmProgramData, rmSetupScripts, catchLine} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("BuildWindowsBootstrapScript missing %q", want)
+			}
+		}
+
+		mkdirIdx := strings.Index(script, mkdirLine)
+		dirACLIdx := strings.Index(script, dirACL)
+		readyIdx := strings.Index(script, readyLine)
+		rmPDIdx := strings.Index(script, rmProgramData)
+		rmSSIdx := strings.Index(script, rmSetupScripts)
+		catchIdx := strings.LastIndex(script, catchLine)
+
+		if !(mkdirIdx < dirACLIdx && dirACLIdx < readyIdx) {
+			t.Fatalf("expected icacls on $crDir right after directory creation and before ready marker")
+		}
+		if !(readyIdx < rmPDIdx && rmPDIdx < catchIdx && readyIdx < rmSSIdx && rmSSIdx < catchIdx) {
+			t.Fatalf("expected bootstrap.ps1 cleanup right after writing C:\\cloudrig-ready and before catch block")
+		}
+		catchBlock := script[catchIdx:]
+		if strings.Contains(catchBlock, "bootstrap.ps1") {
+			t.Fatalf("catch block must not delete bootstrap.ps1 so failed first-boot setup can retry:\n%s", catchBlock)
+		}
+	})
+
+	t.Run("ReinstallScript_heredocs_enforce_ACLs_and_cleanup", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"WIN_PASSWORD":       "WinPass123!",
+				"TAILSCALE_AUTH_KEY": "tskey-auth-secret-reinstall",
+				"TAILSCALE_HOSTNAME": "cloudrig-win",
+				"SUNSHINE_USER":      "cloudrig",
+				"SUNSHINE_PASS":      "sunshine-secret-reinstall",
+			},
+		}
+		reinstallScript := BuildWindowsReinstallScript(env, true, "")
+		bootstrap := extractHeredocB64(t, reinstallScript, "CLOUDRIG_BOOTSTRAP_B64")
+		setupComplete := extractHeredocB64(t, reinstallScript, "CLOUDRIG_SETUPCOMPLETE_B64")
+
+		for name, content := range map[string]string{
+			"CLOUDRIG_BOOTSTRAP_B64":     bootstrap,
+			"CLOUDRIG_SETUPCOMPLETE_B64": setupComplete,
+		} {
+			if !strings.Contains(content, "icacls") || !strings.Contains(content, "*S-1-5-18") || !strings.Contains(content, "*S-1-5-32-544") {
+				t.Fatalf("%s must restrict ACLs to SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)", name)
+			}
+		}
+		if !strings.Contains(bootstrap, `Remove-Item -LiteralPath 'C:\ProgramData\CloudRig\bootstrap.ps1'`) ||
+			!strings.Contains(bootstrap, `Remove-Item -LiteralPath 'C:\Windows\Setup\Scripts\bootstrap.ps1'`) {
+			t.Fatalf("CLOUDRIG_BOOTSTRAP_B64 must delete bootstrap.ps1 from both staged locations")
+		}
+		if !strings.Contains(setupComplete, `del /F /Q "%CLOUDRIG_DIR%\bootstrap.ps1"`) ||
+			!strings.Contains(setupComplete, `del /F /Q "%~dp0bootstrap.ps1"`) {
+			t.Fatalf("CLOUDRIG_SETUPCOMPLETE_B64 must delete bootstrap.ps1 from both staged locations when ready")
+		}
+	})
+}
