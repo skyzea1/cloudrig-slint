@@ -709,10 +709,8 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            Text {
-                                text: AppState.destroy-include-resources
-                                    ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
-                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+                            if !AppState.destroy-include-resources : Text {
+                                text: "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-body;
                                 wrap: word-wrap;
@@ -728,10 +726,78 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     padding: 10px;
                                     confirm-destroy-checkbox := CheckBox {
-                                        text: AppState.provider-index == 0
-                                            ? "Include disks and related resources (games disk, snapshots, daily schedule)"
-                                            : "Include detached CloudRig EBS volumes and related resources";
+                                        text: "Include disks and related resources for this VM only";
                                         checked <=> AppState.destroy-include-resources;
+                                    }
+                                }
+                            }
+
+                            if AppState.destroy-include-resources : Rectangle {
+                                background: Theme.bg-input;
+                                border-color: Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "Scoped resources to delete";
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 700;
+                                    }
+
+                                    for item in AppState.destroy-preview-items : HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        Rectangle {
+                                            width: 6px;
+                                            height: 6px;
+                                            border-radius: 3px;
+                                            background: Theme.accent-red;
+                                            y: 5px;
+                                        }
+
+                                        Text {
+                                            text: item;
+                                            color: Theme.text-primary;
+                                            font-size: Theme.font-xs;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if AppState.destroy-include-resources && AppState.destroy-reassurance-text != "" : Rectangle {
+                                background: Theme.accent-green-soft;
+                                border-color: Theme.accent-green;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: "✓";
+                                        color: Theme.accent-green;
+                                        font-size: Theme.font-sm;
+                                        font-weight: 700;
+                                    }
+
+                                    Text {
+                                        text: AppState.destroy-reassurance-text;
+                                        color: Theme.accent-green;
+                                        font-size: Theme.font-xs;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
                                     }
                                 }
                             }
@@ -749,7 +815,13 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 confirm-destroy-confirm := ActionButton {
-                                    text: AppState.destroy-include-resources ? "Yes, Delete VM & Resources" : "Yes, Delete VM";
+                                    text: AppState.destroy-include-resources
+                                        ? (AppState.destroy-preview-count == 1
+                                            ? "Yes, Delete VM & 1 Resource"
+                                            : AppState.destroy-preview-count > 1
+                                                ? "Yes, Delete VM & \{AppState.destroy-preview-count} Resources"
+                                                : "Yes, Delete VM & Resources")
+                                        : "Yes, Delete VM";
                                     variant: "danger";
                                     clicked => {
                                         AppState.confirm-destroy-open = false;

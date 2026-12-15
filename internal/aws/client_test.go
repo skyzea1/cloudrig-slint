@@ -1642,7 +1642,6 @@ func TestDeleteInstanceSpotCancelsBeforeTerminate(t *testing.T) {
 		"ec2 describe-instances",
 		"ec2 cancel-spot-instance-requests",
 		"ec2 terminate-instances",
-		"scheduler delete-schedule",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
@@ -1719,7 +1718,6 @@ func TestDeleteInstanceOnDemandSkipsSpotCancel(t *testing.T) {
 	wantOrder := []string{
 		"ec2 describe-instances",
 		"ec2 terminate-instances",
-		"scheduler delete-schedule",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("command order mismatch:\ngot:  %v\nwant: %v", order, wantOrder)
@@ -2431,4 +2429,206 @@ func TestRedactAWSArgs(t *testing.T) {
 	if inline[2] != "--user-data=secret-inline-payload" {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
 	}
+}
+
+func TestDeleteRelatedVolumesScopedToTargetInstance(t *testing.T) {
+	const (
+		volTargetAttached = "vol-0000000000000101"
+		volTargetGames    = "vol-0000000000000102"
+		volOtherVMGames   = "vol-0000000000000103"
+	)
+
+	var deletedIDs []string
+	var capturedFilters []ec2Filter
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcde99",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "cloudrig-test"}],
+						"BlockDeviceMappings": [
+							{"Ebs": {"VolumeId": "` + volTargetAttached + `"}}
+						]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "wait":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			volID := args[slices.Index(args, "--volume-ids")+1]
+			return []byte(`{"Volumes":[{"VolumeId":"` + volID + `","State":"available"}]}`), nil
+		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters in %v", args)
+			}
+			if err := json.Unmarshal([]byte(rawFilters), &capturedFilters); err != nil {
+				t.Fatalf("unmarshal --filters: %v", err)
+			}
+			// Simulate AWS returning only volumes matching the Name filter.
+			hasTargetNameFilter := false
+			for _, f := range capturedFilters {
+				if f.Name == "tag:Name" && slices.Equal(f.Values, []string{"cloudrig-test-games"}) {
+					hasTargetNameFilter = true
+				}
+			}
+			if !hasTargetNameFilter {
+				// If unscoped, AWS would also return volOtherVMGames.
+				return []byte(`{"Volumes":[{"VolumeId":"` + volTargetGames + `"},{"VolumeId":"` + volOtherVMGames + `"}]}`), nil
+			}
+			return []byte(`{"Volumes":[{"VolumeId":"` + volTargetGames + `"}]}`), nil
+		case len(args) >= 2 && args[1] == "delete-volume":
+			deletedIDs = append(deletedIDs, args[slices.Index(args, "--volume-id")+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	// Env points to a different default VM name ("cloudrig-win11"), while we delete "cloudrig-test" by ID.
+	env := testAWSEnv(map[string]string{"AWS_INSTANCE_NAME": "cloudrig-win11"})
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcde99", true); err != nil {
+		t.Fatalf("DeleteInstanceByID(true) error: %v", err)
+	}
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted count = %d, want 2", n)
+	}
+	if !slices.Equal(deletedIDs, []string{volTargetAttached, volTargetGames}) {
+		t.Fatalf("deleted volume IDs = %v, want [%s %s]", deletedIDs, volTargetAttached, volTargetGames)
+	}
+	if slices.Contains(deletedIDs, volOtherVMGames) {
+		t.Fatalf("unrelated volume %s must not be deleted", volOtherVMGames)
+	}
+}
+
+func TestDeleteInstanceByIDScheduleScoping(t *testing.T) {
+	t.Run("includeResources=false preserves EventBridge schedule", func(t *testing.T) {
+		var scheduleDeleted bool
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			switch {
+			case len(args) >= 2 && args[1] == "describe-instances":
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcde10","State":{"Name":"running"},"Tags":[{"Key":"Name","Value":"cloudrig-alpha"}]}]}]}`), nil
+			case len(args) >= 2 && args[1] == "terminate-instances":
+				return []byte(`{}`), nil
+			case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+				scheduleDeleted = true
+				return []byte(`{}`), nil
+			default:
+				t.Fatalf("unexpected AWS command: %v", args)
+				return nil, nil
+			}
+		})
+		if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcde10", false); err != nil {
+			t.Fatalf("DeleteInstanceByID(false) error: %v", err)
+		}
+		if scheduleDeleted {
+			t.Fatal("expected EventBridge schedule to be preserved when includeResources=false")
+		}
+	})
+
+	t.Run("includeResources=true deletes target instance EventBridge schedule", func(t *testing.T) {
+		var deletedSchedName string
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			switch {
+			case len(args) >= 2 && args[1] == "describe-instances":
+				return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcde11","State":{"Name":"running"},"Tags":[{"Key":"Name","Value":"cloudrig-alpha"}]}]}]}`), nil
+			case len(args) >= 2 && args[1] == "terminate-instances":
+				return []byte(`{}`), nil
+			case len(args) >= 2 && args[1] == "wait":
+				return []byte(`{}`), nil
+			case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+				deletedSchedName, _ = findArgValue(args, "--name")
+				return []byte(`{}`), nil
+			default:
+				t.Fatalf("unexpected AWS command: %v", args)
+				return nil, nil
+			}
+		})
+		if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcde11", true); err != nil {
+			t.Fatalf("DeleteInstanceByID(true) error: %v", err)
+		}
+		if deletedSchedName != "cloudrig-alpha-daily-stop" {
+			t.Fatalf("deleted schedule name = %q, want %q", deletedSchedName, "cloudrig-alpha-daily-stop")
+		}
+	})
+}
+
+func TestResizeVolumeAndDeleteVolume(t *testing.T) {
+	t.Run("ResizeVolume validates ID and rejects non-increasing size", func(t *testing.T) {
+		if err := ResizeVolume(context.Background(), "ap-southeast-1", "bad-vol", 200); err == nil {
+			t.Fatal("expected invalid volume ID error")
+		}
+		var modifiedSize string
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-volumes":
+				return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef9","Size":100}]}`), nil
+			case "modify-volume":
+				modifiedSize, _ = findArgValue(args, "--size")
+				return []byte(`{}`), nil
+			default:
+				t.Fatalf("unexpected AWS command: %v", args)
+				return nil, nil
+			}
+		})
+		if err := ResizeVolume(context.Background(), "ap-southeast-1", "vol-0123456789abcdef9", 100); err == nil {
+			t.Fatal("expected error when requested size equals current size")
+		}
+		if err := ResizeVolume(context.Background(), "ap-southeast-1", "vol-0123456789abcdef9", 150); err != nil {
+			t.Fatalf("ResizeVolume(150) error: %v", err)
+		}
+		if modifiedSize != "150" {
+			t.Fatalf("modify-volume --size = %q, want 150", modifiedSize)
+		}
+	})
+
+	t.Run("DeleteVolume refuses attached volume and deletes available volume", func(t *testing.T) {
+		if err := DeleteVolume(context.Background(), "ap-southeast-1", "invalid"); err == nil {
+			t.Fatal("expected invalid volume ID error")
+		}
+		deleted := false
+		volState := "in-use"
+		attachments := `[{"InstanceId":"i-0123456789abcdef0","State":"attached"}]`
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-volumes":
+				return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef8","State":"` + volState + `","Attachments":` + attachments + `}]}`), nil
+			case "delete-volume":
+				deleted = true
+				return []byte(`{}`), nil
+			default:
+				t.Fatalf("unexpected AWS command: %v", args)
+				return nil, nil
+			}
+		})
+		err := DeleteVolume(context.Background(), "ap-southeast-1", "vol-0123456789abcdef8")
+		if err == nil || !strings.Contains(err.Error(), "still attached") {
+			t.Fatalf("expected refusal for attached volume, got: %v", err)
+		}
+		if deleted {
+			t.Fatal("delete-volume must not be called for attached volume")
+		}
+
+		volState = "available"
+		attachments = `[]`
+		if err := DeleteVolume(context.Background(), "ap-southeast-1", "vol-0123456789abcdef8"); err != nil {
+			t.Fatalf("DeleteVolume(available) error: %v", err)
+		}
+		if !deleted {
+			t.Fatal("expected delete-volume to be called for available volume")
+		}
+	})
 }

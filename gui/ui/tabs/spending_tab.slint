@@ -1,3 +1,4 @@
+import { LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
@@ -333,9 +334,21 @@ export component SpendingTab inherits VerticalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            SectionHeading {
-                text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
-                level: 3;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                SectionHeading {
+                    text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+                    level: 3;
+                }
+
+                if AppState.storage-header-sub != "" : Text {
+                    text: AppState.storage-header-sub;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                }
             }
 
             if AppState.provider-index == 0 : ActionButton {
@@ -352,24 +365,420 @@ export component SpendingTab inherits VerticalLayout {
             font-size: Theme.font-sm;
         }
 
-        for d in AppState.disk-rows : Text {
-            text: d.summary;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
+        for d in AppState.disk-rows : VerticalLayout {
+            spacing: 6px;
+
+            Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: Theme.space-sm;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        horizontal-stretch: 1;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: d.in-use ? Theme.accent-green : Theme.text-muted;
+                            y: 10px;
+                        }
+
+                        Text {
+                            text: d.display-name;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if d.display-name != d.id : Text {
+                            text: "· \{d.id}";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            font-family: "Consolas";
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: "· \{d.size-gb} GB \{d.disk-type}";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-family: "Consolas";
+                            vertical-alignment: center;
+                        }
+
+                        if d.zone != "" : Text {
+                            text: "· \{d.zone}";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: "· \{d.status}";
+                            color: d.in-use ? Theme.accent-green : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        ActionButton {
+                            text: "Resize";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => {
+                                AppState.pending-storage-action = "disk-resize";
+                                AppState.pending-storage-target = d.id;
+                                AppState.pending-storage-label = d.display-name;
+                                AppState.pending-storage-zone = d.zone;
+                                AppState.pending-storage-size-gb = "\{d.size-gb + 50}";
+                                AppState.pending-storage-error = "";
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Delete";
+                            variant: "danger";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => {
+                                AppState.pending-storage-action = "disk-delete";
+                                AppState.pending-storage-target = d.id;
+                                AppState.pending-storage-label = d.display-name;
+                                AppState.pending-storage-zone = d.zone;
+                                AppState.pending-storage-error = "";
+                            }
+                        }
+                    }
+                }
+            }
+
+            if AppState.pending-storage-target == d.id && AppState.pending-storage-action == "disk-resize" : Rectangle {
+                background: Theme.bg-card-alt;
+                border-color: Theme.accent-sky;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: start;
+
+                            Text {
+                                text: "Resize \{d.display-name} (current: \{d.size-gb} GB) to GB:";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-xs;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            LineEdit {
+                                width: 90px;
+                                text <=> AppState.pending-storage-size-gb;
+                                placeholder-text: "\{d.size-gb + 50}";
+                                enabled: !AppState.busy && AppState.backend-ok;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            ActionButton {
+                                text: "Cancel";
+                                compact: true;
+                                clicked => {
+                                    AppState.pending-storage-action = "";
+                                    AppState.pending-storage-target = "";
+                                    AppState.pending-storage-error = "";
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Confirm Resize";
+                                variant: "primary";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => {
+                                    AppLogic.resize-disk(d.id, d.zone, AppState.pending-storage-size-gb);
+                                }
+                            }
+                        }
+                    }
+
+                    if AppState.pending-storage-error != "" : Text {
+                        text: AppState.pending-storage-error;
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if AppState.pending-storage-target == d.id && AppState.pending-storage-action == "disk-delete" : Rectangle {
+                background: Theme.accent-red-soft;
+                border-color: Theme.accent-red;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: Theme.space-sm;
+                    alignment: space-between;
+
+                    Text {
+                        text: d.in-use
+                            ? "Warning: \{d.display-name} (\{d.id}) appears attached. Deleting an attached volume will be refused by the cloud provider."
+                            : "Permanently delete \{d.display-name} (\{d.id})? This cannot be undone.";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        ActionButton {
+                            text: "Cancel";
+                            compact: true;
+                            clicked => {
+                                AppState.pending-storage-action = "";
+                                AppState.pending-storage-target = "";
+                                AppState.pending-storage-error = "";
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Confirm Delete";
+                            variant: "danger";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => {
+                                AppLogic.delete-disk(d.id, d.zone);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if AppState.provider-index == 0 && AppState.snapshot-rows.length > 0 : VerticalLayout {
-            spacing: 4px;
+            spacing: 6px;
+
             Text {
-                text: "Snapshots:";
+                text: "GCP Snapshots";
                 color: Theme.text-primary;
                 font-size: Theme.font-sm;
                 font-weight: 700;
             }
-            for s in AppState.snapshot-rows : Text {
-                text: s.summary;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
+
+            for s in AppState.snapshot-rows : VerticalLayout {
+                spacing: 6px;
+
+                Rectangle {
+                    background: Theme.bg-input;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: Theme.space-sm;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            horizontal-stretch: 1;
+                            alignment: start;
+
+                            Text {
+                                text: s.name;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-xs;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: "· \{s.disk-size-gb} GB · \{s.status}";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-xs;
+                                font-family: "Consolas";
+                                vertical-alignment: center;
+                            }
+
+                            if s.created-at != "" : Text {
+                                text: "· \{s.created-at}";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            ActionButton {
+                                text: "Restore";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => {
+                                    AppState.pending-storage-action = "snapshot-restore";
+                                    AppState.pending-storage-target = s.name;
+                                    AppState.pending-storage-label = s.name;
+                                    AppState.pending-storage-error = "";
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Delete";
+                                variant: "danger";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => {
+                                    AppState.pending-storage-action = "snapshot-delete";
+                                    AppState.pending-storage-target = s.name;
+                                    AppState.pending-storage-label = s.name;
+                                    AppState.pending-storage-error = "";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if AppState.pending-storage-target == s.name && AppState.pending-storage-action == "snapshot-restore" : Rectangle {
+                    background: Theme.bg-card-alt;
+                    border-color: Theme.accent-sky;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: Theme.space-sm;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Restore persistent games disk from snapshot \"\{s.name}\"?";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            ActionButton {
+                                text: "Cancel";
+                                compact: true;
+                                clicked => {
+                                    AppState.pending-storage-action = "";
+                                    AppState.pending-storage-target = "";
+                                    AppState.pending-storage-error = "";
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Confirm Restore";
+                                variant: "primary";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => {
+                                    AppLogic.restore-snapshot(s.name);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if AppState.pending-storage-target == s.name && AppState.pending-storage-action == "snapshot-delete" : Rectangle {
+                    background: Theme.accent-red-soft;
+                    border-color: Theme.accent-red;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+                    vertical-stretch: 0;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: Theme.space-sm;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Permanently delete snapshot \"\{s.name}\"? This cannot be undone.";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            ActionButton {
+                                text: "Cancel";
+                                compact: true;
+                                clicked => {
+                                    AppState.pending-storage-action = "";
+                                    AppState.pending-storage-target = "";
+                                    AppState.pending-storage-error = "";
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Confirm Delete";
+                                variant: "danger";
+                                compact: true;
+                                enabled: !AppState.busy && AppState.backend-ok;
+                                clicked => {
+                                    AppLogic.delete-snapshot(s.name);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

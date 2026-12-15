@@ -108,6 +108,8 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0abcdef1234567890","InstanceType":"g4dn.xlarge","State":{"Name":"running"}}]}]}`), nil
 		case strings.HasPrefix(joined, "ec2 terminate-instances"):
 			return []byte(`{}`), nil
+		case strings.HasPrefix(joined, "ec2 wait instance-terminated"):
+			return []byte(`{}`), nil
 		case strings.HasPrefix(joined, "scheduler delete-schedule"):
 			return []byte(`{}`), nil
 		default:
@@ -149,7 +151,16 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 	}
 
 	if err := DeleteInstance(context.Background(), env, false); err != nil {
-		t.Fatalf("DeleteInstance failed: %v", err)
+		t.Fatalf("DeleteInstance(false) failed: %v", err)
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "scheduler delete-schedule") {
+			t.Fatalf("expected DeleteInstance(false) to preserve EventBridge schedule, calls:\n%s", strings.Join(calls, "\n"))
+		}
+	}
+
+	if err := DeleteInstance(context.Background(), env, true); err != nil {
+		t.Fatalf("DeleteInstance(true) failed: %v", err)
 	}
 	foundDelete := false
 	for _, c := range calls {
@@ -158,6 +169,6 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		}
 	}
 	if !foundDelete {
-		t.Fatalf("expected DeleteInstance to remove EventBridge schedule, calls:\n%s", strings.Join(calls, "\n"))
+		t.Fatalf("expected DeleteInstance(true) to remove EventBridge schedule, calls:\n%s", strings.Join(calls, "\n"))
 	}
 }

@@ -129,6 +129,8 @@ pub struct SnapshotInfo {
     pub disk_size_gb: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub source_disk: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -286,11 +288,17 @@ pub struct AwsDiskInfo {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
     pub size_gb: String,
     #[serde(default)]
     pub r#type: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub attached_instance_id: String,
+    #[serde(default)]
+    pub managed_by: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

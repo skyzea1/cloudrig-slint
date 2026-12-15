@@ -1751,6 +1751,52 @@ impl AppController {
             });
         }
 
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_resize_disk(move |id, zone, new_size| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().resize_disk(
+                        &ui,
+                        id.as_str(),
+                        zone.as_str(),
+                        new_size.as_str(),
+                    );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_delete_disk(move |id, zone| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut()
+                        .delete_disk(&ui, id.as_str(), zone.as_str());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_restore_snapshot(move |snap_name| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().restore_snapshot(&ui, snap_name.as_str());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_delete_snapshot(move |snap_name| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().delete_snapshot(&ui, snap_name.as_str());
+                }
+            });
+        }
+
         // Config & Wizard actions
         {
             let weak = ui.as_weak();
@@ -3019,6 +3065,7 @@ impl AppController {
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
         state.set_checking_quota(false);
+        self.clear_pending_storage_action(ui);
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -4877,6 +4924,7 @@ impl AppController {
             .into(),
         );
         state.set_active_target_is_selected(target.is_selected);
+        self.sync_destroy_preview(ui);
 
         if !self.cloud_synced || self.cloud_syncing {
             state.set_vm_state("SYNCING".into());
@@ -6151,48 +6199,427 @@ impl AppController {
         state.set_aws_billing_url(rep.console_url.clone().into());
     }
 
-    fn sync_storage_models(&self, ui: &AppWindow) {
+    fn clear_pending_storage_action(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let disk_rows: Vec<DiskRow> = match self.provider {
+        state.set_pending_storage_action(SharedString::default());
+        state.set_pending_storage_target(SharedString::default());
+        state.set_pending_storage_label(SharedString::default());
+        state.set_pending_storage_zone(SharedString::default());
+        state.set_pending_storage_size_gb(SharedString::default());
+        state.set_pending_storage_error(SharedString::default());
+    }
+
+    fn resize_disk(&mut self, ui: &AppWindow, id: &str, zone: &str, new_size_raw: &str) {
+        let id = id.trim();
+        let zone = zone.trim();
+        let state = ui.global::<AppState>();
+        if id.is_empty() {
+            state.set_pending_storage_error("Missing disk identifier.".into());
+            return;
+        }
+        let Ok(new_gb) = new_size_raw.trim().parse::<i32>() else {
+            state.set_pending_storage_error(
+                "Enter a valid whole number in GB (disks can only be increased).".into(),
+            );
+            return;
+        };
+        if new_gb <= 0 {
+            state.set_pending_storage_error("Disk size must be a positive integer in GB.".into());
+            return;
+        }
+        let current_gb = match self.provider {
             Provider::Gcp => self
                 .gcp_disc
                 .as_ref()
-                .map(|d| {
-                    d.disks
-                        .iter()
-                        .map(|dk| DiskRow {
-                            summary: format!(
-                                "{}  |  {} GB  |  {}  |  {}",
-                                dk.name, dk.size_gb, dk.r#type, dk.status
-                            )
-                            .into(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .and_then(|d| d.disks.iter().find(|dk| dk.name == id))
+                .and_then(|dk| dk.size_gb.trim().parse::<i32>().ok())
+                .unwrap_or(0),
             Provider::Aws => self
                 .aws_disc
                 .as_ref()
-                .map(|d| {
-                    d.disks
-                        .iter()
-                        .map(|dk| DiskRow {
-                            summary: format!(
-                                "{}  |  {} GB  |  {}  |  {}",
-                                dk.name, dk.size_gb, dk.r#type, dk.status
-                            )
-                            .into(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .and_then(|d| d.disks.iter().find(|dk| dk.name == id))
+                .and_then(|dk| dk.size_gb.trim().parse::<i32>().ok())
+                .unwrap_or(0),
         };
+        if current_gb > 0 && new_gb <= current_gb {
+            state.set_pending_storage_error(
+                format!(
+                    "New size must be greater than current size ({current_gb} GB); cloud disks cannot be shrunk."
+                )
+                .into(),
+            );
+            return;
+        }
+
+        self.clear_pending_storage_action(ui);
+        let args = match self.provider {
+            Provider::Gcp => {
+                let mut a = vec![
+                    "gcp".into(),
+                    "disk".into(),
+                    "resize".into(),
+                    new_gb.to_string(),
+                    "--name".into(),
+                    id.to_string(),
+                ];
+                if !zone.is_empty() {
+                    a.push("--zone".into());
+                    a.push(zone.to_string());
+                }
+                a
+            }
+            Provider::Aws => vec![
+                "aws".into(),
+                "disk".into(),
+                "resize".into(),
+                new_gb.to_string(),
+                "--volume-id".into(),
+                id.to_string(),
+            ],
+        };
+        let label = format!("Resize Disk {id} to {new_gb} GB");
+        self.start_action(ui, args, &label);
+    }
+
+    fn delete_disk(&mut self, ui: &AppWindow, id: &str, zone: &str) {
+        let id = id.trim();
+        let zone = zone.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.clear_pending_storage_action(ui);
+        let args = match self.provider {
+            Provider::Gcp => {
+                let mut a = vec![
+                    "gcp".into(),
+                    "disk".into(),
+                    "delete".into(),
+                    "--name".into(),
+                    id.to_string(),
+                ];
+                if !zone.is_empty() {
+                    a.push("--zone".into());
+                    a.push(zone.to_string());
+                }
+                a
+            }
+            Provider::Aws => vec![
+                "aws".into(),
+                "disk".into(),
+                "delete".into(),
+                "--volume-id".into(),
+                id.to_string(),
+            ],
+        };
+        let label = format!("Delete Disk {id}");
+        self.start_action(ui, args, &label);
+    }
+
+    fn restore_snapshot(&mut self, ui: &AppWindow, snap_name: &str) {
+        let snap_name = snap_name.trim();
+        if snap_name.is_empty() {
+            return;
+        }
+        self.clear_pending_storage_action(ui);
+        let args = vec![
+            "gcp".into(),
+            "disk".into(),
+            "restore".into(),
+            snap_name.to_string(),
+        ];
+        let label = format!("Restore Snapshot {snap_name}");
+        self.start_action(ui, args, &label);
+    }
+
+    fn delete_snapshot(&mut self, ui: &AppWindow, snap_name: &str) {
+        let snap_name = snap_name.trim();
+        if snap_name.is_empty() {
+            return;
+        }
+        self.clear_pending_storage_action(ui);
+        let args = vec![
+            "gcp".into(),
+            "snapshot".into(),
+            "delete".into(),
+            snap_name.to_string(),
+        ];
+        let label = format!("Delete Snapshot {snap_name}");
+        self.start_action(ui, args, &label);
+    }
+
+    fn sync_destroy_preview(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let target = self.active_vm_target();
+        let target_name = if target.name.trim().is_empty() {
+            "cloudrig-box".to_string()
+        } else {
+            target.name.trim().to_string()
+        };
+        let games_name = format!("{target_name}-games");
+
+        let mut items: Vec<SharedString> = Vec::new();
+        let reassurance: String;
+
+        match self.provider {
+            Provider::Aws => {
+                let region = if !target.location.trim().is_empty() {
+                    target.location.trim().to_string()
+                } else {
+                    self.config
+                        .get("AWS_REGION")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "selected region".to_string())
+                };
+                let mut matched_ids: Vec<String> = Vec::new();
+                if let Some(disc) = &self.aws_disc {
+                    for dk in &disc.disks {
+                        let is_named_games = dk.tag_name == games_name;
+                        let is_attached_to_target = !target.instance_id.is_empty()
+                            && dk.attached_instance_id == target.instance_id;
+                        if is_named_games || is_attached_to_target {
+                            matched_ids.push(dk.name.clone());
+                            let display = if !dk.tag_name.is_empty() {
+                                dk.tag_name.as_str()
+                            } else {
+                                dk.name.as_str()
+                            };
+                            let prefix = if is_named_games {
+                                "Games volume"
+                            } else {
+                                "Attached volume"
+                            };
+                            items.push(
+                                format!("{prefix}: {display} ({} · {} GB)", dk.name, dk.size_gb)
+                                    .into(),
+                            );
+                        }
+                    }
+                    let other_vols: Vec<String> = disc
+                        .disks
+                        .iter()
+                        .filter(|dk| {
+                            !matched_ids.contains(&dk.name)
+                                && (dk.managed_by.is_empty()
+                                    || dk.managed_by.eq_ignore_ascii_case("cloudrig-slint"))
+                        })
+                        .map(|dk| {
+                            if !dk.tag_name.is_empty() {
+                                dk.tag_name.clone()
+                            } else {
+                                dk.name.clone()
+                            }
+                        })
+                        .collect();
+                    reassurance = match other_vols.len() {
+                        0 => format!(
+                            "Other VMs' persistent volumes in {region} will not be affected."
+                        ),
+                        1 => format!(
+                            "1 other CloudRig volume in {region} ({}) will not be affected.",
+                            other_vols[0]
+                        ),
+                        n => format!(
+                            "{n} other CloudRig volumes in {region} ({}) will not be affected.",
+                            other_vols.join(", ")
+                        ),
+                    };
+                } else {
+                    reassurance =
+                        format!("Other VMs' persistent volumes in {region} will not be affected.");
+                }
+
+                if matched_ids.is_empty() {
+                    items.push(format!("Games volume: {games_name} (if present)").into());
+                }
+                items.push(
+                    format!("Daily stop schedule: {}", aws_schedule_name(&target_name)).into(),
+                );
+            }
+            Provider::Gcp => {
+                let mut matched_disk = false;
+                if let Some(disc) = &self.gcp_disc {
+                    for dk in &disc.disks {
+                        if dk.name == games_name {
+                            matched_disk = true;
+                            items.push(
+                                format!(
+                                    "Games disk: {} ({} GB · {})",
+                                    dk.name, dk.size_gb, dk.zone
+                                )
+                                .into(),
+                            );
+                            break;
+                        }
+                    }
+                    let other_disks: Vec<String> = disc
+                        .disks
+                        .iter()
+                        .filter(|dk| dk.name != target_name && dk.name != games_name)
+                        .map(|dk| dk.name.clone())
+                        .collect();
+                    reassurance = match other_disks.len() {
+                        0 => "Other VMs' persistent disks, snapshots, and schedules will not be affected.".to_string(),
+                        1 => format!(
+                            "1 other persistent disk ({}) will not be affected.",
+                            other_disks[0]
+                        ),
+                        n => format!(
+                            "{n} other persistent disks ({}) will not be affected.",
+                            other_disks.join(", ")
+                        ),
+                    };
+                } else {
+                    reassurance =
+                        "Other VMs' persistent disks, snapshots, and schedules will not be affected."
+                            .to_string();
+                }
+                if !matched_disk {
+                    items.push(format!("Games disk: {games_name} (if present)").into());
+                }
+                let snap_prefix = format!("{games_name}-");
+                let matching_snaps = self
+                    .snapshots
+                    .iter()
+                    .filter(|s| s.source_disk == games_name || s.name.starts_with(&snap_prefix))
+                    .count();
+                items.push(format!("Matching snapshots: {matching_snaps} snapshot(s)").into());
+                items.push(format!("Daily stop schedule: {target_name}-daily-stop").into());
+            }
+        }
+
+        state.set_destroy_preview_count(items.len() as i32);
+        state.set_destroy_preview_items(ModelRc::new(VecModel::from(items)));
+        state.set_destroy_reassurance_text(reassurance.into());
+    }
+
+    fn sync_storage_models(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let (disk_rows, header_sub): (Vec<DiskRow>, String) = match self.provider {
+            Provider::Gcp => {
+                let rows: Vec<DiskRow> = self
+                    .gcp_disc
+                    .as_ref()
+                    .map(|d| {
+                        d.disks
+                            .iter()
+                            .map(|dk| {
+                                let size_gb = dk.size_gb.trim().parse::<i32>().unwrap_or(0);
+                                let status_label = if dk.in_use {
+                                    "In Use".to_string()
+                                } else if !dk.status.is_empty() {
+                                    dk.status.clone()
+                                } else {
+                                    "Available".to_string()
+                                };
+                                DiskRow {
+                                    id: dk.name.clone().into(),
+                                    display_name: dk.name.clone().into(),
+                                    zone: dk.zone.clone().into(),
+                                    size_gb,
+                                    disk_type: dk.r#type.clone().into(),
+                                    status: status_label.into(),
+                                    in_use: dk.in_use,
+                                    summary: format!(
+                                        "{}  |  {} GB  |  {}  |  {}",
+                                        dk.name, dk.size_gb, dk.r#type, dk.status
+                                    )
+                                    .into(),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let sub = if rows.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{} disk{} · {} snapshot{}",
+                        rows.len(),
+                        if rows.len() == 1 { "" } else { "s" },
+                        self.snapshots.len(),
+                        if self.snapshots.len() == 1 { "" } else { "s" }
+                    )
+                };
+                (rows, sub)
+            }
+            Provider::Aws => {
+                let region = self
+                    .config
+                    .get("AWS_REGION")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let rows: Vec<DiskRow> = self
+                    .aws_disc
+                    .as_ref()
+                    .map(|d| {
+                        d.disks
+                            .iter()
+                            .map(|dk| {
+                                let size_gb = dk.size_gb.trim().parse::<i32>().unwrap_or(0);
+                                let display_name = if !dk.tag_name.is_empty() {
+                                    dk.tag_name.clone()
+                                } else {
+                                    dk.name.clone()
+                                };
+                                let in_use = dk.status.eq_ignore_ascii_case("in-use")
+                                    || !dk.attached_instance_id.is_empty();
+                                let status_label = if in_use {
+                                    "Attached".to_string()
+                                } else if dk.status.eq_ignore_ascii_case("available") {
+                                    "Available (Preserved)".to_string()
+                                } else {
+                                    dk.status.clone()
+                                };
+                                DiskRow {
+                                    id: dk.name.clone().into(),
+                                    display_name: display_name.clone().into(),
+                                    zone: SharedString::default(),
+                                    size_gb,
+                                    disk_type: dk.r#type.clone().into(),
+                                    status: status_label.into(),
+                                    in_use,
+                                    summary: format!(
+                                        "{}  |  {} GB  |  {}  |  {}",
+                                        display_name, dk.size_gb, dk.r#type, dk.status
+                                    )
+                                    .into(),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let sub = if rows.is_empty() {
+                    String::new()
+                } else if !region.is_empty() {
+                    format!(
+                        "{} volume{} · {}",
+                        rows.len(),
+                        if rows.len() == 1 { "" } else { "s" },
+                        region
+                    )
+                } else {
+                    format!(
+                        "{} volume{}",
+                        rows.len(),
+                        if rows.len() == 1 { "" } else { "s" }
+                    )
+                };
+                (rows, sub)
+            }
+        };
+        state.set_storage_header_sub(header_sub.into());
         state.set_disk_rows(ModelRc::new(VecModel::from(disk_rows)));
 
         let snap_rows: Vec<SnapshotRow> = self
             .snapshots
             .iter()
             .map(|s| SnapshotRow {
+                name: s.name.clone().into(),
+                disk_size_gb: s.disk_size_gb.clone().into(),
+                status: s.status.clone().into(),
+                created_at: s.created_at.clone().into(),
+                source_disk: s.source_disk.clone().into(),
                 summary: format!(
                     "{}  |  {} GB  |  {}  |  {}",
                     s.name, s.disk_size_gb, s.status, s.created_at
@@ -6201,6 +6628,7 @@ impl AppController {
             })
             .collect();
         state.set_snapshot_rows(ModelRc::new(VecModel::from(snap_rows)));
+        self.sync_destroy_preview(ui);
     }
 
     fn sync_deps_model(&self, ui: &AppWindow) {
@@ -6876,6 +7304,31 @@ fn format_schedule_preview_for_provider(
         }
     }
     format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
+}
+
+fn aws_schedule_name(instance_name: &str) -> String {
+    let mut clean = String::new();
+    for ch in instance_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            clean.push(ch);
+        } else {
+            clean.push('-');
+        }
+    }
+    let clean = clean.trim_matches('-');
+    let base = if clean.is_empty() {
+        "cloudrig-box"
+    } else {
+        clean
+    };
+    let mut name = format!("{base}-daily-stop");
+    if !name.to_ascii_lowercase().starts_with("cloudrig-") {
+        name = format!("cloudrig-{name}");
+    }
+    if name.len() > 64 {
+        name.truncate(64);
+    }
+    name
 }
 
 #[cfg(test)]
@@ -7583,6 +8036,7 @@ exit /b 0\r\n",
                     disk_size_gb: "100".into(),
                     status: "READY".into(),
                     created_at: "2026-01-01".into(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             };
@@ -10030,6 +10484,242 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn delete_vm_modal_scoped_preview_aws_and_gcp() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Aws;
+            ctrl.config
+                .insert("AWS_REGION".into(), "ap-southeast-1".into());
+            ctrl.config
+                .insert("AWS_INSTANCE_NAME".into(), "cloudrig-box".into());
+            ctrl.status = BoxStatus {
+                exists: true,
+                name: "cloudrig-box".into(),
+                instance_id: "i-0a4f9c2e8b1d7031a".into(),
+                region: "ap-southeast-1".into(),
+                state: "RUNNING".into(),
+                ..Default::default()
+            };
+            ctrl.aws_disc = Some(AwsDiscovery {
+                disks: vec![
+                    crate::state::AwsDiskInfo {
+                        name: "vol-0f82a1c9".into(),
+                        tag_name: "cloudrig-box-games".into(),
+                        size_gb: "100".into(),
+                        r#type: "gp3".into(),
+                        status: "in-use".into(),
+                        attached_instance_id: "i-0a4f9c2e8b1d7031a".into(),
+                        managed_by: "cloudrig-slint".into(),
+                    },
+                    crate::state::AwsDiskInfo {
+                        name: "vol-093be412".into(),
+                        tag_name: "cloudrig-win11-games".into(),
+                        size_gb: "200".into(),
+                        r#type: "gp3".into(),
+                        status: "available".into(),
+                        attached_instance_id: String::new(),
+                        managed_by: "cloudrig-slint".into(),
+                    },
+                ],
+                ..Default::default()
+            });
+
+            ctrl.sync_storage_models(&ui);
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_destroy_preview_count(), 2);
+            let items: Vec<String> = state
+                .get_destroy_preview_items()
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(
+                items[0].contains("cloudrig-box-games") && items[0].contains("vol-0f82a1c9"),
+                "unexpected AWS games volume preview: {:?}",
+                items
+            );
+            assert!(
+                items[1].contains("cloudrig-box-daily-stop"),
+                "unexpected AWS schedule preview: {:?}",
+                items
+            );
+            assert_eq!(
+                state.get_destroy_reassurance_text().as_str(),
+                "1 other CloudRig volume in ap-southeast-1 (cloudrig-win11-games) will not be affected."
+            );
+
+            // Switch to GCP and verify games disk, snapshot count, schedule, and reassurance.
+            ctrl.provider = Provider::Gcp;
+            ctrl.config
+                .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                disks: vec![
+                    crate::state::GcpDiskInfo {
+                        name: "cloudrig-box-games".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "100".into(),
+                        r#type: "pd-balanced".into(),
+                        status: "READY".into(),
+                        in_use: true,
+                    },
+                    crate::state::GcpDiskInfo {
+                        name: "cloudrig-other-games".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "200".into(),
+                        r#type: "pd-balanced".into(),
+                        status: "READY".into(),
+                        in_use: false,
+                    },
+                ],
+                ..Default::default()
+            });
+            ctrl.snapshots = vec![
+                SnapshotInfo {
+                    name: "cloudrig-box-games-20260101".into(),
+                    status: "READY".into(),
+                    disk_size_gb: "100".into(),
+                    created_at: "2026-01-01".into(),
+                    source_disk: "cloudrig-box-games".into(),
+                },
+                SnapshotInfo {
+                    name: "cloudrig-other-games-20260101".into(),
+                    status: "READY".into(),
+                    disk_size_gb: "200".into(),
+                    created_at: "2026-01-01".into(),
+                    source_disk: "cloudrig-other-games".into(),
+                },
+            ];
+            ctrl.sync_storage_models(&ui);
+            assert_eq!(state.get_destroy_preview_count(), 3);
+            let gcp_items: Vec<String> = state
+                .get_destroy_preview_items()
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(gcp_items[0].contains("cloudrig-box-games"));
+            assert!(gcp_items[1].contains("1 snapshot(s)"));
+            assert!(gcp_items[2].contains("cloudrig-box-daily-stop"));
+            assert!(state
+                .get_destroy_reassurance_text()
+                .as_str()
+                .contains("cloudrig-other-games"));
+        });
+    }
+
+    #[test]
+    fn spending_tab_storage_actions_validate_and_dispatch_cli() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Aws;
+            ctrl.config
+                .insert("AWS_REGION".into(), "ap-southeast-1".into());
+            ctrl.aws_disc = Some(AwsDiscovery {
+                disks: vec![crate::state::AwsDiskInfo {
+                    name: "vol-093be412".into(),
+                    tag_name: "cloudrig-win11-games".into(),
+                    size_gb: "200".into(),
+                    r#type: "gp3".into(),
+                    status: "available".into(),
+                    attached_instance_id: String::new(),
+                    managed_by: "cloudrig-slint".into(),
+                }],
+                ..Default::default()
+            });
+            ctrl.sync_storage_models(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_disk_rows().row_count(), 1);
+            let row = state.get_disk_rows().row_data(0).unwrap();
+            assert_eq!(row.id.as_str(), "vol-093be412");
+            assert_eq!(row.display_name.as_str(), "cloudrig-win11-games");
+            assert_eq!(row.size_gb, 200);
+            assert!(!row.in_use);
+
+            // Resize with <= current size must fail inline validation without starting action.
+            ctrl.resize_disk(&ui, "vol-093be412", "", "150");
+            assert!(!ctrl.action_in_flight);
+            assert!(state
+                .get_pending_storage_error()
+                .as_str()
+                .contains("greater than current size"));
+
+            // Valid resize with dirty config queues exact AWS disk resize args.
+            state.set_aws_dirty(true);
+            let (_tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.resize_disk(&ui, "vol-093be412", "", "250");
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "aws".into(),
+                        "disk".into(),
+                        "resize".into(),
+                        "250".into(),
+                        "--volume-id".into(),
+                        "vol-093be412".into(),
+                    ],
+                    label: "Resize Disk vol-093be412 to 250 GB".into(),
+                })
+            );
+
+            // Reset lanes and verify delete_disk queues exact AWS disk delete args.
+            ctrl.finish_save_settings();
+            ctrl.pending_action = None;
+            state.set_aws_dirty(true);
+            ctrl.delete_disk(&ui, "vol-093be412", "");
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "aws".into(),
+                        "disk".into(),
+                        "delete".into(),
+                        "--volume-id".into(),
+                        "vol-093be412".into(),
+                    ],
+                    label: "Delete Disk vol-093be412".into(),
+                })
+            );
+
+            // Switch to GCP and verify snapshot restore & delete dispatch exact CLI args.
+            ctrl.finish_save_settings();
+            ctrl.pending_action = None;
+            ctrl.provider = Provider::Gcp;
+            state.set_gcp_dirty(true);
+            ctrl.restore_snapshot(&ui, "cloudrig-box-games-20260101");
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "gcp".into(),
+                        "disk".into(),
+                        "restore".into(),
+                        "cloudrig-box-games-20260101".into(),
+                    ],
+                    label: "Restore Snapshot cloudrig-box-games-20260101".into(),
+                })
+            );
+
+            ctrl.finish_save_settings();
+            ctrl.pending_action = None;
+            state.set_gcp_dirty(true);
+            ctrl.delete_snapshot(&ui, "cloudrig-box-games-20260101");
+            assert_eq!(
+                ctrl.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "gcp".into(),
+                        "snapshot".into(),
+                        "delete".into(),
+                        "cloudrig-box-games-20260101".into(),
+                    ],
+                    label: "Delete Snapshot cloudrig-box-games-20260101".into(),
+                })
             );
         });
     }

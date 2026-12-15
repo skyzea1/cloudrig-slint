@@ -27,10 +27,22 @@ export struct DepRow {
 }
 
 export struct DiskRow {
+    id: string,
+    display-name: string,
+    zone: string,
+    size-gb: int,
+    disk-type: string,
+    status: string,
+    in-use: bool,
     summary: string,
 }
 
 export struct SnapshotRow {
+    name: string,
+    disk-size-gb: string,
+    status: string,
+    created-at: string,
+    source-disk: string,
     summary: string,
 }
 
@@ -109,6 +121,9 @@ export global AppState {
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
     in-out property <bool> destroy-include-resources: false;
+    in-out property <[string]> destroy-preview-items: [];
+    in-out property <int> destroy-preview-count: 0;
+    in-out property <string> destroy-reassurance-text: "";
 
     // Top-bar update badge
     in-out property <bool> update-available: false;
@@ -271,8 +286,15 @@ export global AppState {
     in-out property <string> aws-spend-note: "";
     in-out property <string> aws-billing-url: "";
 
+    in-out property <string> storage-header-sub: "";
     in-out property <[DiskRow]> disk-rows: [];
     in-out property <[SnapshotRow]> snapshot-rows: [];
+    in-out property <string> pending-storage-action: "";
+    in-out property <string> pending-storage-target: "";
+    in-out property <string> pending-storage-label: "";
+    in-out property <string> pending-storage-zone: "";
+    in-out property <string> pending-storage-size-gb: "";
+    in-out property <string> pending-storage-error: "";
 
     // Config tab — Cloud & Streaming fields
     in-out property <string> gcp-credentials-file: "";
@@ -382,6 +404,10 @@ export global AppLogic {
     callback refresh-aws-spend();
     callback open-aws-billing();
     callback create-gcp-snapshot();
+    callback resize-disk(string, string, string);
+    callback delete-disk(string, string);
+    callback restore-snapshot(string);
+    callback delete-snapshot(string);
 
     // Config & Wizard actions
     callback browse-gcp-credentials();

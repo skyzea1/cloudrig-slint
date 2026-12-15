@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -892,5 +893,113 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 		if ready || len(lines) != 40 {
 			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
 		}
+	}
+}
+
+type fakeGCPDestroyer struct {
+	deleteInstanceErr error
+	deleteDiskErr     error
+	snaps             []gcp.SnapshotInfo
+	listSnapsErr      error
+	deleteSnapErrs    map[string]error
+	deleteScheduleErr error
+	deletedSnaps      []string
+}
+
+func (f *fakeGCPDestroyer) DeleteInstance(_ context.Context, _ string) error {
+	return f.deleteInstanceErr
+}
+
+func (f *fakeGCPDestroyer) DeleteDisk(_ context.Context, _ string) error {
+	return f.deleteDiskErr
+}
+
+func (f *fakeGCPDestroyer) ListSnapshots(_ context.Context) ([]gcp.SnapshotInfo, error) {
+	if f.listSnapsErr != nil {
+		return nil, f.listSnapsErr
+	}
+	return f.snaps, nil
+}
+
+func (f *fakeGCPDestroyer) DeleteSnapshot(_ context.Context, snapName string) error {
+	f.deletedSnaps = append(f.deletedSnaps, snapName)
+	if err, ok := f.deleteSnapErrs[snapName]; ok {
+		return err
+	}
+	return nil
+}
+
+func (f *fakeGCPDestroyer) DeleteDailyStopSchedule(_ context.Context, _ string) error {
+	return f.deleteScheduleErr
+}
+
+func TestDestroyGCPWithClientSnapshotErrors(t *testing.T) {
+	t.Run("ListSnapshots failure warns and exits non-zero", func(t *testing.T) {
+		fake := &fakeGCPDestroyer{
+			listSnapsErr: errors.New("403 forbidden"),
+		}
+		out := &output.Out{JSON: false}
+		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit code when ListSnapshots fails, got 0")
+		}
+	})
+
+	t.Run("DeleteSnapshot failure warns for failed snapshot and exits non-zero", func(t *testing.T) {
+		fake := &fakeGCPDestroyer{
+			snaps: []gcp.SnapshotInfo{
+				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games"},
+				{Name: "cloudrig-box-games-20260102", SourceDisk: "cloudrig-box-games"},
+				{Name: "other-vm-games-20260101", SourceDisk: "other-vm-games"},
+			},
+			deleteSnapErrs: map[string]error{
+				"cloudrig-box-games-20260102": errors.New("snapshot in use"),
+			},
+		}
+		out := &output.Out{JSON: false}
+		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit code when DeleteSnapshot fails, got 0")
+		}
+		if !slices.Equal(fake.deletedSnaps, []string{"cloudrig-box-games-20260101", "cloudrig-box-games-20260102"}) {
+			t.Fatalf("deleted snapshots = %v, want only target VM snapshots", fake.deletedSnaps)
+		}
+	})
+
+	t.Run("clean snapshot deletion exits zero", func(t *testing.T) {
+		fake := &fakeGCPDestroyer{
+			snaps: []gcp.SnapshotInfo{
+				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games"},
+			},
+		}
+		out := &output.Out{JSON: false}
+		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		if code != 0 {
+			t.Fatalf("expected exit code 0 on clean snapshot deletion, got %d", code)
+		}
+		if !slices.Equal(fake.deletedSnaps, []string{"cloudrig-box-games-20260101"}) {
+			t.Fatalf("deleted snapshots = %v, want [cloudrig-box-games-20260101]", fake.deletedSnaps)
+		}
+	})
+}
+
+func TestHandleAWSDiskValidation(t *testing.T) {
+	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+	out := &output.Out{JSON: false}
+
+	if code := handleAWSDisk(context.Background(), env, []string{"resize", "200"}, out); code == 0 {
+		t.Fatal("expected non-zero exit code when --volume-id is missing for resize")
+	}
+	if code := handleAWSDisk(context.Background(), env, []string{"resize", "abc", "--volume-id", "vol-0123456789abcdef0"}, out); code == 0 {
+		t.Fatal("expected non-zero exit code for invalid size")
+	}
+	if code := handleAWSDisk(context.Background(), env, []string{"resize", "200", "--volume-id", "bad-id"}, out); code == 0 {
+		t.Fatal("expected non-zero exit code for invalid volume ID on resize")
+	}
+	if code := handleAWSDisk(context.Background(), env, []string{"delete"}, out); code == 0 {
+		t.Fatal("expected non-zero exit code when --volume-id is missing for delete")
+	}
+	if code := handleAWSDisk(context.Background(), env, []string{"delete", "--volume-id", "bad-id"}, out); code == 0 {
+		t.Fatal("expected non-zero exit code for invalid volume ID on delete")
 	}
 }

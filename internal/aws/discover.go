@@ -45,10 +45,13 @@ type VMInfo struct {
 
 // DiskInfo summarizes an existing EBS volume.
 type DiskInfo struct {
-	Name   string `json:"name"`
-	SizeGB string `json:"size_gb"`
-	Type   string `json:"type"`
-	Status string `json:"status"`
+	Name               string `json:"name"`
+	TagName            string `json:"tag_name,omitempty"`
+	SizeGB             string `json:"size_gb"`
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	AttachedInstanceID string `json:"attached_instance_id,omitempty"`
+	ManagedBy          string `json:"managed_by,omitempty"`
 }
 
 // DiscoveryResult holds live AWS account metadata for GUI dropdown selectors.
@@ -208,6 +211,14 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 			Size       int    `json:"Size"`
 			VolumeType string `json:"VolumeType"`
 			State      string `json:"State"`
+			Tags       []struct {
+				Key   string `json:"Key"`
+				Value string `json:"Value"`
+			} `json:"Tags"`
+			Attachments []struct {
+				InstanceId string `json:"InstanceId"`
+				State      string `json:"State"`
+			} `json:"Attachments"`
 		} `json:"Volumes"`
 	}
 	if json.Unmarshal(raw, &vResp) != nil {
@@ -215,11 +226,33 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	}
 	out := make([]DiskInfo, 0, len(vResp.Volumes))
 	for _, v := range vResp.Volumes {
+		var tagName, managedBy, attachedID string
+		for _, t := range v.Tags {
+			switch t.Key {
+			case "Name":
+				if strings.TrimSpace(t.Value) != "" {
+					tagName = strings.TrimSpace(t.Value)
+				}
+			case "ManagedBy":
+				if strings.TrimSpace(t.Value) != "" {
+					managedBy = strings.TrimSpace(t.Value)
+				}
+			}
+		}
+		for _, att := range v.Attachments {
+			if strings.TrimSpace(att.InstanceId) != "" && !strings.EqualFold(strings.TrimSpace(att.State), "detached") {
+				attachedID = strings.TrimSpace(att.InstanceId)
+				break
+			}
+		}
 		out = append(out, DiskInfo{
-			Name:   v.VolumeId,
-			SizeGB: strconv.Itoa(v.Size),
-			Type:   v.VolumeType,
-			Status: v.State,
+			Name:               v.VolumeId,
+			TagName:            tagName,
+			SizeGB:             strconv.Itoa(v.Size),
+			Type:               v.VolumeType,
+			Status:             v.State,
+			AttachedInstanceID: attachedID,
+			ManagedBy:          managedBy,
 		})
 	}
 	return out

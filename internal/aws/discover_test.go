@@ -666,3 +666,47 @@ func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
 		t.Fatalf("est_hourly_usd = %v, want 0.19", decoded["est_hourly_usd"])
 	}
 }
+
+func TestListVolumesParsesTagsAndAttachments(t *testing.T) {
+	stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{
+			"Volumes": [
+				{
+					"VolumeId": "vol-0f82a1c9",
+					"Size": 100,
+					"VolumeType": "gp3",
+					"State": "in-use",
+					"Tags": [
+						{"Key": "Name", "Value": "cloudrig-box-games"},
+						{"Key": "ManagedBy", "Value": "cloudrig-slint"}
+					],
+					"Attachments": [
+						{"InstanceId": "i-0a4f9c2e8b1d7031a", "State": "attached"}
+					]
+				},
+				{
+					"VolumeId": "vol-093be412",
+					"Size": 200,
+					"VolumeType": "gp3",
+					"State": "available",
+					"Tags": [
+						{"Key": "Name", "Value": "cloudrig-win11-games"},
+						{"Key": "ManagedBy", "Value": "cloudrig-slint"}
+					],
+					"Attachments": []
+				}
+			]
+		}`), nil
+	})
+
+	vols := listVolumes(context.Background(), "ap-southeast-1")
+	if len(vols) != 2 {
+		t.Fatalf("got %d volumes, want 2", len(vols))
+	}
+	if vols[0].Name != "vol-0f82a1c9" || vols[0].TagName != "cloudrig-box-games" || vols[0].AttachedInstanceID != "i-0a4f9c2e8b1d7031a" || vols[0].ManagedBy != "cloudrig-slint" {
+		t.Fatalf("unexpected volume[0]: %+v", vols[0])
+	}
+	if vols[1].Name != "vol-093be412" || vols[1].TagName != "cloudrig-win11-games" || vols[1].AttachedInstanceID != "" || vols[1].ManagedBy != "cloudrig-slint" {
+		t.Fatalf("unexpected volume[1]: %+v", vols[1])
+	}
+}
