@@ -551,7 +551,12 @@ pub fn run_winget_install(
                         "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
                             .to_string(),
                     ),
-                    error_recovery: None,
+                    error_recovery: Some(ErrorRecovery::WingetInstallFailed {
+                        winget_id: winget_id.clone(),
+                        tool_name: tool_name.clone(),
+                        force_reinstall,
+                        winget_missing: true,
+                    }),
                 });
                 return;
             }
@@ -677,7 +682,12 @@ pub fn run_winget_install(
                     error_hint: Some(format!(
                         "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
                     )),
-                    error_recovery: None,
+                    error_recovery: Some(ErrorRecovery::WingetInstallFailed {
+                        winget_id,
+                        tool_name,
+                        force_reinstall,
+                        winget_missing: false,
+                    }),
                 });
             }
             Err(e) => {
@@ -686,8 +696,15 @@ pub fn run_winget_install(
                     ok: false,
                     cancelled: false,
                     message: format!("winget process wait error for {tool_name}: {e}"),
-                    error_hint: None,
-                    error_recovery: None,
+                    error_hint: Some(format!(
+                        "winget exited unexpectedly while installing {tool_name}. Retry the install or check Config -> Tools & Updates."
+                    )),
+                    error_recovery: Some(ErrorRecovery::WingetInstallFailed {
+                        winget_id,
+                        tool_name,
+                        force_reinstall,
+                        winget_missing: false,
+                    }),
                 });
             }
         }
@@ -789,7 +806,7 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
                 "Your cloud GPU quota is 0 or full. Open the Safety tab -> Check Live GPU Quotas to see which quota needs a limit increase."
                     .to_string(),
             ),
-            None,
+            Some(ErrorRecovery::QuotaExceeded),
         );
     }
     if lower.contains("tailscale") && (lower.contains("auth") || lower.contains("key")) {
@@ -798,7 +815,7 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
                 "Your Tailscale Auth Key is missing or expired. Generate a reusable key at login.tailscale.com/admin/settings/keys and paste it in Config."
                     .to_string(),
             ),
-            None,
+            Some(ErrorRecovery::TailscaleAuthKey),
         );
     }
     if lower.contains("moonlight") && lower.contains("not found") {
@@ -807,11 +824,14 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
                 "Moonlight PC client was not found. Install it with 1 click in Config -> Tools & Updates."
                     .to_string(),
             ),
-            None,
+            Some(ErrorRecovery::MoonlightMissing),
         );
     }
     if lower.contains("timed out after") || lower.contains("last completed stage") {
-        return (Some(raw.trim().to_string()), None);
+        return (
+            Some(raw.trim().to_string()),
+            Some(ErrorRecovery::BootTimeout),
+        );
     }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
         return (
@@ -819,7 +839,7 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
                 "First-boot VM setup (NVIDIA driver + reboot + Tailscale + Sunshine) takes ~4-6 min. Click 'Check Bootstrap' to watch progress; your VM was left running."
                     .to_string(),
             ),
-            None,
+            Some(ErrorRecovery::BootTimeout),
         );
     }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
@@ -828,7 +848,7 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
                 "Cloud credentials lack permission. Verify your GCP Service Account has Compute Admin, or check your AWS IAM permissions."
                     .to_string(),
             ),
-            None,
+            Some(ErrorRecovery::CloudPermissionDenied),
         );
     }
     (None, None)
@@ -2511,11 +2531,49 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
     }
 
     #[test]
-    fn non_stockout_quota_error_returns_no_stockout_recovery() {
+    fn non_stockout_quota_error_returns_quota_exceeded_recovery() {
         let raw =
             "Quota 'PREEMPTIBLE_NVIDIA_T4_GPUS' exceeded. Limit: 0.0 in region asia-southeast1.";
         let (hint, recovery) = classify_error_hint(raw);
         assert!(hint.unwrap_or_default().contains("GPU quota"));
+        assert_eq!(recovery, Some(ErrorRecovery::QuotaExceeded));
+    }
+
+    #[test]
+    fn classifies_all_non_stockout_error_recovery_variants() {
+        let (hint, recovery) = classify_error_hint("AWS vCPU limit reached for G and VT instances");
+        assert!(hint.unwrap_or_default().contains("GPU quota"));
+        assert_eq!(recovery, Some(ErrorRecovery::QuotaExceeded));
+
+        let (hint, recovery) = classify_error_hint("tailscale auth key expired or missing");
+        assert!(hint.unwrap_or_default().contains("Tailscale Auth Key"));
+        assert_eq!(recovery, Some(ErrorRecovery::TailscaleAuthKey));
+
+        let (hint, recovery) = classify_error_hint("Moonlight client binary not found in PATH");
+        assert!(hint.unwrap_or_default().contains("Moonlight PC client"));
+        assert_eq!(recovery, Some(ErrorRecovery::MoonlightMissing));
+
+        let (hint, recovery) = classify_error_hint(
+            "timed out after 4m0s waiting for Sunshine (last completed stage: ip)",
+        );
+        assert!(hint.unwrap_or_default().contains("timed out after"));
+        assert_eq!(recovery, Some(ErrorRecovery::BootTimeout));
+
+        let (hint, recovery) =
+            classify_error_hint("Sunshine is not listening on port 47989 on host 100.64.0.5");
+        assert!(hint.unwrap_or_default().contains("Check Bootstrap"));
+        assert_eq!(recovery, Some(ErrorRecovery::BootTimeout));
+
+        let (hint, recovery) = classify_error_hint(
+            "googleapi: Error 403: Required 'compute.instances.list' permission",
+        );
+        assert!(hint
+            .unwrap_or_default()
+            .contains("Cloud credentials lack permission"));
+        assert_eq!(recovery, Some(ErrorRecovery::CloudPermissionDenied));
+
+        let (hint, recovery) = classify_error_hint("some unrelated transient failure");
+        assert_eq!(hint, None);
         assert_eq!(recovery, None);
     }
 

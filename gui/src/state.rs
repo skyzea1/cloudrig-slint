@@ -423,7 +423,20 @@ pub struct NdjsonEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorRecovery {
-    SpotStockout { exhausted_zones: Vec<String> },
+    SpotStockout {
+        exhausted_zones: Vec<String>,
+    },
+    QuotaExceeded,
+    TailscaleAuthKey,
+    MoonlightMissing,
+    BootTimeout,
+    CloudPermissionDenied,
+    WingetInstallFailed {
+        winget_id: String,
+        tool_name: String,
+        force_reinstall: bool,
+        winget_missing: bool,
+    },
 }
 
 #[derive(Debug)]

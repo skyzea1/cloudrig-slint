@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, CalloutBanner, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -503,6 +503,36 @@ export component AppWindow inherits Window {
             }
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Global Non-Blocking Error Recovery Banner (visible above all seven tabs)
+            if AppState.error-hint != "" : VerticalLayout {
+                vertical-stretch: 0;
+                padding-left: Theme.space-lg;
+                padding-right: Theme.space-lg;
+                padding-top: Theme.space-md;
+
+                CalloutBanner {
+                    message: AppState.error-hint;
+                    secondary-action-label: AppState.error-hint-secondary-label;
+                    primary-action-label: AppState.error-hint-primary-label;
+                    action-label: "Dismiss";
+                    action-ghost: true;
+                    actions-enabled: !AppState.busy && AppState.backend-ok;
+                    show-alert-icon: true;
+                    accent: Theme.accent-red;
+                    text-color: #FFDAD6;
+                    bg: Theme.accent-red-soft;
+                    secondary-action-clicked => {
+                        AppLogic.invoke-error-recovery(AppState.error-hint-secondary-action);
+                    }
+                    primary-action-clicked => {
+                        AppLogic.invoke-error-recovery(AppState.error-hint-primary-action);
+                    }
+                    action-clicked => {
+                        AppLogic.dismiss-error-hint();
+                    }
+                }
+            }
 
             // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
             if AppState.active-tab != 6 : content-scroll := ScrollView {
