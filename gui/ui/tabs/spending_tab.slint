@@ -3,6 +3,7 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -10,7 +11,7 @@ export component SpendingTab inherits VerticalLayout {
     Card {
         accessible-title: "Monthly Cost & Streaming Egress Estimator";
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
@@ -26,6 +27,27 @@ export component SpendingTab inherits VerticalLayout {
                 show-hint: false;
                 row-spacing: Theme.space-sm;
                 input-width: 280px;
+                input-height: 32px;
+                model: AppState.estimator-vm-options;
+                current-index <=> AppState.selected-estimator-vm-index;
+                selected => { AppLogic.select-estimator-vm(self.current-index); }
+            }
+        }
+
+        if root.compact : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            SectionHeading {
+                text: "Monthly Cost & Streaming Egress Estimator";
+                level: 2;
+            }
+
+            LabeledComboBox {
+                stacked: true;
+                label: "Target VM";
+                accessible-name-override: "Target VM";
+                hint: "Choose which VM configuration to estimate monthly costs for.";
+                show-hint: false;
                 input-height: 32px;
                 model: AppState.estimator-vm-options;
                 current-index <=> AppState.selected-estimator-vm-index;
@@ -55,7 +77,34 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if !root.compact : HorizontalLayout {
+            spacing: Theme.space-sm;
+
+            MetricTile {
+                label: "GPU COMPUTE";
+                value: AppState.monthly-compute-text;
+                subtext: AppState.monthly-compute-sub;
+            }
+            MetricTile {
+                label: "PERSISTENT DISK";
+                value: AppState.monthly-disk-text;
+                subtext: AppState.monthly-disk-sub;
+            }
+            MetricTile {
+                label: "STREAM EGRESS";
+                value: AppState.monthly-egress-text;
+                subtext: AppState.monthly-egress-sub;
+                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+            }
+            MetricTile {
+                label: "EST. MONTHLY TOTAL";
+                value: AppState.monthly-total-text;
+                subtext: AppState.fx-rate-sub;
+                value-color: Theme.accent-sky;
+            }
+        }
+
+        if root.compact : VerticalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -165,13 +214,13 @@ export component SpendingTab inherits VerticalLayout {
                             color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 700;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: vm.ip != "" ? "\{vm.location}  ·  IP: \{vm.ip}" : vm.location;
                             color: Theme.text-muted;
                             font-size: Theme.font-xs;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                     }
                 }
@@ -238,7 +287,27 @@ export component SpendingTab inherits VerticalLayout {
                     }
                 }
 
-                HorizontalLayout {
+                if !root.compact : HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    MetricTile {
+                        label: "HOURLY RATE";
+                        value: AppState.selected-vm-hourly-text;
+                        value-color: Theme.accent-sky;
+                    }
+                    MetricTile {
+                        label: "CURRENT USAGE";
+                        value: AppState.selected-vm-usage-note;
+                    }
+                    MetricTile {
+                        label: "EST. MONTHLY TOTAL";
+                        value: AppState.selected-vm-monthly-text;
+                        subtext: AppState.monthly-hours-label;
+                        value-color: Theme.accent-green;
+                    }
+                }
+
+                if root.compact : VerticalLayout {
                     spacing: Theme.space-sm;
 
                     MetricTile {

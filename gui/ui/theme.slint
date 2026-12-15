@@ -1,3 +1,5 @@
+import { AppState } from "types.slint";
+
 export global Theme {
     // Core dark slate palette (deep obsidian canvas + elevated cards)
     out property <color> bg-canvas: #0B1120;
@@ -45,11 +47,13 @@ export global Theme {
     out property <length> radius-lg: 14px;
     out property <length> radius-pill: 999px;
 
-    // Typography scale
-    out property <length> font-xs: 11px;
-    out property <length> font-sm: 12.5px;
-    out property <length> font-body: 13.5px;
-    out property <length> font-subhead: 15px;
-    out property <length> font-title: 18px;
-    out property <length> font-kpi: 16.5px;
+    // Typography scale (1.0..=2.0 in 0.25 steps, synced with AppState.text-scale)
+    in-out property <float> text-scale <=> AppState.text-scale;
+    property <float> clamped-text-scale: clamp(root.text-scale, 1.0, 2.0);
+    out property <length> font-xs: 11px * root.clamped-text-scale;
+    out property <length> font-sm: 12.5px * root.clamped-text-scale;
+    out property <length> font-body: 13.5px * root.clamped-text-scale;
+    out property <length> font-subhead: 15px * root.clamped-text-scale;
+    out property <length> font-title: 18px * root.clamped-text-scale;
+    out property <length> font-kpi: 16.5px * root.clamped-text-scale;
 }

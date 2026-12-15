@@ -4,6 +4,7 @@ import { AppState, AppLogic } from "../types.slint";
 import { Card, SectionHeading, DataTable, DataTableRow, Divider, StatusPill, ActionButton, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component SafetyTab inherits VerticalLayout {
+    in property <bool> compact: false;
     spacing: Theme.space-md;
     alignment: start;
 
@@ -456,7 +457,7 @@ export component SafetyTab inherits VerticalLayout {
                 description: "Columns: Quota / Metric, Scope / Code, Limit, Usage, Status, Note";
                 row-count: AppState.quota-rows.length;
 
-                HorizontalLayout {
+                if !root.compact : HorizontalLayout {
                     padding: 6px;
                     spacing: 8px;
                     Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
@@ -475,19 +476,65 @@ export component SafetyTab inherits VerticalLayout {
                         ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
                         : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
 
-                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
-                    Text {
-                        text: q.ok ? "OK" : "NEED QUOTA";
-                        color: q.ok ? Theme.accent-green : Theme.accent-red;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                        width: 90px;
-                        vertical-alignment: center;
+                    if !root.compact : HorizontalLayout {
+                        spacing: 8px;
+                        horizontal-stretch: 1;
+
+                        Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; wrap: word-wrap; }
+                        Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; wrap: word-wrap; }
+                        Text {
+                            text: q.ok ? "OK" : "NEED QUOTA";
+                            color: q.ok ? Theme.accent-green : Theme.accent-red;
+                            font-size: Theme.font-xs;
+                            font-weight: 700;
+                            width: 90px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                     }
-                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+
+                    if root.compact : VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            Text {
+                                text: q.label;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-sm;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: q.ok ? "OK" : "NEED QUOTA";
+                                color: q.ok ? Theme.accent-green : Theme.accent-red;
+                                font-size: Theme.font-xs;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "Scope: \{q.scope}  ·  Limit: \{q.limit-text}  ·  Usage: \{q.usage-text}";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+
+                        if q.note != "" : Text {
+                            text: q.note;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
         }
@@ -568,7 +615,7 @@ export component SafetyTab inherits VerticalLayout {
                             color: Theme.text-primary;
                             font-size: Theme.font-sm;
                             font-weight: 600;
-                            overflow: elide;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: item.detail;

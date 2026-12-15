@@ -66,6 +66,9 @@ export global AppState {
     in-out property <int> config-section: 0;      // 0=Cloud & Streaming, 1=Tools & Updates
     in-out property <int> provider-index: 0;      // 0=GCP, 1=AWS
     in-out property <int> currency-index: 0;      // 0=MYR (RM), 1=USD ($)
+    in-out property <float> text-scale: 1.0;      // 1.0..=2.0 in 0.25 steps
+    in-out property <int> text-scale-index: 0;    // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
+    in-out property <bool> sidebar-drawer-open: false;
 
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
@@ -314,6 +317,7 @@ export global AppState {
 export global AppLogic {
     callback select-provider(int);
     callback select-currency(int);
+    callback set-text-scale(float);
     callback request-tab-switch(int);
     callback request-config-section(int);
     callback discard-unsaved-changes();

@@ -53,6 +53,7 @@ mod a11y_tests {
             let logic = ui.global::<AppLogic>();
 
             let selected_provider = Rc::new(Cell::new(-1));
+            let selected_text_scale = Rc::new(Cell::new(1.0_f32));
             let selected_currency = Rc::new(Cell::new(-1));
             let sync_count = Rc::new(Cell::new(0));
             let toast_dismissed = Rc::new(Cell::new(false));
@@ -73,6 +74,18 @@ mod a11y_tests {
                     selected_provider.set(idx);
                     if let Some(w) = ui_weak.upgrade() {
                         w.global::<AppState>().set_provider_index(idx);
+                    }
+                });
+            }
+            {
+                let selected_text_scale = selected_text_scale.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_set_text_scale(move |scale| {
+                    selected_text_scale.set(scale);
+                    if let Some(w) = ui_weak.upgrade() {
+                        let st = w.global::<AppState>();
+                        st.set_text_scale(scale);
+                        st.set_text_scale_index(settings::text_scale_index_from_scale(scale));
                     }
                 });
             }
@@ -157,6 +170,13 @@ mod a11y_tests {
                 selected_provider.get(),
                 1,
                 "Space on AWS Spot GPU should invoke select-provider(1)"
+            );
+
+            send_key(win, Key::Tab); // ActionButton: Text Scale (Aa 100%)
+            send_key(win, Key::Return);
+            assert!(
+                (selected_text_scale.get() - 1.25).abs() < 0.01,
+                "Return on top-bar text-scale selector should invoke set-text-scale(1.25)"
             );
 
             send_key(win, Key::Tab); // SegmentedOption: RM
@@ -245,6 +265,152 @@ mod a11y_tests {
                 !state.get_confirm_destroy_open(),
                 "Confirming destroy should close modal"
             );
+        });
+    }
+
+    #[test]
+    fn text_scale_doubles_theme_typography_tokens_at_200_percent() {
+        controller::run_on_slint_thread(|ui| {
+            let state = ui.global::<AppState>();
+            let theme = ui.global::<Theme>();
+
+            // Default 1.0 scale
+            state.set_text_scale(1.0);
+            assert!((theme.get_font_xs() - 11.0).abs() < 0.01);
+            assert!((theme.get_font_sm() - 12.5).abs() < 0.01);
+            assert!((theme.get_font_body() - 13.5).abs() < 0.01);
+            assert!((theme.get_font_subhead() - 15.0).abs() < 0.01);
+            assert!((theme.get_font_title() - 18.0).abs() < 0.01);
+            assert!((theme.get_font_kpi() - 16.5).abs() < 0.01);
+
+            // 200% scale (2.0) doubles all six Theme typography tokens
+            state.set_text_scale(2.0);
+            assert!((theme.get_font_xs() - 22.0).abs() < 0.01);
+            assert!((theme.get_font_sm() - 25.0).abs() < 0.01);
+            assert!((theme.get_font_body() - 27.0).abs() < 0.01);
+            assert!((theme.get_font_subhead() - 30.0).abs() < 0.01);
+            assert!((theme.get_font_title() - 36.0).abs() < 0.01);
+            assert!((theme.get_font_kpi() - 33.0).abs() < 0.01);
+
+            // Clamping prevents out-of-range values from breaking typography
+            state.set_text_scale(0.25);
+            assert!((theme.get_font_body() - 13.5).abs() < 0.01);
+            state.set_text_scale(4.0);
+            assert!((theme.get_font_body() - 27.0).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn narrow_viewport_collapses_sidebar_and_renders_all_tabs_at_200_percent_scale() {
+        use slint::{ModelRc, VecModel};
+
+        controller::run_on_slint_thread(|ui| {
+            let win = ui.window();
+            let state = ui.global::<AppState>();
+
+            // Populate realistic long strings across operational fields to exercise word-wrap
+            state.set_banner_ok(false);
+            state.set_banner_text(
+                "Quota exceeded for GPUS_ALL_REGIONS in asia-southeast1-a: request increase in Google Cloud Console before launching."
+                    .into(),
+            );
+            state.set_env_path("/very/long/workspace/path/to/cloudrig/configuration/.env".into());
+            state.set_active_target_name("cloudrig-high-performance-gaming-box-01".into());
+            state.set_active_target_location("asia-southeast1-a".into());
+            state.set_active_target_source("Selected".into());
+            state.set_active_vm_count(2);
+            state.set_setup_incomplete(true);
+            state.set_log_error_count(3);
+
+            state.set_has_quota_report(true);
+            state.set_quota_rows(ModelRc::new(VecModel::from(vec![QuotaRow {
+                label: "NVIDIA L4 GPUs (PREEMPTIBLE_NVIDIA_L4_GPUS)".into(),
+                scope: "asia-southeast1".into(),
+                limit_text: "0".into(),
+                usage_text: "0 / 1 required".into(),
+                ok: false,
+                note: "Spot GPU quota is 0 in this region; request a quota increase to at least 1."
+                    .into(),
+            }])));
+
+            state.set_gpu_presets(ModelRc::new(VecModel::from(vec![GpuPresetRow {
+                machine_type: "g2-standard-8".into(),
+                gpu_type: "nvidia-l4".into(),
+                gpu_label: "1x NVIDIA L4 (24 GB VRAM) · 8 vCPU · 32 GB RAM".into(),
+                spot_price: "RM 1.12/hr".into(),
+                ondemand_price: "RM 3.85/hr".into(),
+                source_label: "Live".into(),
+                live_price: true,
+                selected: true,
+            }])));
+
+            state.set_all_logs(ModelRc::new(VecModel::from(vec![
+                LogRow {
+                    text: "[2026-12-15 13:45:00] Backend CLI returned quota failure for PREEMPTIBLE_NVIDIA_L4_GPUS in asia-southeast1-a".into(),
+                    level: "error".into(),
+                },
+                LogRow {
+                    text: "[2026-12-15 13:45:01] Retrying discovery sync with updated credentials".into(),
+                    level: "info".into(),
+                },
+            ])));
+            state.set_log_total_count(2);
+            state.set_log_shown_count(2);
+
+            // Wide viewport (>= 840px): sidebar is inline, compact-layout is false
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+            assert!(!ui.get_compact_layout());
+
+            // Narrow viewport (480x420) at 200% text scale: sidebar collapses automatically
+            state.set_text_scale(2.0);
+            win.set_size(slint::LogicalSize::new(480.0, 420.0));
+            assert!(ui.get_compact_layout());
+
+            // Opening and closing the collapsible sidebar drawer via state & Escape
+            state.set_sidebar_drawer_open(true);
+            assert!(state.get_sidebar_drawer_open());
+            send_key(win, Key::Escape);
+            assert!(
+                !state.get_sidebar_drawer_open(),
+                "Escape should close the collapsible sidebar drawer"
+            );
+
+            // Re-open drawer, then widen above 840px: drawer must auto-close
+            state.set_sidebar_drawer_open(true);
+            win.set_size(slint::LogicalSize::new(920.0, 620.0));
+            let _ = win
+                .take_snapshot()
+                .expect("wide viewport snapshot should flush changed callbacks");
+            assert!(!ui.get_compact_layout());
+            assert!(
+                !state.get_sidebar_drawer_open(),
+                "Widening above 840px should automatically close the sidebar drawer"
+            );
+
+            // Render all 7 tabs at 480x620 and 200% text scale (including LogsTab flexible viewport)
+            win.set_size(slint::LogicalSize::new(480.0, 620.0));
+            for tab in 0..=6 {
+                state.set_active_tab(tab);
+                let snapshot = win
+                    .take_snapshot()
+                    .expect("headless snapshot should succeed");
+                assert_eq!(snapshot.width(), 480);
+                assert_eq!(snapshot.height(), 620);
+            }
+
+            // Verify bounded responsive overlays at 480x420 and 200% text scale
+            win.set_size(slint::LogicalSize::new(480.0, 420.0));
+            state.set_toast_text(
+                "Long notification message verifying bounded responsive toast width at 480px"
+                    .into(),
+            );
+            state.set_toast_visible(true);
+            state.set_confirm_destroy_open(true);
+            let overlay_snap = win
+                .take_snapshot()
+                .expect("overlay snapshot at 480x420 should succeed");
+            assert_eq!(overlay_snap.width(), 480);
+            assert_eq!(overlay_snap.height(), 420);
         });
     }
 }

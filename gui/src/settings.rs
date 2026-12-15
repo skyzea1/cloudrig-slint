@@ -201,6 +201,50 @@ pub fn spot_key(provider: Provider) -> &'static str {
     }
 }
 
+pub const TEXT_SCALE_STEPS: &[f32] = &[1.0, 1.25, 1.5, 1.75, 2.0];
+
+pub fn normalize_text_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
+    let clamped = scale.clamp(1.0, 2.0);
+    let step_idx = ((clamped - 1.0) / 0.25).round() as usize;
+    TEXT_SCALE_STEPS
+        .get(step_idx)
+        .copied()
+        .unwrap_or(TEXT_SCALE_STEPS[0])
+}
+
+pub fn text_scale_index_from_scale(scale: f32) -> i32 {
+    let normalized = normalize_text_scale(scale);
+    TEXT_SCALE_STEPS
+        .iter()
+        .position(|&s| (s - normalized).abs() < 0.01)
+        .unwrap_or(0) as i32
+}
+
+pub fn parse_text_scale(raw: &str) -> f32 {
+    raw.trim()
+        .parse::<f32>()
+        .map(normalize_text_scale)
+        .unwrap_or(1.0)
+}
+
+pub fn format_text_scale(scale: f32) -> String {
+    let normalized = normalize_text_scale(scale);
+    if (normalized - 1.0).abs() < 0.01 {
+        "1.0".into()
+    } else if (normalized - 1.25).abs() < 0.01 {
+        "1.25".into()
+    } else if (normalized - 1.5).abs() < 0.01 {
+        "1.5".into()
+    } else if (normalized - 1.75).abs() < 0.01 {
+        "1.75".into()
+    } else {
+        "2.0".into()
+    }
+}
+
 pub fn bool_to_env(value: bool) -> &'static str {
     if value {
         "1"
@@ -288,6 +332,7 @@ pub struct AllSettings {
     pub safety: SafetySettings,
     pub github_token: String,
     pub ui_toast_timeout_sec: String,
+    pub ui_text_scale: String,
 }
 
 pub fn serialize_gcp_settings(s: &GcpSettings) -> Vec<(String, String)> {
@@ -405,7 +450,7 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(37);
+    let mut entries = Vec::with_capacity(38);
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -425,6 +470,7 @@ pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
         "UI_TOAST_TIMEOUT_SEC".into(),
         s.ui_toast_timeout_sec.clone(),
     ));
+    entries.push(("UI_TEXT_SCALE".into(), s.ui_text_scale.clone()));
     entries
 }
 
@@ -744,6 +790,7 @@ mod tests {
             },
             github_token: "ghp_clean".into(),
             ui_toast_timeout_sec: "10".into(),
+            ui_text_scale: "1.5".into(),
         };
 
         let entries = serialize_all_settings(&all);
@@ -787,6 +834,7 @@ mod tests {
                 ("AWS_TIMEZONE".into(), "UTC".into()),
                 ("GITHUB_TOKEN".into(), "ghp_clean".into()),
                 ("UI_TOAST_TIMEOUT_SEC".into(), "10".into()),
+                ("UI_TEXT_SCALE".into(), "1.5".into()),
             ]
         );
 
@@ -795,5 +843,22 @@ mod tests {
         let gcp_entries = serialize_all_settings(&all);
         assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
         assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
+    }
+
+    #[test]
+    fn text_scale_normalization_parsing_and_formatting() {
+        for (idx, &step) in TEXT_SCALE_STEPS.iter().enumerate() {
+            assert_eq!(normalize_text_scale(step), step);
+            assert_eq!(text_scale_index_from_scale(step), idx as i32);
+            let formatted = format_text_scale(step);
+            assert_eq!(parse_text_scale(&formatted), step);
+        }
+        assert_eq!(normalize_text_scale(0.5), 1.0);
+        assert_eq!(normalize_text_scale(2.75), 2.0);
+        assert_eq!(normalize_text_scale(1.3), 1.25);
+        assert_eq!(normalize_text_scale(1.4), 1.5);
+        assert_eq!(normalize_text_scale(f32::NAN), 1.0);
+        assert_eq!(parse_text_scale("invalid"), 1.0);
+        assert_eq!(parse_text_scale(" 2.0 "), 2.0);
     }
 }

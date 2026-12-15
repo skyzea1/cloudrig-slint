@@ -22,6 +22,7 @@ import { ConfigTab, ConfigSaveBar } from "tabs/config_tab.slint";
 import { LogsTab } from "tabs/logs_tab.slint";
 
 export {
+    Theme,
     AppState,
     AppLogic,
     GpuPresetRow,
@@ -106,7 +107,7 @@ component UnsavedChangesModal inherits Rectangle {
                 alignment: center;
 
                 Rectangle {
-                    width: 470px;
+                    width: min(470px, root.width - 32px);
                     vertical-stretch: 0;
                     background: Theme.bg-card;
                     border-color: Theme.accent-amber;
@@ -164,7 +165,32 @@ component UnsavedChangesModal inherits Rectangle {
 
 export component AppWindow inherits Window {
     in property <image> window-icon;
+    out property <bool> compact-layout: root.width < 840px;
+
+    changed compact-layout => {
+        if (!root.compact-layout) {
+            AppState.sidebar-drawer-open = false;
+        }
+    }
+
+    function cycle-text-scale() {
+        if (AppState.text-scale < 1.125) {
+            AppLogic.set-text-scale(1.25);
+        } else if (AppState.text-scale < 1.375) {
+            AppLogic.set-text-scale(1.5);
+        } else if (AppState.text-scale < 1.625) {
+            AppLogic.set-text-scale(1.75);
+        } else if (AppState.text-scale < 1.875) {
+            AppLogic.set-text-scale(2.0);
+        } else {
+            AppLogic.set-text-scale(1.0);
+        }
+    }
+
     function restore-focus-after-unsaved-modal() {
+        if (root.compact-layout) {
+            return;
+        }
         if (AppState.active-tab == 0) {
             nav-home.focus-nav();
         } else if (AppState.active-tab == 1) {
@@ -185,14 +211,20 @@ export component AppWindow inherits Window {
     icon: root.window-icon;
     preferred-width: 1140px;
     preferred-height: 760px;
-    min-width: 920px;
-    min-height: 620px;
+    min-width: 480px;
+    min-height: 420px;
     background: Theme.bg-canvas;
 
     HorizontalLayout {
-        // Left Navigation Sidebar
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        // Left Navigation Sidebar (collapses automatically below 840px behind top-bar menu toggle)
         Rectangle {
-            width: 204px;
+            width: root.compact-layout ? 0px : 204px;
+            visible: !root.compact-layout;
+            clip: true;
             background: Theme.bg-sidebar;
 
             VerticalLayout {
@@ -236,39 +268,46 @@ export component AppWindow inherits Window {
                         label: "Home";
                         badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
                         active: AppState.active-tab == 0;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(0); }
                     }
                     nav-setup := NavItem {
                         label: "Setup";
                         badge: AppState.setup-incomplete ? "!" : "";
                         active: AppState.active-tab == 1;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(1); }
                     }
                     nav-machine := NavItem {
                         label: "Machine";
                         active: AppState.active-tab == 2;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(2); }
                     }
                     nav-safety := NavItem {
                         label: "Safety";
                         active: AppState.active-tab == 3;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(3); }
                     }
                     nav-spending := NavItem {
                         label: "Spending";
                         active: AppState.active-tab == 4;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(4); }
                     }
                     nav-config := NavItem {
                         label: "Config";
                         badge: AppState.has-unsaved-changes ? "●" : "";
                         active: AppState.active-tab == 5;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(5); }
                     }
                     nav-logs := NavItem {
                         label: "Logs";
                         badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
                         active: AppState.active-tab == 6;
+                        enabled: !root.compact-layout;
                         clicked => { AppLogic.request-tab-switch(6); }
                     }
                 }
@@ -292,25 +331,29 @@ export component AppWindow inherits Window {
                             font-size: Theme.font-xs;
                             font-weight: 700;
                             letter-spacing: 0.6px;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: AppState.provider-index == 0 ? "GCP Spot GPU" : "AWS Spot GPU";
                             color: Theme.accent-sky;
                             font-size: Theme.font-sm;
                             font-weight: 700;
+                            wrap: word-wrap;
                         }
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
 
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                y: 4px;
-                                border-radius: 3px;
-                                background: !AppState.backend-ok ? Theme.accent-red
-                                    : AppState.setup-incomplete ? Theme.accent-amber
-                                    : Theme.accent-green;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: !AppState.backend-ok ? Theme.accent-red
+                                        : AppState.setup-incomplete ? Theme.accent-amber
+                                        : Theme.accent-green;
+                                }
                             }
                             Text {
                                 text: !AppState.backend-ok ? "Offline"
@@ -318,6 +361,7 @@ export component AppWindow inherits Window {
                                     : "Connected";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-xs;
+                                wrap: word-wrap;
                             }
                         }
                     }
@@ -326,7 +370,7 @@ export component AppWindow inherits Window {
         }
 
         // Crisp 1px Sidebar Separator
-        Rectangle {
+        if !root.compact-layout : Rectangle {
             width: 1px;
             background: Theme.border-subtle;
         }
@@ -337,11 +381,12 @@ export component AppWindow inherits Window {
 
             // Top Action Bar
             Rectangle {
-                height: 58px;
+                min-height: 58px;
                 vertical-stretch: 0;
                 background: Theme.bg-sidebar;
 
-                HorizontalLayout {
+                VerticalLayout {
+                    if !root.compact-layout : HorizontalLayout {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
                     padding-top: 11px;
@@ -355,7 +400,7 @@ export component AppWindow inherits Window {
                         border-color: Theme.border-subtle;
                         border-width: 1px;
                         border-radius: Theme.radius-sm;
-                        height: 36px;
+                        min-height: 36px;
 
                         HorizontalLayout {
                             padding: 3px;
@@ -373,7 +418,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Right Controls: Update, Currency, Sync Cloud
+                    // Right Controls: Update, Text Scale, Currency, Sync Cloud
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         alignment: end;
@@ -385,10 +430,19 @@ export component AppWindow inherits Window {
                                     : "Updating...")
                                 : "Update to \{AppState.latest-version}";
                             variant: "success";
-                            height: 36px;
+                            min-height: 36px;
                             compact: true;
                             enabled: !AppState.updating;
                             clicked => { AppLogic.start-update(); }
+                        }
+
+                        ActionButton {
+                            text: "Aa \{Math.round(AppState.text-scale * 100)}%";
+                            accessible-name: "Cycle text size scale, currently \{Math.round(AppState.text-scale * 100)}%";
+                            variant: "secondary";
+                            min-height: 36px;
+                            compact: true;
+                            clicked => { root.cycle-text-scale(); }
                         }
 
                         Rectangle {
@@ -396,7 +450,7 @@ export component AppWindow inherits Window {
                             border-color: Theme.border-subtle;
                             border-width: 1px;
                             border-radius: Theme.radius-sm;
-                            height: 36px;
+                            min-height: 36px;
 
                             HorizontalLayout {
                                 padding: 3px;
@@ -417,12 +471,124 @@ export component AppWindow inherits Window {
                         ActionButton {
                             text: "Sync Cloud";
                             variant: "primary";
-                            height: 36px;
+                            min-height: 36px;
                             compact: true;
                             enabled: !AppState.busy && AppState.backend-ok;
                             clicked => { AppLogic.sync-cloud(); }
                         }
                     }
+                }
+
+                // Compact Top Bar (< 840px) with Menu Drawer Toggle
+                if root.compact-layout : VerticalLayout {
+                    padding-left: Theme.space-sm;
+                    padding-right: Theme.space-sm;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: Theme.space-xs;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-xs;
+                        alignment: space-between;
+
+                        ActionButton {
+                            text: AppState.sidebar-drawer-open ? "✕ Menu" : "☰ Menu";
+                            accessible-name: AppState.sidebar-drawer-open ? "Close navigation menu" : "Open navigation menu";
+                            variant: AppState.sidebar-drawer-open ? "primary" : "secondary";
+                            compact: true;
+                            clicked => { AppState.sidebar-drawer-open = !AppState.sidebar-drawer-open; }
+                        }
+
+                        Rectangle {
+                            background: Theme.bg-input;
+                            border-color: Theme.border-subtle;
+                            border-width: 1px;
+                            border-radius: Theme.radius-sm;
+                            min-height: 34px;
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                SegmentedOption {
+                                    text: "GCP";
+                                    active: AppState.provider-index == 0;
+                                    clicked => { AppLogic.select-provider(0); }
+                                }
+                                SegmentedOption {
+                                    text: "AWS";
+                                    active: AppState.provider-index == 1;
+                                    clicked => { AppLogic.select-provider(1); }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-xs;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-xs;
+                            alignment: start;
+
+                            ActionButton {
+                                text: "Aa \{Math.round(AppState.text-scale * 100)}%";
+                                accessible-name: "Cycle text size scale, currently \{Math.round(AppState.text-scale * 100)}%";
+                                variant: "secondary";
+                                compact: true;
+                                clicked => { root.cycle-text-scale(); }
+                            }
+
+                            Rectangle {
+                                background: Theme.bg-input;
+                                border-color: Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                min-height: 34px;
+
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegmentedOption {
+                                        text: "RM";
+                                        active: AppState.currency-index == 0;
+                                        clicked => { AppLogic.select-currency(0); }
+                                    }
+                                    SegmentedOption {
+                                        text: "USD";
+                                        active: AppState.currency-index == 1;
+                                        clicked => { AppLogic.select-currency(1); }
+                                    }
+                                }
+                            }
+                        }
+
+                        ActionButton {
+                            text: "Sync";
+                            accessible-name: "Sync Cloud";
+                            variant: "primary";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => { AppLogic.sync-cloud(); }
+                        }
+                    }
+
+                    if AppState.update-available : HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            text: AppState.updating
+                                ? (AppState.update-progress-percent > 0
+                                    ? "Updating \{AppState.update-progress-percent}%"
+                                    : "Updating...")
+                                : "Update to \{AppState.latest-version}";
+                            accessible-name: "Update to \{AppState.latest-version}";
+                            variant: "success";
+                            compact: true;
+                            enabled: !AppState.updating;
+                            clicked => { AppLogic.start-update(); }
+                        }
+                    }
+                }
                 }
             }
 
@@ -430,7 +596,7 @@ export component AppWindow inherits Window {
 
             // Live Status Banner Strip
             Rectangle {
-                height: 34px;
+                min-height: 34px;
                 vertical-stretch: 0;
                 background: Theme.bg-card;
                 accessible-role: region;
@@ -440,18 +606,22 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
                     spacing: Theme.space-sm;
                     alignment: start;
 
-                    Rectangle {
-                        accessible-role: none;
-                        width: 8px;
-                        height: 8px;
-                        y: 13px;
-                        border-radius: 4px;
-                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
-                            ? Theme.accent-sky
-                            : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            accessible-role: none;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                                ? Theme.accent-sky
+                                : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                        }
                     }
 
                     Text {
@@ -459,7 +629,7 @@ export component AppWindow inherits Window {
                         color: AppState.banner-ok ? Theme.text-secondary : Theme.accent-red;
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
-                        overflow: elide;
+                        wrap: word-wrap;
                         horizontal-stretch: 1;
                         accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
                     }
@@ -510,17 +680,19 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
 
                 VerticalLayout {
+                    x: 0px;
+                    y: 0px;
                     width: content-scroll.visible-width;
                     padding: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
 
-                    if AppState.active-tab == 0 : HomeTab { }
-                    if AppState.active-tab == 1 : SetupTab { }
-                    if AppState.active-tab == 2 : MachineTab { }
-                    if AppState.active-tab == 3 : SafetyTab { }
-                    if AppState.active-tab == 4 : SpendingTab { }
-                    if AppState.active-tab == 5 : ConfigTab { }
+                    if AppState.active-tab == 0 : HomeTab { compact: root.compact-layout; }
+                    if AppState.active-tab == 1 : SetupTab { compact: root.compact-layout; }
+                    if AppState.active-tab == 2 : MachineTab { compact: root.compact-layout; }
+                    if AppState.active-tab == 3 : SafetyTab { compact: root.compact-layout; }
+                    if AppState.active-tab == 4 : SpendingTab { compact: root.compact-layout; }
+                    if AppState.active-tab == 5 : ConfigTab { compact: root.compact-layout; }
                 }
             }
 
@@ -532,6 +704,7 @@ export component AppWindow inherits Window {
                 spacing: Theme.space-md;
 
                 LogsTab {
+                    compact: root.compact-layout;
                     vertical-stretch: 1;
                 }
             }
@@ -541,9 +714,209 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Collapsible Sidebar Drawer Overlay (< 840px)
+    if root.compact-layout && AppState.sidebar-drawer-open : FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+
+        init => {
+            drawer-close-btn.focus-button();
+        }
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                AppState.sidebar-drawer-open = false;
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #00000088;
+
+            TouchArea {
+                clicked => { AppState.sidebar-drawer-open = false; }
+            }
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: min(320px, root.width - 32px);
+                height: 100%;
+                background: Theme.bg-sidebar;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+
+                TouchArea { } // swallow clicks inside drawer
+
+                drawer-scroll := ScrollView {
+                    width: 100%;
+                    height: 100%;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: drawer-scroll.visible-width;
+                        padding: Theme.space-lg;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 8px;
+                                alignment: start;
+
+                                Image {
+                                    source: @image-url("assets/logo.svg");
+                                    width: 28px;
+                                    height: 28px;
+                                    accessible-role: none;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 1px;
+                                    SectionHeading {
+                                        text: "CloudRig";
+                                        level: 2;
+                                    }
+                                    Text {
+                                        text: AppState.app-version;
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                    }
+                                }
+                            }
+
+                            drawer-close-btn := ActionButton {
+                                text: "✕";
+                                accessible-name: "Close navigation menu";
+                                variant: "ghost";
+                                compact: true;
+                                clicked => { AppState.sidebar-drawer-open = false; }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            NavItem {
+                                label: "Home";
+                                badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
+                                active: AppState.active-tab == 0;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(0);
+                                }
+                            }
+                            NavItem {
+                                label: "Setup";
+                                badge: AppState.setup-incomplete ? "!" : "";
+                                active: AppState.active-tab == 1;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(1);
+                                }
+                            }
+                            NavItem {
+                                label: "Machine";
+                                active: AppState.active-tab == 2;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(2);
+                                }
+                            }
+                            NavItem {
+                                label: "Safety";
+                                active: AppState.active-tab == 3;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(3);
+                                }
+                            }
+                            NavItem {
+                                label: "Spending";
+                                active: AppState.active-tab == 4;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(4);
+                                }
+                            }
+                            NavItem {
+                                label: "Config";
+                                badge: AppState.has-unsaved-changes ? "●" : "";
+                                active: AppState.active-tab == 5;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(5);
+                                }
+                            }
+                            NavItem {
+                                label: "Logs";
+                                badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
+                                active: AppState.active-tab == 6;
+                                clicked => {
+                                    AppState.sidebar-drawer-open = false;
+                                    AppLogic.request-tab-switch(6);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            background: Theme.bg-card;
+                            border-color: Theme.border-subtle;
+                            border-width: 1px;
+                            border-radius: Theme.radius-md;
+                            vertical-stretch: 0;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                Text {
+                                    text: "ACTIVE CLOUD";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 700;
+                                    letter-spacing: 0.6px;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: AppState.provider-index == 0 ? "GCP Spot GPU" : "AWS Spot GPU";
+                                    color: Theme.accent-sky;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: !AppState.backend-ok ? "Offline"
+                                        : AppState.setup-incomplete ? "Setup needed"
+                                        : "Connected";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Floating Save / Feedback Toast Notification (bottom-right)
     if AppState.toast-visible : AccessibleToast {
-        x: root.width - self.width - 24px;
+        width: min(380px, root.width - 32px);
+        x: max(16px, root.width - self.width - 24px);
         y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
         message: AppState.toast-text;
         ok: AppState.toast-ok;
@@ -610,7 +983,7 @@ export component AppWindow inherits Window {
                     alignment: center;
 
                     Rectangle {
-                        width: 490px;
+                        width: min(490px, root.width - 32px);
                         vertical-stretch: 0;
                         background: Theme.bg-card;
                         border-color: Theme.accent-red;
@@ -661,7 +1034,7 @@ export component AppWindow inherits Window {
                                             font-size: Theme.font-sm;
                                             font-weight: 700;
                                             horizontal-stretch: 1;
-                                            overflow: elide;
+                                            wrap: word-wrap;
                                         }
                                         if AppState.active-target-source != "" : Text {
                                             text: AppState.active-target-source;
@@ -685,7 +1058,7 @@ export component AppWindow inherits Window {
                                             font-size: Theme.font-xs;
                                             font-weight: 600;
                                             horizontal-stretch: 1;
-                                            overflow: elide;
+                                            wrap: word-wrap;
                                         }
                                     }
 
@@ -703,7 +1076,7 @@ export component AppWindow inherits Window {
                                             font-size: Theme.font-xs;
                                             font-family: "Consolas";
                                             horizontal-stretch: 1;
-                                            overflow: elide;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
