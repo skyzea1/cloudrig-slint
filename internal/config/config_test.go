@@ -534,3 +534,125 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 	}
 	assertOwnerOnlyPermissions(t, loosePath)
 }
+
+func TestDefaultEnvPath(t *testing.T) {
+	origExe := executablePathFunc
+	t.Cleanup(func() {
+		executablePathFunc = origExe
+	})
+
+	t.Run("CLOUDRIG_ENV takes precedence", func(t *testing.T) {
+		custom := filepath.Join(t.TempDir(), "custom config", ".env")
+		t.Setenv("CLOUDRIG_ENV", custom)
+		if got := DefaultEnvPath(); got != custom {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, custom)
+		}
+	})
+
+	t.Run("cwd .env used when present", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GCP_PROJECT=demo\n"), 0o600); err != nil {
+			t.Fatalf("write cwd .env: %v", err)
+		}
+		t.Chdir(dir)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != ".env" {
+			t.Fatalf("DefaultEnvPath() = %q, want .env", got)
+		}
+	})
+
+	t.Run("executable directory .env used when cwd lacks .env", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		exeDir := filepath.Join(t.TempDir(), "CloudRig Install")
+		if err := os.MkdirAll(exeDir, 0o755); err != nil {
+			t.Fatalf("mkdir exeDir: %v", err)
+		}
+		exeEnv := filepath.Join(exeDir, ".env")
+		if err := os.WriteFile(exeEnv, []byte("GCP_PROJECT=portable\n"), 0o600); err != nil {
+			t.Fatalf("write exe .env: %v", err)
+		}
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(exeDir, "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != exeEnv {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, exeEnv)
+		}
+	})
+
+	t.Run("ignores .env inside CloudRig/bin cache directory", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		cacheDir := filepath.Join(t.TempDir(), "AppData", "Local", "CloudRig", "bin")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatalf("mkdir cacheDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, ".env"), []byte("GCP_PROJECT=cached\n"), 0o600); err != nil {
+			t.Fatalf("write cache .env: %v", err)
+		}
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(cacheDir, "cloudrig-v0.9.7.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != ".env" {
+			t.Fatalf("DefaultEnvPath() = %q, want .env (must ignore CloudRig/bin cache)", got)
+		}
+	})
+
+	t.Run("falls back to .env when no file exists anywhere", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != ".env" {
+			t.Fatalf("DefaultEnvPath() = %q, want .env", got)
+		}
+	})
+}
+
+func TestLoadAndSavePathsWithSpacesAndNonASCII(t *testing.T) {
+	nestedDir := filepath.Join(t.TempDir(), "CloudRig User Config", "日本語 профиль café")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir nested non-ASCII path: %v", err)
+	}
+	envPath := filepath.Join(nestedDir, ".env")
+
+	env := Load(envPath)
+	if err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "demo-unicode-proj"},
+		{"OWN_HOST", "home-rig.tailnet.ts.net"},
+		{"GAME_RES", "2560x1440"},
+		{"GAME_FPS", "120"},
+		{"SUNSHINE_PASS", "StrongPass_2026_NoQuotes"},
+	}); err != nil {
+		t.Fatalf("SetBatch on space/non-ASCII path failed: %v", err)
+	}
+
+	// Overwrite existing file to exercise atomic rename + permission restriction on Unicode paths.
+	if err := env.Set("GITHUB_TOKEN", "github_pat_unicode_test_123"); err != nil {
+		t.Fatalf("Set overwrite on space/non-ASCII path failed: %v", err)
+	}
+
+	reloaded, err := LoadValidated(envPath)
+	if err != nil {
+		t.Fatalf("LoadValidated on space/non-ASCII path failed: %v", err)
+	}
+	if got := reloaded.Get("GCP_PROJECT"); got != "demo-unicode-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want demo-unicode-proj", got)
+	}
+	if got := reloaded.Get("GAME_RES"); got != "2560x1440" {
+		t.Fatalf("GAME_RES = %q, want 2560x1440", got)
+	}
+	if got := reloaded.Get("SUNSHINE_PASS"); got != "StrongPass_2026_NoQuotes" {
+		t.Fatalf("SUNSHINE_PASS = %q, want StrongPass_2026_NoQuotes", got)
+	}
+	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_unicode_test_123" {
+		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_unicode_test_123", got)
+	}
+}
