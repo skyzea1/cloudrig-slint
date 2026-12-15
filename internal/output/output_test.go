@@ -78,6 +78,9 @@ func TestOutNDJSONMatchesSharedFixture(t *testing.T) {
 
 	o.Step("gcp-start", "Starting GCP VM...")
 	o.OK("gcp-start", "GCP VM is running")
+	o.Step("ip-refresh", "Refreshing VM status and public IP...")
+	o.OK("ip-refresh", "IP Assigned (54.169.42.18)")
+	o.OK("ip-refresh", "VM running (waiting on Tailscale/private network)")
 	o.Warn("Quota nearly exhausted")
 	o.Die("Instance not found")
 	o.End(0)

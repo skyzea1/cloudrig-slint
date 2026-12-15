@@ -1,5 +1,8 @@
 {"t":"step","id":"gcp-start","state":"running","text":"Starting GCP VM...","ts":"2026-01-01T00:00:00Z"}
 {"t":"step","id":"gcp-start","state":"ok","text":"GCP VM is running","ts":"2026-01-01T00:00:01Z"}
-{"t":"warn","text":"Quota nearly exhausted","ts":"2026-01-01T00:00:03Z"}
-{"t":"error","text":"Instance not found","ts":"2026-01-01T00:00:04Z"}
-{"t":"end","rc":0,"ts":"2026-01-01T00:00:05Z"}
+{"t":"step","id":"ip-refresh","state":"running","text":"Refreshing VM status and public IP...","ts":"2026-01-01T00:00:02Z"}
+{"t":"step","id":"ip-refresh","state":"ok","text":"IP Assigned (54.169.42.18)","ts":"2026-01-01T00:00:03Z"}
+{"t":"step","id":"ip-refresh","state":"ok","text":"VM running (waiting on Tailscale/private network)","ts":"2026-01-01T00:00:04Z"}
+{"t":"warn","text":"Quota nearly exhausted","ts":"2026-01-01T00:00:05Z"}
+{"t":"error","text":"Instance not found","ts":"2026-01-01T00:00:06Z"}
+{"t":"end","rc":0,"ts":"2026-01-01T00:00:07Z"}

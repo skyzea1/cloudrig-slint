@@ -619,7 +619,13 @@ export component HomeTab inherits VerticalLayout {
                 vertical-alignment: center;
             }
 
-            if AppState.bootstrap-ready : StatusPill {
+            if AppState.bootstrap-failed : StatusPill {
+                text: "Bootstrap Failed";
+                accent: Theme.accent-red;
+                bg: Theme.accent-red-soft;
+            }
+
+            if AppState.bootstrap-ready && !AppState.bootstrap-failed : StatusPill {
                 text: "Bootstrap Ready";
                 accent: Theme.accent-green;
                 bg: Theme.accent-green-soft;

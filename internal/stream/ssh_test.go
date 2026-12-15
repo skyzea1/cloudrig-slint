@@ -2,10 +2,12 @@ package stream
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -234,5 +236,43 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
+	}
+}
+
+func TestBootstrapStatusFailedMatchesSharedFixture(t *testing.T) {
+	raw := "__FAILED__\n__READY__\n[cloudrig] [3/8] Installing NVIDIA driver...\n[cloudrig] ERROR: NVIDIA driver installation failed (exit code 1)\n"
+	got := parseBootstrapLogOutput("100.64.0.10", raw)
+	if !got.Failed || got.Ready {
+		t.Fatalf("expected Failed=true Ready=false, got Failed=%v Ready=%v", got.Failed, got.Ready)
+	}
+
+	gotBytes, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal BootstrapStatus: %v", err)
+	}
+
+	fixturePath := filepath.Join("..", "..", "testdata", "fixtures", "bootstrap_status_failed.json")
+	wantBytes, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared fixture %s: %v", fixturePath, err)
+	}
+
+	var gotObj, wantObj map[string]any
+	if err := json.Unmarshal(gotBytes, &gotObj); err != nil {
+		t.Fatalf("unmarshal got JSON: %v", err)
+	}
+	if err := json.Unmarshal(wantBytes, &wantObj); err != nil {
+		t.Fatalf("unmarshal fixture JSON: %v", err)
+	}
+	if !reflect.DeepEqual(gotObj, wantObj) {
+		t.Fatalf("BootstrapStatus JSON mismatch:\ngot:  %#v\nwant: %#v", gotObj, wantObj)
+	}
+
+	var roundTrip BootstrapStatus
+	if err := json.Unmarshal(wantBytes, &roundTrip); err != nil {
+		t.Fatalf("unmarshal fixture into BootstrapStatus: %v", err)
+	}
+	if !reflect.DeepEqual(&roundTrip, got) {
+		t.Fatalf("round-trip BootstrapStatus mismatch:\ngot:  %#v\nwant: %#v", &roundTrip, got)
 	}
 }

@@ -68,6 +68,35 @@ func TestRefreshPostStartIPWaitsForFreshIP(t *testing.T) {
 	}
 }
 
+func TestRefreshPostStartIPTimeoutEmitsPrivateNetworkMessage(t *testing.T) {
+	var stderr bytes.Buffer
+	out := &output.Out{Stderr: &stderr, JSON: true}
+
+	fetch := func(ctx context.Context) (vmStatusSnapshot, error) {
+		return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: ""}, nil
+	}
+
+	ip, err := refreshPostStartIP(context.Background(), out, fetch, 5*time.Millisecond, 15*time.Millisecond)
+	if err != nil {
+		t.Fatalf("refreshPostStartIP() error: %v", err)
+	}
+	if ip != "" {
+		t.Fatalf("expected empty IP on timeout, got %q", ip)
+	}
+
+	events := parseNDJSON(t, stderr.String())
+	if len(events) != 2 {
+		t.Fatalf("expected 2 NDJSON events, got %d: %+v", len(events), events)
+	}
+	if events[0].ID != "ip-refresh" || events[0].State != "running" {
+		t.Fatalf("unexpected first event: %+v", events[0])
+	}
+	wantText := "VM running (waiting on Tailscale/private network)"
+	if events[1].ID != "ip-refresh" || events[1].State != "ok" || events[1].Text != wantText {
+		t.Fatalf("unexpected timeout event: %+v, want text %q", events[1], wantText)
+	}
+}
+
 func TestWaitForStreamingReadyRetriesTailscaleAndSunshine(t *testing.T) {
 	var stderr bytes.Buffer
 	out := &output.Out{Stderr: &stderr, JSON: true}

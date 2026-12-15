@@ -67,6 +67,13 @@ pub(crate) fn extract_parenthesized_value(text: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn extract_parenthesized_ip(text: &str) -> Option<String> {
+    let val = extract_parenthesized_value(text)?;
+    val.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
 pub(crate) fn format_elapsed_mm_ss(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     format!("{:02}:{:02}", secs / 60, secs % 60)
@@ -2394,7 +2401,6 @@ impl AppController {
                 self.bootstrap = bs;
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
-                state.set_bootstrap_ready(self.bootstrap.ready);
                 let tail: Vec<SharedString> = self
                     .bootstrap
                     .last_lines
@@ -2406,15 +2412,31 @@ impl AppController {
                     .collect();
                 let count = tail.len();
                 state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
-                let status_msg = if self.bootstrap.ready {
-                    "VM bootstrap complete — ready for Start & Play!".to_string()
+                if self.bootstrap.failed {
+                    state.set_bootstrap_failed(true);
+                    state.set_bootstrap_ready(false);
+                    let status_msg = format!(
+                        "VM bootstrap failed — inspect the {count} recent console line(s) below. Stop or delete the VM to avoid ongoing GPU charges."
+                    );
+                    state.set_banner_ok(false);
+                    state.set_banner_text(status_msg.clone().into());
+                    self.show_toast(ui, false, status_msg.clone());
+                    logs_dirty |= self.append_ui_log("error", status_msg);
                 } else {
-                    format!("VM bootstrap still running — loaded {count} recent console line(s).")
-                };
-                state.set_banner_ok(true);
-                state.set_banner_text(status_msg.clone().into());
-                logs_dirty |=
-                    self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                    state.set_bootstrap_failed(false);
+                    state.set_bootstrap_ready(self.bootstrap.ready);
+                    let status_msg = if self.bootstrap.ready {
+                        "VM bootstrap complete — ready for Start & Play!".to_string()
+                    } else {
+                        format!(
+                            "VM bootstrap still running — loaded {count} recent console line(s)."
+                        )
+                    };
+                    state.set_banner_ok(true);
+                    state.set_banner_text(status_msg.clone().into());
+                    logs_dirty |= self
+                        .append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                }
             }
             BackendEvent::BootstrapError(err) => {
                 let state = ui.global::<AppState>();
@@ -3215,11 +3237,16 @@ impl AppController {
                     state.set_boot_step_1_state("ok".into());
                     state.set_boot_step_1_detail("Completed".into());
                     state.set_boot_step_2_state("ok".into());
-                    state.set_boot_step_2_detail("Completed".into());
-                    if let Some(ip) = extract_parenthesized_value(text) {
+                    if let Some(ip) = extract_parenthesized_ip(text) {
                         state.set_boot_step_2_title(format!("IP Assigned ({ip})").into());
+                        state.set_boot_step_2_detail("Completed".into());
                         self.status.external_ip = ip.clone();
                         state.set_vm_public_ip(ip.into());
+                    } else {
+                        state.set_boot_step_2_title("IP Check Complete".into());
+                        state.set_boot_step_2_detail(
+                            "Waiting on Tailscale / private network".into(),
+                        );
                     }
                 } else {
                     state.set_boot_step_2_state("running".into());
@@ -3232,7 +3259,7 @@ impl AppController {
                     state.set_boot_step_3_state("ok".into());
                     state.set_boot_step_3_detail("Connected".into());
                     if text.to_ascii_lowercase().contains("tailscale") {
-                        if let Some(ts_ip) = extract_parenthesized_value(text) {
+                        if let Some(ts_ip) = extract_parenthesized_ip(text) {
                             self.status.tailscale_ip = ts_ip.clone();
                             state.set_vm_tailscale_ip(ts_ip.into());
                         }
@@ -6485,7 +6512,7 @@ impl AppController {
                     ("--creds", 2usize),
                 ] {
                     let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                    if i + flen < len && bytes[i..i + flen].eq_ignore_ascii_case(flag.as_bytes()) {
                         let sep_start = i + flen;
                         let mut sep_end = sep_start;
                         if bytes[sep_start] == b'=' {
@@ -6530,7 +6557,7 @@ impl AppController {
             if at_word_boundary {
                 for &key in ENV_KEYS {
                     let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                    if i + klen < len && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes()) {
                         let val_start = i + klen;
                         let val_end = Self::consume_value_token(bytes, val_start);
                         if val_end > val_start {
@@ -8467,8 +8494,122 @@ exit /b 0\r\n",
             Some("100.88.14.9".into())
         );
         assert_eq!(extract_parenthesized_value("No parens"), None);
+        assert_eq!(
+            extract_parenthesized_ip("IP Assigned (54.169.42.18)"),
+            Some("54.169.42.18".into())
+        );
+        assert_eq!(
+            extract_parenthesized_ip("Tailscale Online (2001:db8::1)"),
+            Some("2001:db8::1".into())
+        );
+        assert_eq!(
+            extract_parenthesized_ip("VM running (waiting on Tailscale/private network)"),
+            None
+        );
+        assert_eq!(extract_parenthesized_ip("Tailscale (connecting...)"), None);
+        assert_eq!(extract_parenthesized_ip("No parens"), None);
         assert_eq!(format_elapsed_mm_ss(Duration::from_secs(42)), "00:42");
         assert_eq!(format_elapsed_mm_ss(Duration::from_secs(125)), "02:05");
+    }
+
+    #[test]
+    fn bootstrap_loaded_failed_surfaces_error_and_overrides_ready() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            state.set_checking_bootstrap(true);
+            state.set_bootstrap_ready(true);
+            state.set_bootstrap_failed(false);
+
+            // Even if a payload sets both ready=true and failed=true, failed is authoritative.
+            let logs_dirty = ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: true,
+                    failed: true,
+                    last_lines: vec![
+                        "[cloudrig] [3/8] Installing NVIDIA driver...".into(),
+                        "[cloudrig] ERROR: NVIDIA driver installation failed".into(),
+                    ],
+                }),
+            );
+            assert!(logs_dirty);
+            assert!(!state.get_checking_bootstrap());
+            assert!(state.get_bootstrap_failed());
+            assert!(!state.get_bootstrap_ready());
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().contains("GPU charges"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(state.get_toast_text().contains("bootstrap failed"));
+            let last_log = ctrl
+                .logs
+                .entries
+                .back()
+                .expect("expected error log entry after bootstrap failure");
+            assert_eq!(last_log.level, "error");
+            assert!(last_log.is_error);
+            assert!(last_log.text.contains("GPU charges"));
+
+            // A subsequent healthy ready payload clears bootstrap_failed.
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: true,
+                    failed: false,
+                    last_lines: vec!["[cloudrig] Bootstrap complete".into()],
+                }),
+            );
+            assert!(!state.get_bootstrap_failed());
+            assert!(state.get_bootstrap_ready());
+            assert!(state.get_banner_ok());
+        });
+    }
+
+    #[test]
+    fn apply_stage_event_rejects_non_ip_parenthesized_text() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.boot_wait_active = true;
+            let state = ui.global::<AppState>();
+            ctrl.status.external_ip = "203.0.113.5".into();
+            state.set_vm_public_ip("203.0.113.5".into());
+            ctrl.status.tailscale_ip = "100.64.0.2".into();
+            state.set_vm_tailscale_ip("100.64.0.2".into());
+
+            // Timeout message from refreshPostStartIP must not overwrite external_ip or vm_public_ip.
+            ctrl.apply_stage_event(
+                &ui,
+                "ip-refresh",
+                "ok",
+                "VM running (waiting on Tailscale/private network)",
+            );
+            assert_eq!(ctrl.status.external_ip, "203.0.113.5");
+            assert_eq!(state.get_vm_public_ip(), "203.0.113.5");
+            assert_eq!(state.get_boot_step_2_state(), "ok");
+            assert_eq!(state.get_boot_step_2_title(), "IP Check Complete");
+            assert_eq!(
+                state.get_boot_step_2_detail(),
+                "Waiting on Tailscale / private network"
+            );
+
+            // Valid IPv4 ip-refresh updates external_ip, vm_public_ip, and step 2 title.
+            ctrl.apply_stage_event(&ui, "ip-refresh", "ok", "IP Assigned (54.169.42.18)");
+            assert_eq!(ctrl.status.external_ip, "54.169.42.18");
+            assert_eq!(state.get_vm_public_ip(), "54.169.42.18");
+            assert_eq!(state.get_boot_step_2_title(), "IP Assigned (54.169.42.18)");
+            assert_eq!(state.get_boot_step_2_detail(), "Completed");
+
+            // Non-IP parenthesized text on network-wait must not overwrite tailscale_ip.
+            ctrl.apply_stage_event(&ui, "network-wait", "ok", "Tailscale (private route)");
+            assert_eq!(ctrl.status.tailscale_ip, "100.64.0.2");
+            assert_eq!(state.get_vm_tailscale_ip(), "100.64.0.2");
+
+            // Valid IPv6 on network-wait updates tailscale_ip and vm_tailscale_ip.
+            ctrl.apply_stage_event(&ui, "network-wait", "ok", "Tailscale Online (fd7a:115c::1)");
+            assert_eq!(ctrl.status.tailscale_ip, "fd7a:115c::1");
+            assert_eq!(state.get_vm_tailscale_ip(), "fd7a:115c::1");
+        });
     }
 
     #[test]

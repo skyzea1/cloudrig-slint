@@ -1,0 +1,9 @@
+{
+  "host": "100.64.0.10",
+  "ready": false,
+  "failed": true,
+  "lines": [
+    "[cloudrig] [3/8] Installing NVIDIA driver...",
+    "[cloudrig] ERROR: NVIDIA driver installation failed (exit code 1)"
+  ]
+}

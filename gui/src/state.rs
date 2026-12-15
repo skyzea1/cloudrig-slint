@@ -111,6 +111,8 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
+    pub failed: bool,
     #[serde(
         default,
         alias = "lines",
@@ -595,6 +597,32 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_shared_bootstrap_status_failed_fixture() {
+        let raw = include_str!("../../testdata/fixtures/bootstrap_status_failed.json");
+        let bs: BootstrapStatus =
+            serde_json::from_str(raw).expect("bootstrap_status_failed.json should deserialize");
+
+        assert!(!bs.ready);
+        assert!(bs.failed);
+        assert_eq!(bs.last_lines.len(), 2);
+        assert_eq!(
+            bs.last_lines[0],
+            "[cloudrig] [3/8] Installing NVIDIA driver..."
+        );
+        assert_eq!(
+            bs.last_lines[1],
+            "[cloudrig] ERROR: NVIDIA driver installation failed (exit code 1)"
+        );
+
+        // Older CLI payloads that omit `failed` must default `failed` to false.
+        let legacy: BootstrapStatus = serde_json::from_str(r#"{"ready":true,"lines":["ok"]}"#)
+            .expect("legacy BootstrapStatus without failed should deserialize");
+        assert!(legacy.ready);
+        assert!(!legacy.failed);
+        assert_eq!(legacy.last_lines, vec!["ok"]);
+    }
+
+    #[test]
     fn deserializes_shared_ndjson_events_fixture() {
         let raw = include_str!("../../testdata/fixtures/ndjson_events.jsonl");
         let events: Vec<NdjsonEvent> = raw
@@ -603,15 +631,31 @@ mod tests {
             .map(|l| serde_json::from_str(l).expect("ndjson event line should deserialize"))
             .collect();
 
-        assert_eq!(events.len(), 5);
+        assert_eq!(events.len(), 8);
         assert_eq!(events[0].t, "step");
+        assert_eq!(events[0].id, "gcp-start");
         assert_eq!(events[0].state, "running");
         assert_eq!(events[0].text, "Starting GCP VM...");
         assert_eq!(events[1].t, "step");
+        assert_eq!(events[1].id, "gcp-start");
         assert_eq!(events[1].state, "ok");
-        assert_eq!(events[2].t, "warn");
-        assert_eq!(events[3].t, "error");
-        assert_eq!(events[4].t, "end");
+        assert_eq!(events[2].t, "step");
+        assert_eq!(events[2].id, "ip-refresh");
+        assert_eq!(events[2].state, "running");
+        assert_eq!(events[3].t, "step");
+        assert_eq!(events[3].id, "ip-refresh");
+        assert_eq!(events[3].state, "ok");
+        assert_eq!(events[3].text, "IP Assigned (54.169.42.18)");
+        assert_eq!(events[4].t, "step");
+        assert_eq!(events[4].id, "ip-refresh");
+        assert_eq!(events[4].state, "ok");
+        assert_eq!(
+            events[4].text,
+            "VM running (waiting on Tailscale/private network)"
+        );
+        assert_eq!(events[5].t, "warn");
+        assert_eq!(events[6].t, "error");
+        assert_eq!(events[7].t, "end");
     }
 
     #[test]
