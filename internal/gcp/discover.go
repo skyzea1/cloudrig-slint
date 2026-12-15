@@ -802,10 +802,23 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 			if len(s.ServiceRegions) == 0 || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 				continue
 			}
+			key := classifyBillingSKU(s.Description, s.Category.ResourceGroup)
+			if key == "" {
+				continue
+			}
+
+			// Skip unrelated modifiers: virtual workstation licenses, sole tenancy, commitments, custom/extended RAM, DWS/calendar
+			if hasExcludedBillingModifier(s.Description) {
+				continue
+			}
+
 			// Pick the first non-zero tiered rate (some SKUs have a 0-price free tier first)
 			price := 0.0
 			for _, tr := range s.PricingInfo[0].PricingExpression.TieredRates {
-				units, _ := strconv.ParseFloat(tr.UnitPrice.Units, 64)
+				var units float64
+				if tr.UnitPrice.Units != "" && tr.UnitPrice.Units != "0" {
+					units, _ = strconv.ParseFloat(tr.UnitPrice.Units, 64)
+				}
 				p := units + float64(tr.UnitPrice.Nanos)/1e9
 				if p > 0 {
 					price = p
@@ -813,24 +826,6 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 				}
 			}
 			if price <= 0 {
-				continue
-			}
-
-			desc := strings.ToLower(s.Description)
-			// Skip unrelated modifiers: virtual workstation licenses, sole tenancy, commitments, custom/extended RAM, DWS/calendar
-			if strings.Contains(desc, "workstation") ||
-				strings.Contains(desc, "sole tenancy") ||
-				strings.Contains(desc, "commitment") ||
-				strings.Contains(desc, "extended") ||
-				strings.Contains(desc, "custom") ||
-				strings.Contains(desc, "dws") ||
-				strings.Contains(desc, "calendar") ||
-				strings.Contains(desc, "reservation") {
-				continue
-			}
-
-			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
-			if key == "" {
 				continue
 			}
 
@@ -872,69 +867,373 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 	return spot, ondemand, nil
 }
 
-type machineFamilyMatcher struct {
-	spacePattern string
-	dashPattern  string
-	cpuKey       string
-	ramKey       string
+const (
+	billingFamilyG4 uint8 = 1 << iota
+	billingFamilyG2
+	billingFamilyA4
+	billingFamilyA3
+	billingFamilyA2
+	billingFamilyN1
+)
+
+const (
+	billingGPUL4 uint16 = 1 << iota
+	billingGPUT4
+	billingGPUP4
+	billingGPUP100
+	billingGPUV100
+	billingGPUK80
+	billingGPUA100
+	billingGPUH100
+	billingGPUH200
+	billingGPUB200
+	billingGPU80GB
+	billingGPUMega
+)
+
+var skuStartClass = [256]uint8{
+	'g': 1, 'G': 1,
+	'a': 2, 'A': 2,
+	'n': 3, 'N': 3,
+	'c': 4, 'C': 4,
+	'v': 5, 'V': 5,
+	'r': 6, 'R': 6,
 }
 
-var billingMachineFamilyMatchers = [...]machineFamilyMatcher{
-	{spacePattern: "g4 ", dashPattern: "g4-", cpuKey: "g4_cpu", ramKey: "g4_ram"},
-	{spacePattern: "g2 ", dashPattern: "g2-", cpuKey: "g2_cpu", ramKey: "g2_ram"},
-	{spacePattern: "a4 ", dashPattern: "a4-", cpuKey: "a4_cpu", ramKey: "a4_ram"},
-	{spacePattern: "a3 ", dashPattern: "a3-", cpuKey: "a3_cpu", ramKey: "a3_ram"},
-	{spacePattern: "a2 ", dashPattern: "a2-", cpuKey: "a2_cpu", ramKey: "a2_ram"},
-	{spacePattern: "n1 ", dashPattern: "n1-", cpuKey: "n1_cpu", ramKey: "n1_ram"},
+var gpuStartClass = [256]uint8{
+	'r': 1, 'R': 1,
+	'n': 2, 'N': 2,
+	't': 3, 'T': 3,
+	'a': 4, 'A': 4,
+	'h': 5, 'H': 5,
+	'b': 6, 'B': 6,
+	'8': 7,
+	'm': 8, 'M': 8,
+}
+
+var excludedModifierStartClass = [256]uint8{
+	'w': 1, 'W': 1,
+	's': 2, 'S': 2,
+	'c': 3, 'C': 3,
+	'e': 4, 'E': 4,
+	'd': 5, 'D': 5,
+	'r': 6, 'R': 6,
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if asciiLower(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasExcludedBillingModifier(desc string) bool {
+	n := len(desc)
+	if n < 3 {
+		return false
+	}
+	for i := 0; i+2 < n; i++ {
+		cls := excludedModifierStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1:
+			if hasPrefixFoldASCII(desc[i:], "workstation") {
+				return true
+			}
+		case 2:
+			if hasPrefixFoldASCII(desc[i:], "sole tenancy") {
+				return true
+			}
+		case 3:
+			if hasPrefixFoldASCII(desc[i:], "commitment") ||
+				hasPrefixFoldASCII(desc[i:], "custom") ||
+				hasPrefixFoldASCII(desc[i:], "calendar") {
+				return true
+			}
+		case 4:
+			if hasPrefixFoldASCII(desc[i:], "extended") {
+				return true
+			}
+		case 5:
+			if hasPrefixFoldASCII(desc[i:], "dws") {
+				return true
+			}
+		case 6:
+			if hasPrefixFoldASCII(desc[i:], "reservation") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyBillingGPUModel resolves a canonical GPU SKU key in a single ASCII-folded pass
+// while preserving exact precedence across RTX Pro 6000, L4, Tesla, A100, H100, H200, and B200 models.
+func classifyBillingGPUModel(desc string) string {
+	n := len(desc)
+	if n < 4 {
+		return ""
+	}
+	var mask uint16
+	for i := 0; i+3 < n; i++ {
+		cls := gpuStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1: // 'r'
+			if i+11 < n && (desc[i+1]|0x20) == 't' && (desc[i+2]|0x20) == 'x' {
+				sep := desc[i+3]
+				if (sep == ' ' || sep == '-') &&
+					(desc[i+4]|0x20) == 'p' &&
+					(desc[i+5]|0x20) == 'r' &&
+					(desc[i+6]|0x20) == 'o' &&
+					desc[i+7] == sep &&
+					desc[i+8] == '6' &&
+					desc[i+9] == '0' &&
+					desc[i+10] == '0' &&
+					desc[i+11] == '0' {
+					return "nvidia-rtx-pro-6000"
+				}
+			}
+		case 2: // 'n'
+			if i+8 < n &&
+				(desc[i+1]|0x20) == 'v' &&
+				(desc[i+2]|0x20) == 'i' &&
+				(desc[i+3]|0x20) == 'd' &&
+				(desc[i+4]|0x20) == 'i' &&
+				(desc[i+5]|0x20) == 'a' &&
+				desc[i+6] == ' ' &&
+				(desc[i+7]|0x20) == 'l' &&
+				desc[i+8] == '4' {
+				mask |= billingGPUL4
+			}
+		case 3: // 't'
+			if i+7 < n &&
+				(desc[i+1]|0x20) == 'e' &&
+				(desc[i+2]|0x20) == 's' &&
+				(desc[i+3]|0x20) == 'l' &&
+				(desc[i+4]|0x20) == 'a' &&
+				desc[i+5] == ' ' {
+				switch desc[i+6] | 0x20 {
+				case 't':
+					if desc[i+7] == '4' {
+						mask |= billingGPUT4
+					}
+				case 'p':
+					if desc[i+7] == '4' {
+						mask |= billingGPUP4
+					} else if i+9 < n && desc[i+7] == '1' && desc[i+8] == '0' && desc[i+9] == '0' {
+						mask |= billingGPUP100
+					}
+				case 'v':
+					if i+9 < n && desc[i+7] == '1' && desc[i+8] == '0' && desc[i+9] == '0' {
+						mask |= billingGPUV100
+					}
+				case 'k':
+					if i+8 < n && desc[i+7] == '8' && desc[i+8] == '0' {
+						mask |= billingGPUK80
+					}
+				}
+			}
+		case 4: // 'a'
+			if desc[i+1] == '1' && desc[i+2] == '0' && desc[i+3] == '0' {
+				mask |= billingGPUA100
+			}
+		case 5: // 'h'
+			if desc[i+2] == '0' && desc[i+3] == '0' {
+				if desc[i+1] == '1' {
+					mask |= billingGPUH100
+				} else if desc[i+1] == '2' {
+					mask |= billingGPUH200
+				}
+			}
+		case 6: // 'b'
+			if desc[i+1] == '2' && desc[i+2] == '0' && desc[i+3] == '0' {
+				mask |= billingGPUB200
+			}
+		case 7: // '8'
+			if desc[i+1] == '0' && (desc[i+2]|0x20) == 'g' && (desc[i+3]|0x20) == 'b' {
+				mask |= billingGPU80GB
+			}
+		case 8: // 'm'
+			if (desc[i+1]|0x20) == 'e' && (desc[i+2]|0x20) == 'g' && (desc[i+3]|0x20) == 'a' {
+				mask |= billingGPUMega
+			}
+		}
+	}
+	if mask == 0 {
+		return ""
+	}
+	switch {
+	case mask&billingGPUL4 != 0:
+		return "nvidia-l4"
+	case mask&billingGPUT4 != 0:
+		return "nvidia-tesla-t4"
+	case mask&billingGPUP4 != 0:
+		return "nvidia-tesla-p4"
+	case mask&billingGPUP100 != 0:
+		return "nvidia-tesla-p100"
+	case mask&billingGPUV100 != 0:
+		return "nvidia-tesla-v100"
+	case mask&billingGPUK80 != 0:
+		return "nvidia-tesla-k80"
+	case mask&billingGPUA100 != 0:
+		if mask&billingGPU80GB != 0 {
+			return "nvidia-a100-80gb"
+		}
+		return "nvidia-tesla-a100"
+	case mask&(billingGPUH100|billingGPUMega) == (billingGPUH100 | billingGPUMega):
+		return "nvidia-h100-mega-80gb"
+	case mask&(billingGPUH100|billingGPU80GB) == (billingGPUH100 | billingGPU80GB):
+		return "nvidia-h100-80gb"
+	case mask&billingGPUH200 != 0:
+		return "nvidia-h200-141gb"
+	case mask&billingGPUB200 != 0:
+		return "nvidia-b200"
+	}
+	return ""
 }
 
 // classifyBillingSKU maps a Compute Engine billing SKU description to a normalized GPU or machine-family CPU/RAM key.
 func classifyBillingSKU(desc, resGroup string) string {
-	// GPU SKUs
-	if strings.EqualFold(resGroup, "gpu") || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
-		switch {
-		case strings.Contains(desc, "rtx pro 6000") || strings.Contains(desc, "rtx-pro-6000"):
-			return "nvidia-rtx-pro-6000"
-		case strings.Contains(desc, "nvidia l4"):
-			return "nvidia-l4"
-		case strings.Contains(desc, "tesla t4"):
-			return "nvidia-tesla-t4"
-		case strings.Contains(desc, "tesla p4"):
-			return "nvidia-tesla-p4"
-		case strings.Contains(desc, "tesla p100"):
-			return "nvidia-tesla-p100"
-		case strings.Contains(desc, "tesla v100"):
-			return "nvidia-tesla-v100"
-		case strings.Contains(desc, "tesla k80"):
-			return "nvidia-tesla-k80"
-		case strings.Contains(desc, "a100") && strings.Contains(desc, "80gb"):
-			return "nvidia-a100-80gb"
-		case strings.Contains(desc, "a100"):
-			return "nvidia-tesla-a100"
-		case strings.Contains(desc, "h100") && strings.Contains(desc, "mega"):
-			return "nvidia-h100-mega-80gb"
-		case strings.Contains(desc, "h100") && strings.Contains(desc, "80gb"):
-			return "nvidia-h100-80gb"
-		case strings.Contains(desc, "h200"):
-			return "nvidia-h200-141gb"
-		case strings.Contains(desc, "b200"):
-			return "nvidia-b200"
+	n := len(desc)
+	if n < 3 {
+		return ""
+	}
+
+	checkedGPU := false
+	if len(resGroup) == 3 &&
+		(resGroup[0]|0x20) == 'g' &&
+		(resGroup[1]|0x20) == 'p' &&
+		(resGroup[2]|0x20) == 'u' {
+		if key := classifyBillingGPUModel(desc); key != "" {
+			return key
+		}
+		checkedGPU = true
+	}
+
+	var hasGPUMarker, isCore, isRam bool
+	var familyMask uint8
+
+	for i := 0; i+2 < n; i++ {
+		cls := skuStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1: // 'g'
+			b1 := desc[i+1]
+			if b1 == '4' {
+				if desc[i+2] == ' ' || desc[i+2] == '-' {
+					familyMask |= billingFamilyG4
+				}
+			} else if b1 == '2' {
+				if desc[i+2] == ' ' || desc[i+2] == '-' {
+					familyMask |= billingFamilyG2
+				}
+			} else if !checkedGPU && (b1|0x20) == 'p' && (desc[i+2]|0x20) == 'u' {
+				hasGPUMarker = true
+			}
+		case 2: // 'a'
+			if desc[i+2] == ' ' || desc[i+2] == '-' {
+				switch desc[i+1] {
+				case '4':
+					familyMask |= billingFamilyA4
+				case '3':
+					familyMask |= billingFamilyA3
+				case '2':
+					familyMask |= billingFamilyA2
+				}
+			}
+		case 3: // 'n'
+			b1 := desc[i+1]
+			if b1 == '1' && (desc[i+2] == ' ' || desc[i+2] == '-') {
+				familyMask |= billingFamilyN1
+			} else if !checkedGPU && !hasGPUMarker && (b1|0x20) == 'v' && i+5 < n &&
+				(desc[i+2]|0x20) == 'i' &&
+				(desc[i+3]|0x20) == 'd' &&
+				(desc[i+4]|0x20) == 'i' &&
+				(desc[i+5]|0x20) == 'a' {
+				hasGPUMarker = true
+			}
+		case 4: // 'c'
+			if !isCore && i+3 < n &&
+				(desc[i+1]|0x20) == 'o' &&
+				(desc[i+2]|0x20) == 'r' &&
+				(desc[i+3]|0x20) == 'e' {
+				isCore = true
+			}
+		case 5: // 'v'
+			if !isCore && i+3 < n &&
+				(desc[i+1]|0x20) == 'c' &&
+				(desc[i+2]|0x20) == 'p' &&
+				(desc[i+3]|0x20) == 'u' {
+				isCore = true
+			}
+		case 6: // 'r'
+			if !isRam && (desc[i+1]|0x20) == 'a' && (desc[i+2]|0x20) == 'm' {
+				isRam = true
+			}
 		}
 	}
 
-	// Machine family CPU & RAM SKUs (N1, G2, G4, A2, A3, A4)
-	isCore := strings.Contains(desc, "core") || strings.Contains(desc, "vcpu")
-	isRam := strings.Contains(desc, "ram")
-	if !isCore && !isRam {
+	// GPU SKUs take precedence over machine-family CPU/RAM SKUs.
+	if hasGPUMarker {
+		if key := classifyBillingGPUModel(desc); key != "" {
+			return key
+		}
+	}
+
+	// Machine family CPU & RAM SKUs (G4, G2, A4, A3, A2, N1)
+	if (!isCore && !isRam) || familyMask == 0 {
 		return ""
 	}
-	for _, m := range billingMachineFamilyMatchers {
-		if strings.Contains(desc, m.spacePattern) || strings.Contains(desc, m.dashPattern) {
-			if isCore {
-				return m.cpuKey
-			}
-			return m.ramKey
+	switch {
+	case familyMask&billingFamilyG4 != 0:
+		if isCore {
+			return "g4_cpu"
 		}
+		return "g4_ram"
+	case familyMask&billingFamilyG2 != 0:
+		if isCore {
+			return "g2_cpu"
+		}
+		return "g2_ram"
+	case familyMask&billingFamilyA4 != 0:
+		if isCore {
+			return "a4_cpu"
+		}
+		return "a4_ram"
+	case familyMask&billingFamilyA3 != 0:
+		if isCore {
+			return "a3_cpu"
+		}
+		return "a3_ram"
+	case familyMask&billingFamilyA2 != 0:
+		if isCore {
+			return "a2_cpu"
+		}
+		return "a2_ram"
+	case familyMask&billingFamilyN1 != 0:
+		if isCore {
+			return "n1_cpu"
+		}
+		return "n1_ram"
 	}
 	return ""
 }
