@@ -361,7 +361,7 @@ export component MachineTab inherits VerticalLayout {
                 text: "Save OS & Storage";
                 compact: true;
                 enabled: !AppState.busy;
-                clicked => { AppLogic.save-all-settings(); }
+                clicked => { AppLogic.save-machine-settings(); }
             }
 
             if !AppState.machine-show-all : ActionButton {
@@ -470,19 +470,13 @@ export component MachineTab inherits VerticalLayout {
                         text: "STANDARD (200 GiB/mo free)";
                         active: AppState.gcp-network-tier-index == 0;
                         enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 0;
-                            AppLogic.save-all-settings();
-                        }
+                        clicked => { AppLogic.select-gcp-network-tier(0); }
                     }
                     SegmentedOption {
                         text: "PREMIUM (Lowest latency)";
                         active: AppState.gcp-network-tier-index == 1;
                         enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 1;
-                            AppLogic.save-all-settings();
-                        }
+                        clicked => { AppLogic.select-gcp-network-tier(1); }
                     }
                 }
             }
@@ -963,7 +957,7 @@ export component MachineTab inherits VerticalLayout {
                     text: "Save Machine Settings";
                     variant: "primary";
                     enabled: !AppState.busy;
-                    clicked => { AppLogic.save-all-settings(); }
+                    clicked => { AppLogic.save-machine-settings(); }
                 }
                 ActionButton {
                     text: "Create Cloud VM";
