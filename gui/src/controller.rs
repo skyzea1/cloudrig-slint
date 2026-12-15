@@ -698,7 +698,7 @@ impl AppController {
             ui_weak: None,
             last_rendered_session_sec: None,
             session_timer: Timer::default(),
-            env_path: ".env".into(),
+            env_path: updater::env_file_path().display().to_string(),
             log_filter_index: 0,
             log_newest_first: true,
             toast_timer: ToastTimer::new(),
@@ -726,10 +726,24 @@ impl AppController {
         {
             let mut ctrl = controller.borrow_mut();
             ctrl.ui_weak = Some(ui.as_weak());
+            match updater::migrate_legacy_env_if_needed() {
+                Ok(Some(dest)) => {
+                    ctrl.env_path = updater::env_file_path().display().to_string();
+                    ctrl.push_log(
+                        ui,
+                        format!("[INFO] Migrated legacy .env to {}", dest.display()),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ctrl.push_log(ui, format!("[WARN] Could not migrate legacy .env: {err}"));
+                }
+            }
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
             state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
             state.set_app_version(APP_VERSION.into());
+            state.set_env_path(ctrl.env_path.clone().into());
             state.set_backend_ok(ctrl.backend_ok);
             state.set_cloud_synced(ctrl.cloud_synced);
             state.set_cloud_syncing(ctrl.cloud_syncing);
@@ -2689,7 +2703,7 @@ impl AppController {
                     if let Some(exe) = restart_exe {
                         let exe_path = std::path::PathBuf::from(&exe);
                         match restart_or_rollback(&exe_path, |p| {
-                            std::process::Command::new(p).spawn().map(|_| ())
+                            build_restart_command(p).spawn().map(|_| ())
                         }) {
                             Ok(()) => {
                                 let _ = ui.hide();
@@ -7088,6 +7102,14 @@ pub(crate) fn parse_rfc3339_to_unix_secs(raw: &str) -> Option<i64> {
     Some(utc_secs)
 }
 
+fn build_restart_command(exe_path: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe_path);
+    if let Some(dir) = exe_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 fn restart_or_rollback(
     exe_path: &std::path::Path,
     spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
@@ -7854,6 +7876,15 @@ exit /b 0\r\n",
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_restart_command_sets_current_dir_to_exe_directory() {
+        let dir = unique_temp_dir("restart-cwd").join("Folder With Spaces テスト");
+        let exe = dir.join("cloudrig-slint-gui.exe");
+        let cmd = build_restart_command(&exe);
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

@@ -566,3 +566,111 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
 	}
 }
+
+func TestResolveEnvPathPrecedenceAndPortableMode(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "AppData Roaming", "José Müller テスト")
+	exeDir := filepath.Join(base, "Portable Folder", "CloudRig アプリ")
+	if err := os.MkdirAll(exeDir, 0o700); err != nil {
+		t.Fatalf("mkdir exeDir: %v", err)
+	}
+	exePath := filepath.Join(exeDir, "cloudrig.exe")
+
+	// 1. Default falls back to per-user OS config directory (never relative ".env"),
+	// even if a stray .env exists in CWD.
+	cwdDir := filepath.Join(base, "some working dir")
+	if err := os.MkdirAll(cwdDir, 0o700); err != nil {
+		t.Fatalf("mkdir cwdDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, ".env"), []byte("GCP_PROJECT=stray\n"), 0o600); err != nil {
+		t.Fatalf("write stray .env: %v", err)
+	}
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origCwd) }()
+
+	wantDefault := filepath.Join(cfgDir, "CloudRig", ".env")
+	if got := resolveEnvPath("   ", exePath, cfgDir); got != wantDefault {
+		t.Fatalf("default resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+	if !filepath.IsAbs(wantDefault) {
+		t.Fatalf("expected absolute default path, got %q", wantDefault)
+	}
+
+	// 2. Portable mode via .portable marker next to executable.
+	portableMarker := filepath.Join(exeDir, ".portable")
+	if err := os.WriteFile(portableMarker, []byte(""), 0o600); err != nil {
+		t.Fatalf("write .portable: %v", err)
+	}
+	wantPortable := filepath.Join(exeDir, ".env")
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.portable) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 3. CLOUDRIG_ENV override takes highest precedence over portable mode and trims whitespace.
+	overridePath := filepath.Join(base, "Custom Override", "Ümlaut 空間", "custom.env")
+	if got := resolveEnvPath("  "+overridePath+"  ", exePath, cfgDir); got != overridePath {
+		t.Fatalf("CLOUDRIG_ENV override = %q, want %q", got, overridePath)
+	}
+
+	// 4. Portable mode via .env next to executable (without .portable marker).
+	if err := os.Remove(portableMarker); err != nil {
+		t.Fatalf("remove .portable: %v", err)
+	}
+	if err := os.WriteFile(wantPortable, []byte("GCP_PROJECT=portable\n"), 0o600); err != nil {
+		t.Fatalf("write portable .env: %v", err)
+	}
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.env) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 5. Extracted backend cache inside CloudRig/bin is excluded from portable detection.
+	extractedDir := filepath.Join(base, "LocalAppData", "CloudRig", "bin")
+	if err := os.MkdirAll(extractedDir, 0o700); err != nil {
+		t.Fatalf("mkdir extractedDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".portable"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write extracted .portable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".env"), []byte("GCP_PROJECT=bad\n"), 0o600); err != nil {
+		t.Fatalf("write extracted .env: %v", err)
+	}
+	extractedExe := filepath.Join(extractedDir, "cloudrig-v1.0.0.exe")
+	if got := resolveEnvPath("", extractedExe, cfgDir); got != wantDefault {
+		t.Fatalf("extracted cloudrig/bin resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+}
+
+func TestDefaultEnvPathUsesCloudrigEnvOverride(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "folder with spaces", "日本語", ".env")
+	t.Setenv("CLOUDRIG_ENV", "  "+target+"  ")
+	if got := DefaultEnvPath(); got != target {
+		t.Fatalf("DefaultEnvPath() = %q, want %q", got, target)
+	}
+}
+
+func TestEnvSaveCreatesMissingParentDirectoriesWithSpacesAndUnicode(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "User Config", "José テスト", "CloudRig", ".env")
+	env := Load(target)
+	if err := env.Set("GCP_PROJECT", "first-run-proj"); err != nil {
+		t.Fatalf("first-run env.Set failed: %v", err)
+	}
+	reloaded := Load(target)
+	if got := reloaded.Get("GCP_PROJECT"); got != "first-run-proj" {
+		t.Fatalf("reloaded GCP_PROJECT = %q, want first-run-proj", got)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatalf("stat .env: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected .env mode 0600, got %04o", perm)
+		}
+	}
+}
