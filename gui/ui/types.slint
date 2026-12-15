@@ -77,9 +77,11 @@ export global AppState {
     in-out property <bool> testing-latency: false;
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
+    in-out property <string> banner-level: "ok"; // "ok" | "warn" | "error"
     in-out property <bool> setup-incomplete: false;
     in-out property <string> error-hint: "";
-    in-out property <bool> error-hint-is-stockout: false;
+    in-out property <string> error-hint-kind: "none"; // "none" | "stockout" | "bootstrap" | "auth" | "generic"
+    in-out property <string> error-hint-severity: "error"; // "error" | "warn"
     in-out property <string> error-hint-ondemand-label: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
@@ -123,6 +125,8 @@ export global AppState {
     // Home — Hero VM Status
     in-out property <bool> cloud-synced: false;
     in-out property <bool> cloud-syncing: true;
+    in-out property <string> cloud-sync-state: "syncing"; // "syncing" | "ok" | "partial" | "error"
+    in-out property <string> cloud-sync-error: "";
     in-out property <string> provider-short: "GCP";
     in-out property <string> active-target-name: "";
     in-out property <string> active-target-location: "";

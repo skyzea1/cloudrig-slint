@@ -435,7 +435,7 @@ export component AppWindow inherits Window {
                 background: Theme.bg-card;
                 accessible-role: region;
                 accessible-label: "Application status";
-                accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                accessible-live-region: (AppState.banner-ok && AppState.banner-level == "ok") ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
 
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
@@ -451,17 +451,21 @@ export component AppWindow inherits Window {
                         border-radius: 4px;
                         background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
                             ? Theme.accent-sky
-                            : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                            : (AppState.banner-level == "warn"
+                                ? Theme.accent-amber
+                                : ((AppState.banner-ok && AppState.banner-level == "ok") ? Theme.accent-green : Theme.accent-red));
                     }
 
                     Text {
                         text: AppState.banner-text;
-                        color: AppState.banner-ok ? Theme.text-secondary : Theme.accent-red;
+                        color: AppState.banner-level == "warn"
+                            ? Theme.accent-amber
+                            : ((AppState.banner-ok && AppState.banner-level == "ok") ? Theme.text-secondary : Theme.accent-red);
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
-                        accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                        accessible-live-region: (AppState.banner-ok && AppState.banner-level == "ok") ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
                     }
 
                     if AppState.updating || AppState.dep-installing : HorizontalLayout {
@@ -503,6 +507,137 @@ export component AppWindow inherits Window {
             }
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Global Recovery Banner (visible across all 7 tabs directly below the status strip)
+            if AppState.error-hint != "" && AppState.error-hint-kind != "none" : Rectangle {
+                vertical-stretch: 0;
+                background: transparent;
+                accessible-role: region;
+                accessible-label: "Error recovery";
+                accessible-live-region: AccessibleLiveness.assertive;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-lg;
+                    padding-right: Theme.space-lg;
+                    padding-top: Theme.space-md;
+                    padding-bottom: 0px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 0;
+                        background: AppState.error-hint-severity == "warn" ? Theme.accent-amber-soft : Theme.accent-red-soft;
+                        border-color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.accent-red;
+                        border-width: 1px;
+                        border-radius: Theme.radius-md;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                horizontal-stretch: 1;
+                                alignment: start;
+
+                                Rectangle {
+                                    accessible-role: none;
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 12px;
+                                    border-width: 1.5px;
+                                    border-color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.accent-red;
+                                    background: transparent;
+                                    y: (parent.height - self.height) / 2;
+
+                                    Text {
+                                        accessible-role: none;
+                                        text: "!";
+                                        color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.accent-red;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    text: AppState.error-hint;
+                                    color: AppState.error-hint-severity == "warn" ? #FDE68A : #FFDAD6;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    accessible-live-region: AccessibleLiveness.assertive;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                if AppState.error-hint-kind == "stockout" : ActionButton {
+                                    text: "Retry Spot";
+                                    variant: "secondary";
+                                    compact: true;
+                                    enabled: !AppState.busy && AppState.backend-ok;
+                                    clicked => { AppLogic.retry-spot-create(); }
+                                }
+
+                                if AppState.error-hint-kind == "stockout" && AppState.error-hint-ondemand-label != "" : ActionButton {
+                                    text: AppState.error-hint-ondemand-label;
+                                    variant: "primary";
+                                    compact: true;
+                                    enabled: !AppState.busy && AppState.backend-ok;
+                                    clicked => { AppLogic.launch-on-demand(); }
+                                }
+
+                                if AppState.error-hint-kind == "bootstrap" && AppState.vm-running : ActionButton {
+                                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                                    variant: "secondary";
+                                    compact: true;
+                                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                                    clicked => { AppLogic.check-bootstrap(); }
+                                }
+
+                                if AppState.error-hint-kind == "bootstrap" && AppState.vm-running : ActionButton {
+                                    text: "Stop VM";
+                                    variant: "danger";
+                                    compact: true;
+                                    enabled: !AppState.busy && AppState.backend-ok;
+                                    clicked => { AppLogic.stop-box(); }
+                                }
+
+                                if AppState.error-hint-kind == "auth" || (AppState.error-hint-kind == "generic" && AppState.cloud-sync-state == "error") : ActionButton {
+                                    text: "Open Setup";
+                                    variant: "secondary";
+                                    compact: true;
+                                    clicked => { AppLogic.request-tab-switch(1); }
+                                }
+
+                                if AppState.error-hint-kind == "auth" || (AppState.error-hint-kind == "generic" && (AppState.cloud-sync-state == "error" || AppState.cloud-sync-state == "partial")) : ActionButton {
+                                    text: "Retry Sync";
+                                    variant: "primary";
+                                    compact: true;
+                                    enabled: !AppState.busy && AppState.backend-ok;
+                                    clicked => { AppLogic.sync-cloud(); }
+                                }
+
+                                ActionButton {
+                                    text: "Dismiss";
+                                    variant: "ghost";
+                                    compact: true;
+                                    clicked => { AppLogic.dismiss-error-hint(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
             if AppState.active-tab != 6 : content-scroll := ScrollView {

@@ -52,7 +52,10 @@ func TestListInstancesMapsSpotFlag(t *testing.T) {
 		}`), nil
 	})
 
-	vms := listInstances(context.Background(), "ap-southeast-1")
+	vms, err := listInstances(context.Background(), "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("listInstances unexpected error: %v", err)
+	}
 	if len(vms) != 2 {
 		t.Fatalf("expected 2 instances, got %d", len(vms))
 	}
@@ -415,8 +418,9 @@ func TestDiscoverOutputParity(t *testing.T) {
 	}
 
 	want := &DiscoveryResult{
-		Provider: "aws",
-		Regions:  []string{"ap-southeast-1", "eu-central-1", "us-west-2"},
+		Provider:   "aws",
+		SyncStatus: "ok",
+		Regions:    []string{"ap-southeast-1", "eu-central-1", "us-west-2"},
 		Presets: []MachineOption{
 			{
 				MachineType: "g4dn.xlarge",
@@ -665,4 +669,87 @@ func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
 	if decoded["est_hourly_usd"] != 0.19 {
 		t.Fatalf("est_hourly_usd = %v, want 0.19", decoded["est_hourly_usd"])
 	}
+}
+
+func TestDiscoverListInstancesAndVolumesErrorPropagation(t *testing.T) {
+	stubFX(t, 4.45)
+
+	t.Run("partial when listInstances fails but regions and volumes succeed", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-regions":
+				return []byte(`{"Regions":[{"RegionName":"ap-southeast-1"}]}`), nil
+			case "describe-instance-type-offerings":
+				return []byte(`{"InstanceTypeOfferings":[{"InstanceType":"g4dn.xlarge"}]}`), nil
+			case "describe-instance-types":
+				return []byte(`{"InstanceTypes":[{"InstanceType":"g4dn.xlarge","VCpuInfo":{"DefaultVCpus":4},"MemoryInfo":{"SizeInMiB":16384},"GpuInfo":{"Gpus":[{"Name":"T4","Manufacturer":"NVIDIA","Count":1,"MemoryInfo":{"SizeInMiB":16384}}]}}]}`), nil
+			case "describe-spot-price-history":
+				return []byte(`{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.16"}]}`), nil
+			case "get-products":
+				return []byte(`{"PriceList":[]}`), nil
+			case "describe-instances":
+				return nil, errors.New("AccessDenied: ec2:DescribeInstances")
+			case "describe-volumes":
+				return []byte(`{"Volumes":[{"VolumeId":"vol-123","Size":100,"VolumeType":"gp3","State":"in-use"}]}`), nil
+			default:
+				return nil, errors.New("unexpected aws command: " + args[1])
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "partial" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "partial")
+		}
+		if res.FatalError != "" {
+			t.Fatalf("FatalError = %q, want empty for partial sync", res.FatalError)
+		}
+		if len(res.Disks) != 1 || res.Disks[0].Name != "vol-123" {
+			t.Fatalf("expected valid disks to be preserved on partial sync, got %+v", res.Disks)
+		}
+		foundInstWarn := false
+		for _, w := range res.Warnings {
+			if w == "instances: AccessDenied: ec2:DescribeInstances" {
+				foundInstWarn = true
+			}
+		}
+		if !foundInstWarn {
+			t.Fatalf("expected instances warning, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("failed when describe-regions fails", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return nil, errors.New("ExpiredToken: security token included in the request is expired")
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "failed" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+		}
+		if res.FatalError == "" {
+			t.Fatalf("expected FatalError to be populated when describe-regions fails")
+		}
+	})
+
+	t.Run("failed when instances, volumes, and presets all fail", func(t *testing.T) {
+		stubExecAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[1] {
+			case "describe-regions":
+				return []byte(`{"Regions":[{"RegionName":"ap-southeast-1"}]}`), nil
+			default:
+				return nil, errors.New("UnauthorizedOperation")
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
+		res := Discover(context.Background(), env)
+		if res.SyncStatus != "failed" {
+			t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+		}
+		if res.FatalError == "" {
+			t.Fatalf("expected FatalError to be populated")
+		}
+	})
 }

@@ -53,13 +53,15 @@ type DiskInfo struct {
 
 // DiscoveryResult holds live AWS account metadata for GUI dropdown selectors.
 type DiscoveryResult struct {
-	Provider  string          `json:"provider"`
-	Regions   []string        `json:"regions"`
-	Presets   []MachineOption `json:"presets"`
-	Instances []VMInfo        `json:"instances"`
-	Disks     []DiskInfo      `json:"disks"`
-	USDToMYR  float64         `json:"usd_to_myr,omitempty"`
-	Warnings  []string        `json:"warnings,omitempty"`
+	Provider   string          `json:"provider"`
+	SyncStatus string          `json:"sync_status"` // "ok" | "partial" | "failed"
+	FatalError string          `json:"fatal_error,omitempty"`
+	Regions    []string        `json:"regions"`
+	Presets    []MachineOption `json:"presets"`
+	Instances  []VMInfo        `json:"instances"`
+	Disks      []DiskInfo      `json:"disks"`
+	USDToMYR   float64         `json:"usd_to_myr,omitempty"`
+	Warnings   []string        `json:"warnings,omitempty"`
 }
 
 var fetchUSDToMYRFunc = fx.FetchUSDToMYR
@@ -84,7 +86,9 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		livePresets []MachineOption
 		gpuWarnings []string
 		instances   []VMInfo
+		instErr     error
 		disks       []DiskInfo
+		volErr      error
 		wg          sync.WaitGroup
 	)
 	wg.Add(5)
@@ -105,16 +109,18 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	go func() {
 		defer wg.Done()
-		instances = listInstances(discoverCtx, region)
+		instances, instErr = listInstances(discoverCtx, region)
 	}()
 	go func() {
 		defer wg.Done()
-		disks = listVolumes(discoverCtx, region)
+		disks, volErr = listVolumes(discoverCtx, region)
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
 
 	if regErr != nil {
+		res.SyncStatus = "failed"
+		res.FatalError = regErr.Error()
 		res.Warnings = append(res.Warnings, regErr.Error())
 		return res
 	}
@@ -142,17 +148,34 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	} else {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU instance types discovered in AWS region %s", region))
 	}
-	res.Instances = instances
-	res.Disks = disks
+	if instErr != nil {
+		res.Warnings = append(res.Warnings, "instances: "+instErr.Error())
+	} else {
+		res.Instances = instances
+	}
+	if volErr != nil {
+		res.Warnings = append(res.Warnings, "volumes: "+volErr.Error())
+	} else {
+		res.Disks = disks
+	}
+
+	if instErr != nil && volErr != nil && len(livePresets) == 0 {
+		res.SyncStatus = "failed"
+		res.FatalError = instErr.Error()
+	} else if instErr != nil || volErr != nil || len(res.Warnings) > 0 {
+		res.SyncStatus = "partial"
+	} else {
+		res.SyncStatus = "ok"
+	}
 
 	return res
 }
 
-func listInstances(ctx context.Context, region string) []VMInfo {
+func listInstances(ctx context.Context, region string) ([]VMInfo, error) {
 	raw, err := runAWSFunc(ctx, region, "ec2", "describe-instances",
 		"--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var iResp struct {
 		Reservations []struct {
@@ -171,8 +194,8 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 			} `json:"Instances"`
 		} `json:"Reservations"`
 	}
-	if json.Unmarshal(raw, &iResp) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &iResp); err != nil {
+		return nil, fmt.Errorf("parse describe-instances JSON: %w", err)
 	}
 	var out []VMInfo
 	for _, r := range iResp.Reservations {
@@ -194,13 +217,13 @@ func listInstances(ctx context.Context, region string) []VMInfo {
 			})
 		}
 	}
-	return out
+	return out, nil
 }
 
-func listVolumes(ctx context.Context, region string) []DiskInfo {
+func listVolumes(ctx context.Context, region string) ([]DiskInfo, error) {
 	raw, err := runAWSFunc(ctx, region, "ec2", "describe-volumes")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var vResp struct {
 		Volumes []struct {
@@ -210,8 +233,8 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 			State      string `json:"State"`
 		} `json:"Volumes"`
 	}
-	if json.Unmarshal(raw, &vResp) != nil {
-		return nil
+	if err := json.Unmarshal(raw, &vResp); err != nil {
+		return nil, fmt.Errorf("parse describe-volumes JSON: %w", err)
 	}
 	out := make([]DiskInfo, 0, len(vResp.Volumes))
 	for _, v := range vResp.Volumes {
@@ -222,7 +245,7 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 			Status: v.State,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func discoverLiveRegionGPUs(ctx context.Context, region string) ([]MachineOption, []string) {

@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
 func TestClassifyBillingSKU(t *testing.T) {
@@ -1324,4 +1326,43 @@ func BenchmarkFetchRegionBillingRates(b *testing.B) {
 		b.ReportMetric(float64(reqCount.Load())/float64(b.N), "req/op")
 		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
 	})
+}
+
+func TestDiscoverInvalidCredentialsReturnsFailedSyncStatus(t *testing.T) {
+	badCreds := filepath.Join(t.TempDir(), "bad-sa.json")
+	if err := os.WriteFile(badCreds, []byte(`{"type":"service_account","project_id":"demo-proj","private_key":"not-a-pem"}`), 0o600); err != nil {
+		t.Fatalf("write bad creds: %v", err)
+	}
+
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_CREDENTIALS_FILE": badCreds,
+			"GCP_PROJECT":          "demo-proj",
+		},
+	}
+
+	res := Discover(context.Background(), env)
+	if res.SyncStatus != "failed" {
+		t.Fatalf("SyncStatus = %q, want %q", res.SyncStatus, "failed")
+	}
+	if res.FatalError == "" {
+		t.Fatalf("expected FatalError to be populated for invalid credentials")
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected Warnings to contain token error")
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(DiscoveryResult): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["sync_status"] != "failed" {
+		t.Fatalf("JSON sync_status = %v, want %q", decoded["sync_status"], "failed")
+	}
+	if decoded["fatal_error"] == nil || decoded["fatal_error"] == "" {
+		t.Fatalf("JSON fatal_error missing or empty: %s", raw)
+	}
 }

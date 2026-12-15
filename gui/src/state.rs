@@ -245,6 +245,10 @@ pub struct GcpDiskInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GcpDiscovery {
+    #[serde(default)]
+    pub sync_status: String,
+    #[serde(default)]
+    pub fatal_error: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub zones: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -263,6 +267,12 @@ pub struct GcpDiscovery {
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
+}
+
+impl GcpDiscovery {
+    pub fn effective_sync_status(&self) -> &'static str {
+        normalize_discovery_sync_status(&self.sync_status, &self.fatal_error, &self.warnings)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -295,6 +305,10 @@ pub struct AwsDiskInfo {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AwsDiscovery {
+    #[serde(default)]
+    pub sync_status: String,
+    #[serde(default)]
+    pub fatal_error: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub regions: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -307,6 +321,33 @@ pub struct AwsDiscovery {
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
+}
+
+impl AwsDiscovery {
+    pub fn effective_sync_status(&self) -> &'static str {
+        normalize_discovery_sync_status(&self.sync_status, &self.fatal_error, &self.warnings)
+    }
+}
+
+fn normalize_discovery_sync_status(
+    sync_status: &str,
+    fatal_error: &str,
+    warnings: &[String],
+) -> &'static str {
+    match sync_status.trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" => "failed",
+        "partial" => "partial",
+        "ok" => "ok",
+        _ => {
+            if !fatal_error.trim().is_empty() {
+                "failed"
+            } else if !warnings.is_empty() {
+                "partial"
+            } else {
+                "ok"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -690,5 +731,31 @@ mod tests {
         assert_eq!(report.quotas.len(), 1);
         assert_eq!(report.quotas[0].metric, "NVIDIA_L4_GPUS");
         assert!(report.quotas[0].ok);
+    }
+
+    #[test]
+    fn discovery_sync_status_defaults_cleanly_for_legacy_and_typed_json() {
+        let legacy_gcp: GcpDiscovery =
+            serde_json::from_str(r#"{"zones":["asia-southeast1-a"],"warnings":[]}"#)
+                .expect("legacy GCP JSON without sync_status should deserialize");
+        assert_eq!(legacy_gcp.effective_sync_status(), "ok");
+
+        let legacy_warn_gcp: GcpDiscovery =
+            serde_json::from_str(r#"{"warnings":["live pricing: 403"]}"#)
+                .expect("legacy GCP JSON with warnings should deserialize");
+        assert_eq!(legacy_warn_gcp.effective_sync_status(), "partial");
+
+        let failed_gcp: GcpDiscovery = serde_json::from_str(
+            r#"{"sync_status":"failed","fatal_error":"oauth2: token expired"}"#,
+        )
+        .expect("typed failed GCP JSON should deserialize");
+        assert_eq!(failed_gcp.effective_sync_status(), "failed");
+        assert_eq!(failed_gcp.fatal_error, "oauth2: token expired");
+
+        let partial_aws: AwsDiscovery = serde_json::from_str(
+            r#"{"sync_status":"partial","warnings":["instances: AccessDenied"]}"#,
+        )
+        .expect("typed partial AWS JSON should deserialize");
+        assert_eq!(partial_aws.effective_sync_status(), "partial");
     }
 }
