@@ -352,6 +352,7 @@ export component SegmentedOption inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
+    in property <bool> badge-warn: false;
     in property <bool> active: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
@@ -423,8 +424,8 @@ export component NavItem inherits Rectangle {
             horizontal-stretch: 1;
         }
 
-        if root.badge == "!" : Rectangle {
-            width: 18px;
+        if root.badge != "" && (root.badge == "!" || root.badge-warn) : Rectangle {
+            min-width: 18px;
             height: 18px;
             y: 10px;
             border-radius: 9px;
@@ -432,18 +433,24 @@ export component NavItem inherits Rectangle {
             border-color: Theme.accent-amber;
             border-width: 1px;
 
-            Text {
-                accessible-role: none;
-                text: "!";
-                color: Theme.accent-amber;
-                font-size: Theme.font-xs;
-                font-weight: 800;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 5px;
+                alignment: center;
+
+                Text {
+                    accessible-role: none;
+                    text: root.badge;
+                    color: Theme.accent-amber;
+                    font-size: Theme.font-xs;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
 
-        if root.badge != "" && root.badge != "!" : Text {
+        if root.badge != "" && root.badge != "!" && !root.badge-warn : Text {
             accessible-role: none;
             text: root.badge;
             color: Theme.accent-sky;

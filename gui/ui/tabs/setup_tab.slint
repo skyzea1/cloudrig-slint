@@ -6,6 +6,85 @@ export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
+    property <int> completed-steps: 3 - AppState.setup-remaining-count;
+    property <int> progress-percent: Math.round((root.completed-steps * 100) / 3);
+
+    // Compact Setup Progress Header
+    Card {
+        accessible-title: "Setup Progress";
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-md;
+
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    SectionHeading {
+                        text: "Setup Progress · \{root.completed-steps} of 3 steps ready";
+                        level: 3;
+                    }
+
+                    StatusPill {
+                        text: AppState.setup-remaining-count == 0
+                            ? "✓ All Ready"
+                            : (AppState.setup-remaining-count == 1
+                                ? "1 Step Remaining"
+                                : "\{AppState.setup-remaining-count} Steps Remaining");
+                        accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
+                        bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                    }
+                }
+
+                Text {
+                    text: AppState.setup-incomplete
+                        ? (AppState.setup-missing-summary != ""
+                            ? AppState.setup-missing-summary
+                            : "Complete the remaining setup steps below to launch your cloud rig.")
+                        : "All setup steps complete — ready to launch your cloud rig from Home.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    ProgressBar {
+                        width: 140px;
+                        height: 8px;
+                        border-radius: 4px;
+                        border-color: Theme.border-subtle;
+                        border-width: 1px;
+                        progress: root.completed-steps / 3.0;
+                        percent: root.progress-percent;
+                        fill-color: AppState.setup-incomplete ? Theme.accent-sky : Theme.accent-green;
+                        label: "Setup progress: \{root.completed-steps} of 3 steps ready";
+                    }
+                }
+
+                Text {
+                    text: "\{root.progress-percent}%";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    min-width: 34px;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+    }
+
     // Step 1 — Install Local Tools (with embedded Windows dependency checklist & live readiness pill)
     Card {
         accessible-title: "Step 1 — Install Local Tools";
@@ -153,9 +232,13 @@ export component SetupTab inherits VerticalLayout {
                     bg: Theme.accent-amber-soft;
                 }
                 StatusPill {
-                    text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
-                    accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
-                    bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                    text: !AppState.cloud-auth-ready
+                        ? "Needs Setup"
+                        : (AppState.cloud-auth-source != ""
+                            ? "✓ Configured · \{AppState.cloud-auth-source}"
+                            : "✓ Configured");
+                    accent: AppState.cloud-auth-ready ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.cloud-auth-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
                 }
             }
         }
@@ -163,7 +246,9 @@ export component SetupTab inherits VerticalLayout {
         if AppState.provider-index == 0 : VerticalLayout {
             spacing: Theme.space-sm;
             Text {
-                text: "Select your GCP Service Account JSON key (Compute Admin role). Project ID will be detected automatically; click Save & Sync Cloud below to persist.";
+                text: (AppState.cloud-auth-ready && AppState.gcp-credentials-file == "" && AppState.gcp-project != "")
+                    ? "Using active \{AppState.cloud-auth-source != "" ? AppState.cloud-auth-source : "gcloud CLI"} authentication for project \{AppState.gcp-project}, or browse a Service Account JSON key below."
+                    : "Select a GCP Service Account JSON key (Compute Admin role) or use gcloud CLI authentication with GCP Project ID set in Config. Click Save & Sync Cloud below to persist.";
                 color: Theme.text-secondary;
                 font-size: Theme.font-sm;
                 wrap: word-wrap;
