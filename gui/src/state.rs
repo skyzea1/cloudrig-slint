@@ -449,11 +449,13 @@ pub enum BackendEvent {
     StatusLoaded {
         provider: Provider,
         generation: u64,
+        target: Option<String>,
         status: BoxStatus,
     },
     StatusError {
         provider: Provider,
         generation: u64,
+        target: Option<String>,
         error: String,
     },
     StageEvent {

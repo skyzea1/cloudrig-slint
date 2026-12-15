@@ -1338,6 +1338,8 @@ func TestDeleteInstanceByIDSpotCancelsBeforeTerminateAndTracksVolumes(t *testing
 				t.Fatalf("expected i-0123456789abcdef2 in terminate args, got %v", args)
 			}
 			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			return []byte(`{}`), nil
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
 			return []byte(`{"Volumes":[{"VolumeId":"vol-0123456789abcdef2","State":"available"}]}`), nil
 		case len(args) >= 2 && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
@@ -1358,6 +1360,7 @@ func TestDeleteInstanceByIDSpotCancelsBeforeTerminateAndTracksVolumes(t *testing
 		"ec2 describe-instances",
 		"ec2 cancel-spot-instance-requests",
 		"ec2 terminate-instances",
+		"scheduler delete-schedule",
 	}
 	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("command order = %v, want %v", order, wantOrder)
@@ -2430,5 +2433,94 @@ func TestRedactAWSArgs(t *testing.T) {
 	}
 	if inline[2] != "--user-data=secret-inline-payload" {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
+	}
+}
+
+func TestDeleteInstanceByIDDeletesScheduleAndIsolatesVolumes(t *testing.T) {
+	var deletedScheduleName string
+	var deletedVols []string
+	regionSweepCalled := false
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0abcdef1234567890",
+						"InstanceLifecycle": "on-demand",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "cloudrig-dev-2"}],
+						"BlockDeviceMappings": [
+							{"Ebs": {"VolumeId": "vol-0abcdef1234567801"}},
+							{"Ebs": {"VolumeId": "vol-0abcdef1234567802"}}
+						]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "wait":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			idx := slices.Index(args, "--name")
+			if idx >= 0 && idx+1 < len(args) {
+				deletedScheduleName = args[idx+1]
+			}
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			idx := slices.Index(args, "--volume-ids")
+			volID := args[idx+1]
+			return []byte(fmt.Sprintf(`{"Volumes":[{"VolumeId":%q,"State":"available"}]}`, volID)), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			regionSweepCalled = true
+			return []byte(`{"Volumes":[{"VolumeId":"vol-0fedcba9876543210"}]}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "delete-volume":
+			idx := slices.Index(args, "--volume-id")
+			deletedVols = append(deletedVols, args[idx+1])
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0abcdef1234567890", true); err != nil {
+		t.Fatalf("DeleteInstanceByID() error: %v", err)
+	}
+	wantSched := ScheduleName("cloudrig-dev-2")
+	if deletedScheduleName != wantSched {
+		t.Fatalf("deleted schedule = %q, want %q", deletedScheduleName, wantSched)
+	}
+
+	n, err := DeleteTerminatedInstanceVolumes(context.Background(), "ap-southeast-1")
+	if err != nil {
+		t.Fatalf("DeleteTerminatedInstanceVolumes() error: %v", err)
+	}
+	if regionSweepCalled {
+		t.Fatal("DeleteTerminatedInstanceVolumes must not run region-wide tag:ManagedBy=cloudrig-slint volume sweep")
+	}
+	wantVols := []string{"vol-0abcdef1234567801", "vol-0abcdef1234567802"}
+	if n != 2 || !slices.Equal(deletedVols, wantVols) {
+		t.Fatalf("deleted = %d (%v), want 2 (%v)", n, deletedVols, wantVols)
+	}
+}
+
+func TestDeleteDailyStopScheduleByNameIgnoresMissingSchedule(t *testing.T) {
+	var seenName string
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 4 && args[0] == "scheduler" && args[1] == "delete-schedule" && args[2] == "--name" {
+			seenName = args[3]
+			return nil, errors.New("ResourceNotFoundException: Schedule does not exist")
+		}
+		t.Fatalf("unexpected AWS command: %v", args)
+		return nil, nil
+	})
+
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "cloudrig-unscheduled"); err != nil {
+		t.Fatalf("DeleteDailyStopScheduleByName() should ignore missing schedule, got error: %v", err)
+	}
+	if want := ScheduleName("cloudrig-unscheduled"); seenName != want {
+		t.Fatalf("schedule name = %q, want %q", seenName, want)
 	}
 }

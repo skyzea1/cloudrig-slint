@@ -341,8 +341,17 @@ func AttachDailyStopSchedule(ctx context.Context, env *config.Env) error {
 // DeleteDailyStopSchedule removes the EventBridge Scheduler daily stop rule
 // for the configured CloudRig EC2 instance. Missing schedules are ignored.
 func DeleteDailyStopSchedule(ctx context.Context, env *config.Env) error {
-	region := env.Get("AWS_REGION")
-	schedName := ScheduleName(env.Get("AWS_INSTANCE_NAME"))
+	return DeleteDailyStopScheduleByName(ctx, env.Get("AWS_REGION"), env.Get("AWS_INSTANCE_NAME"))
+}
+
+// DeleteDailyStopScheduleByName removes the EventBridge Scheduler daily stop
+// rule for a specific EC2 instance name in region. Missing schedules are ignored.
+func DeleteDailyStopScheduleByName(ctx context.Context, region, instanceName string) error {
+	region = strings.TrimSpace(region)
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	schedName := ScheduleName(instanceName)
 	if _, err := runAWSFunc(ctx, region, "scheduler", "delete-schedule", "--name", schedName); err != nil {
 		if isScheduleNotFound(err) {
 			return nil

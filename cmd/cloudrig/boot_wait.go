@@ -292,7 +292,7 @@ func formatBootTimeoutError(
 ) error {
 	secs := int(timeout.Seconds())
 	if !viaTailscale {
-		if tsKey == "" {
+		if tsKey == "" || tsHost == "" {
 			host := target
 			if host == "" {
 				host = fallbackIP
@@ -327,19 +327,32 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
-	if tsHost != "" {
-		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
-		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
-		cancel()
+func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, useTailscale bool) (tailscaleIP string, sunshineReady bool) {
+	return populateStreamingReadinessWith(ctx, env, externalIP, useTailscale, stream.ResolveTailscaleIP, probeTCPContext)
+}
+
+func populateStreamingReadinessWith(
+	ctx context.Context,
+	env *config.Env,
+	externalIP string,
+	useTailscale bool,
+	resolveTailscale func(context.Context, string) string,
+	probeTCP func(context.Context, string, string, time.Duration) bool,
+) (tailscaleIP string, sunshineReady bool) {
+	if useTailscale {
+		tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		if tsHost != "" {
+			tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
+			tailscaleIP = strings.TrimSpace(resolveTailscale(tsCtx, tsHost))
+			cancel()
+		}
 	}
 	target := tailscaleIP
 	if target == "" {
 		target = strings.TrimSpace(externalIP)
 	}
 	if target != "" {
-		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
+		sunshineReady = probeTCP(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

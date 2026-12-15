@@ -462,6 +462,34 @@ func parseTargetFlags(args []string) targetFlags {
 	return f
 }
 
+func isPrimaryGCPTarget(env *config.Env, flags targetFlags, resolvedName, resolvedZone string) bool {
+	if flags.Name == "" && flags.Zone == "" {
+		return true
+	}
+	envName := strings.TrimSpace(env.Get("GCP_INSTANCE_NAME"))
+	targetName := cmp.Or(strings.TrimSpace(resolvedName), flags.Name)
+	if envName == "" || !strings.EqualFold(targetName, envName) {
+		return false
+	}
+	envZone := strings.TrimSpace(env.Get("GCP_ZONE"))
+	targetZone := cmp.Or(strings.TrimSpace(resolvedZone), flags.Zone)
+	if envZone != "" && !strings.EqualFold(envZone, "any") &&
+		targetZone != "" && !strings.EqualFold(targetZone, "any") &&
+		!strings.EqualFold(targetZone, envZone) {
+		return false
+	}
+	return true
+}
+
+func isPrimaryAWSTarget(env *config.Env, flags targetFlags, resolvedName string) bool {
+	if flags.InstanceID == "" {
+		return true
+	}
+	envName := strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	targetName := strings.TrimSpace(resolvedName)
+	return envName != "" && targetName != "" && strings.EqualFold(targetName, envName)
+}
+
 func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
 	flags := parseTargetFlags(args)
 	osMode := env.Get("VM_OS_MODE")
@@ -820,7 +848,8 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			useTailscale := isPrimaryGCPTarget(env, flags, cmp.Or(st.Name, targetName), cmp.Or(st.Zone, c.Zone))
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, useTailscale)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -931,7 +960,8 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
+			useTailscale := isPrimaryGCPTarget(env, flags, cmp.Or(st.Name, targetName), cmp.Or(st.Zone, c.Zone))
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, useTailscale, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
 			})
 		}
@@ -1288,7 +1318,8 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			useTailscale := isPrimaryAWSTarget(env, flags, st.Name)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, useTailscale)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1426,7 +1457,8 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
+			useTailscale := isPrimaryAWSTarget(env, flags, st.Name)
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, useTailscale, refreshIP, stopAWS)
 		}
 		return 0
 	case "stop":
@@ -1483,7 +1515,15 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if flags.IncludeAll {
-			n, err := aws.DeleteRelatedVolumes(ctx, env)
+			var (
+				n   int
+				err error
+			)
+			if flags.InstanceID != "" {
+				n, err = aws.DeleteTerminatedInstanceVolumes(ctx, env.Get("AWS_REGION"))
+			} else {
+				n, err = aws.DeleteRelatedVolumes(ctx, env)
+			}
 			if n > 0 {
 				out.OK("aws-destroy-vol", fmt.Sprintf("Deleted %d detached CloudRig EBS volume(s)", n))
 			}

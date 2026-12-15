@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -72,6 +73,130 @@ func TestParseTargetFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsPrimaryTargetGuards(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"GCP_INSTANCE_NAME": "cloudrig-box",
+		"GCP_ZONE":          "asia-southeast1-a",
+		"AWS_INSTANCE_NAME": "cloudrig-aws-primary",
+	}}
+
+	t.Run("gcp default without flags uses primary tailscale", func(t *testing.T) {
+		if !isPrimaryGCPTarget(env, targetFlags{}, "cloudrig-box", "asia-southeast1-a") {
+			t.Fatal("expected primary GCP target when no flags passed")
+		}
+	})
+
+	t.Run("gcp explicit flags matching primary env VM uses primary tailscale", func(t *testing.T) {
+		flags := parseTargetFlags([]string{"--name", "cloudrig-box", "--zone", "asia-southeast1-a"})
+		if !isPrimaryGCPTarget(env, flags, "cloudrig-box", "asia-southeast1-a") {
+			t.Fatal("expected primary GCP target when explicit flags match primary .env VM")
+		}
+	})
+
+	t.Run("gcp explicit flags for secondary VM skips primary tailscale", func(t *testing.T) {
+		flags := parseTargetFlags([]string{"--name", "cloudrig-dev-l4", "--zone", "asia-southeast1-b"})
+		if isPrimaryGCPTarget(env, flags, "cloudrig-dev-l4", "asia-southeast1-b") {
+			t.Fatal("expected secondary GCP VM not to match primary .env target")
+		}
+	})
+
+	t.Run("gcp same name in different zone skips primary tailscale", func(t *testing.T) {
+		flags := parseTargetFlags([]string{"--name", "cloudrig-box", "--zone", "asia-southeast1-b"})
+		if isPrimaryGCPTarget(env, flags, "cloudrig-box", "asia-southeast1-b") {
+			t.Fatal("expected same-name GCP VM in different zone not to match primary .env target")
+		}
+	})
+
+	t.Run("gcp auto-zone primary env allows explicit resolved zone for primary name", func(t *testing.T) {
+		autoEnv := &config.Env{Values: map[string]string{
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_ZONE":          "any",
+		}}
+		flags := parseTargetFlags([]string{"--name", "cloudrig-box", "--zone", "asia-southeast1-b"})
+		if !isPrimaryGCPTarget(autoEnv, flags, "cloudrig-box", "asia-southeast1-b") {
+			t.Fatal("expected primary GCP VM with GCP_ZONE=any to match primary .env target")
+		}
+	})
+
+	t.Run("aws default without instance-id uses primary tailscale", func(t *testing.T) {
+		if !isPrimaryAWSTarget(env, targetFlags{}, "cloudrig-aws-primary") {
+			t.Fatal("expected primary AWS target when no --instance-id passed")
+		}
+	})
+
+	t.Run("aws explicit instance-id matching primary name uses primary tailscale", func(t *testing.T) {
+		flags := parseTargetFlags([]string{"--instance-id", "i-0123456789abcdef0"})
+		if !isPrimaryAWSTarget(env, flags, "cloudrig-aws-primary") {
+			t.Fatal("expected primary AWS target when resolved Name tag matches AWS_INSTANCE_NAME")
+		}
+	})
+
+	t.Run("aws explicit instance-id for secondary VM skips primary tailscale", func(t *testing.T) {
+		flags := parseTargetFlags([]string{"--instance-id", "i-0fedcba9876543210"})
+		if isPrimaryAWSTarget(env, flags, "cloudrig-aws-secondary") {
+			t.Fatal("expected secondary AWS VM not to match primary .env target")
+		}
+	})
+}
+
+func TestPopulateStreamingReadinessTailscaleIsolation(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME": "primary-box",
+	}}
+
+	t.Run("secondary target skips TAILSCALE_HOSTNAME and probes external IP", func(t *testing.T) {
+		tsCalled := false
+		var probedHost string
+		tsIP, ready := populateStreamingReadinessWith(
+			context.Background(),
+			env,
+			"34.87.22.10",
+			false,
+			func(ctx context.Context, hostname string) string {
+				tsCalled = true
+				return "100.64.0.1"
+			},
+			func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost = host
+				return port == "47989"
+			},
+		)
+		if tsCalled {
+			t.Fatal("expected ResolveTailscaleIP not to be called for secondary target")
+		}
+		if tsIP != "" {
+			t.Fatalf("expected empty tailscaleIP for secondary target, got %q", tsIP)
+		}
+		if !ready || probedHost != "34.87.22.10" {
+			t.Fatalf("got ready=%v probedHost=%q, want true / 34.87.22.10", ready, probedHost)
+		}
+	})
+
+	t.Run("primary target resolves TAILSCALE_HOSTNAME and probes tailscale IP", func(t *testing.T) {
+		var resolvedHost, probedHost string
+		tsIP, ready := populateStreamingReadinessWith(
+			context.Background(),
+			env,
+			"34.87.22.10",
+			true,
+			func(ctx context.Context, hostname string) string {
+				resolvedHost = hostname
+				return "100.64.0.1"
+			},
+			func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost = host
+				return port == "47989"
+			},
+		)
+		if resolvedHost != "primary-box" || tsIP != "100.64.0.1" {
+			t.Fatalf("resolvedHost=%q tsIP=%q, want primary-box / 100.64.0.1", resolvedHost, tsIP)
+		}
+		if !ready || probedHost != "100.64.0.1" {
+			t.Fatalf("got ready=%v probedHost=%q, want true / 100.64.0.1", ready, probedHost)
+		}
+	})
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -434,4 +435,75 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	if probeTCPContext(cancelledCtx, host, port, time.Second) {
 		t.Fatal("expected probeTCPContext to return false for cancelled context")
 	}
+}
+
+func TestBuildOpenSessionConfigTailscaleIsolation(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME": "primary-box",
+		"TAILSCALE_AUTH_KEY": "tskey-auth-primary",
+	}}
+
+	t.Run("secondary target skips TAILSCALE_HOSTNAME and launches Moonlight against fallback IP", func(t *testing.T) {
+		out, stderr := newTestOut()
+		cfg := buildOpenSessionConfig(env, "GCP VM secondary-l4", "34.87.99.2", true, false, nil, nil)
+		if cfg.TailscaleHost != "" || cfg.TailscaleKey != "" {
+			t.Fatalf("expected empty Tailscale config for secondary target, got host=%q key=%q", cfg.TailscaleHost, cfg.TailscaleKey)
+		}
+
+		tsCalled := false
+		launchedTarget := ""
+		cfg.ResolveTailscaleIP = func(ctx context.Context, hostname string) string {
+			tsCalled = true
+			return "100.64.0.1"
+		}
+		cfg.ProbeTCP = func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			return host == "34.87.99.2" && port == "47989"
+		}
+		cfg.LaunchMoonlight = func(ctx context.Context, target string, waitForExit bool) error {
+			launchedTarget = target
+			return nil
+		}
+
+		rc := runOpenSession(context.Background(), out, cfg)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if tsCalled {
+			t.Fatal("ResolveTailscaleIP must not be called for secondary target")
+		}
+		if launchedTarget != "34.87.99.2" {
+			t.Fatalf("Moonlight launched against %q, want secondary VM IP 34.87.99.2", launchedTarget)
+		}
+	})
+
+	t.Run("primary target preserves TAILSCALE_HOSTNAME routing", func(t *testing.T) {
+		out, stderr := newTestOut()
+		cfg := buildOpenSessionConfig(env, "GCP VM cloudrig-box", "34.87.1.2", true, true, nil, nil)
+		if cfg.TailscaleHost != "primary-box" || cfg.TailscaleKey != "tskey-auth-primary" {
+			t.Fatalf("expected primary Tailscale config preserved, got host=%q key=%q", cfg.TailscaleHost, cfg.TailscaleKey)
+		}
+
+		launchedTarget := ""
+		cfg.ResolveTailscaleIP = func(ctx context.Context, hostname string) string {
+			if hostname == "primary-box" {
+				return "100.64.0.1"
+			}
+			return ""
+		}
+		cfg.ProbeTCP = func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			return host == "100.64.0.1" && port == "47989"
+		}
+		cfg.LaunchMoonlight = func(ctx context.Context, target string, waitForExit bool) error {
+			launchedTarget = target
+			return nil
+		}
+
+		rc := runOpenSession(context.Background(), out, cfg)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "100.64.0.1" {
+			t.Fatalf("Moonlight launched against %q, want primary Tailscale IP 100.64.0.1", launchedTarget)
+		}
+	})
 }

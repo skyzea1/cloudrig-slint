@@ -593,6 +593,7 @@ pub struct AppController {
     selected_vm_name: Option<String>,
 
     status: BoxStatus,
+    status_target: Option<String>,
     config: BTreeMap<String, String>,
     deps: Vec<DepStatus>,
     bootstrap: BootstrapStatus,
@@ -616,7 +617,7 @@ pub struct AppController {
     active_process: Option<Arc<backend::ActiveProcess>>,
     next_action_id: u64,
     active_action_id: Option<u64>,
-    status_in_flight_gen: [Option<u64>; 2],
+    status_in_flight: [Option<(u64, Option<String>)>; 2],
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
     ui_weak: Option<Weak<AppWindow>>,
@@ -670,6 +671,7 @@ impl AppController {
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
             status: BoxStatus::default(),
+            status_target: None,
             config: BTreeMap::new(),
             deps: Vec::new(),
             bootstrap: BootstrapStatus::default(),
@@ -692,7 +694,7 @@ impl AppController {
             active_process: None,
             next_action_id: 0,
             active_action_id: None,
-            status_in_flight_gen: [None, None],
+            status_in_flight: [None, None],
             status_poll_timer: Timer::default(),
             boot_elapsed_timer: Timer::default(),
             ui_weak: None,
@@ -1152,6 +1154,9 @@ impl AppController {
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_hero_metrics(&ui);
                     c.sync_cost_estimator(&ui);
+                    if c.cloud_synced {
+                        c.request_status_poll();
+                    }
                 }
             });
         }
@@ -1693,6 +1698,9 @@ impl AppController {
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_hero_metrics(&ui);
                     c.sync_cost_estimator(&ui);
+                    if c.cloud_synced {
+                        c.request_status_poll();
+                    }
                 }
             });
         }
@@ -2333,33 +2341,46 @@ impl AppController {
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                target,
                 status: st,
             } => {
                 let slot = provider.to_index() as usize;
-                if self.status_in_flight_gen[slot] == Some(generation) {
-                    self.status_in_flight_gen[slot] = None;
+                if self.status_in_flight[slot].as_ref() == Some(&(generation, target.clone())) {
+                    self.status_in_flight[slot] = None;
                 }
-                // Discard stale status responses from an older provider generation.
-                if !self.is_current_provider_event(provider, generation) {
+                // Discard stale status responses from an older provider generation or target VM.
+                if !self.is_current_provider_event(provider, generation)
+                    || self.active_status_target_key() != target
+                {
                     return logs_dirty;
                 }
+                if let Some(ref target_name) = target {
+                    self.apply_status_to_selected_vm(provider, target_name, &st);
+                }
+                self.status_target = target;
                 self.status = st;
                 self.status_synced = true;
                 self.update_running_since_for_active_target(ui);
                 self.maybe_finish_cloud_sync(ui);
+                if self.status_target.is_some() {
+                    self.sync_multi_vm_and_inventory(ui);
+                }
                 self.sync_hero_metrics(ui);
                 self.schedule_status_poll_timer();
             }
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target,
                 error,
             } => {
                 let slot = provider.to_index() as usize;
-                if self.status_in_flight_gen[slot] == Some(generation) {
-                    self.status_in_flight_gen[slot] = None;
+                if self.status_in_flight[slot].as_ref() == Some(&(generation, target.clone())) {
+                    self.status_in_flight[slot] = None;
                 }
-                if !self.is_current_provider_event(provider, generation) {
+                if !self.is_current_provider_event(provider, generation)
+                    || self.active_status_target_key() != target
+                {
                     return logs_dirty;
                 }
                 let msg = format!("{} status sync failed: {error}", provider.short_label());
@@ -2961,6 +2982,7 @@ impl AppController {
         self.provider_generation = self.provider_generation.wrapping_add(1);
         self.selected_vm_name = None;
         self.status = BoxStatus::default();
+        self.status_target = None;
         self.stop_session_timer();
         self.quota_report = None;
         self.cloud_synced = false;
@@ -3106,17 +3128,87 @@ impl AppController {
         self.save_all_settings_with_action(ui, PostSaveAction::CreateOrStartBox);
     }
 
+    fn active_status_target_key(&self) -> Option<String> {
+        let target = self.active_vm_target();
+        if target.is_selected {
+            Some(target.name)
+        } else {
+            None
+        }
+    }
+
+    fn build_status_poll_args(&self) -> (Vec<String>, Option<String>) {
+        let target = self.active_vm_target();
+        let mut args = vec![
+            self.provider.as_str().to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        let target_id = if target.is_selected {
+            self.append_target_flags(&mut args, &target);
+            Some(target.name)
+        } else {
+            None
+        };
+        (args, target_id)
+    }
+
+    fn apply_status_to_selected_vm(
+        &mut self,
+        provider: Provider,
+        target_name: &str,
+        st: &BoxStatus,
+    ) {
+        let instances = match provider {
+            Provider::Gcp => self.gcp_disc.as_mut().map(|d| &mut d.instances),
+            Provider::Aws => self.aws_disc.as_mut().map(|d| &mut d.instances),
+        };
+        let Some(instances) = instances else {
+            return;
+        };
+        let Some(vm) = instances.iter_mut().find(|v| {
+            v.name == target_name
+                || (provider == Provider::Aws
+                    && !st.instance_id.is_empty()
+                    && v.instance_id == st.instance_id)
+        }) else {
+            return;
+        };
+        if !st.state.is_empty() {
+            vm.status = st.state.clone();
+        } else if !st.exists {
+            vm.status = "NOT_FOUND".to_string();
+        }
+        vm.external_ip = st.external_ip.clone();
+        if provider == Provider::Gcp && !st.zone.is_empty() {
+            vm.zone = st.zone.clone();
+        }
+        if !st.machine_type.is_empty() {
+            vm.machine_type = st.machine_type.clone();
+        }
+    }
+
+    fn status_matches_selected_vm(&self, vm: &CloudVmInfo) -> bool {
+        if let Some(target_name) = self.status_target.as_deref() {
+            return target_name == vm.name;
+        }
+        (!self.status.name.is_empty() && self.status.name == vm.name)
+            || vm.name == self.configured_vm_name()
+    }
+
     fn request_status_poll(&mut self) {
         if !self.backend_ok {
             return;
         }
         let slot = self.provider.to_index() as usize;
-        if self.status_in_flight_gen[slot] == Some(self.provider_generation) {
+        let (args, target) = self.build_status_poll_args();
+        let gen = self.provider_generation;
+        let in_flight_key = (gen, target.clone());
+        if self.status_in_flight[slot].as_ref() == Some(&in_flight_key) {
             return;
         }
-        let gen = self.provider_generation;
-        self.status_in_flight_gen[slot] = Some(gen);
-        backend::fetch_status(self.tx.clone(), self.provider, gen);
+        self.status_in_flight[slot] = Some(in_flight_key);
+        backend::fetch_status(self.tx.clone(), self.provider, gen, target, args);
     }
 
     /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
@@ -4689,8 +4781,9 @@ impl AppController {
         if self.active_vm_is_running() {
             let target = self.active_vm_target();
             let matches_default_status = !target.is_selected
+                || self.status_target.as_deref() == Some(target.name.as_str())
                 || (!self.status.name.is_empty() && target.name == self.status.name)
-                || target.name == self.configured_vm_name();
+                || (self.status_target.is_none() && target.name == self.configured_vm_name());
             let parsed_unix = if matches_default_status {
                 parse_rfc3339_to_unix_secs(&self.status.last_start_time)
             } else {
@@ -4924,12 +5017,14 @@ impl AppController {
                 let hr_usd = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
                 state.set_vm_spot_rate(self.format_rate(hr_usd).into());
                 state.set_vm_public_ip(vm.external_ip.clone().into());
-                let ts_ip = if vm.name == self.configured_vm_name() {
+                let status_matches = self.status_matches_selected_vm(vm);
+                let ts_ip = if status_matches {
                     self.status.tailscale_ip.clone()
                 } else {
                     String::new()
                 };
                 state.set_vm_tailscale_ip(ts_ip.into());
+                state.set_sunshine_ready(running && status_matches && self.status.sunshine_ready);
                 self.sync_session_timer(ui, true);
                 return;
             }
@@ -8349,6 +8444,201 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn build_status_poll_args_scopes_selected_gcp_and_aws_targets() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Gcp;
+        ctrl.config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.gcp_disc = Some(GcpDiscovery {
+            instances: vec![
+                CloudVmInfo {
+                    name: "cloudrig-box".into(),
+                    zone: "asia-southeast1-a".into(),
+                    status: "RUNNING".into(),
+                    ..Default::default()
+                },
+                CloudVmInfo {
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    status: "RUNNING".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Default (.env) target omits explicit target flags
+        let (default_args, default_target) = ctrl.build_status_poll_args();
+        assert_eq!(default_args, vec!["gcp", "status", "--json"]);
+        assert_eq!(default_target, None);
+
+        // Selected secondary GCP VM passes --name and --zone
+        ctrl.selected_vm_name = Some("cloudrig-dev-l4".into());
+        let (gcp_args, gcp_target) = ctrl.build_status_poll_args();
+        assert_eq!(
+            gcp_args,
+            vec![
+                "gcp",
+                "status",
+                "--json",
+                "--name",
+                "cloudrig-dev-l4",
+                "--zone",
+                "asia-southeast1-b",
+            ]
+        );
+        assert_eq!(gcp_target.as_deref(), Some("cloudrig-dev-l4"));
+
+        // Selected secondary AWS VM passes --instance-id
+        ctrl.provider = Provider::Aws;
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-2".into(),
+                zone: "ap-southeast-1".into(),
+                instance_id: "i-0secondary1234567".into(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-aws-2".into());
+        let (aws_args, aws_target) = ctrl.build_status_poll_args();
+        assert_eq!(
+            aws_args,
+            vec![
+                "aws",
+                "status",
+                "--json",
+                "--instance-id",
+                "i-0secondary1234567",
+            ]
+        );
+        assert_eq!(aws_target.as_deref(), Some("cloudrig-aws-2"));
+    }
+
+    #[test]
+    fn status_loaded_refreshes_selected_secondary_vm_and_discards_stale_target() {
+        run_on_ui_thread(|| {
+            let ui = AppWindow::new().expect("create headless AppWindow");
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status_synced = true;
+            ctrl.discovery_synced = true;
+            ctrl.config
+                .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![
+                    CloudVmInfo {
+                        name: "cloudrig-box".into(),
+                        zone: "asia-southeast1-a".into(),
+                        status: "TERMINATED".into(),
+                        machine_type: "n1-standard-4".into(),
+                        external_ip: "".into(),
+                        ..Default::default()
+                    },
+                    CloudVmInfo {
+                        name: "cloudrig-dev-l4".into(),
+                        zone: "asia-southeast1-b".into(),
+                        status: "STAGING".into(),
+                        machine_type: "g2-standard-4".into(),
+                        external_ip: "".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            ctrl.selected_vm_name = Some("cloudrig-dev-l4".into());
+
+            // Stale StatusLoaded for the default primary VM must be discarded
+            let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                target: None,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-box".into(),
+                    state: "RUNNING".into(),
+                    external_ip: "34.1.1.1".into(),
+                    tailscale_ip: "100.64.0.1".into(),
+                    sunshine_ready: true,
+                    ..Default::default()
+                },
+            });
+            ctrl.poll_events(&ui);
+
+            let dev_before = ctrl
+                .gcp_disc
+                .as_ref()
+                .unwrap()
+                .instances
+                .iter()
+                .find(|v| v.name == "cloudrig-dev-l4")
+                .unwrap();
+            assert_eq!(dev_before.status, "STAGING");
+            assert_eq!(dev_before.external_ip, "");
+
+            // Fresh targeted StatusLoaded for cloudrig-dev-l4 updates snapshot and Home hero metrics
+            let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                target: Some("cloudrig-dev-l4".into()),
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-dev-l4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    state: "RUNNING".into(),
+                    machine_type: "g2-standard-4".into(),
+                    external_ip: "34.87.99.2".into(),
+                    tailscale_ip: String::new(),
+                    sunshine_ready: true,
+                    ..Default::default()
+                },
+            });
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_vm_state().as_str(), "RUNNING");
+            assert!(state.get_vm_running());
+            assert_eq!(state.get_vm_public_ip().as_str(), "34.87.99.2");
+            assert_eq!(state.get_vm_tailscale_ip().as_str(), "");
+            assert!(state.get_sunshine_ready());
+
+            // Switching selected VM before another stale response arrives discards that response
+            ctrl.selected_vm_name = Some("cloudrig-box".into());
+            ctrl.sync_hero_metrics(&ui);
+            let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                target: Some("cloudrig-dev-l4".into()),
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-dev-l4".into(),
+                    state: "TERMINATED".into(),
+                    external_ip: String::new(),
+                    sunshine_ready: false,
+                    ..Default::default()
+                },
+            });
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_vm_state().as_str(), "TERMINATED");
+            let dev_after = ctrl
+                .gcp_disc
+                .as_ref()
+                .unwrap()
+                .instances
+                .iter()
+                .find(|v| v.name == "cloudrig-dev-l4")
+                .unwrap();
+            assert_eq!(
+                dev_after.status, "RUNNING",
+                "stale response for previously selected VM must be discarded"
+            );
+        });
+    }
+
+    #[test]
     fn res_preset_index_roundtrip_includes_auto_and_custom() {
         assert_eq!(AppController::res_preset_from_index(0), Some("auto"));
         assert_eq!(AppController::res_preset_from_index(1), Some("1280x720"));
@@ -8671,6 +8961,7 @@ exit /b 0\r\n",
         let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
             provider: ctrl.provider,
             generation: ctrl.provider_generation,
+            target: None,
             status: BoxStatus {
                 exists: true,
                 state: "RUNNING".into(),
