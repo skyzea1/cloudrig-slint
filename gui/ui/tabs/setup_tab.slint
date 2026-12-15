@@ -122,6 +122,9 @@ export component SetupTab inherits VerticalLayout {
                         text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
                             ? "Installing... \{AppState.dep-install-percent}%"
                             : (d.broken ? "Reinstall" : "Install (winget)");
+                        accessible-name: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                            ? "Installing... \{AppState.dep-install-percent}% (\{d.name})"
+                            : (d.broken ? "Reinstall \{d.name}" : "Install (winget) \{d.name}");
                         variant: d.broken ? "primary" : "secondary";
                         compact: true;
                         enabled: !AppState.busy && !AppState.dep-installing;
@@ -246,6 +249,7 @@ export component SetupTab inherits VerticalLayout {
 
             ActionButton {
                 text: AppState.show-tailscale-key ? "Hide" : "Show";
+                accessible-name: AppState.show-tailscale-key ? "Hide Tailscale Auth Key" : "Show Tailscale Auth Key";
                 compact: true;
                 clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
             }

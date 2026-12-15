@@ -98,6 +98,7 @@ export component ConfigTab inherits VerticalLayout {
 
                     ActionButton {
                         text: "Browse...";
+                        accessible-name: "Browse... Service Account JSON";
                         compact: true;
                         clicked => { AppLogic.browse-gcp-credentials(); }
                     }
@@ -286,6 +287,7 @@ export component ConfigTab inherits VerticalLayout {
 
                     ActionButton {
                         text: AppState.show-win-password ? "Hide" : "Show";
+                        accessible-name: AppState.show-win-password ? "Hide Windows Admin Password" : "Show Windows Admin Password";
                         compact: true;
                         clicked => { AppState.show-win-password = !AppState.show-win-password; }
                     }
@@ -400,6 +402,7 @@ export component ConfigTab inherits VerticalLayout {
 
                     ActionButton {
                         text: AppState.show-tailscale-key ? "Hide" : "Show";
+                        accessible-name: AppState.show-tailscale-key ? "Hide Tailscale Auth Key" : "Show Tailscale Auth Key";
                         compact: true;
                         clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
                     }
@@ -594,6 +597,7 @@ export component ConfigTab inherits VerticalLayout {
 
                 ActionButton {
                     text: AppState.show-github-token ? "Hide" : "Show";
+                    accessible-name: AppState.show-github-token ? "Hide GitHub Token" : "Show GitHub Token";
                     compact: true;
                     clicked => { AppState.show-github-token = !AppState.show-github-token; }
                 }
@@ -840,6 +844,9 @@ export component ConfigTab inherits VerticalLayout {
                             text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
                                 ? "Installing... \{AppState.dep-install-percent}%"
                                 : (d.broken ? "Reinstall" : "Install (winget)");
+                            accessible-name: (AppState.dep-installing && AppState.dep-installing-name == d.name)
+                                ? "Installing... \{AppState.dep-install-percent}% (\{d.name})"
+                                : (d.broken ? "Reinstall \{d.name}" : "Install (winget) \{d.name}");
                             variant: d.broken ? "primary" : "secondary";
                             compact: true;
                             enabled: !AppState.busy && !AppState.dep-installing;

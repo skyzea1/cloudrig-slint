@@ -595,6 +595,7 @@ export component HomeTab inherits VerticalLayout {
                 }
                 ActionButton {
                     text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
+                    accessible-name: AppState.own-host != "" ? "Edit Own PC settings" : "Configure Own PC";
                     compact: true;
                     clicked => {
                         AppState.config-section = 0;
