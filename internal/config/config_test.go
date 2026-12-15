@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -314,15 +313,7 @@ func TestGeneratePasswordAndEnsureCredentials(t *testing.T) {
 		t.Fatalf("expected distinct strong passwords, got sun=%q win=%q", sunPass, winPass)
 	}
 
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(envPath)
-		if err != nil {
-			t.Fatalf("stat saved .env: %v", err)
-		}
-		if mode := info.Mode().Perm(); mode != 0o600 {
-			t.Fatalf("expected .env mode 0600, got %o", mode)
-		}
-	}
+	assertOwnerOnlyPermissions(t, envPath)
 
 	// Reloading preserves generated credentials without regenerating.
 	reloaded := Load(envPath)
@@ -501,45 +492,30 @@ func TestLoadEnforcesValidationFromFileAndEnv(t *testing.T) {
 }
 
 func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix file mode check is not applicable on Windows")
-	}
-
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 
-	// Pre-create a loose 0644 .env file to ensure Save tightens it to 0600.
+	// Pre-create a loose .env file to ensure Save tightens it to owner-only permissions.
 	if err := os.WriteFile(envPath, []byte("SUNSHINE_PASS=old\n"), 0o644); err != nil {
 		t.Fatalf("seed loose .env: %v", err)
 	}
-	if err := os.Chmod(envPath, 0o644); err != nil {
-		t.Fatalf("chmod loose .env: %v", err)
-	}
+	makeLoosePermissions(t, envPath)
 
-	// Pre-create a predictable .env.tmp symlink pointing to a decoy file.
+	// Pre-create a predictable .env.tmp target pointing to (or containing) a decoy file.
 	decoyPath := filepath.Join(dir, "decoy.txt")
 	if err := os.WriteFile(decoyPath, []byte("untouched"), 0o644); err != nil {
 		t.Fatalf("write decoy: %v", err)
 	}
-	tmpLink := envPath + ".tmp"
-	if err := os.Symlink(decoyPath, tmpLink); err != nil {
-		t.Fatalf("create symlink %s: %v", tmpLink, err)
-	}
+	checkPath := createPredictableTmpTarget(t, envPath, decoyPath)
 
 	env := Load(envPath)
 	if err := env.Set("SUNSHINE_PASS", "MARKER_SECRET"); err != nil {
 		t.Fatalf("env.Set failed: %v", err)
 	}
 
-	info, err := os.Stat(envPath)
-	if err != nil {
-		t.Fatalf("stat .env: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected .env mode 0600, got %04o", perm)
-	}
+	assertOwnerOnlyPermissions(t, envPath)
 
-	decoyData, err := os.ReadFile(decoyPath)
+	decoyData, err := os.ReadFile(checkPath)
 	if err != nil {
 		t.Fatalf("read decoy: %v", err)
 	}
@@ -552,17 +528,9 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 	if err := os.WriteFile(loosePath, []byte("SECRET=1\n"), 0o644); err != nil {
 		t.Fatalf("write fallback.env: %v", err)
 	}
-	if err := os.Chmod(loosePath, 0o644); err != nil {
-		t.Fatalf("chmod fallback.env: %v", err)
-	}
+	makeLoosePermissions(t, loosePath)
 	if err := restrictFilePath(loosePath); err != nil {
 		t.Fatalf("restrictFilePath failed: %v", err)
 	}
-	fbInfo, err := os.Stat(loosePath)
-	if err != nil {
-		t.Fatalf("stat fallback.env: %v", err)
-	}
-	if perm := fbInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
-	}
+	assertOwnerOnlyPermissions(t, loosePath)
 }
