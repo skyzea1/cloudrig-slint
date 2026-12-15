@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { Card, DisclosureSection, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -372,58 +372,43 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // Compact Inset Box: VM Configuration Summary
-        if !AppState.boot-wait-active : Rectangle {
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
-            vertical-stretch: 0;
+        // Collapsible One-Line Preview: VM Configuration Summary
+        if !AppState.boot-wait-active : DisclosureSection {
+            title: "VM Configuration Summary";
+            summary: "\{AppState.spec-os-text} · \{AppState.spec-storage-text}";
+            expanded <=> AppState.home-spec-expanded;
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+            HorizontalLayout {
+                spacing: Theme.space-lg;
 
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: "VM CONFIGURATION SUMMARY";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                        letter-spacing: 0.6px;
-                        vertical-alignment: center;
-                    }
-                    ActionButton {
-                        text: "Configure VM";
-                        compact: true;
-                        clicked => {
-                            AppState.machine-wizard-step = 0;
-                            AppLogic.request-tab-switch(2);
-                        }
-                    }
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                    Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
                 }
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                    Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
+                    Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+                }
+            }
 
-                HorizontalLayout {
-                    spacing: Theme.space-lg;
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text { text: "OS"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
-                        Text { text: AppState.spec-os-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
-                    }
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text { text: "Storage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
-                        Text { text: AppState.spec-storage-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
-                    }
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        Text { text: "Stream"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 600; }
-                        Text { text: AppState.spec-stream-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    text: "Configure VM";
+                    compact: true;
+                    clicked => {
+                        AppState.machine-wizard-step = 0;
+                        AppLogic.request-tab-switch(2);
                     }
                 }
             }

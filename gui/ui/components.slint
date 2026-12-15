@@ -1040,3 +1040,140 @@ export component AccessibleToast inherits Rectangle {
         }
     }
 }
+
+export component DisclosureSection inherits Rectangle {
+    in property <string> title;
+    in property <string> summary: "";
+    in property <string> badge: "";
+    in property <color> badge-accent: Theme.accent-sky;
+    in property <color> badge-bg: Theme.accent-sky-soft;
+    in-out property <bool> expanded: false;
+    in property <bool> force-expanded: false;
+    in property <color> surface: Theme.bg-input;
+    out property <bool> has-focus: fs.has-focus;
+
+    property <bool> is-expanded: root.expanded || root.force-expanded;
+
+    forward-focus: fs;
+
+    background: root.surface;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-md;
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        spacing: 0px;
+        alignment: start;
+
+        Rectangle {
+            min-height: 40px;
+            vertical-stretch: 0;
+            background: ta.has-hover ? Theme.bg-hover : transparent;
+            border-radius: Theme.radius-md;
+
+            animate background { duration: 150ms; easing: ease-out; }
+
+            accessible-role: button;
+            accessible-label: root.title;
+            accessible-description: root.summary != ""
+                ? (root.is-expanded ? "Expanded — \{root.summary}" : "Collapsed — \{root.summary}")
+                : (root.is-expanded ? "Expanded" : "Collapsed");
+            accessible-action-default => {
+                root.expanded = !root.expanded;
+            }
+
+            fs := FocusScope {
+                x: 0px;
+                width: 0px;
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == Key.Space) {
+                        root.expanded = !root.expanded;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            FocusRing {
+                active: fs.has-focus;
+                radius: parent.border-radius;
+            }
+
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.expanded = !root.expanded;
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        accessible-role: none;
+                        text: root.is-expanded ? "▾" : "▸";
+                        color: Theme.accent-sky;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        width: 14px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        accessible-role: none;
+                        text: root.title;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    if root.summary != "" : Text {
+                        accessible-role: none;
+                        text: root.summary;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                if root.badge != "" : StatusPill {
+                    text: root.badge;
+                    accent: root.badge-accent;
+                    bg: root.badge-bg;
+                }
+            }
+        }
+
+        if root.is-expanded : Divider { }
+
+        Rectangle {
+            clip: true;
+            visible: root.is-expanded;
+            height: root.is-expanded ? body-layout.preferred-height : 0px;
+            vertical-stretch: 0;
+
+            body-layout := VerticalLayout {
+                width: 100%;
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+                alignment: start;
+
+                @children
+            }
+        }
+    }
+}

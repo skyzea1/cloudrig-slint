@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, DisclosureSection, SectionHeading, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -87,19 +87,44 @@ export component ConfigTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: Theme.space-md;
 
-                LabeledLineEdit {
-                    label: "Service Account JSON";
-                    hint: "GCP key file with Compute Admin role (avoids needing gcloud CLI).";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "C:\\path\\to\\service-account.json";
-                    text <=> AppState.gcp-credentials-file;
-                    edited => { AppState.gcp-dirty = true; }
+                // Service Account JSON (read-only status; canonical onboarding in Setup)
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        horizontal-stretch: 1;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: 220px;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: "Service Account JSON"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                            Text { text: "Managed in Setup tab (Compute Admin key)."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        }
+
+                        StatusPill {
+                            text: AppState.gcp-credentials-file != "" ? "✓ Configured" : "Needs Setup";
+                            accent: AppState.gcp-credentials-file != "" ? Theme.accent-green : Theme.accent-amber;
+                            bg: AppState.gcp-credentials-file != "" ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                        }
+
+                        Text {
+                            text: AppState.gcp-credentials-file != "" ? AppState.gcp-credentials-file : "No service account key selected";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
 
                     ActionButton {
-                        text: "Browse...";
+                        text: "Edit in Setup";
                         compact: true;
-                        clicked => { AppLogic.browse-gcp-credentials(); }
+                        clicked => { AppLogic.request-tab-switch(1); }
                     }
                 }
                 LabeledLineEdit {
@@ -128,32 +153,40 @@ export component ConfigTab inherits VerticalLayout {
                     current-index <=> AppState.gcp-network-tier-index;
                     selected => { AppState.gcp-dirty = true; }
                 }
-                if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
-                    label: "Windows Custom Image";
-                    hint: "Optional pre-baked GCP image; leave blank for automated setup.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)";
-                    text <=> AppState.gcp-custom-image;
-                    edited => { AppState.gcp-dirty = true; }
-                }
-                if AppState.vm-os-mode-index == 1 : HorizontalLayout {
-                    spacing: Theme.space-md;
-                    alignment: start;
 
-                    VerticalLayout {
-                        width: 220px;
-                        spacing: 2px;
-                        alignment: center;
-                        Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
-                        Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                if AppState.vm-os-mode-index == 1 : DisclosureSection {
+                    title: "Advanced GCP Windows Options";
+                    summary: "\{AppState.gcp-custom-image != "" ? "Custom image: " + AppState.gcp-custom-image : "Automated image"} · \{AppState.gcp-vws-gpu ? "vWS GRID enabled" : "vWS GRID off"}";
+                    expanded <=> AppState.config-gcp-advanced-expanded;
+                    force-expanded: AppState.gcp-dirty || AppState.update-status-level == "error";
+
+                    LabeledLineEdit {
+                        label: "Windows Custom Image";
+                        hint: "Optional pre-baked GCP image; leave blank for automated setup.";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        placeholder-text: "Optional pre-baked GCP image (leave empty for automated setup)";
+                        text <=> AppState.gcp-custom-image;
+                        edited => { AppState.gcp-dirty = true; }
                     }
-                    CheckBox {
-                        height: 28px;
-                        text: "Enable vWS GPU license";
-                        accessible-description: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
-                        checked <=> AppState.gcp-vws-gpu;
-                        toggled => { AppState.gcp-dirty = true; }
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: 220px;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: "NVIDIA vWS (GRID)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                            Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        }
+                        CheckBox {
+                            height: 28px;
+                            text: "Enable vWS GPU license";
+                            accessible-description: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
+                            checked <=> AppState.gcp-vws-gpu;
+                            toggled => { AppState.gcp-dirty = true; }
+                        }
                     }
                 }
             }
@@ -172,7 +205,7 @@ export component ConfigTab inherits VerticalLayout {
                     spacing: 2px;
                     SectionHeading { text: "Amazon Web Services (AWS)"; level: 3; }
                     Text {
-                        text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential setup.";
+                        text: "EC2 Spot GPU instance naming, optional Windows AMI, and AWS CLI credential status.";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         wrap: word-wrap;
@@ -197,6 +230,38 @@ export component ConfigTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: Theme.space-md;
 
+                // AWS Credentials (read-only status; canonical onboarding in Setup)
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        horizontal-stretch: 1;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: 220px;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: "AWS CLI Credentials"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                            Text { text: "Managed in Setup tab via `aws configure`."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        }
+
+                        StatusPill {
+                            text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
+                            accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
+                            bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                        }
+                    }
+
+                    ActionButton {
+                        text: "Edit in Setup";
+                        compact: true;
+                        clicked => { AppLogic.request-tab-switch(1); }
+                    }
+                }
+
                 LabeledLineEdit {
                     label: "EC2 Instance Name";
                     hint: "Name tag used to find and manage your EC2 gaming VM.";
@@ -205,153 +270,27 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.aws-instance-name;
                     edited => { AppState.aws-dirty = true; }
                 }
-                if AppState.vm-os-mode-index == 1 : LabeledLineEdit {
-                    label: "Windows Custom AMI";
-                    hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)";
-                    text <=> AppState.aws-windows-ami;
-                    edited => { AppState.aws-dirty = true; }
-                }
-            }
 
-            HorizontalLayout {
-                alignment: start;
-                spacing: Theme.space-sm;
+                if AppState.vm-os-mode-index == 1 : DisclosureSection {
+                    title: "Advanced AWS Windows Options";
+                    summary: AppState.aws-windows-ami != "" ? "Custom AMI: \{AppState.aws-windows-ami}" : "Automated Windows 11 Pro setup";
+                    expanded <=> AppState.config-aws-advanced-expanded;
+                    force-expanded: AppState.aws-dirty || AppState.update-status-level == "error";
 
-                ActionButton {
-                    text: "Run `aws configure` in Terminal";
-                    compact: true;
-                    clicked => { AppLogic.run-aws-configure(); }
-                }
-            }
-        }
-
-        // Windows 11 Pro (Automated Setup) Card
-        if AppState.vm-os-mode-index == 1 : Card {
-            accessible-title: "Windows 11 Pro (Automated Setup)";
-
-            HorizontalLayout {
-                alignment: space-between;
-                spacing: Theme.space-sm;
-
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Windows 11 Pro (Automated Setup)"; level: 3; }
-                    Text {
-                        text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.windows-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
-                }
-            }
-
-            VerticalLayout {
-                spacing: Theme.space-md;
-
-                LabeledLineEdit {
-                    label: "Custom Windows Image URL (optional)";
-                    hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
-                    text <=> AppState.win-dd-image-url;
-                    edited => { AppState.windows-dirty = true; }
-                }
-                LabeledLineEdit {
-                    label: "Windows Admin Password";
-                    hint: "Windows Administrator login password (defaults to your Sunshine password).";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "Defaults to your Sunshine password if empty";
-                    input-type: AppState.show-win-password ? InputType.text : InputType.password;
-                    text <=> AppState.win-password;
-                    edited => { AppState.windows-dirty = true; }
-
-                    ActionButton {
-                        text: AppState.show-win-password ? "Hide" : "Show";
-                        compact: true;
-                        clicked => { AppState.show-win-password = !AppState.show-win-password; }
+                    LabeledLineEdit {
+                        label: "Windows Custom AMI";
+                        hint: "Optional pre-baked AMI ID (ami-...); blank uses automated setup.";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        placeholder-text: "Optional pre-baked AMI (leave empty for automated setup)";
+                        text <=> AppState.aws-windows-ami;
+                        edited => { AppState.aws-dirty = true; }
                     }
                 }
             }
         }
 
-        // Own PC Card
-        Card {
-            accessible-title: "Own PC / Home Server ($0.00/hr Streaming)";
-
-            HorizontalLayout {
-                alignment: space-between;
-                spacing: Theme.space-sm;
-
-                VerticalLayout {
-                    spacing: 2px;
-                    SectionHeading { text: "Own PC / Home Server ($0.00/hr Streaming)"; level: 3; }
-                    Text {
-                        text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        wrap: word-wrap;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.own-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    if !AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") : StatusPill {
-                        text: "✓ Saved";
-                        accent: Theme.accent-green;
-                        bg: Theme.accent-green-soft;
-                    }
-                }
-            }
-
-            VerticalLayout {
-                spacing: Theme.space-md;
-
-                LabeledLineEdit {
-                    label: "Own PC Host / IP";
-                    hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "192.168.1.50 or my-pc.ts.net";
-                    text <=> AppState.own-host;
-                    edited => { AppState.own-dirty = true; }
-                }
-                LabeledLineEdit {
-                    label: "Wake-on-LAN MAC";
-                    hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
-                    text <=> AppState.own-mac;
-                    edited => { AppState.own-dirty = true; }
-                }
-            }
-        }
-
-        // Tailscale & Moonlight Card
+        // Tailscale & Moonlight Card (core streaming presets expanded by default)
         Card {
             accessible-title: "Tailscale & Moonlight Streaming";
 
@@ -388,30 +327,44 @@ export component ConfigTab inherits VerticalLayout {
             VerticalLayout {
                 spacing: Theme.space-md;
 
-                LabeledLineEdit {
-                    label: "Tailscale Auth Key";
-                    hint: "Reusable auth key so your cloud VM joins your tailnet automatically.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "tskey-auth-...";
-                    input-type: AppState.show-tailscale-key ? InputType.text : InputType.password;
-                    text <=> AppState.tailscale-auth-key;
-                    edited => { AppState.streaming-dirty = true; }
+                // Tailscale Auth Key (read-only status; canonical onboarding in Setup)
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        horizontal-stretch: 1;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: 220px;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: "Tailscale Auth Key"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                            Text { text: "Managed in Setup tab for automatic tailnet join."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        }
+
+                        StatusPill {
+                            text: AppState.tailscale-auth-key != AppState.saved-tailscale-auth-key ? "Unsaved"
+                                : AppState.saved-tailscale-auth-key != "" ? "✓ Saved"
+                                : "Missing";
+                            accent: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
+                                ? Theme.accent-green
+                                : Theme.accent-amber;
+                            bg: (AppState.tailscale-auth-key == AppState.saved-tailscale-auth-key && AppState.saved-tailscale-auth-key != "")
+                                ? Theme.accent-green-soft
+                                : Theme.accent-amber-soft;
+                        }
+                    }
 
                     ActionButton {
-                        text: AppState.show-tailscale-key ? "Hide" : "Show";
+                        text: "Edit in Setup";
                         compact: true;
-                        clicked => { AppState.show-tailscale-key = !AppState.show-tailscale-key; }
+                        clicked => { AppLogic.request-tab-switch(1); }
                     }
                 }
-                LabeledLineEdit {
-                    label: "Tailscale Hostname";
-                    hint: "Device name your cloud VM advertises on your Tailscale network.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    text <=> AppState.tailscale-hostname;
-                    edited => { AppState.streaming-dirty = true; }
-                }
+
                 LabeledComboBox {
                     label: "Resolution";
                     hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
@@ -498,82 +451,171 @@ export component ConfigTab inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                 }
-                LabeledComboBox {
-                    label: "Display Mode";
-                    hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    model: ["fullscreen", "borderless", "windowed"];
-                    current-index <=> AppState.display-mode-index;
-                    selected => { AppState.streaming-dirty = true; }
-                }
-                LabeledComboBox {
-                    label: "Video Codec";
-                    hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    model: ["auto", "H.264", "HEVC", "AV1"];
-                    current-index <=> AppState.video-codec-index;
-                    selected => { AppState.streaming-dirty = true; }
-                }
-                HorizontalLayout {
-                    spacing: Theme.space-md;
-                    alignment: start;
 
-                    VerticalLayout {
-                        width: 220px;
-                        spacing: 2px;
-                        alignment: center;
-                        Text { text: "Performance Overlay"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
-                        Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                DisclosureSection {
+                    title: "Advanced Streaming & Tailscale Options";
+                    summary: "\{AppState.tailscale-hostname} · \{AppState.display-mode-index == 0 ? "Fullscreen" : AppState.display-mode-index == 1 ? "Borderless" : "Windowed"} · \{AppState.video-codec-index == 0 ? "Auto codec" : AppState.video-codec-index == 1 ? "H.264" : AppState.video-codec-index == 2 ? "HEVC" : "AV1"}\{AppState.game-perf-overlay ? " · HUD On" : ""}";
+                    expanded <=> AppState.config-streaming-advanced-expanded;
+                    force-expanded: AppState.streaming-dirty || AppState.update-status-level == "error";
+
+                    LabeledLineEdit {
+                        label: "Tailscale Hostname";
+                        hint: "Device name your cloud VM advertises on your Tailscale network.";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        text <=> AppState.tailscale-hostname;
+                        edited => { AppState.streaming-dirty = true; }
                     }
-                    CheckBox {
-                        height: 28px;
-                        text: "Show FPS / latency / packet-loss HUD";
-                        accessible-description: "Displays live decode latency, FPS, and packet loss in Moonlight.";
-                        checked <=> AppState.game-perf-overlay;
-                        toggled => { AppState.streaming-dirty = true; }
+                    LabeledComboBox {
+                        label: "Display Mode";
+                        hint: "Fullscreen gives lowest latency; borderless allows fast Alt-Tab.";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        model: ["fullscreen", "borderless", "windowed"];
+                        current-index <=> AppState.display-mode-index;
+                        selected => { AppState.streaming-dirty = true; }
+                    }
+                    LabeledComboBox {
+                        label: "Video Codec";
+                        hint: "AV1/HEVC look sharper at lower bitrates (AV1 needs L4/Ada GPU).";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        model: ["auto", "H.264", "HEVC", "AV1"];
+                        current-index <=> AppState.video-codec-index;
+                        selected => { AppState.streaming-dirty = true; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: 220px;
+                            spacing: 2px;
+                            alignment: center;
+                            Text { text: "Performance Overlay"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                            Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
+                        }
+                        CheckBox {
+                            height: 28px;
+                            text: "Show FPS / latency / packet-loss HUD";
+                            accessible-description: "Displays live decode latency, FPS, and packet loss in Moonlight.";
+                            checked <=> AppState.game-perf-overlay;
+                            toggled => { AppState.streaming-dirty = true; }
+                        }
                     }
                 }
             }
         }
 
-        // GitHub Token Card (with live inline verification status)
-        Card {
-            accessible-title: "GitHub Token (Private Repo 1-Click Updates)";
+        // Optional: Windows 11 Pro (Automated Setup)
+        if AppState.vm-os-mode-index == 1 : DisclosureSection {
+            title: "Windows 11 Pro (Automated Setup)";
+            surface: Theme.bg-card;
+            summary: "\{AppState.win-dd-image-url != "" ? "Custom image URL" : "Official Windows 11 Pro"} · \{AppState.win-password != "" ? "Custom password" : "Default password"}";
+            badge: AppState.windows-dirty ? "● Unsaved"
+                : (!AppState.windows-dirty && (AppState.last-saved-section == "windows" || AppState.last-saved-section == "all") ? "✓ Saved" : "");
+            badge-accent: AppState.windows-dirty ? Theme.accent-amber : Theme.accent-green;
+            badge-bg: AppState.windows-dirty ? Theme.accent-amber-soft : Theme.accent-green-soft;
+            expanded <=> AppState.config-windows-expanded;
+            force-expanded: AppState.windows-dirty || AppState.update-status-level == "error";
 
-            HorizontalLayout {
-                alignment: space-between;
-                spacing: Theme.space-sm;
+            Text {
+                text: "Converts a free Ubuntu 22.04 VM into Windows 11 Pro with NVIDIA GRID, Virtual Display, audio, DirectX, Tailscale, Sunshine & Steam.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
 
-                SectionHeading {
-                    text: "GitHub Token (Private Repo 1-Click Updates)";
-                    level: 3;
-                }
+            LabeledLineEdit {
+                label: "Custom Windows Image URL (optional)";
+                hint: "Direct image URL (.raw, .vhd, .gz, .xz, .zst); leave blank for official Windows 11 Pro.";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                placeholder-text: "https://.../win11pro.raw.gz (optional — leave empty for official Windows 11 Pro)";
+                text <=> AppState.win-dd-image-url;
+                edited => { AppState.windows-dirty = true; }
+            }
+            LabeledLineEdit {
+                label: "Windows Admin Password";
+                hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                placeholder-text: "Defaults to your Sunshine password if empty";
+                input-type: AppState.show-win-password ? InputType.text : InputType.password;
+                text <=> AppState.win-password;
+                edited => { AppState.windows-dirty = true; }
 
-                HorizontalLayout {
-                    spacing: 6px;
-                    if AppState.github-dirty : StatusPill {
-                        text: "● Unsaved";
-                        accent: Theme.accent-amber;
-                        bg: Theme.accent-amber-soft;
-                    }
-                    StatusPill {
-                        text: AppState.update-status-level == "ok" ? "Connected"
-                            : AppState.update-status-level == "error" ? "Auth Error"
-                            : AppState.update-status-level == "warn" ? "Token Needed"
-                            : "Checking...";
-                        accent: AppState.update-status-level == "ok" ? Theme.accent-green
-                            : AppState.update-status-level == "error" ? Theme.accent-red
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber
-                            : Theme.accent-sky;
-                        bg: AppState.update-status-level == "ok" ? Theme.accent-green-soft
-                            : AppState.update-status-level == "error" ? Theme.accent-red-soft
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
-                            : Theme.accent-sky-soft;
-                    }
+                ActionButton {
+                    text: AppState.show-win-password ? "Hide" : "Show";
+                    compact: true;
+                    clicked => { AppState.show-win-password = !AppState.show-win-password; }
                 }
             }
+        }
+
+        // Optional: Own PC / Home Server
+        DisclosureSection {
+            title: "Own PC / Home Server ($0.00/hr Streaming)";
+            surface: Theme.bg-card;
+            summary: AppState.own-host != ""
+                ? (AppState.own-mac != "" ? "\{AppState.own-host} · WoL configured" : AppState.own-host)
+                : "Not configured";
+            badge: AppState.own-dirty ? "● Unsaved"
+                : (!AppState.own-dirty && (AppState.last-saved-section == "own" || AppState.last-saved-section == "all") ? "✓ Saved" : "");
+            badge-accent: AppState.own-dirty ? Theme.accent-amber : Theme.accent-green;
+            badge-bg: AppState.own-dirty ? Theme.accent-amber-soft : Theme.accent-green-soft;
+            expanded <=> AppState.config-own-pc-expanded;
+            force-expanded: AppState.own-dirty || AppState.update-status-level == "error";
+
+            Text {
+                text: "Stream directly from your home gaming PC running Sunshine with zero cloud hourly charges.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+
+            LabeledLineEdit {
+                label: "Own PC Host / IP";
+                hint: "LAN IP or Tailscale MagicDNS name of your home Sunshine PC.";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                placeholder-text: "192.168.1.50 or my-pc.ts.net";
+                text <=> AppState.own-host;
+                edited => { AppState.own-dirty = true; }
+            }
+            LabeledLineEdit {
+                label: "Wake-on-LAN MAC";
+                hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
+                label-width: 220px;
+                label-color: Theme.text-primary;
+                placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                text <=> AppState.own-mac;
+                edited => { AppState.own-dirty = true; }
+            }
+        }
+
+        // Optional: GitHub Token (Private Repo 1-Click Updates)
+        DisclosureSection {
+            title: "GitHub Token (Private Repo 1-Click Updates)";
+            surface: Theme.bg-card;
+            summary: AppState.update-status-text;
+            badge: AppState.github-dirty ? "● Unsaved"
+                : AppState.update-status-level == "ok" ? "Connected"
+                : AppState.update-status-level == "error" ? "Auth Error"
+                : AppState.update-status-level == "warn" ? "Token Needed"
+                : "Checking...";
+            badge-accent: AppState.github-dirty ? Theme.accent-amber
+                : AppState.update-status-level == "ok" ? Theme.accent-green
+                : AppState.update-status-level == "error" ? Theme.accent-red
+                : AppState.update-status-level == "warn" ? Theme.accent-amber
+                : Theme.accent-sky;
+            badge-bg: AppState.github-dirty ? Theme.accent-amber-soft
+                : AppState.update-status-level == "ok" ? Theme.accent-green-soft
+                : AppState.update-status-level == "error" ? Theme.accent-red-soft
+                : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
+                : Theme.accent-sky-soft;
+            expanded <=> AppState.config-github-expanded;
+            force-expanded: AppState.github-dirty || AppState.update-status-level == "error";
 
             Text {
                 text: "Optional fine-grained GitHub PAT with Contents: Read access on skyzea1/cloudrig-slint for private release downloads.";
@@ -616,22 +658,20 @@ export component ConfigTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
-        // Notifications & Accessibility Card
-        Card {
-            accessible-title: "Notifications & Accessibility";
 
-            VerticalLayout {
-                spacing: 2px;
-                SectionHeading {
-                    text: "Notifications & Accessibility";
-                    level: 3;
-                }
-                Text {
-                    text: "Control how long success toast notifications stay visible. Error notifications always remain until dismissed.";
-                    color: Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    wrap: word-wrap;
-                }
+        // Optional: Notifications & Accessibility
+        DisclosureSection {
+            title: "Notifications & Accessibility";
+            surface: Theme.bg-card;
+            summary: "Toast auto-dismiss: \{AppState.toast-timeout-index == 0 ? "4s (Default)" : AppState.toast-timeout-index == 1 ? "10s" : AppState.toast-timeout-index == 2 ? "20s" : "Off (Manual)"}";
+            expanded <=> AppState.config-notifications-expanded;
+            force-expanded: AppState.update-status-level == "error";
+
+            Text {
+                text: "Control how long success toast notifications stay visible. Error notifications always remain until dismissed.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
 
             LabeledComboBox {
@@ -748,105 +788,42 @@ export component ConfigTab inherits VerticalLayout {
             }
         }
 
+        // Compact Windows Dependencies readiness summary (canonical table in Setup)
         Card {
             accessible-title: "Windows Dependencies";
 
             HorizontalLayout {
                 alignment: space-between;
-                SectionHeading {
-                    text: "Windows Dependencies";
-                    level: 3;
+                spacing: Theme.space-sm;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    SectionHeading {
+                        text: "Windows Dependencies";
+                        level: 3;
+                    }
+                    StatusPill {
+                        text: AppState.deps-status-text;
+                        accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
+                        bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
                 }
+
                 ActionButton {
-                    text: "Recheck";
+                    text: "Manage Tools in Setup";
                     compact: true;
-                    enabled: AppState.backend-ok && !AppState.dep-installing;
-                    clicked => { AppLogic.recheck-deps(); }
+                    clicked => { AppLogic.request-tab-switch(1); }
                 }
             }
 
-            if AppState.dep-installing : VerticalLayout {
-                spacing: 6px;
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "\{AppState.dep-install-percent}%";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                    }
-                }
-
-                ProgressBar {
-                    height: 8px;
-                    border-radius: 4px;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    progress: AppState.dep-install-progress;
-                    percent: AppState.dep-install-percent;
-                    label: AppState.dep-install-text != "" ? AppState.dep-install-text : "Installing \{AppState.dep-installing-name}";
-                }
-            }
-
-            DataTable {
-                label: "Windows Dependencies";
-                description: "Columns: Tool, Status, Location / Notes, Action";
-                row-count: AppState.dep-rows.length;
-
-                HorizontalLayout {
-                    padding: 6px;
-                    spacing: 8px;
-                    Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
-                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
-                    Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
-                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
-                }
-
-                for d[idx] in AppState.dep-rows : DataTableRow {
-                    row-index: idx;
-                    row-padding: 6px;
-                    row-label: "Tool: \{d.name}, Status: \{d.broken ? "Broken" : d.installed ? "Installed" : "Missing"}";
-                    row-description: "Location / Notes: \{d.detail}, Action: \{((!d.installed || d.broken) && d.winget-id != "") ? (d.broken ? "Reinstall" : "Install (winget)") : "None"}";
-
-                    Text { text: d.name; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; width: 130px; vertical-alignment: center; }
-                    HorizontalLayout {
-                        width: 90px;
-                        alignment: start;
-                        StatusPill {
-                            text: d.broken ? "Broken" : d.installed ? "Installed" : "Missing";
-                            accent: d.broken ? Theme.accent-red : d.installed ? Theme.accent-green : Theme.accent-amber;
-                            bg: d.broken ? Theme.accent-red-soft : d.installed ? Theme.accent-green-soft : Theme.accent-amber-soft;
-                        }
-                    }
-                    Text {
-                        text: d.detail;
-                        color: d.broken ? Theme.accent-red : Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    HorizontalLayout {
-                        width: 130px;
-                        alignment: end;
-                        if (!d.installed || d.broken) && d.winget-id != "" : ActionButton {
-                            text: (AppState.dep-installing && AppState.dep-installing-name == d.name)
-                                ? "Installing... \{AppState.dep-install-percent}%"
-                                : (d.broken ? "Reinstall" : "Install (winget)");
-                            variant: d.broken ? "primary" : "secondary";
-                            compact: true;
-                            enabled: !AppState.busy && !AppState.dep-installing;
-                            clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
-                        }
-                    }
-                }
+            Text {
+                text: "Moonlight, Tailscale, and other local Windows dependencies are checked and installed from the Setup tab.";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
             }
         }
     }

@@ -1,7 +1,6 @@
-import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, DisclosureSection, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -147,23 +146,37 @@ export component MachineTab inherits VerticalLayout {
                     background: Theme.border-subtle;
                 }
 
-                // Row 2: Total & usage profile
+                // Row 2: Total, usage profile & jump to Spending tab
                 HorizontalLayout {
                     spacing: Theme.space-sm;
                     alignment: space-between;
 
-                    Text {
-                        text: "Est. Monthly: \{AppState.monthly-total-text}";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-sm;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        alignment: start;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: "Est. Monthly: \{AppState.monthly-total-text}";
+                            color: Theme.accent-sky;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "Based on \{Math.round(AppState.hours-per-week)} hrs/wk \{AppState.monthly-hours-label}";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
                     }
-                    Text {
-                        text: "Based on \{Math.round(AppState.hours-per-week)} hrs/wk \{AppState.monthly-hours-label}";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        vertical-alignment: center;
+
+                    ActionButton {
+                        text: "Full Breakdown";
+                        compact: true;
+                        clicked => { AppLogic.request-tab-switch(4); }
                     }
                 }
             }
@@ -241,19 +254,48 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // Windows 11 Pro optional custom image URL & driver summary
+        // Windows 11 Pro read-only image status & driver summary (canonical editor in Config)
         if AppState.vm-os-mode-index == 1 : VerticalLayout {
             spacing: 6px;
 
-            LabeledLineEdit {
-                label: "Custom Image URL:";
-                accessible-name-override: "Custom Image URL";
-                hint: "Optional — leave empty to install official Windows 11 Pro automatically.";
-                show-hint: false;
-                label-width: 146px;
-                placeholder-text: "Optional — leave empty to install official Windows 11 Pro automatically";
-                text <=> AppState.win-dd-image-url;
-                edited => { AppState.windows-dirty = true; }
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        text: "Windows Image:";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        width: 110px;
+                    }
+                    Text {
+                        text: AppState.win-dd-image-url != ""
+                            ? "Custom URL: \{AppState.win-dd-image-url}"
+                            : "Official Windows 11 Pro (Automated Setup)";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                ActionButton {
+                    text: "Edit in Config";
+                    compact: true;
+                    clicked => {
+                        AppState.config-section = 0;
+                        AppState.config-windows-expanded = true;
+                        AppLogic.request-tab-switch(5);
+                    }
+                }
             }
 
             Text {
@@ -264,91 +306,100 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // Storage Tier Selector (maps to provider disk SKUs in .env)
-        if AppState.provider-index == 0 : LabeledComboBox {
-            label: "Storage Tier:";
-            accessible-name-override: "Storage Tier";
-            hint: "Choose the GCP persistent disk tier for your gaming VM.";
-            show-hint: false;
-            label-width: 110px;
-            input-width: 360px;
-            enabled: !AppState.busy && AppState.backend-ok;
-            model: AppState.gcp-disk-type-options;
-            current-index <=> AppState.gcp-disk-type-index;
-            selected => { AppLogic.select-disk-type(self.current-index); }
-        }
+        // Collapsible Storage Tier & Disk Sizing
+        DisclosureSection {
+            title: "Storage Tier & Disk Sizing";
+            summary: AppState.provider-index == 0
+                ? "\{AppState.gcp-disk-type-index == 0 ? "Balanced SSD" : AppState.gcp-disk-type-index == 1 ? "Fast SSD" : "Budget HDD"}, \{AppState.gcp-disk-gb} GB + \{AppState.gcp-games-disk-gb} GB"
+                : "\{AppState.aws-disk-type-index == 0 ? "General Purpose SSD" : AppState.aws-disk-type-index == 1 ? "Standard SSD" : "High-Speed IOPS SSD"}, \{AppState.aws-disk-gb} GB + \{AppState.aws-games-disk-gb} GB";
+            expanded <=> AppState.machine-storage-expanded;
 
-        if AppState.provider-index == 1 : LabeledComboBox {
-            label: "Storage Tier:";
-            accessible-name-override: "Storage Tier";
-            hint: "Choose the AWS EBS volume tier for your gaming VM.";
-            show-hint: false;
-            label-width: 110px;
-            input-width: 360px;
-            enabled: !AppState.busy && AppState.backend-ok;
-            model: AppState.aws-disk-type-options;
-            current-index <=> AppState.aws-disk-type-index;
-            selected => { AppLogic.select-disk-type(self.current-index); }
-        }
-
-        // Disk Capacity Inputs
-        if AppState.provider-index == 0 : HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-
-            LabeledLineEdit {
-                label: "Boot Disk (GB):";
-                accessible-name-override: "Boot Disk (GB)";
-                hint: "Boot disk size in gigabytes.";
+            // Storage Tier Selector (maps to provider disk SKUs in .env)
+            if AppState.provider-index == 0 : LabeledComboBox {
+                label: "Storage Tier:";
+                accessible-name-override: "Storage Tier";
+                hint: "Choose the GCP persistent disk tier for your gaming VM.";
                 show-hint: false;
                 label-width: 110px;
-                input-width: 84px;
-                text <=> AppState.gcp-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
+                input-width: 360px;
+                enabled: !AppState.busy && AppState.backend-ok;
+                model: AppState.gcp-disk-type-options;
+                current-index <=> AppState.gcp-disk-type-index;
+                selected => { AppLogic.select-disk-type(self.current-index); }
             }
 
-            LabeledLineEdit {
-                label: "Persistent Games Disk (GB):";
-                accessible-name-override: "Persistent Games Disk (GB)";
-                hint: "Separate persistent games disk size in gigabytes, or 0 for a single disk.";
-                show-hint: false;
-                label-font-weight: 400;
-                row-spacing: Theme.space-sm;
-                input-width: 84px;
-                text <=> AppState.gcp-games-disk-gb;
-                edited => { AppState.gcp-dirty = true; }
-
-                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
-            }
-        }
-
-        if AppState.provider-index == 1 : HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-
-            LabeledLineEdit {
-                label: "Root EBS (GB):";
-                accessible-name-override: "Root EBS (GB)";
-                hint: "Root AWS EBS volume size in gigabytes.";
+            if AppState.provider-index == 1 : LabeledComboBox {
+                label: "Storage Tier:";
+                accessible-name-override: "Storage Tier";
+                hint: "Choose the AWS EBS volume tier for your gaming VM.";
                 show-hint: false;
                 label-width: 110px;
-                input-width: 84px;
-                text <=> AppState.aws-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+                input-width: 360px;
+                enabled: !AppState.busy && AppState.backend-ok;
+                model: AppState.aws-disk-type-options;
+                current-index <=> AppState.aws-disk-type-index;
+                selected => { AppLogic.select-disk-type(self.current-index); }
             }
 
-            LabeledLineEdit {
-                label: "Persistent Games EBS (GB):";
-                accessible-name-override: "Persistent Games EBS (GB)";
-                hint: "Separate persistent AWS EBS games volume size in gigabytes, or 0 for a single disk.";
-                show-hint: false;
-                label-font-weight: 400;
-                row-spacing: Theme.space-sm;
-                input-width: 84px;
-                text <=> AppState.aws-games-disk-gb;
-                edited => { AppState.aws-dirty = true; }
+            // Disk Capacity Inputs
+            if AppState.provider-index == 0 : HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
 
-                Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                LabeledLineEdit {
+                    label: "Boot Disk (GB):";
+                    accessible-name-override: "Boot Disk (GB)";
+                    hint: "Boot disk size in gigabytes.";
+                    show-hint: false;
+                    label-width: 110px;
+                    input-width: 84px;
+                    text <=> AppState.gcp-disk-gb;
+                    edited => { AppState.gcp-dirty = true; }
+                }
+
+                LabeledLineEdit {
+                    label: "Persistent Games Disk (GB):";
+                    accessible-name-override: "Persistent Games Disk (GB)";
+                    hint: "Separate persistent games disk size in gigabytes, or 0 for a single disk.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    text <=> AppState.gcp-games-disk-gb;
+                    edited => { AppState.gcp-dirty = true; }
+
+                    Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                }
+            }
+
+            if AppState.provider-index == 1 : HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                LabeledLineEdit {
+                    label: "Root EBS (GB):";
+                    accessible-name-override: "Root EBS (GB)";
+                    hint: "Root AWS EBS volume size in gigabytes.";
+                    show-hint: false;
+                    label-width: 110px;
+                    input-width: 84px;
+                    text <=> AppState.aws-disk-gb;
+                    edited => { AppState.aws-dirty = true; }
+                }
+
+                LabeledLineEdit {
+                    label: "Persistent Games EBS (GB):";
+                    accessible-name-override: "Persistent Games EBS (GB)";
+                    hint: "Separate persistent AWS EBS games volume size in gigabytes, or 0 for a single disk.";
+                    show-hint: false;
+                    label-font-weight: 400;
+                    row-spacing: Theme.space-sm;
+                    input-width: 84px;
+                    text <=> AppState.aws-games-disk-gb;
+                    edited => { AppState.aws-dirty = true; }
+
+                    Text { text: "(0 = single disk)"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                }
             }
         }
 
@@ -441,72 +492,94 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // GCP Network Tier
+        // GCP Network Tier (read-only summary; canonical editor in Config)
         if AppState.provider-index == 0 : HorizontalLayout {
             spacing: Theme.space-md;
-            alignment: start;
+            alignment: space-between;
 
-            Text {
-                text: "Network Tier:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                horizontal-stretch: 1;
+                alignment: start;
+
+                Text {
+                    text: "Network Tier:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    width: 110px;
+                }
+
+                StatusPill {
+                    text: AppState.gcp-network-tier-index == 0 ? "STANDARD" : "PREMIUM";
+                    accent: AppState.gcp-network-tier-index == 0 ? Theme.accent-green : Theme.accent-sky;
+                    bg: AppState.gcp-network-tier-index == 0 ? Theme.accent-green-soft : Theme.accent-sky-soft;
+                }
+
+                Text {
+                    text: AppState.gcp-network-tier-index == 0
+                        ? "200 GiB/mo free internet egress"
+                        : "Lowest latency Google backbone routing";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
             }
 
-            Rectangle {
-                height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
-
-                HorizontalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    SegmentedOption {
-                        text: "STANDARD (200 GiB/mo free)";
-                        active: AppState.gcp-network-tier-index == 0;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 0;
-                            AppLogic.save-all-settings();
-                        }
-                    }
-                    SegmentedOption {
-                        text: "PREMIUM (Lowest latency)";
-                        active: AppState.gcp-network-tier-index == 1;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 1;
-                            AppLogic.save-all-settings();
-                        }
-                    }
+            ActionButton {
+                text: "Edit in Config";
+                compact: true;
+                clicked => {
+                    AppState.config-section = 0;
+                    AppLogic.request-tab-switch(5);
                 }
             }
         }
 
-        // Billing Guard Quick Toggle
+        // Billing Guard Status (read-only summary; canonical editor in Safety)
         HorizontalLayout {
             spacing: Theme.space-md;
-            alignment: start;
+            alignment: space-between;
 
-            Text {
-                text: "Billing Guard:";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                width: 110px;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                horizontal-stretch: 1;
+                alignment: start;
+
+                Text {
+                    text: "Billing Guard:";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    width: 110px;
+                }
+
+                StatusPill {
+                    text: AppState.auto-stop-on-exit ? "Auto-Stop On" : "Auto-Stop Off";
+                    accent: AppState.auto-stop-on-exit ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.auto-stop-on-exit ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                }
+
+                Text {
+                    text: AppState.auto-stop-on-exit
+                        ? "Automatically stops VM when Moonlight exits"
+                        : "VM remains running after Moonlight exits";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
             }
 
-            CheckBox {
-                text: "Auto-Stop VM when Moonlight exits (recommended)";
-                enabled: !AppState.busy && AppState.backend-ok;
-                checked <=> AppState.auto-stop-on-exit;
-                toggled => { AppLogic.toggle-auto-stop(self.checked); }
+            ActionButton {
+                text: "Edit in Safety";
+                compact: true;
+                clicked => { AppLogic.request-tab-switch(3); }
             }
         }
 
@@ -684,74 +757,81 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        // Row 2: GPU Type + Number of GPUs Dropdowns + Category Pills (mirrors GCP Dashboard)
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: space-between;
+        // Collapsible GPU Type, Count & Vendor Filters
+        DisclosureSection {
+            title: "GPU Count & Vendor Filters";
+            summary: "\{AppState.gpu-type-options[AppState.selected-gpu-type-index]} · \{AppState.gpu-filter-index == 0 ? "All Vendors" : AppState.gpu-filter-index == 1 ? "NVIDIA" : "Other"}\{AppState.provider-index == 0 && AppState.selected-gpu-count-index >= 0 ? " · " + AppState.gpu-count-options[AppState.selected-gpu-count-index] : ""}";
+            badge: (AppState.gpu-filter-index != 0 || AppState.selected-gpu-type-index != 0 || AppState.selected-gpu-count-index > 0) ? "Filtered" : "";
+            expanded <=> AppState.machine-gpu-filters-expanded;
 
             HorizontalLayout {
                 spacing: Theme.space-md;
-                horizontal-stretch: 1;
+                alignment: space-between;
 
-                LabeledComboBox {
-                    stacked: true;
-                    horizontal-stretch: 2;
-                    label: "GPU type";
-                    hint: "GPU accelerator family for your cloud gaming VM.";
-                    show-hint: false;
-                    input-height: 36px;
-                    model: AppState.gpu-type-options;
-                    current-index <=> AppState.selected-gpu-type-index;
-                    selected => { AppLogic.select-gpu-type(self.current-index); }
-                }
-
-                if AppState.provider-index == 0 : LabeledComboBox {
-                    stacked: true;
+                HorizontalLayout {
+                    spacing: Theme.space-md;
                     horizontal-stretch: 1;
-                    label: "Number of GPUs";
-                    hint: "Number of GPU accelerators attached to the VM.";
-                    show-hint: false;
-                    input-height: 36px;
-                    model: AppState.gpu-count-options;
-                    current-index <=> AppState.selected-gpu-count-index;
-                    selected => { AppLogic.select-gpu-count(self.current-index); }
-                }
-            }
 
-            // Quick Category Filter Pills
-            VerticalLayout {
-                spacing: 4px;
-                Text {
-                    text: "Vendor Filter";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-xs;
-                    font-weight: 600;
-                }
-                Rectangle {
-                    height: 36px;
-                    vertical-stretch: 0;
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-sm;
+                    LabeledComboBox {
+                        stacked: true;
+                        horizontal-stretch: 2;
+                        label: "GPU type";
+                        hint: "GPU accelerator family for your cloud gaming VM.";
+                        show-hint: false;
+                        input-height: 36px;
+                        model: AppState.gpu-type-options;
+                        current-index <=> AppState.selected-gpu-type-index;
+                        selected => { AppLogic.select-gpu-type(self.current-index); }
+                    }
 
-                    HorizontalLayout {
-                        padding: 3px;
-                        spacing: 3px;
-                        SegmentedOption {
-                            text: "All";
-                            active: AppState.gpu-filter-index == 0;
-                            clicked => { AppLogic.select-gpu-filter(0); }
-                        }
-                        SegmentedOption {
-                            text: "NVIDIA";
-                            active: AppState.gpu-filter-index == 1;
-                            clicked => { AppLogic.select-gpu-filter(1); }
-                        }
-                        SegmentedOption {
-                            text: "Other";
-                            active: AppState.gpu-filter-index == 2;
-                            clicked => { AppLogic.select-gpu-filter(2); }
+                    if AppState.provider-index == 0 : LabeledComboBox {
+                        stacked: true;
+                        horizontal-stretch: 1;
+                        label: "Number of GPUs";
+                        hint: "Number of GPU accelerators attached to the VM.";
+                        show-hint: false;
+                        input-height: 36px;
+                        model: AppState.gpu-count-options;
+                        current-index <=> AppState.selected-gpu-count-index;
+                        selected => { AppLogic.select-gpu-count(self.current-index); }
+                    }
+                }
+
+                // Quick Category Filter Pills
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Vendor Filter";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    Rectangle {
+                        height: 36px;
+                        vertical-stretch: 0;
+                        background: Theme.bg-card;
+                        border-color: Theme.border-subtle;
+                        border-width: 1px;
+                        border-radius: Theme.radius-sm;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 3px;
+                            SegmentedOption {
+                                text: "All";
+                                active: AppState.gpu-filter-index == 0;
+                                clicked => { AppLogic.select-gpu-filter(0); }
+                            }
+                            SegmentedOption {
+                                text: "NVIDIA";
+                                active: AppState.gpu-filter-index == 1;
+                                clicked => { AppLogic.select-gpu-filter(1); }
+                            }
+                            SegmentedOption {
+                                text: "Other";
+                                active: AppState.gpu-filter-index == 2;
+                                clicked => { AppLogic.select-gpu-filter(2); }
+                            }
                         }
                     }
                 }
@@ -918,33 +998,6 @@ export component MachineTab inherits VerticalLayout {
                     Text { text: "Hardware / GPU: \{AppState.spec-machine-text}"; color: Theme.text-secondary; font-size: Theme.font-sm; horizontal-stretch: 1; wrap: word-wrap; }
                     Text { text: "Network & Stream: \{AppState.spec-stream-text}"; color: Theme.text-secondary; font-size: Theme.font-sm; horizontal-stretch: 1; wrap: word-wrap; }
                 }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-
-            MetricTile {
-                label: "GPU COMPUTE";
-                value: AppState.monthly-compute-text;
-                subtext: AppState.monthly-compute-sub;
-            }
-            MetricTile {
-                label: "PERSISTENT DISK";
-                value: AppState.monthly-disk-text;
-                subtext: AppState.monthly-disk-sub;
-            }
-            MetricTile {
-                label: "STREAM EGRESS";
-                value: AppState.monthly-egress-text;
-                subtext: AppState.monthly-egress-sub;
-                value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
-            }
-            MetricTile {
-                label: "EST. MONTHLY TOTAL";
-                value: AppState.monthly-total-text;
-                subtext: AppState.fx-rate-sub;
-                value-color: Theme.accent-sky;
             }
         }
 

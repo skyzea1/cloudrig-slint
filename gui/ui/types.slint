@@ -309,6 +309,18 @@ export global AppState {
     in-out property <float> dep-install-progress: 0.0;
     in-out property <int> dep-install-percent: 0;
     in-out property <string> dep-install-text: "";
+
+    // Session-scoped disclosure section expansion state (persists across tab switches)
+    in-out property <bool> home-spec-expanded: false;
+    in-out property <bool> machine-storage-expanded: false;
+    in-out property <bool> machine-gpu-filters-expanded: false;
+    in-out property <bool> config-gcp-advanced-expanded: false;
+    in-out property <bool> config-aws-advanced-expanded: false;
+    in-out property <bool> config-streaming-advanced-expanded: false;
+    in-out property <bool> config-windows-expanded: false;
+    in-out property <bool> config-own-pc-expanded: false;
+    in-out property <bool> config-github-expanded: false;
+    in-out property <bool> config-notifications-expanded: false;
 }
 
 export global AppLogic {
