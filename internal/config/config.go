@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -482,6 +483,11 @@ func validateKeySpecific(key, value string) string {
 		}
 		if !isValidHostOrIP(value) {
 			return "must be a valid hostname or IP address"
+		}
+	case "OWN_MAC":
+		hw, err := net.ParseMAC(value)
+		if err != nil || len(hw) != 6 {
+			return "must be a valid 6-byte Ethernet MAC address (e.g. AA:BB:CC:DD:EE:FF)"
 		}
 	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
 		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {

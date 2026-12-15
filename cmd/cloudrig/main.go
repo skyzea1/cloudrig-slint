@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -221,7 +222,57 @@ func resolveActiveHost(ctx context.Context, env *config.Env) string {
 	return ""
 }
 
+const (
+	defaultOwnWoLTimeout      = 60 * time.Second
+	defaultOwnWoLPollInterval = 2 * time.Second
+	defaultOwnWoLProbeTimeout = 1 * time.Second
+)
+
+type ownOpenDeps struct {
+	ResolveTailscaleIP func(ctx context.Context, hostname string) string
+	ProbeTCP           func(ctx context.Context, host, port string, timeout time.Duration) bool
+	SendWakeOnLAN      func(ctx context.Context, mac string) error
+	LaunchMoonlight    func(ctx context.Context, env *config.Env, target string, waitForExit bool) error
+	WakeTimeout        time.Duration
+	PollInterval       time.Duration
+	ProbeTimeout       time.Duration
+	Now                func() time.Time
+}
+
+func (d ownOpenDeps) withDefaults() ownOpenDeps {
+	if d.ResolveTailscaleIP == nil {
+		d.ResolveTailscaleIP = stream.ResolveTailscaleIP
+	}
+	if d.ProbeTCP == nil {
+		d.ProbeTCP = probeTCPContext
+	}
+	if d.SendWakeOnLAN == nil {
+		d.SendWakeOnLAN = stream.SendWakeOnLAN
+	}
+	if d.LaunchMoonlight == nil {
+		d.LaunchMoonlight = launchMoonlightForEnv
+	}
+	if d.WakeTimeout <= 0 {
+		d.WakeTimeout = defaultOwnWoLTimeout
+	}
+	if d.PollInterval <= 0 {
+		d.PollInterval = defaultOwnWoLPollInterval
+	}
+	if d.ProbeTimeout <= 0 {
+		d.ProbeTimeout = defaultOwnWoLProbeTimeout
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	return d
+}
+
 func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	return handleOwnWithDeps(ctx, env, args, out, ownOpenDeps{})
+}
+
+func handleOwnWithDeps(ctx context.Context, env *config.Env, args []string, out *output.Out, rawDeps ownOpenDeps) int {
+	deps := rawDeps.withDefaults()
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
@@ -235,7 +286,7 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
 		return 1
 	}
-	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
+	resolved := deps.ResolveTailscaleIP(ctx, rawHost)
 	target := rawHost
 	via := "direct"
 	if resolved != "" {
@@ -260,8 +311,17 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		fmt.Printf("Own PC %s -> %s (%s) | $0.00/hr\n", rawHost, target, via)
 		return 0
 	case "open", "start":
+		if mac := strings.TrimSpace(env.Get("OWN_MAC")); mac != "" {
+			if rc := wakeOwnHostAndWait(ctx, target, mac, out, deps); rc != 0 {
+				return rc
+			}
+		}
+		if ctx.Err() != nil {
+			out.Warn("Cancelled before launching Moonlight.")
+			return 130
+		}
 		out.Step("own-moonlight", fmt.Sprintf("Launching Moonlight -> %s (%s, zero cloud cost)", target, via))
-		if err := launchMoonlightForEnv(ctx, env, target, false); err != nil {
+		if err := deps.LaunchMoonlight(ctx, env, target, false); err != nil {
 			out.Fail(err)
 			return 1
 		}
@@ -270,6 +330,59 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	default:
 		out.Die("usage: cloudrig own [status|open]")
 		return 1
+	}
+}
+
+func wakeOwnHostAndWait(ctx context.Context, target, mac string, out *output.Out, deps ownOpenDeps) int {
+	if ctx.Err() != nil {
+		out.Warn("Cancelled while checking Own PC status.")
+		return 130
+	}
+	if deps.ProbeTCP(ctx, target, "47989", deps.ProbeTimeout) {
+		return 0
+	}
+	if ctx.Err() != nil {
+		out.Warn("Cancelled while checking Own PC status.")
+		return 130
+	}
+
+	out.Step("own-wol", fmt.Sprintf("Sending Wake-on-LAN packet to %s (%s)...", target, mac))
+	if err := deps.SendWakeOnLAN(ctx, mac); err != nil {
+		if ctx.Err() != nil {
+			out.Warn("Cancelled while sending Wake-on-LAN packet.")
+			return 130
+		}
+		out.Warn(fmt.Sprintf("Wake-on-LAN failed: %v — launching Moonlight anyway.", err))
+		return 0
+	}
+
+	deadline := deps.Now().Add(deps.WakeTimeout)
+	for {
+		if ctx.Err() != nil {
+			out.Warn("Cancelled while waiting for Own PC to wake.")
+			return 130
+		}
+		now := deps.Now()
+		if !now.Before(deadline) {
+			out.Warn(fmt.Sprintf("Own PC did not respond on %s:47989 within %ds after Wake-on-LAN — launching Moonlight anyway.", target, int(deps.WakeTimeout.Seconds())))
+			return 0
+		}
+		sleepDur := deps.PollInterval
+		if remaining := deadline.Sub(now); remaining < sleepDur {
+			sleepDur = remaining
+		}
+		if err := sleepWithContext(ctx, sleepDur); err != nil {
+			out.Warn("Cancelled while waiting for Own PC to wake.")
+			return 130
+		}
+		if deps.ProbeTCP(ctx, target, "47989", deps.ProbeTimeout) {
+			out.OK("own-wol", fmt.Sprintf("Own PC is awake (Sunshine ready on %s:47989)", target))
+			return 0
+		}
+		if ctx.Err() != nil {
+			out.Warn("Cancelled while waiting for Own PC to wake.")
+			return 130
+		}
 	}
 }
 

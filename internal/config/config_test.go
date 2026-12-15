@@ -566,3 +566,46 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
 	}
 }
+
+func TestValidateOwnMAC(t *testing.T) {
+	validMACs := []string{
+		"",
+		"AA:BB:CC:DD:EE:FF",
+		"aa:bb:cc:dd:ee:ff",
+		"00-11-22-33-44-55",
+		"aabb.ccdd.eeff",
+	}
+	for _, mac := range validMACs {
+		if msg := Validate("OWN_MAC", mac); msg != "" {
+			t.Errorf("expected OWN_MAC=%q valid, got %q", mac, msg)
+		}
+	}
+
+	invalidMACs := []string{
+		"   ",
+		"not-a-mac",
+		"AA:BB:CC:DD:EE",
+		"AA:BB:CC:DD:EE:GG",
+		"00:11:22:33:44:55:66:77",
+		"00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33",
+		"-AA:BB:CC:DD:EE:FF",
+		" AA:BB:CC:DD:EE:FF ",
+	}
+	for _, mac := range invalidMACs {
+		if msg := Validate("OWN_MAC", mac); msg == "" {
+			t.Errorf("expected OWN_MAC=%q rejected, got empty message", mac)
+		}
+	}
+
+	tmp := filepath.Join(t.TempDir(), ".env")
+	env := Load(tmp)
+	if err := env.Set("OWN_MAC", "invalid-mac"); err == nil {
+		t.Fatalf("expected env.Set to reject malformed OWN_MAC")
+	}
+	if err := env.Set("OWN_MAC", "AA:BB:CC:DD:EE:FF"); err != nil {
+		t.Fatalf("expected env.Set to accept valid OWN_MAC, got %v", err)
+	}
+	if err := env.Set("OWN_MAC", ""); err != nil {
+		t.Fatalf("expected env.Set to accept empty OWN_MAC, got %v", err)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -893,4 +894,200 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
 		}
 	}
+}
+
+func TestHandleOwnOpenWakeOnLAN(t *testing.T) {
+	t.Run("empty OWN_MAC skips Wake-on-LAN and launches immediately", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+			"OWN_MAC":  "",
+		}}
+		var stderr bytes.Buffer
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &stderr, JSON: true}
+
+		var probed, wolCalled, launched bool
+		rc := handleOwnWithDeps(context.Background(), env, []string{"open"}, out, ownOpenDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			ProbeTCP: func(context.Context, string, string, time.Duration) bool {
+				probed = true
+				return false
+			},
+			SendWakeOnLAN: func(context.Context, string) error {
+				wolCalled = true
+				return nil
+			},
+			LaunchMoonlight: func(_ context.Context, _ *config.Env, target string, waitForExit bool) error {
+				launched = true
+				if target != "192.168.1.50" || waitForExit {
+					t.Errorf("unexpected launch args: target=%q waitForExit=%v", target, waitForExit)
+				}
+				return nil
+			},
+		})
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if probed || wolCalled || !launched {
+			t.Fatalf("probed=%v wolCalled=%v launched=%v, want false/false/true", probed, wolCalled, launched)
+		}
+	})
+
+	t.Run("already awake host skips Wake-on-LAN and launches immediately", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+			"OWN_MAC":  "AA:BB:CC:DD:EE:FF",
+		}}
+		var stderr bytes.Buffer
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &stderr, JSON: true}
+
+		var probeCount int
+		var wolCalled, launched bool
+		rc := handleOwnWithDeps(context.Background(), env, []string{"open"}, out, ownOpenDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				probeCount++
+				if host != "192.168.1.50" || port != "47989" {
+					t.Errorf("unexpected probe target %s:%s", host, port)
+				}
+				return true
+			},
+			SendWakeOnLAN: func(context.Context, string) error {
+				wolCalled = true
+				return nil
+			},
+			LaunchMoonlight: func(context.Context, *config.Env, string, bool) error {
+				launched = true
+				return nil
+			},
+		})
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0", rc)
+		}
+		if probeCount != 1 || wolCalled || !launched {
+			t.Fatalf("probeCount=%d wolCalled=%v launched=%v, want 1/false/true", probeCount, wolCalled, launched)
+		}
+		if strings.Contains(stderr.String(), "own-wol") {
+			t.Fatalf("did not expect own-wol step for already-awake host, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("offline host sends Wake-on-LAN and polls until Sunshine responds", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+			"OWN_MAC":  "AA:BB:CC:DD:EE:FF",
+		}}
+		var stderr bytes.Buffer
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &stderr, JSON: true}
+
+		var probeCount int
+		var wolMAC string
+		var launched bool
+		rc := handleOwnWithDeps(context.Background(), env, []string{"open"}, out, ownOpenDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			ProbeTCP: func(context.Context, string, string, time.Duration) bool {
+				probeCount++
+				return probeCount >= 3 // offline on initial probe + first poll, awake on second poll
+			},
+			SendWakeOnLAN: func(_ context.Context, mac string) error {
+				wolMAC = mac
+				return nil
+			},
+			LaunchMoonlight: func(context.Context, *config.Env, string, bool) error {
+				launched = true
+				return nil
+			},
+			WakeTimeout:  2 * time.Second,
+			PollInterval: 5 * time.Millisecond,
+			ProbeTimeout: 5 * time.Millisecond,
+		})
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if wolMAC != "AA:BB:CC:DD:EE:FF" {
+			t.Fatalf("wolMAC = %q, want AA:BB:CC:DD:EE:FF", wolMAC)
+		}
+		if probeCount != 3 || !launched {
+			t.Fatalf("probeCount=%d launched=%v, want 3/true", probeCount, launched)
+		}
+		logOut := stderr.String()
+		if !strings.Contains(logOut, `"id":"own-wol","state":"running"`) {
+			t.Fatalf("expected own-wol running step in stderr, got: %s", logOut)
+		}
+		if !strings.Contains(logOut, `"id":"own-wol","state":"ok"`) {
+			t.Fatalf("expected own-wol ok step in stderr, got: %s", logOut)
+		}
+	})
+
+	t.Run("wake timeout logs warning and still launches Moonlight", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+			"OWN_MAC":  "AA:BB:CC:DD:EE:FF",
+		}}
+		var stderr bytes.Buffer
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &stderr, JSON: true}
+
+		var wolCalled, launched bool
+		rc := handleOwnWithDeps(context.Background(), env, []string{"open"}, out, ownOpenDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			ProbeTCP:           func(context.Context, string, string, time.Duration) bool { return false },
+			SendWakeOnLAN: func(context.Context, string) error {
+				wolCalled = true
+				return nil
+			},
+			LaunchMoonlight: func(context.Context, *config.Env, string, bool) error {
+				launched = true
+				return nil
+			},
+			WakeTimeout:  30 * time.Millisecond,
+			PollInterval: 10 * time.Millisecond,
+			ProbeTimeout: 5 * time.Millisecond,
+		})
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0 (stderr=%s)", rc, stderr.String())
+		}
+		if !wolCalled || !launched {
+			t.Fatalf("wolCalled=%v launched=%v, want true/true", wolCalled, launched)
+		}
+		if !strings.Contains(stderr.String(), `"t":"warn"`) {
+			t.Fatalf("expected warn event on timeout fallback, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("context cancellation during wake wait aborts with exit code 130", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "192.168.1.50",
+			"OWN_MAC":  "AA:BB:CC:DD:EE:FF",
+		}}
+		var stderr bytes.Buffer
+		out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &stderr, JSON: true}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var launched bool
+		rc := handleOwnWithDeps(ctx, env, []string{"open"}, out, ownOpenDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			ProbeTCP:           func(context.Context, string, string, time.Duration) bool { return false },
+			SendWakeOnLAN: func(context.Context, string) error {
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					cancel()
+				}()
+				return nil
+			},
+			LaunchMoonlight: func(context.Context, *config.Env, string, bool) error {
+				launched = true
+				return nil
+			},
+			WakeTimeout:  5 * time.Second,
+			PollInterval: 500 * time.Millisecond,
+			ProbeTimeout: 5 * time.Millisecond,
+		})
+		if rc != 130 {
+			t.Fatalf("rc = %d, want 130 (stderr=%s)", rc, stderr.String())
+		}
+		if launched {
+			t.Fatalf("expected Moonlight not to launch when context cancels")
+		}
+	})
 }
