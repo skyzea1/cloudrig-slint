@@ -164,6 +164,14 @@ component UnsavedChangesModal inherits Rectangle {
 
 export component AppWindow inherits Window {
     in property <image> window-icon;
+    private property <length> logs-viewport-y-state: 0px;
+    private property <length> logs-visible-height-state: 0px;
+    private property <length> logs-viewport-height-state: 0px;
+    private property <bool> logs-list-has-focus-state: false;
+    out property <length> logs-viewport-y: root.logs-viewport-y-state;
+    out property <length> logs-visible-height: root.logs-visible-height-state;
+    out property <length> logs-viewport-height: root.logs-viewport-height-state;
+    out property <bool> logs-list-has-focus: root.logs-list-has-focus-state;
     function restore-focus-after-unsaved-modal() {
         if (AppState.active-tab == 0) {
             nav-home.focus-nav();
@@ -533,6 +541,16 @@ export component AppWindow inherits Window {
 
                 LogsTab {
                     vertical-stretch: 1;
+                    init => {
+                        root.logs-viewport-y-state = self.logs-viewport-y;
+                        root.logs-visible-height-state = self.logs-visible-height;
+                        root.logs-viewport-height-state = self.logs-viewport-height;
+                        root.logs-list-has-focus-state = self.logs-list-has-focus;
+                    }
+                    changed logs-viewport-y => { root.logs-viewport-y-state = self.logs-viewport-y; }
+                    changed logs-visible-height => { root.logs-visible-height-state = self.logs-visible-height; }
+                    changed logs-viewport-height => { root.logs-viewport-height-state = self.logs-viewport-height; }
+                    changed logs-list-has-focus => { root.logs-list-has-focus-state = self.logs-list-has-focus; }
                 }
             }
 
