@@ -900,7 +900,7 @@ export component ConfigSaveBar inherits Rectangle {
             ActionButton {
                 text: "Save Changes";
                 variant: "primary";
-                enabled: !AppState.busy;
+                enabled: !AppState.busy && !(AppState.active-tab == 3 && AppState.safety-has-errors);
                 clicked => { AppLogic.save-all-settings(); }
             }
         }

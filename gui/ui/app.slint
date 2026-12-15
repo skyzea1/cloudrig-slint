@@ -536,15 +536,15 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Sticky Unified Save / Discard Bar for ConfigTab
-            if AppState.active-tab == 5 && AppState.has-unsaved-changes : ConfigSaveBar { }
+            // Sticky Unified Save / Discard Bar for SafetyTab and ConfigTab
+            if (AppState.active-tab == 3 || AppState.active-tab == 5) && AppState.has-unsaved-changes : ConfigSaveBar { }
         }
     }
 
     // Floating Save / Feedback Toast Notification (bottom-right)
     if AppState.toast-visible : AccessibleToast {
         x: root.width - self.width - 24px;
-        y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
+        y: root.height - self.height - (((AppState.active-tab == 3 || AppState.active-tab == 5) && AppState.has-unsaved-changes) ? 74px : 24px);
         message: AppState.toast-text;
         ok: AppState.toast-ok;
         dismiss => { AppLogic.dismiss-toast(); }
