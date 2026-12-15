@@ -1,4 +1,5 @@
 use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -392,18 +393,115 @@ pub fn open_url(url: &str) {
     }
 }
 
+const WINGET_LOG_RING_CAP: usize = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WingetExitOutcome {
+    Installed,
+    AlreadyInstalled,
+    RebootRequired,
+    Cancelled,
+    PackageNotFound,
+    Failed { code: Option<u32> },
+}
+
+fn classify_winget_exit_code(code: Option<i32>) -> WingetExitOutcome {
+    let Some(raw) = code else {
+        return WingetExitOutcome::Failed { code: None };
+    };
+    match raw as u32 {
+        0 => WingetExitOutcome::Installed,
+        // APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE / PACKAGE_ALREADY_INSTALLED
+        0x8A15_002B | 0x8A15_0011 => WingetExitOutcome::AlreadyInstalled,
+        // ERROR_SUCCESS_REBOOT_REQUIRED / ERROR_SUCCESS_REBOOT_INITIATED
+        3010 | 1641 => WingetExitOutcome::RebootRequired,
+        // APPINSTALLER_CLI_ERROR_INSTALLER_ABORTED / ERROR_INSTALL_USEREXIT / ERROR_CANCELLED
+        0x8A15_0048 | 1602 | 1223 => WingetExitOutcome::Cancelled,
+        // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+        0x8A15_0014 => WingetExitOutcome::PackageNotFound,
+        other => WingetExitOutcome::Failed { code: Some(other) },
+    }
+}
+
+fn drain_utf8_bytes(buf: &mut Vec<u8>, out: &mut String) {
+    loop {
+        match std::str::from_utf8(buf) {
+            Ok(valid) => {
+                out.push_str(valid);
+                buf.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        buf.drain(..valid_up_to + invalid_len);
+                    }
+                    None => {
+                        if valid_up_to > 0 {
+                            buf.drain(..valid_up_to);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn flush_utf8_bytes(buf: &mut Vec<u8>, out: &mut String) {
+    if !buf.is_empty() {
+        out.push_str(&String::from_utf8_lossy(buf));
+        buf.clear();
+    }
+}
+
+fn push_winget_log_line(ring: &mut VecDeque<String>, line: String, cap: usize) -> bool {
+    if ring.back().map(String::as_str) == Some(line.as_str()) {
+        return false;
+    }
+    if cap > 0 && ring.len() >= cap {
+        ring.pop_front();
+    }
+    if cap > 0 {
+        ring.push_back(line);
+    }
+    true
+}
+
 fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                let _ = chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
+            match chars.peek() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
                     }
                 }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         } else {
             out.push(c);
@@ -412,24 +510,76 @@ fn strip_ansi_codes(input: &str) -> String {
     out
 }
 
+fn extract_osc_9_4_progress(input: &str) -> Option<u8> {
+    let mut latest = None;
+    let mut rest = input;
+    while let Some(start) = rest.find("\x1b]9;4;") {
+        let after_prefix = &rest[start + "\x1b]9;4;".len()..];
+        let bel_pos = after_prefix.find('\x07');
+        let st_pos = after_prefix.find("\x1b\\");
+        let (end, term_len) = match (bel_pos, st_pos) {
+            (Some(b), Some(s)) if b < s => (b, 1),
+            (Some(_), Some(s)) => (s, 2),
+            (Some(b), None) => (b, 1),
+            (None, Some(s)) => (s, 2),
+            (None, None) => break,
+        };
+        let payload = &after_prefix[..end];
+        let mut parts = payload.split(';');
+        if let (Some(state), Some(pct_str)) = (parts.next(), parts.next()) {
+            if state.trim() == "1" {
+                if let Ok(pct) = pct_str.trim().parse::<u16>() {
+                    if pct <= 100 {
+                        latest = Some(pct as u8);
+                    }
+                }
+            }
+        }
+        rest = &after_prefix[end + term_len..];
+    }
+    latest
+}
+
 fn parse_size_bytes(val: &str, unit: &str) -> Option<f64> {
-    let num: f64 = val.trim().parse().ok()?;
+    let normalized = val.trim().replace(',', ".");
+    let num: f64 = normalized.parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
     let mult = match unit.trim().to_ascii_uppercase().as_str() {
-        "B" => 1.0,
-        "KB" | "KIB" => 1024.0,
-        "MB" | "MIB" => 1024.0 * 1024.0,
-        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "B" | "O" => 1.0,
+        "KB" | "KIB" | "KO" | "KIO" => 1024.0,
+        "MB" | "MIB" | "MO" | "MIO" => 1024.0 * 1024.0,
+        "GB" | "GIB" | "GO" | "GIO" => 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
     Some(num * mult)
 }
 
 fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option<(u8, String)> {
-    let lower = line.to_ascii_lowercase();
+    let osc_pct = extract_osc_9_4_progress(line);
+    let clean_owned;
+    let clean = if line.contains('\x1b') {
+        clean_owned = strip_ansi_codes(line);
+        clean_owned.as_str()
+    } else {
+        line
+    };
+    let lower = clean.to_ascii_lowercase();
 
-    // 1. Check explicit download percentage like "  ██████░░ 68%"
-    for token in line.split_whitespace() {
-        if let Some(num_str) = token.strip_suffix('%') {
+    // 1. Check explicit download percentage like "  ██████░░ 68%" or "68 %"
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        let num_str = if let Some(prefix) = token.strip_suffix('%') {
+            if prefix.is_empty() {
+                idx.checked_sub(1).map(|prev| tokens[prev])
+            } else {
+                Some(prefix)
+            }
+        } else {
+            None
+        };
+        if let Some(num_str) = num_str {
             if let Ok(dl_pct) = num_str.trim().parse::<u16>() {
                 if dl_pct <= 100 {
                     let mapped = 15u8.saturating_add(((dl_pct as u32 * 65) / 100) as u8);
@@ -442,8 +592,8 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
         }
     }
 
-    // 2. Check winget size progress like "12.4 MB / 31.2 MB"
-    if let Some((left, right)) = line.split_once('/') {
+    // 2. Check winget size progress like "12.4 MB / 31.2 MB" or "12,4 Mo / 31,2 Mo"
+    if let Some((left, right)) = clean.split_once('/') {
         let l_parts: Vec<&str> = left.split_whitespace().collect();
         let r_parts: Vec<&str> = right.split_whitespace().collect();
         if l_parts.len() >= 2 && r_parts.len() >= 2 {
@@ -467,7 +617,16 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
         }
     }
 
-    // 3. Stage transitions
+    // 3. Check optional OSC 9;4 progress values (locale-independent)
+    if let Some(dl_pct) = osc_pct {
+        let mapped = 15u8.saturating_add(((dl_pct as u32 * 65) / 100) as u8);
+        return Some((
+            mapped.max(current_pct),
+            format!("Downloading {tool_name}... {dl_pct}%"),
+        ));
+    }
+
+    // 4. Stage transitions
     if lower.contains("successfully installed") {
         return Some((
             98u8.max(current_pct),
@@ -568,35 +727,36 @@ pub fn run_winget_install(
 
         let mut last_pct: u8 = 5;
         let mut last_stage = String::new();
-        let mut logged_lines: Vec<String> = Vec::new();
+        let mut logged_lines: VecDeque<String> = VecDeque::with_capacity(WINGET_LOG_RING_CAP);
         let mut skipped_already_installed = false;
 
         if let Some(mut out_pipe) = child.stdout.take() {
             let mut chunk = [0u8; 1024];
+            let mut utf8_buf: Vec<u8> = Vec::new();
             let mut pending = String::new();
             loop {
                 match out_pipe.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        pending.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        utf8_buf.extend_from_slice(&chunk[..n]);
+                        drain_utf8_bytes(&mut utf8_buf, &mut pending);
                         while let Some(pos) = pending.find(['\r', '\n']) {
                             let raw_line: String = pending.drain(..=pos).collect();
                             let clean = strip_ansi_codes(&raw_line).trim().to_string();
-                            if clean.is_empty()
+                            let is_noise = clean.is_empty()
                                 || clean.chars().all(|c| {
                                     matches!(c, '-' | '\\' | '|' | '/' | ' ' | '█' | '▒' | '░')
-                                })
-                            {
-                                continue;
-                            }
-                            let lower = clean.to_ascii_lowercase();
-                            if lower.contains("no available upgrade found")
-                                || lower.contains("no newer package versions")
-                            {
-                                skipped_already_installed = true;
+                                });
+                            if !is_noise {
+                                let lower = clean.to_ascii_lowercase();
+                                if lower.contains("no available upgrade found")
+                                    || lower.contains("no newer package versions")
+                                {
+                                    skipped_already_installed = true;
+                                }
                             }
                             if let Some((pct, stage)) =
-                                parse_winget_progress(&clean, last_pct, &tool_name)
+                                parse_winget_progress(&raw_line, last_pct, &tool_name)
                             {
                                 if pct > last_pct || stage != last_stage {
                                     last_pct = pct;
@@ -607,10 +767,13 @@ pub fn run_winget_install(
                                         stage,
                                     });
                                 }
-                            } else if logged_lines.len() < 30
-                                && logged_lines.last().map(|s| s.as_str()) != Some(clean.as_str())
+                            } else if !is_noise
+                                && push_winget_log_line(
+                                    &mut logged_lines,
+                                    clean.clone(),
+                                    WINGET_LOG_RING_CAP,
+                                )
                             {
-                                logged_lines.push(clean.clone());
                                 let _ = tx.send(BackendEvent::LogLine(clean));
                             }
                         }
@@ -618,10 +781,18 @@ pub fn run_winget_install(
                     Err(_) => break,
                 }
             }
+            flush_utf8_bytes(&mut utf8_buf, &mut pending);
             let tail = strip_ansi_codes(&pending).trim().to_string();
             if !tail.is_empty() {
-                logged_lines.push(tail.clone());
-                let _ = tx.send(BackendEvent::LogLine(tail));
+                let lower = tail.to_ascii_lowercase();
+                if lower.contains("no available upgrade found")
+                    || lower.contains("no newer package versions")
+                {
+                    skipped_already_installed = true;
+                }
+                if push_winget_log_line(&mut logged_lines, tail.clone(), WINGET_LOG_RING_CAP) {
+                    let _ = tx.send(BackendEvent::LogLine(tail));
+                }
             }
         }
 
@@ -629,56 +800,122 @@ pub fn run_winget_install(
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
         let status = child.wait();
+        let force_flag = if force_reinstall { " --force" } else { "" };
 
         match status {
-            Ok(st) if st.success() && !skipped_already_installed => {
-                let _ = tx.send(BackendEvent::DepInstallProgress {
-                    tool_name: tool_name.clone(),
-                    percent: 100,
-                    stage: format!("Installed {tool_name}."),
-                });
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: true,
-                    cancelled: false,
-                    message: format!("Installed {tool_name}. Refreshing tool check..."),
-                    error_hint: None,
-                    error_recovery: None,
-                });
-            }
-            Ok(st) if st.success() && skipped_already_installed => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: true,
-                    cancelled: false,
-                    message: format!(
-                        "{tool_name} is already installed via winget. Refreshing tool check..."
-                    ),
-                    error_hint: None,
-                    error_recovery: None,
-                });
-            }
             Ok(st) => {
-                let err_clean = strip_ansi_codes(&stderr_text).trim().to_string();
-                let detail = if !err_clean.is_empty() {
-                    err_clean
-                } else {
-                    logged_lines
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| format!("exit code {}", st.code().unwrap_or(-1)))
+                let outcome = match classify_winget_exit_code(st.code()) {
+                    WingetExitOutcome::Installed if skipped_already_installed => {
+                        WingetExitOutcome::AlreadyInstalled
+                    }
+                    other => other,
                 };
-                let force_flag = if force_reinstall { " --force" } else { "" };
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: format!("winget install for {tool_name} failed: {detail}"),
-                    error_hint: Some(format!(
-                        "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
-                    )),
-                    error_recovery: None,
-                });
+                match outcome {
+                    WingetExitOutcome::Installed => {
+                        let _ = tx.send(BackendEvent::DepInstallProgress {
+                            tool_name: tool_name.clone(),
+                            percent: 100,
+                            stage: format!("Installed {tool_name}."),
+                        });
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: true,
+                            cancelled: false,
+                            message: format!("Installed {tool_name}. Refreshing tool check..."),
+                            error_hint: None,
+                            error_recovery: None,
+                        });
+                    }
+                    WingetExitOutcome::AlreadyInstalled => {
+                        let _ = tx.send(BackendEvent::DepInstallProgress {
+                            tool_name: tool_name.clone(),
+                            percent: 100,
+                            stage: format!("{tool_name} is already installed."),
+                        });
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: true,
+                            cancelled: false,
+                            message: format!(
+                                "{tool_name} is already installed via winget. Refreshing tool check..."
+                            ),
+                            error_hint: None,
+                            error_recovery: None,
+                        });
+                    }
+                    WingetExitOutcome::RebootRequired => {
+                        let _ = tx.send(BackendEvent::DepInstallProgress {
+                            tool_name: tool_name.clone(),
+                            percent: 100,
+                            stage: format!("Installed {tool_name} (restart required)."),
+                        });
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: true,
+                            cancelled: false,
+                            message: format!(
+                                "Installed {tool_name}. Restart Windows to complete setup."
+                            ),
+                            error_hint: Some(format!(
+                                "{tool_name} was installed, but Windows requires a restart to finish setup."
+                            )),
+                            error_recovery: None,
+                        });
+                    }
+                    WingetExitOutcome::Cancelled => {
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: false,
+                            cancelled: true,
+                            message: format!("Installation of {tool_name} was cancelled."),
+                            error_hint: None,
+                            error_recovery: None,
+                        });
+                    }
+                    WingetExitOutcome::PackageNotFound => {
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: false,
+                            cancelled: false,
+                            message: format!(
+                                "winget could not find package `{winget_id}` for {tool_name}."
+                            ),
+                            error_hint: Some(format!(
+                                "Package `{winget_id}` was not found in winget sources. Try running `winget source update` and then `winget install -e --id {winget_id}{force_flag}` in Windows Terminal."
+                            )),
+                            error_recovery: None,
+                        });
+                    }
+                    WingetExitOutcome::Failed { code } => {
+                        let code_str = code
+                            .map(|c| format!("0x{c:08X}"))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let err_clean = strip_ansi_codes(&stderr_text).trim().to_string();
+                        let detail = if !err_clean.is_empty() {
+                            Some(err_clean)
+                        } else {
+                            logged_lines.back().cloned()
+                        };
+                        let message = match detail {
+                            Some(d) => {
+                                format!("winget install for {tool_name} failed ({code_str}): {d}")
+                            }
+                            None => format!(
+                                "winget install for {tool_name} failed (exit code {code_str})"
+                            ),
+                        };
+                        let _ = tx.send(BackendEvent::ActionFinished {
+                            action_id,
+                            ok: false,
+                            cancelled: false,
+                            message,
+                            error_hint: Some(format!(
+                                "Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted)."
+                            )),
+                            error_recovery: None,
+                        });
+                    }
+                }
             }
             Err(e) => {
                 let _ = tx.send(BackendEvent::ActionFinished {
@@ -2795,5 +3032,160 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn classify_winget_exit_code_maps_hresult_and_msi_codes() {
+        assert_eq!(
+            classify_winget_exit_code(Some(0)),
+            WingetExitOutcome::Installed
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(0x8A15_002B_u32 as i32)),
+            WingetExitOutcome::AlreadyInstalled
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(0x8A15_0011_u32 as i32)),
+            WingetExitOutcome::AlreadyInstalled
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(3010)),
+            WingetExitOutcome::RebootRequired
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(1641)),
+            WingetExitOutcome::RebootRequired
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(0x8A15_0048_u32 as i32)),
+            WingetExitOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(1602)),
+            WingetExitOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(1223)),
+            WingetExitOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(0x8A15_0014_u32 as i32)),
+            WingetExitOutcome::PackageNotFound
+        );
+        assert_eq!(
+            classify_winget_exit_code(Some(0x8A15_0005_u32 as i32)),
+            WingetExitOutcome::Failed {
+                code: Some(0x8A15_0005)
+            }
+        );
+        assert_eq!(
+            classify_winget_exit_code(None),
+            WingetExitOutcome::Failed { code: None }
+        );
+    }
+
+    #[test]
+    fn strip_ansi_codes_strips_csi_and_osc_sequences() {
+        // CSI with alphabetic and non-alphabetic final bytes (@ through ~)
+        assert_eq!(strip_ansi_codes("\x1b[32mHello\x1b[0m"), "Hello");
+        assert_eq!(
+            strip_ansi_codes("\x1b[1@Insert\x1b[2~Delete"),
+            "InsertDelete"
+        );
+        // OSC terminated by BEL (\x07)
+        assert_eq!(
+            strip_ansi_codes("\x1b]9;4;1;68\x07Downloading\x1b]0;Window Title\x07"),
+            "Downloading"
+        );
+        // OSC terminated by ST (\x1b\\)
+        assert_eq!(strip_ansi_codes("\x1b]9;4;1;45\x1b\\Progress"), "Progress");
+    }
+
+    #[test]
+    fn utf8_stream_decoder_preserves_split_multibyte_chars_and_flushes_eof() {
+        let mut buf = Vec::new();
+        let mut out = String::new();
+        // '█' is 3 bytes: [0xE2, 0x96, 0x88]
+        let full = "  ██ 68%".as_bytes();
+        // Split right in the middle of the first '█'
+        buf.extend_from_slice(&full[..4]);
+        drain_utf8_bytes(&mut buf, &mut out);
+        assert_eq!(out, "  ");
+        assert_eq!(buf.len(), 2);
+
+        buf.extend_from_slice(&full[4..]);
+        drain_utf8_bytes(&mut buf, &mut out);
+        assert_eq!(out, "  ██ 68%");
+        assert!(buf.is_empty());
+
+        // Truncated multi-byte sequence at EOF is flushed lossily without losing preceding text
+        let mut eof_buf = vec![b'e', b'r', b'r', 0xE2, 0x96];
+        let mut eof_out = String::new();
+        drain_utf8_bytes(&mut eof_buf, &mut eof_out);
+        assert_eq!(eof_out, "err");
+        assert_eq!(eof_buf, vec![0xE2, 0x96]);
+        flush_utf8_bytes(&mut eof_buf, &mut eof_out);
+        assert_eq!(eof_out, format!("err{}", char::REPLACEMENT_CHARACTER));
+        assert!(eof_buf.is_empty());
+    }
+
+    #[test]
+    fn parse_size_bytes_and_progress_handle_locales_and_osc() {
+        // Comma decimals and localized French unit aliases
+        let done = parse_size_bytes("12,4", "Mo").expect("12,4 Mo should parse");
+        let total = parse_size_bytes("31,2", "Mo").expect("31,2 Mo should parse");
+        assert!((done - 12.4 * 1024.0 * 1024.0).abs() < 1.0);
+        assert!((total - 31.2 * 1024.0 * 1024.0).abs() < 1.0);
+        assert!(parse_size_bytes("512", "Ko").is_some());
+        assert!(parse_size_bytes("1,5", "Go").is_some());
+        assert!(parse_size_bytes("-1", "MB").is_none());
+
+        // Spaced percentage (e.g. French/German locales)
+        let (pct, stage) = parse_winget_progress("  ██████░░ 68 %", 5, "Git")
+            .expect("spaced percentage should parse");
+        assert_eq!(pct, 59);
+        assert_eq!(stage, "Downloading Git... 68%");
+
+        // Comma-decimal size ratio
+        let (pct, stage) = parse_winget_progress("12,4 Mo / 24,8 Mo", 5, "Git")
+            .expect("comma-decimal size ratio should parse");
+        assert_eq!(pct, 47);
+        assert_eq!(stage, "Downloading Git (12,4 Mo / 24,8 Mo)");
+
+        // OSC 9;4 progress with BEL and ST terminators
+        let (pct, stage) =
+            parse_winget_progress("\x1b]9;4;1;60\x07", 5, "Git").expect("OSC 9;4 BEL should parse");
+        assert_eq!(pct, 54);
+        assert_eq!(stage, "Downloading Git... 60%");
+
+        let (pct, stage) = parse_winget_progress("\x1b]9;4;1;80\x1b\\", 5, "Git")
+            .expect("OSC 9;4 ST should parse");
+        assert_eq!(pct, 67);
+        assert_eq!(stage, "Downloading Git... 80%");
+
+        // OSC 9;4 clear/indeterminate states should not emit fake 0% progress
+        assert!(parse_winget_progress("\x1b]9;4;0;0\x07", 5, "Git").is_none());
+        assert!(parse_winget_progress("\x1b]9;4;3;0\x07", 5, "Git").is_none());
+    }
+
+    #[test]
+    fn winget_log_ring_buffer_retains_tail_beyond_30_lines() {
+        let mut ring = VecDeque::with_capacity(WINGET_LOG_RING_CAP);
+        for i in 1..=50 {
+            assert!(push_winget_log_line(
+                &mut ring,
+                format!("line-{i}"),
+                WINGET_LOG_RING_CAP
+            ));
+        }
+        // Consecutive duplicate is suppressed
+        assert!(!push_winget_log_line(
+            &mut ring,
+            "line-50".to_string(),
+            WINGET_LOG_RING_CAP
+        ));
+        assert_eq!(ring.len(), WINGET_LOG_RING_CAP);
+        assert_eq!(ring.front().map(String::as_str), Some("line-21"));
+        assert_eq!(ring.back().map(String::as_str), Some("line-50"));
     }
 }
