@@ -41,6 +41,8 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
 
 `gui/` is a binary crate (`cloudrig-gui`) with a committed `gui/Cargo.lock` so CI and local builds resolve identical dependency versions and keep `Swatinem/rust-cache@v2` cache keys stable.
 
+On Windows, build `gui/assets/cloudrig.exe` first (using the **Build Windows CLI binary** commands in [Go Backend (Go 1.27+)](#go-backend-go-127) above, or `New-Item -ItemType Directory -Force -Path gui/assets | Out-Null; go build -ldflags="-s -w" -o gui/assets/cloudrig.exe ./cmd/cloudrig`) before running `cargo clippy` and `cargo test`. This ensures `gui/build.rs` enables `has_bundled_backend` and matches the `verify` CI job.
+
 - **Check formatting** (fix with `cargo fmt --manifest-path gui/Cargo.toml`):
   ```sh
   cargo fmt --manifest-path gui/Cargo.toml --check

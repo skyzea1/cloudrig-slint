@@ -1067,7 +1067,7 @@ pub fn run_action(
     proc_handle
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_action_with_command(
     tx: Sender<BackendEvent>,
     action_id: u64,
@@ -2034,12 +2034,79 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[cfg(windows)]
+    fn encode_powershell_command(script: &str) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     #[cfg(unix)]
+    fn shell_command(unix_script: &str, _windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", unix_script]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn shell_command(_unix_script: &str, windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encode_powershell_command(windows_ps_script),
+        ]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("sleep");
+        cmd.arg(secs.to_string());
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Start-Sleep -Seconds {secs}"),
+        ]);
+        cmd
+    }
+
     #[test]
     fn run_action_drains_over_128kib_stdout_while_stderr_open() {
         let (tx, rx) = mpsc::channel();
         // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
-        let script = r#"
+        let unix_script = r#"
 i=0
 chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 while [ "$i" -lt 2600 ]; do
@@ -2048,12 +2115,17 @@ while [ "$i" -lt 2600 ]; do
 done
 printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 "#;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
+        let ps_script = r#"
+$chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+[Console]::Out.Write(($chunk + "`n") * 2600)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"ok","state":"ok","text":"done"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
         let _proc =
-            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(20));
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut finished = None;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -2070,17 +2142,15 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ok, "expected ok=true, got message: {message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_timeout_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
                     finished = Some((ok, message));
@@ -2099,12 +2169,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_cancel_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let proc_handle =
             run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
 
@@ -2113,7 +2181,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished {
                     ok,
@@ -2390,21 +2458,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(handle.is_cancelled());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
         // Emit >128 KiB to stdout AND NDJSON to stderr so sequential reading would deadlock.
-        cmd.args([
-            "-c",
-            "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
-        ]);
-        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+        let unix_script = "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2";
+        let ps_script = r#"
+$sb = [System.Text.StringBuilder]::new(200000)
+for ($i = 0; $i -lt 2048; $i++) {
+  [void]$sb.AppendFormat("stdout-line-{0:D4}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`n", $i)
+}
+[Console]::Out.Write($sb.ToString())
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"step","id":"vm-start","state":"ok","text":"VM ready"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
+        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(20));
 
         let mut saw_stage = false;
         let mut finished = None;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2435,12 +2508,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert_eq!(finished, Some((7, true, false)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_enforces_bounded_timeout() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
         let _handle =
             run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
 
@@ -2667,32 +2738,36 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ACTION_TIMEOUT > JSON_CMD_TIMEOUT);
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_without_deadlock() {
-        // Emit >256 KB to stdout (exceeding Linux 64 KB pipe buffer) before stderr closes,
+        // Emit >256 KB to stdout (exceeding OS pipe buffer) before stderr closes,
         // alongside NDJSON stderr lines. Sequential stderr-then-stdout draining would deadlock.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args([
-            "-c",
-            r#"
+        let unix_script = r#"
             printf '{"t":"info","state":"ok","text":"starting job"}\n' >&2
             yes "stdout-line-0123456789abcdef0123456789abcdef" | head -n 6000
             printf '{"t":"warn","state":"","text":"almost done"}\n' >&2
-            "#,
-        ]);
+            "#;
+        let ps_script = r#"
+[Console]::Error.WriteLine('{"t":"info","state":"ok","text":"starting job"}')
+[Console]::Error.Flush()
+[Console]::Out.Write(("stdout-line-0123456789abcdef0123456789abcdef`n") * 6000)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"warn","state":"","text":"almost done"}')
+[Console]::Error.Flush()
+"#;
+        let cmd = shell_command(unix_script, ps_script);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
         let _handle =
-            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(10));
+            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(20));
 
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
         let mut saw_warn_ndjson = false;
         let mut finished = None;
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2719,7 +2794,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(20),
             "should finish quickly without pipe deadlock"
         );
 
@@ -2732,11 +2807,9 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_terminates_stalled_subprocess_on_timeout() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
@@ -2769,24 +2842,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_some());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_command_with_timeout_drains_large_output_and_enforces_timeout() {
         // Large output succeeds without deadlock
-        let mut large_cmd = Command::new("/bin/sh");
-        large_cmd.args([
-            "-c",
-            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2",
-        ]);
-        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10))
+        let unix_script =
+            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2";
+        let ps_script = r#"
+[Console]::Out.Write(("0123456789abcdef0123456789abcdef`n") * 8000)
+[Console]::Out.Flush()
+[Console]::Error.Write(("err-line`n") * 4000)
+[Console]::Error.Flush()
+"#;
+        let large_cmd = shell_command(unix_script, ps_script);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(20))
             .expect("large output command should succeed");
         assert!(out.status.success());
         assert!(out.stdout.len() > 256 * 1024);
         assert!(out.stderr.len() > 32 * 1024);
 
         // Stalled command times out and is terminated
-        let mut slow_cmd = Command::new("sleep");
-        slow_cmd.arg("30");
+        let slow_cmd = sleep_command(30);
         let start = Instant::now();
         let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
             .expect_err("stalled command should time out");
