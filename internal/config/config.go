@@ -19,14 +19,17 @@ import (
 	_ "time/tzdata"
 )
 
-// Safe bounds for dynamic display matching.
+// Safe bounds for dynamic display matching and streaming bitrate.
 const (
-	MinResWidth  = 640
-	MaxResWidth  = 7680
-	MinResHeight = 480
-	MaxResHeight = 4320
-	MinGameFPS   = 24
-	MaxGameFPS   = 240
+	MinResWidth            = 640
+	MaxResWidth            = 7680
+	MinResHeight           = 480
+	MaxResHeight           = 4320
+	MinGameFPS             = 24
+	MaxGameFPS             = 240
+	MinGameBitrateKbps     = 500
+	MaxGameBitrateKbps     = 150000
+	DefaultGameBitrateKbps = 20000
 )
 
 // Setting describes one configurable key in .env.
@@ -93,7 +96,7 @@ var Registry = []Setting{
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
 	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
-	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
+	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500-150000", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
 	{Key: "GAME_PERF_OVERLAY", Kind: "choice", Default: "0", Rule: "0,1", Label: "Performance Overlay", Group: "Streaming", Note: "1 = show live FPS, bitrate, and decode latency overlay inside Moonlight."},
@@ -347,6 +350,19 @@ func SanitizeFPS(raw string, fallback int) int {
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < MinGameFPS || n > MaxGameFPS {
+		return fallback
+	}
+	return n
+}
+
+// SanitizeBitrateKbps returns a validated bitrate in [MinGameBitrateKbps, MaxGameBitrateKbps], or fallback.
+func SanitizeBitrateKbps(raw string, fallback int) int {
+	s := strings.TrimSpace(raw)
+	if !isASCIIUnsignedInt(s) {
+		return fallback
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < MinGameBitrateKbps || n > MaxGameBitrateKbps {
 		return fallback
 	}
 	return n

@@ -120,6 +120,124 @@ func TestResolveLaunchDisplay(t *testing.T) {
 	})
 }
 
+func TestLaunchMoonlightForEnvSanitization(t *testing.T) {
+	cases := []struct {
+		name        string
+		values      map[string]string
+		waitForExit bool
+		wantOpts    stream.LaunchOptions
+	}{
+		{
+			name: "valid settings trimmed and forwarded",
+			values: map[string]string{
+				"GAME_RES":          "2560x1440",
+				"GAME_FPS":          "120",
+				"GAME_BITRATE_KBPS": " 50000 ",
+				"GAME_DISPLAY_MODE": " borderless ",
+				"GAME_VIDEO_CODEC":  " HEVC ",
+				"GAME_PERF_OVERLAY": "1",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "2560x1440",
+				FPS:         120,
+				BitrateKbps: 50000,
+				DisplayMode: "borderless",
+				VideoCodec:  "HEVC",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "bitrate above max falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "150001",
+				"GAME_DISPLAY_MODE": "  windowed  ",
+				"GAME_VIDEO_CODEC":  "  AV1  ",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "windowed",
+				VideoCodec:  "AV1",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+		{
+			name: "bitrate below min or malformed falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "499",
+				"GAME_DISPLAY_MODE": "\tfullscreen\t",
+				"GAME_VIDEO_CODEC":  "\tauto\t",
+				"GAME_PERF_OVERLAY": "true",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "fullscreen",
+				VideoCodec:  "auto",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "malformed bitrate string falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "not-a-number",
+				"GAME_DISPLAY_MODE": "borderless",
+				"GAME_VIDEO_CODEC":  "H.264",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "borderless",
+				VideoCodec:  "H.264",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got stream.LaunchOptions
+			orig := launchMoonlightFunc
+			launchMoonlightFunc = func(_ context.Context, opts stream.LaunchOptions) error {
+				got = opts
+				return nil
+			}
+			t.Cleanup(func() { launchMoonlightFunc = orig })
+
+			env := &config.Env{Values: tc.values}
+			if err := launchMoonlightForEnv(context.Background(), env, tc.wantOpts.Host, tc.waitForExit); err != nil {
+				t.Fatalf("launchMoonlightForEnv failed: %v", err)
+			}
+			if got != tc.wantOpts {
+				t.Fatalf("launchMoonlightForEnv passed %+v, want %+v", got, tc.wantOpts)
+			}
+		})
+	}
+}
+
 func TestBuildFallbackGCPQuotaReport(t *testing.T) {
 	env := &config.Env{
 		Values: map[string]string{

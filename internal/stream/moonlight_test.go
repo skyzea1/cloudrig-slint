@@ -381,3 +381,195 @@ printf '\n' >> "$MOCK_ML_LOG"
 		t.Fatalf("unexpected moonlight argv log:\n%s", string(rawLog))
 	}
 }
+
+func flagValue(args []string, flag string) (string, bool) {
+	idx := slices.Index(args, flag)
+	if idx == -1 || idx+1 >= len(args) {
+		return "", false
+	}
+	return args[idx+1], true
+}
+
+func TestBuildMoonlightArgsDisplayModesAndSystemKeys(t *testing.T) {
+	cases := []struct {
+		name            string
+		displayMode     string
+		wantDisplayMode string
+		wantCaptureKeys string
+	}{
+		{
+			name:            "fullscreen captures system keys",
+			displayMode:     "fullscreen",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+		{
+			name:            "borderless allows local Alt-Tab",
+			displayMode:     "borderless",
+			wantDisplayMode: "borderless",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "windowed allows local Alt-Tab",
+			displayMode:     "windowed",
+			wantDisplayMode: "windowed",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "padded mixed-case borderless normalized",
+			displayMode:     "  BoRdErLeSs  ",
+			wantDisplayMode: "borderless",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "padded mixed-case windowed normalized",
+			displayMode:     "\tWindowed\t",
+			wantDisplayMode: "windowed",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "empty display mode falls back to fullscreen",
+			displayMode:     "",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+		{
+			name:            "unknown display mode falls back to fullscreen",
+			displayMode:     "ultrawide-magic",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:        " 100.64.0.10 ",
+				DisplayMode: tc.displayMode,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			if len(args) < 3 || args[0] != "stream" || args[1] != "100.64.0.10" || args[2] != "Desktop" {
+				t.Fatalf("unexpected command prefix: %v", args)
+			}
+			gotMode, ok := flagValue(args, "--display-mode")
+			if !ok || gotMode != tc.wantDisplayMode {
+				t.Errorf("--display-mode = (%q, %v), want (%q, true); args=%v", gotMode, ok, tc.wantDisplayMode, args)
+			}
+			gotKeys, ok := flagValue(args, "--capture-system-keys")
+			if !ok || gotKeys != tc.wantCaptureKeys {
+				t.Errorf("--capture-system-keys = (%q, %v), want (%q, true); args=%v", gotKeys, ok, tc.wantCaptureKeys, args)
+			}
+		})
+	}
+}
+
+func TestBuildMoonlightArgsVideoCodecs(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: "auto"},
+		{raw: "   ", want: "auto"},
+		{raw: "auto", want: "auto"},
+		{raw: " AUTO ", want: "auto"},
+		{raw: "H.264", want: "H.264"},
+		{raw: " h264 ", want: "H.264"},
+		{raw: "HEVC", want: "HEVC"},
+		{raw: " h265 ", want: "HEVC"},
+		{raw: "h.265", want: "HEVC"},
+		{raw: " av1 ", want: "AV1"},
+		{raw: "vp9", want: "auto"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:       "100.64.0.10",
+				VideoCodec: tc.raw,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			got, ok := flagValue(args, "--video-codec")
+			if !ok || got != tc.want {
+				t.Errorf("VideoCodec=%q: --video-codec = (%q, %v), want (%q, true); args=%v", tc.raw, got, ok, tc.want, args)
+			}
+		})
+	}
+}
+
+func TestBuildMoonlightArgsOverlayAndBitrateClamping(t *testing.T) {
+	t.Run("overlay enabled emits --performance-overlay only", func(t *testing.T) {
+		args, err := BuildMoonlightArgs(LaunchOptions{
+			Host:        "100.64.0.10",
+			PerfOverlay: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
+		if !slices.Contains(args, "--performance-overlay") {
+			t.Errorf("expected --performance-overlay in %v", args)
+		}
+		if slices.Contains(args, "--no-performance-overlay") {
+			t.Errorf("unexpected --no-performance-overlay in %v", args)
+		}
+	})
+
+	t.Run("overlay disabled emits --no-performance-overlay only", func(t *testing.T) {
+		args, err := BuildMoonlightArgs(LaunchOptions{
+			Host:        "100.64.0.10",
+			PerfOverlay: false,
+		})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
+		if !slices.Contains(args, "--no-performance-overlay") {
+			t.Errorf("expected --no-performance-overlay in %v", args)
+		}
+		if slices.Contains(args, "--performance-overlay") {
+			t.Errorf("unexpected --performance-overlay in %v", args)
+		}
+	})
+
+	bitrateCases := []struct {
+		name     string
+		bitrate  int
+		wantFlag bool
+		wantVal  string
+	}{
+		{name: "zero omitted", bitrate: 0, wantFlag: false},
+		{name: "negative omitted", bitrate: -5000, wantFlag: false},
+		{name: "below min clamped to 500", bitrate: 1, wantFlag: true, wantVal: "500"},
+		{name: "499 clamped to 500", bitrate: 499, wantFlag: true, wantVal: "500"},
+		{name: "min boundary preserved", bitrate: 500, wantFlag: true, wantVal: "500"},
+		{name: "typical bitrate preserved", bitrate: 20000, wantFlag: true, wantVal: "20000"},
+		{name: "max boundary preserved", bitrate: 150000, wantFlag: true, wantVal: "150000"},
+		{name: "150001 clamped to 150000", bitrate: 150001, wantFlag: true, wantVal: "150000"},
+		{name: "extreme bitrate clamped to 150000", bitrate: 999999, wantFlag: true, wantVal: "150000"},
+	}
+	for _, tc := range bitrateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:        "100.64.0.10",
+				BitrateKbps: tc.bitrate,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			got, ok := flagValue(args, "--bitrate")
+			if ok != tc.wantFlag || (tc.wantFlag && got != tc.wantVal) {
+				t.Errorf("BitrateKbps=%d: --bitrate = (%q, %v), want (%q, %v); args=%v", tc.bitrate, got, ok, tc.wantVal, tc.wantFlag, args)
+			}
+		})
+	}
+
+	t.Run("invalid host returns error", func(t *testing.T) {
+		for _, bad := range []string{"", "   ", "--help", "host with spaces"} {
+			if _, err := BuildMoonlightArgs(LaunchOptions{Host: bad}); err == nil {
+				t.Errorf("BuildMoonlightArgs(Host=%q) = nil error, want error", bad)
+			}
+		}
+	})
+}

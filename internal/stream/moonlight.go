@@ -114,47 +114,78 @@ func (e *MoonlightExitError) Unwrap() error {
 
 var findMoonlightFunc = FindMoonlight
 
+// BuildMoonlightArgs validates opts.Host and constructs the CLI arguments for
+// launching Moonlight Qt with normalized options and bounded bitrate.
+func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
+	host := strings.TrimSpace(opts.Host)
+	if err := ValidateHost(host); err != nil {
+		return nil, fmt.Errorf("invalid Moonlight target host: %w", err)
+	}
+
+	displayMode := "fullscreen"
+	switch strings.ToLower(strings.TrimSpace(opts.DisplayMode)) {
+	case "fullscreen":
+		displayMode = "fullscreen"
+	case "borderless":
+		displayMode = "borderless"
+	case "windowed":
+		displayMode = "windowed"
+	}
+
+	captureKeys := "always"
+	if displayMode != "fullscreen" {
+		captureKeys = "never"
+	}
+
+	args := []string{"stream", host, "Desktop"}
+	// Forward Alt+Tab and Windows key only in fullscreen; allow local Alt-Tab in borderless/windowed.
+	args = append(args, "--capture-system-keys", captureKeys)
+	if opts.FPS > 0 {
+		args = append(args, "--fps", strconv.Itoa(opts.FPS))
+	}
+	if opts.BitrateKbps > 0 {
+		bitrate := min(max(opts.BitrateKbps, config.MinGameBitrateKbps), config.MaxGameBitrateKbps)
+		args = append(args, "--bitrate", strconv.Itoa(bitrate))
+	}
+	if w, h, ok := config.ParseResolution(strings.TrimSpace(opts.Resolution)); ok {
+		args = append(args, "--resolution", fmt.Sprintf("%dx%d", w, h))
+	}
+	args = append(args, "--display-mode", displayMode)
+
+	videoCodec := "auto"
+	switch strings.ToUpper(strings.TrimSpace(opts.VideoCodec)) {
+	case "AUTO":
+		videoCodec = "auto"
+	case "H.264", "H264":
+		videoCodec = "H.264"
+	case "HEVC", "H.265", "H265":
+		videoCodec = "HEVC"
+	case "AV1":
+		videoCodec = "AV1"
+	}
+	args = append(args, "--video-codec", videoCodec)
+
+	if opts.PerfOverlay {
+		args = append(args, "--performance-overlay")
+	} else {
+		args = append(args, "--no-performance-overlay")
+	}
+
+	return args, nil
+}
+
 // LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
 // when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
 // process start) return a plain error; post-launch abnormal exits return
 // *MoonlightExitError so callers can distinguish them for auto-stop decisions.
 func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
-	host := strings.TrimSpace(opts.Host)
-	if err := ValidateHost(host); err != nil {
-		return fmt.Errorf("invalid Moonlight target host: %w", err)
+	args, err := BuildMoonlightArgs(opts)
+	if err != nil {
+		return err
 	}
 	bin := findMoonlightFunc()
 	if bin == "" {
 		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
-	}
-	args := []string{"stream", host, "Desktop"}
-	// Forward Alt+Tab and Windows key directly to the cloud gaming PC
-	args = append(args, "--capture-system-keys", "always")
-	if opts.FPS > 0 {
-		args = append(args, "--fps", strconv.Itoa(opts.FPS))
-	}
-	if opts.BitrateKbps > 0 {
-		args = append(args, "--bitrate", strconv.Itoa(opts.BitrateKbps))
-	}
-	if w, h, ok := config.ParseResolution(strings.TrimSpace(opts.Resolution)); ok {
-		args = append(args, "--resolution", fmt.Sprintf("%dx%d", w, h))
-	}
-	switch strings.ToLower(opts.DisplayMode) {
-	case "fullscreen", "borderless", "windowed":
-		args = append(args, "--display-mode", strings.ToLower(opts.DisplayMode))
-	}
-	switch strings.ToUpper(opts.VideoCodec) {
-	case "AUTO":
-		args = append(args, "--video-codec", "auto")
-	case "H.264", "H264":
-		args = append(args, "--video-codec", "H.264")
-	case "HEVC", "H.265", "H265":
-		args = append(args, "--video-codec", "HEVC")
-	case "AV1":
-		args = append(args, "--video-codec", "AV1")
-	}
-	if opts.PerfOverlay {
-		args = append(args, "--performance-overlay")
 	}
 	if opts.WaitForExit {
 		cmd := exec.CommandContext(ctx, bin, args...)

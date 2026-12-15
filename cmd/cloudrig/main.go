@@ -32,8 +32,9 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler          = handleGCP
+	awsHandler          = handleAWS
+	launchMoonlightFunc = stream.LaunchMoonlightWithContext
 )
 
 func main() {
@@ -191,13 +192,13 @@ func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bo
 func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
 	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
 	res, fps := resolveLaunchDisplay(env, stream.DetectPrimaryDisplay)
-	return stream.LaunchMoonlightWithContext(ctx, stream.LaunchOptions{
+	return launchMoonlightFunc(ctx, stream.LaunchOptions{
 		Host:        target,
 		Resolution:  res,
 		FPS:         fps,
-		BitrateKbps: env.GetInt("GAME_BITRATE_KBPS", 20000),
-		DisplayMode: env.Get("GAME_DISPLAY_MODE"),
-		VideoCodec:  env.Get("GAME_VIDEO_CODEC"),
+		BitrateKbps: config.SanitizeBitrateKbps(env.Get("GAME_BITRATE_KBPS"), config.DefaultGameBitrateKbps),
+		DisplayMode: strings.TrimSpace(env.Get("GAME_DISPLAY_MODE")),
+		VideoCodec:  strings.TrimSpace(env.Get("GAME_VIDEO_CODEC")),
 		PerfOverlay: perfRaw == "1" || perfRaw == "true" || perfRaw == "yes",
 		WaitForExit: waitForExit,
 	})
