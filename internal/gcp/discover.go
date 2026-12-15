@@ -52,6 +52,7 @@ type VMInfo struct {
 	Status      string `json:"status"`
 	MachineType string `json:"machine_type"`
 	GPUType     string `json:"gpu_type,omitempty"`
+	GPUCount    int    `json:"gpu_count,omitempty"`
 	ExternalIP  string `json:"external_ip,omitempty"`
 	Spot        bool   `json:"spot,omitempty"`
 }
@@ -1327,8 +1328,14 @@ func vmInfoFromInstance(it gceInstanceResp, zone string) VMInfo {
 		extIP = it.NetworkInterfaces[0].AccessConfigs[0].NatIP
 	}
 	gpu := ""
-	if len(it.GuestAccelerators) > 0 {
-		gpu = shortName(it.GuestAccelerators[0].AcceleratorType)
+	gpuCount := 0
+	for _, acc := range it.GuestAccelerators {
+		if gpu == "" && acc.AcceleratorType != "" {
+			gpu = shortName(acc.AcceleratorType)
+		}
+		if acc.AcceleratorCount > 0 {
+			gpuCount += acc.AcceleratorCount
+		}
 	}
 	return VMInfo{
 		Name:        it.Name,
@@ -1336,6 +1343,7 @@ func vmInfoFromInstance(it gceInstanceResp, zone string) VMInfo {
 		Status:      it.Status,
 		MachineType: shortName(it.MachineType),
 		GPUType:     gpu,
+		GPUCount:    gpuCount,
 		ExternalIP:  extIP,
 		Spot:        it.Scheduling.ProvisioningModel == "SPOT" || it.Scheduling.Preemptible,
 	}

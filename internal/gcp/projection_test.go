@@ -360,7 +360,7 @@ func TestDiscoverEndpointsProjectionsAndPagination(t *testing.T) {
 							"status":"RUNNING",
 							"machineType":"zones/us-central1-a/machineTypes/g2-standard-4",
 							"networkInterfaces":[{"accessConfigs":[{"natIP":"1.2.3.4"}]}],
-							"guestAccelerators":[{"acceleratorType":"zones/us-central1-a/acceleratorTypes/nvidia-l4"}],
+							"guestAccelerators":[{"acceleratorType":"zones/us-central1-a/acceleratorTypes/nvidia-l4","acceleratorCount":4}],
 							"scheduling":{"provisioningModel":"SPOT"}
 						}]
 					}
@@ -373,7 +373,8 @@ func TestDiscoverEndpointsProjectionsAndPagination(t *testing.T) {
 					"name":"rig-z",
 					"status":"TERMINATED",
 					"machineType":"zones/us-central1-a/machineTypes/n1-standard-4",
-					"networkInterfaces":[{"accessConfigs":[{"natIP":"5.6.7.8"}]}]
+					"networkInterfaces":[{"accessConfigs":[{"natIP":"5.6.7.8"}]}],
+					"guestAccelerators":[{"acceleratorType":"zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4","acceleratorCount":2}]
 				}]
 			}`))
 		case "/projects/demo-proj/aggregated/disks":
@@ -442,12 +443,14 @@ func TestDiscoverEndpointsProjectionsAndPagination(t *testing.T) {
 	}
 
 	vms, err := c.listAllInstances(ctx)
-	if err != nil || len(vms) != 1 || !vms[0].Spot || vms[0].GPUType != "nvidia-l4" || gotAggInstFields != fieldsAggregatedInstances {
+	if err != nil || len(vms) != 1 || !vms[0].Spot || vms[0].GPUType != "nvidia-l4" || vms[0].GPUCount != 4 ||
+		gotAggInstFields != fieldsAggregatedInstances || !strings.Contains(gotAggInstFields, "acceleratorCount") {
 		t.Fatalf("listAllInstances: err=%v vms=%+v fields=%q", err, vms, gotAggInstFields)
 	}
 
 	zvms, err := c.listInstances(ctx)
-	if err != nil || len(zvms) != 1 || zvms[0].ExternalIP != "5.6.7.8" || gotZoneInstFields != fieldsZoneInstances {
+	if err != nil || len(zvms) != 1 || zvms[0].ExternalIP != "5.6.7.8" || zvms[0].GPUType != "nvidia-tesla-t4" || zvms[0].GPUCount != 2 ||
+		gotZoneInstFields != fieldsZoneInstances || !strings.Contains(gotZoneInstFields, "acceleratorCount") {
 		t.Fatalf("listInstances: err=%v zvms=%+v fields=%q", err, zvms, gotZoneInstFields)
 	}
 

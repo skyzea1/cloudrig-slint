@@ -1325,3 +1325,77 @@ func BenchmarkFetchRegionBillingRates(b *testing.B) {
 		b.ReportMetric(float64(payloadBytes.Load())/float64(b.N), "payload_bytes/op")
 	})
 }
+
+func TestVMInfoFromInstanceGPUCount(t *testing.T) {
+	t.Run("multi-gpu single entry", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-4x-t4",
+			"status": "RUNNING",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-8",
+			"guestAccelerators": [
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4", "acceleratorCount": 4}
+			],
+			"scheduling": {"provisioningModel": "SPOT"}
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "nvidia-tesla-t4" || vm.GPUCount != 4 || !vm.Spot {
+			t.Fatalf("unexpected VMInfo: %+v", vm)
+		}
+		b, err := json.Marshal(vm)
+		if err != nil {
+			t.Fatalf("marshal VMInfo: %v", err)
+		}
+		if !strings.Contains(string(b), `"gpu_count":4`) {
+			t.Fatalf("expected gpu_count:4 in JSON, got %s", string(b))
+		}
+	})
+
+	t.Run("sums positive accelerator counts and ignores non-positive entries", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-mixed",
+			"status": "RUNNING",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-16",
+			"guestAccelerators": [
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 2},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 0},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": -1},
+				{"acceleratorType": "zones/us-central1-a/acceleratorTypes/nvidia-tesla-v100", "acceleratorCount": 2}
+			]
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "nvidia-tesla-v100" || vm.GPUCount != 4 {
+			t.Fatalf("expected nvidia-tesla-v100 x4, got %+v", vm)
+		}
+	})
+
+	t.Run("no accelerators omits gpu_count in JSON", func(t *testing.T) {
+		var inst gceInstanceResp
+		raw := `{
+			"name": "rig-cpu",
+			"status": "TERMINATED",
+			"machineType": "zones/us-central1-a/machineTypes/n1-standard-4"
+		}`
+		if err := json.Unmarshal([]byte(raw), &inst); err != nil {
+			t.Fatalf("unmarshal instance: %v", err)
+		}
+		vm := vmInfoFromInstance(inst, "us-central1-a")
+		if vm.GPUType != "" || vm.GPUCount != 0 {
+			t.Fatalf("expected no GPU, got %+v", vm)
+		}
+		b, err := json.Marshal(vm)
+		if err != nil {
+			t.Fatalf("marshal VMInfo: %v", err)
+		}
+		if strings.Contains(string(b), "gpu_count") {
+			t.Fatalf("expected gpu_count omitted when 0, got %s", string(b))
+		}
+	})
+}

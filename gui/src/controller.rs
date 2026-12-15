@@ -3706,21 +3706,7 @@ impl AppController {
     }
 
     fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
-        if gpu_count <= 1.001 || p.effective_built_in() {
-            return (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour);
-        }
-        if p.gpu_spot_usd_per_hour <= 0.0 || p.est_spot_usd_per_hour <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let gpu_spot = p.gpu_spot_usd_per_hour;
-        let cpu_ram_spot = (p.est_spot_usd_per_hour - gpu_spot).max(0.0);
-        let spot_usd = cpu_ram_spot + gpu_spot * gpu_count;
-        let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 {
-            p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)
-        } else {
-            0.0
-        };
-        (spot_usd, ondemand_usd)
+        attachable_preset_prices(p, gpu_count)
     }
 
     fn sync_gpu_count_options(&mut self, ui: &AppWindow) {
@@ -4714,7 +4700,12 @@ impl AppController {
         let target = self.active_vm_target();
         if target.is_selected {
             if let Some(vm) = &target.discovered {
-                return self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+                return self.estimate_vm_hourly_usd(
+                    &vm.machine_type,
+                    &vm.gpu_type,
+                    vm.gpu_count as f64,
+                    vm.spot,
+                );
             }
         }
         self.current_spot_usd_per_hr()
@@ -4797,13 +4788,20 @@ impl AppController {
         (rate, settings::disk_display_label(self.provider, idx))
     }
 
-    fn estimate_vm_hourly_usd(&self, machine_type: &str, gpu_type: &str, spot: bool) -> f64 {
+    fn estimate_vm_hourly_usd(
+        &self,
+        machine_type: &str,
+        gpu_type: &str,
+        gpu_count: f64,
+        spot: bool,
+    ) -> f64 {
         estimate_vm_hourly_usd(
             self.provider,
             self.gcp_disc.as_ref(),
             self.aws_disc.as_ref(),
             machine_type,
             gpu_type,
+            gpu_count,
             spot,
         )
     }
@@ -4829,7 +4827,7 @@ impl AppController {
                     .map(|s| s.as_str())
                     .unwrap_or("");
                 if Self::is_built_in_gpu_machine(mt) {
-                    self.estimate_vm_hourly_usd(mt, gpu, spot)
+                    self.estimate_vm_hourly_usd(mt, gpu, self.selected_gpu_count, spot)
                 } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
                     d.presets
                         .iter()
@@ -4856,7 +4854,7 @@ impl AppController {
                 if mt.is_empty() {
                     return 0.0;
                 }
-                self.estimate_vm_hourly_usd(mt, "", spot)
+                self.estimate_vm_hourly_usd(mt, "", 1.0, spot)
             }
         }
     }
@@ -4921,7 +4919,12 @@ impl AppController {
                 };
                 state.set_vm_location(loc_pretty.into());
                 state.set_vm_shape(vm.machine_type.clone().into());
-                let hr_usd = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+                let hr_usd = self.estimate_vm_hourly_usd(
+                    &vm.machine_type,
+                    &vm.gpu_type,
+                    vm.gpu_count as f64,
+                    vm.spot,
+                );
                 state.set_vm_spot_rate(self.format_rate(hr_usd).into());
                 state.set_vm_public_ip(vm.external_ip.clone().into());
                 let ts_ip = if vm.name == self.configured_vm_name() {
@@ -5775,8 +5778,12 @@ impl AppController {
                         } else {
                             v.machine_type.clone()
                         };
-                        let hr_usd =
-                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
+                        let hr_usd = self.estimate_vm_hourly_usd(
+                            &v.machine_type,
+                            &v.gpu_type,
+                            v.gpu_count as f64,
+                            v.spot,
+                        );
                         let rate_lbl = format!(
                             "{} {}",
                             self.format_rate(hr_usd),
@@ -5862,7 +5869,12 @@ impl AppController {
                         if is_selected {
                             selected_est_idx = (idx + 1) as i32;
                         }
-                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, "", v.spot);
+                        let hr_usd = self.estimate_vm_hourly_usd(
+                            &v.machine_type,
+                            "",
+                            v.gpu_count as f64,
+                            v.spot,
+                        );
                         let rate_lbl = format!(
                             "{} {}",
                             self.format_rate(hr_usd),
@@ -5939,7 +5951,12 @@ impl AppController {
                 });
 
         let (hourly_usd, pricing_tag) = if let Some(vm) = selected_vm {
-            let rate = self.estimate_vm_hourly_usd(&vm.machine_type, &vm.gpu_type, vm.spot);
+            let rate = self.estimate_vm_hourly_usd(
+                &vm.machine_type,
+                &vm.gpu_type,
+                vm.gpu_count as f64,
+                vm.spot,
+            );
             let tag = if vm.spot { "Spot" } else { "On-Demand" };
             (rate, tag)
         } else {
@@ -6485,7 +6502,7 @@ impl AppController {
                     ("--creds", 2usize),
                 ] {
                     let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                    if i + flen < len && bytes[i..i + flen].eq_ignore_ascii_case(flag.as_bytes()) {
                         let sep_start = i + flen;
                         let mut sep_end = sep_start;
                         if bytes[sep_start] == b'=' {
@@ -6530,7 +6547,7 @@ impl AppController {
             if at_word_boundary {
                 for &key in ENV_KEYS {
                     let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                    if i + klen < len && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes()) {
                         let val_start = i + klen;
                         let val_end = Self::consume_value_token(bytes, val_start);
                         if val_end > val_start {
@@ -7136,12 +7153,31 @@ pub(crate) fn parse_log_line(line: &str) -> (bool, String) {
     (has_ts, body)
 }
 
+fn attachable_preset_prices(p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
+    if gpu_count <= 1.001 || p.effective_built_in() {
+        return (p.est_spot_usd_per_hour, p.est_ondemand_usd_per_hour);
+    }
+    if p.gpu_spot_usd_per_hour <= 0.0 || p.est_spot_usd_per_hour <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let gpu_spot = p.gpu_spot_usd_per_hour;
+    let cpu_ram_spot = (p.est_spot_usd_per_hour - gpu_spot).max(0.0);
+    let spot_usd = cpu_ram_spot + gpu_spot * gpu_count;
+    let ondemand_usd = if p.est_ondemand_usd_per_hour > 0.0 {
+        p.est_ondemand_usd_per_hour * (spot_usd / p.est_spot_usd_per_hour)
+    } else {
+        0.0
+    };
+    (spot_usd, ondemand_usd)
+}
+
 pub(crate) fn estimate_vm_hourly_usd(
     provider: Provider,
     gcp_disc: Option<&GcpDiscovery>,
     aws_disc: Option<&AwsDiscovery>,
     machine_type: &str,
     gpu_type: &str,
+    gpu_count: f64,
     spot: bool,
 ) -> f64 {
     match provider {
@@ -7156,11 +7192,9 @@ pub(crate) fn estimate_vm_hourly_usd(
                     })
                     .or_else(|| disc.presets.iter().find(|p| p.machine_type == machine_type));
                 if let Some(p) = matched {
-                    return if spot {
-                        p.est_spot_usd_per_hour
-                    } else {
-                        p.est_ondemand_usd_per_hour
-                    };
+                    let effective_gpu_count = if gpu_count > 0.0 { gpu_count } else { 1.0 };
+                    let (spot_usd, ondemand_usd) = attachable_preset_prices(p, effective_gpu_count);
+                    return if spot { spot_usd } else { ondemand_usd };
                 }
             }
             0.0
@@ -9225,6 +9259,7 @@ exit /b 0\r\n",
                 GcpPreset {
                     machine_type: "n1-standard-4".into(),
                     gpu_type: "nvidia-tesla-t4".into(),
+                    gpu_spot_usd_per_hour: 0.14,
                     est_spot_usd_per_hour: 0.22,
                     est_ondemand_usd_per_hour: 0.55,
                     ..Default::default()
@@ -9232,6 +9267,9 @@ exit /b 0\r\n",
                 GcpPreset {
                     machine_type: "g2-standard-4".into(),
                     gpu_type: "nvidia-l4".into(),
+                    built_in_gpu: true,
+                    gpu_count: 1.0,
+                    gpu_spot_usd_per_hour: 0.25,
                     est_spot_usd_per_hour: 0.35,
                     est_ondemand_usd_per_hour: 0.85,
                     ..Default::default()
@@ -9247,6 +9285,7 @@ exit /b 0\r\n",
                 None,
                 "n1-standard-4",
                 "nvidia-tesla-t4",
+                1.0,
                 true
             ) - 0.22)
                 .abs()
@@ -9259,8 +9298,79 @@ exit /b 0\r\n",
                 None,
                 "n1-standard-4",
                 "nvidia-tesla-t4",
+                1.0,
                 false
             ) - 0.55)
+                .abs()
+                < 1e-9
+        );
+        // Zero gpu_count (e.g. legacy JSON without gpu_count) falls back to single-GPU rate
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "n1-standard-4",
+                "nvidia-tesla-t4",
+                0.0,
+                true
+            ) - 0.22)
+                .abs()
+                < 1e-9
+        );
+        // Multi-GPU attachable GCP VM scales GPU portion while keeping CPU+RAM constant:
+        // cpu_ram_spot = 0.22 - 0.14 = 0.08; 4 GPUs => 0.08 + 0.14 * 4 = 0.64 spot
+        // ondemand => 0.55 * (0.64 / 0.22) = 1.60
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "n1-standard-4",
+                "nvidia-tesla-t4",
+                4.0,
+                true
+            ) - 0.64)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "n1-standard-4",
+                "nvidia-tesla-t4",
+                4.0,
+                false
+            ) - 1.60)
+                .abs()
+                < 1e-9
+        );
+        // Built-in GPU machine (g2-) does not double-scale when gpu_count > 1
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "g2-standard-4",
+                "nvidia-l4",
+                4.0,
+                true
+            ) - 0.35)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "g2-standard-4",
+                "nvidia-l4",
+                4.0,
+                false
+            ) - 0.85)
                 .abs()
                 < 1e-9
         );
@@ -9272,6 +9382,7 @@ exit /b 0\r\n",
                 None,
                 "g2-standard-4",
                 "",
+                1.0,
                 true
             ) - 0.35)
                 .abs()
@@ -9279,7 +9390,15 @@ exit /b 0\r\n",
         );
         // Unknown machine returns 0.0
         assert_eq!(
-            estimate_vm_hourly_usd(Provider::Gcp, Some(&gcp_disc), None, "unknown", "", true),
+            estimate_vm_hourly_usd(
+                Provider::Gcp,
+                Some(&gcp_disc),
+                None,
+                "unknown",
+                "",
+                1.0,
+                true
+            ),
             0.0
         );
     }
@@ -9298,6 +9417,7 @@ exit /b 0\r\n",
             Some(&aws_disc),
             &spot_vm.machine_type,
             &spot_vm.gpu_type,
+            spot_vm.gpu_count as f64,
             spot_vm.spot,
         );
         assert!((spot_rate - 0.16).abs() < 1e-9);
@@ -9310,6 +9430,7 @@ exit /b 0\r\n",
             Some(&aws_disc),
             &ondemand_vm.machine_type,
             &ondemand_vm.gpu_type,
+            ondemand_vm.gpu_count as f64,
             ondemand_vm.spot,
         );
         assert_eq!(ondemand_rate, 0.0);
@@ -9324,7 +9445,7 @@ exit /b 0\r\n",
             ..Default::default()
         };
         assert_eq!(
-            estimate_vm_hourly_usd(Provider::Aws, None, None, "g5.xlarge", "", true),
+            estimate_vm_hourly_usd(Provider::Aws, None, None, "g5.xlarge", "", 1.0, true),
             0.0
         );
         assert!(
@@ -9334,6 +9455,7 @@ exit /b 0\r\n",
                 Some(&manual_disc),
                 "g5.xlarge",
                 "",
+                4.0,
                 true
             ) - 0.31)
                 .abs()
@@ -10031,6 +10153,796 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn cloud_vm_info_deserializes_gpu_count_and_defaults_to_zero() {
+        let with_count: CloudVmInfo = serde_json::from_str(
+            r#"{"name":"rig-4x","machine_type":"n1-standard-8","gpu_type":"nvidia-tesla-t4","gpu_count":4,"spot":true}"#,
+        )
+        .expect("valid CloudVmInfo with gpu_count");
+        assert_eq!(with_count.gpu_count, 4);
+        assert!(with_count.spot);
+
+        let legacy: CloudVmInfo = serde_json::from_str(
+            r#"{"name":"rig-1x","machine_type":"n1-standard-4","gpu_type":"nvidia-tesla-t4"}"#,
+        )
+        .expect("legacy CloudVmInfo without gpu_count");
+        assert_eq!(legacy.gpu_count, 0);
+    }
+
+    #[test]
+    fn selected_multi_gpu_vm_updates_hero_multi_vm_and_cost_estimator() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            ctrl.provider = Provider::Gcp;
+            ctrl.currency = Currency::Usd;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.hours_per_week = 10.0;
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                presets: vec![GcpPreset {
+                    machine_type: "n1-standard-8".into(),
+                    gpu_type: "nvidia-tesla-t4".into(),
+                    gpu_spot_usd_per_hour: 0.14,
+                    est_spot_usd_per_hour: 0.22,
+                    est_ondemand_usd_per_hour: 0.55,
+                    ..Default::default()
+                }],
+                instances: vec![CloudVmInfo {
+                    name: "rig-4x-t4".into(),
+                    zone: "us-central1-a".into(),
+                    status: "RUNNING".into(),
+                    machine_type: "n1-standard-8".into(),
+                    gpu_type: "nvidia-tesla-t4".into(),
+                    gpu_count: 4,
+                    external_ip: "34.10.20.30".into(),
+                    spot: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            ctrl.selected_vm_name = Some("rig-4x-t4".into());
+
+            // 0.08 CPU/RAM + 4 * 0.14 GPU = $0.64/hr Spot
+            assert!((ctrl.active_target_hourly_usd() - 0.64).abs() < 1e-9);
+
+            ctrl.sync_hero_metrics(&ui);
+            ctrl.sync_multi_vm_and_inventory(&ui);
+            ctrl.sync_cost_estimator(&ui);
+
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_vm_spot_rate().as_str(), "$0.640/hr");
+
+            let active_vms = state.get_active_vms();
+            assert_eq!(active_vms.row_count(), 1);
+            let row = active_vms.row_data(0).expect("row 0");
+            assert_eq!(row.hourly_rate.as_str(), "$0.640/hr Spot");
+
+            assert_eq!(state.get_monthly_compute_sub().as_str(), "$0.640/hr Spot");
+            let expected_monthly = ctrl.format_money(10.0 * 4.33 * 0.64);
+            assert_eq!(state.get_monthly_compute_text().as_str(), expected_monthly);
+        });
+    }
+
+    #[test]
+    fn poll_events_generation_guarded_error_and_quota_handlers() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.provider = Provider::Gcp;
+            ctrl.provider_generation = 5;
+            ctrl.status_synced = false;
+            ctrl.discovery_synced = false;
+            ctrl.status_in_flight_gen[Provider::Gcp.to_index() as usize] = Some(5);
+            state.set_checking_quota(true);
+            state.set_banner_ok(true);
+            state.set_banner_text("Initial".into());
+
+            // Stale generation and wrong-provider events must be ignored
+            ctrl.tx
+                .send(BackendEvent::StatusError {
+                    provider: Provider::Gcp,
+                    generation: 4,
+                    error: "stale status err".into(),
+                })
+                .unwrap();
+            ctrl.tx
+                .send(BackendEvent::StatusError {
+                    provider: Provider::Aws,
+                    generation: 5,
+                    error: "wrong provider status err".into(),
+                })
+                .unwrap();
+            ctrl.tx
+                .send(BackendEvent::GcpDiscoverError {
+                    generation: 4,
+                    error: "stale gcp discover err".into(),
+                })
+                .unwrap();
+            ctrl.tx
+                .send(BackendEvent::AwsDiscoverError {
+                    generation: 5,
+                    error: "wrong provider aws discover err".into(),
+                })
+                .unwrap();
+            ctrl.tx
+                .send(BackendEvent::QuotaLoaded {
+                    provider: Provider::Gcp,
+                    generation: 4,
+                    report: QuotaReport {
+                        all_ok: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctrl.tx
+                .send(BackendEvent::QuotaError {
+                    provider: Provider::Aws,
+                    generation: 5,
+                    error: "wrong provider quota err".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.status_synced);
+            assert!(!ctrl.discovery_synced);
+            assert!(ctrl.quota_report.is_none());
+            assert!(state.get_checking_quota());
+            assert!(state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), "Initial");
+
+            // Current-generation StatusError
+            ctrl.tx
+                .send(BackendEvent::StatusError {
+                    provider: Provider::Gcp,
+                    generation: 5,
+                    error: "timeout reaching API".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.status_synced);
+            assert_eq!(
+                ctrl.status_in_flight_gen[Provider::Gcp.to_index() as usize],
+                None
+            );
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("GCP status sync failed: timeout reaching API"));
+
+            // Current-generation GcpDiscoverError
+            ctrl.tx
+                .send(BackendEvent::GcpDiscoverError {
+                    generation: 5,
+                    error: "permission denied".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.discovery_synced);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("GCP sync failed: permission denied"));
+
+            // Current-generation QuotaLoaded
+            ctrl.tx
+                .send(BackendEvent::QuotaLoaded {
+                    provider: Provider::Gcp,
+                    generation: 5,
+                    report: QuotaReport {
+                        all_ok: true,
+                        console_url: "https://console.cloud.google.com/iam-admin/quotas".into(),
+                        warnings: vec!["Heads up".into()],
+                        quotas: vec![crate::state::QuotaItem {
+                            name: "NVIDIA T4 GPUs".into(),
+                            scope: "us-central1".into(),
+                            unit: "GPUs".into(),
+                            limit: 4.0,
+                            usage: 1.0,
+                            ok: true,
+                            note: "Available".into(),
+                            ..Default::default()
+                        }],
+                    },
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_quota());
+            assert!(state.get_has_quota_report());
+            assert!(state.get_quota_all_ok());
+            assert_eq!(state.get_quota_rows().row_count(), 1);
+
+            // Current-generation QuotaError
+            state.set_checking_quota(true);
+            ctrl.tx
+                .send(BackendEvent::QuotaError {
+                    provider: Provider::Gcp,
+                    generation: 5,
+                    error: "quota API unavailable".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_quota());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("GCP quota check failed: quota API unavailable"));
+
+            // Switch to AWS and test current-generation AwsDiscoverError
+            ctrl.provider = Provider::Aws;
+            ctrl.provider_generation = 6;
+            ctrl.discovery_synced = false;
+            ctrl.tx
+                .send(BackendEvent::AwsDiscoverError {
+                    generation: 6,
+                    error: "expired credentials".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.discovery_synced);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("AWS sync failed: expired credentials"));
+        });
+    }
+
+    #[test]
+    fn poll_events_status_spend_latency_bootstrap_update_and_log_handlers() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+
+            // 1. ClipboardCopied (ok and error)
+            ctrl.copying_logs = true;
+            ctrl.tx
+                .send(BackendEvent::ClipboardCopied {
+                    ok: true,
+                    line_count: 42,
+                    error: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.copying_logs);
+            assert!(state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Copied system & backend logs"));
+
+            ctrl.copying_logs = true;
+            ctrl.tx
+                .send(BackendEvent::ClipboardCopied {
+                    ok: false,
+                    line_count: 0,
+                    error: Some("clipboard busy".into()),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.copying_logs);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Failed to copy logs: clipboard busy"));
+
+            // 2. ConfigPathLoaded
+            ctrl.tx
+                .send(BackendEvent::ConfigPathLoaded(
+                    "/tmp/test-cloudrig.env".into(),
+                ))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(ctrl.env_path, "/tmp/test-cloudrig.env");
+            assert_eq!(state.get_env_path().as_str(), "/tmp/test-cloudrig.env");
+
+            // 3. StageEvent (stale ignored, active applied)
+            ctrl.active_action_id = Some(10);
+            ctrl.boot_wait_active = true;
+            ctrl.tx
+                .send(BackendEvent::StageEvent {
+                    action_id: 9,
+                    id: "vm-start".into(),
+                    state: "ok".into(),
+                    text: "Stale stage".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_ne!(state.get_banner_text().as_str(), "Stale stage");
+
+            ctrl.tx
+                .send(BackendEvent::StageEvent {
+                    action_id: 10,
+                    id: "ip-refresh".into(),
+                    state: "ok".into(),
+                    text: "IP assigned (203.0.113.7)".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "IP assigned (203.0.113.7)"
+            );
+            assert_eq!(state.get_boot_step_2_state().as_str(), "ok");
+            assert_eq!(ctrl.status.external_ip, "203.0.113.7");
+            ctrl.active_action_id = None;
+            ctrl.boot_wait_active = false;
+
+            // 4. DepsLoaded
+            ctrl.tx
+                .send(BackendEvent::DepsLoaded(vec![
+                    DepStatus {
+                        name: "moonlight".into(),
+                        installed: true,
+                        path: "/usr/bin/moonlight".into(),
+                        ..Default::default()
+                    },
+                    DepStatus {
+                        name: "tailscale".into(),
+                        installed: false,
+                        required_for: "VPN streaming".into(),
+                        ..Default::default()
+                    },
+                ]))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(ctrl.deps.len(), 2);
+            assert_eq!(state.get_dep_rows().row_count(), 2);
+
+            // 5. BootstrapLoaded (not ready with 10 lines -> truncated to 8, then ready)
+            state.set_checking_bootstrap(true);
+            let lines: Vec<String> = (1..=10).map(|i| format!("line-{i}")).collect();
+            ctrl.tx
+                .send(BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: false,
+                    last_lines: lines,
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_bootstrap());
+            assert!(!state.get_bootstrap_ready());
+            assert_eq!(state.get_bootstrap_lines().row_count(), 8);
+            assert_eq!(
+                state.get_bootstrap_lines().row_data(0).unwrap().as_str(),
+                "line-3"
+            );
+            assert_eq!(
+                state.get_bootstrap_lines().row_data(7).unwrap().as_str(),
+                "line-10"
+            );
+
+            ctrl.tx
+                .send(BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: true,
+                    last_lines: vec!["DONE".into()],
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(state.get_bootstrap_ready());
+            assert!(state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("VM bootstrap complete"));
+
+            // 6. BootstrapError
+            state.set_checking_bootstrap(true);
+            ctrl.tx
+                .send(BackendEvent::BootstrapError("serial console error".into()))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_bootstrap());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Bootstrap check failed: serial console error"));
+
+            // 7. AwsSpendLoaded & AwsSpendError
+            ctrl.currency = Currency::Usd;
+            state.set_checking_spend(true);
+            ctrl.tx
+                .send(BackendEvent::AwsSpendLoaded(AwsSpendReport {
+                    period_start: "2026-12-01".into(),
+                    period_end: "2026-12-15".into(),
+                    total_usd: 12.34,
+                    available: true,
+                    note: "Month-to-date".into(),
+                    console_url: "https://console.aws.amazon.com/billing".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_spend());
+            assert!(state.get_has_aws_spend());
+            assert!(state.get_aws_spend_available());
+            assert_eq!(state.get_aws_spend_total().as_str(), "$12.34");
+            assert_eq!(
+                state.get_aws_spend_period().as_str(),
+                "2026-12-01 -> 2026-12-15"
+            );
+
+            state.set_checking_spend(true);
+            ctrl.tx
+                .send(BackendEvent::AwsSpendError("Cost Explorer disabled".into()))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_checking_spend());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("AWS spend check failed: Cost Explorer disabled"));
+
+            // 8. LatencyLoaded (reachable and all-timed-out) & LatencyError
+            ctrl.provider = Provider::Gcp;
+            ctrl.testing_latency = true;
+            state.set_testing_latency(true);
+            ctrl.tx
+                .send(BackendEvent::LatencyLoaded(LatencyReport {
+                    provider: "gcp".into(),
+                    recommended_region: "asia-southeast1".into(),
+                    recommended_ms: 18,
+                    duration_ms: 420,
+                    regions: vec![crate::state::RegionLatency {
+                        region: "asia-southeast1".into(),
+                        reachable: true,
+                        median_ms: 18,
+                        ..Default::default()
+                    }],
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.testing_latency);
+            assert!(!state.get_testing_latency());
+            assert!(ctrl.gcp_latency.is_some());
+            assert!(state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("fastest: asia-southeast1 (18 ms)"));
+
+            ctrl.tx
+                .send(BackendEvent::LatencyLoaded(LatencyReport {
+                    provider: "aws".into(),
+                    recommended_region: String::new(),
+                    recommended_ms: 0,
+                    duration_ms: 1500,
+                    regions: vec![crate::state::RegionLatency {
+                        region: "ap-southeast-1".into(),
+                        reachable: false,
+                        ..Default::default()
+                    }],
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.aws_latency.is_some());
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("timed out"));
+
+            ctrl.testing_latency = true;
+            state.set_testing_latency(true);
+            ctrl.tx
+                .send(BackendEvent::LatencyError("network offline".into()))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.testing_latency);
+            assert!(!state.get_testing_latency());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Latency test failed: network offline"));
+
+            // 9. UpdateChecked, UpdateProgress, UpdateApplied (restart_exe: None)
+            ctrl.update_check_manual = true;
+            ctrl.tx
+                .send(BackendEvent::UpdateChecked(UpdateInfo {
+                    latest_version: "v9.9.9".into(),
+                    update_available: true,
+                    release_notes: "## Highlights\n- Faster sync".into(),
+                    asset_size: 10 * 1024 * 1024,
+                    ..Default::default()
+                }))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(state.get_update_available());
+            assert_eq!(state.get_latest_version().as_str(), "v9.9.9");
+            assert!(state
+                .get_update_status_text()
+                .as_str()
+                .contains("Update available: v9.9.9 (10.0 MB)"));
+
+            ctrl.tx
+                .send(BackendEvent::UpdateProgress {
+                    percent: 50,
+                    downloaded_bytes: 5 * 1024 * 1024,
+                    total_bytes: 10 * 1024 * 1024,
+                    stage: "Downloading".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_update_progress_percent(), 50);
+            assert_eq!(
+                state.get_update_progress_text().as_str(),
+                "Downloading (5.0 / 10.0 MB)"
+            );
+
+            ctrl.tx
+                .send(BackendEvent::UpdateProgress {
+                    percent: 75,
+                    downloaded_bytes: 2 * 1024 * 1024,
+                    total_bytes: 0,
+                    stage: "Streaming".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(
+                state.get_update_progress_text().as_str(),
+                "Streaming (2.0 MB)"
+            );
+
+            ctrl.tx
+                .send(BackendEvent::UpdateProgress {
+                    percent: 90,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    stage: "Verifying signature".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(
+                state.get_update_progress_text().as_str(),
+                "Verifying signature"
+            );
+
+            ctrl.updating = true;
+            state.set_updating(true);
+            ctrl.tx
+                .send(BackendEvent::UpdateApplied {
+                    ok: true,
+                    message: "Update staged".into(),
+                    restart_exe: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.updating);
+            assert!(!state.get_updating());
+            assert_eq!(state.get_update_progress_percent(), 100);
+            assert!(state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), "Update staged");
+
+            ctrl.updating = true;
+            state.set_updating(true);
+            ctrl.tx
+                .send(BackendEvent::UpdateApplied {
+                    ok: false,
+                    message: "Checksum mismatch".into(),
+                    restart_exe: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.updating);
+            assert_eq!(state.get_update_progress_percent(), 0);
+            assert!(state.get_update_progress_text().is_empty());
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), "Checksum mismatch");
+
+            // 10. DepInstallProgress
+            ctrl.tx
+                .send(BackendEvent::DepInstallProgress {
+                    tool_name: "Moonlight".into(),
+                    percent: 60,
+                    stage: "Installing Moonlight...".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.dep_installing);
+            assert!(state.get_busy());
+            assert_eq!(state.get_dep_installing_name().as_str(), "Moonlight");
+            assert_eq!(state.get_dep_install_percent(), 60);
+            assert_eq!(
+                state.get_dep_install_text().as_str(),
+                "Installing Moonlight..."
+            );
+
+            // 11. LogLine
+            let before_logs = ctrl.logs.len();
+            ctrl.tx
+                .send(BackendEvent::LogLine(
+                    "[OK] [BACKEND] custom log line".into(),
+                ))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(ctrl.logs.len(), before_logs + 1);
+            assert!(ctrl
+                .logs
+                .entries
+                .back()
+                .unwrap()
+                .text
+                .contains("custom log line"));
+        });
+    }
+
+    #[test]
+    fn poll_events_backend_checked_and_action_finished_with_fake_backend() {
+        run_on_ui_thread(|| {
+            let fake = FakeBackend::new();
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            ctrl.provider = Provider::Gcp;
+            fake.clear_log();
+
+            // BackendChecked available=false -> no subprocesses spawned
+            ctrl.cloud_syncing = true;
+            ctrl.tx
+                .send(BackendEvent::BackendChecked {
+                    available: false,
+                    bin_path: String::new(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.backend_ok);
+            assert!(!state.get_backend_ok());
+            assert!(!ctrl.cloud_syncing);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Backend binary (cloudrig.exe) not found"));
+            assert!(fake.invocations().is_empty());
+
+            // BackendChecked available=true -> spawns config list, deps, gcp status, gcp discover
+            ctrl.tx
+                .send(BackendEvent::BackendChecked {
+                    available: true,
+                    bin_path: "/fake/cloudrig".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.backend_ok);
+            assert!(state.get_backend_ok());
+            assert_eq!(ctrl.backend_bin_path, "/fake/cloudrig");
+            let boot_cmds = fake.wait_for_invocations(5, Duration::from_secs(10));
+            assert!(
+                boot_cmds.len() >= 5,
+                "expected 5 startup commands (config path, config list, deps, gcp status, gcp discover), got {boot_cmds:?}"
+            );
+            assert!(boot_cmds.iter().any(|c| c.contains("config path")));
+            assert!(boot_cmds.iter().any(|c| c.contains("config list")));
+            assert!(boot_cmds.iter().any(|c| c.contains("deps")));
+            assert!(boot_cmds.iter().any(|c| c.contains("gcp status")));
+            assert!(boot_cmds.iter().any(|c| c.contains("gcp discover")));
+            // Drain any events sent by the fake backend threads
+            std::thread::sleep(Duration::from_millis(100));
+            ctrl.poll_events(&ui);
+
+            // ActionFinished: stale action_id must be ignored
+            fake.clear_log();
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(20);
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: 19,
+                    ok: true,
+                    cancelled: false,
+                    message: "Stale action".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.action_in_flight);
+            assert_eq!(ctrl.active_action_id, Some(20));
+
+            // ActionFinished: success with "Create" refreshes config + status + discover + deps
+            ctrl.boot_wait_active = true;
+            ctrl.dep_installing = true;
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: 20,
+                    ok: true,
+                    cancelled: false,
+                    message: "Create VM succeeded".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(!ctrl.boot_wait_active);
+            assert!(state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), "Create VM succeeded");
+            assert!(state.get_error_hint().is_empty());
+            assert!(!state.get_error_hint_is_stockout());
+            let ok_cmds = fake.wait_for_invocations(5, Duration::from_secs(10));
+            assert!(
+                ok_cmds.iter().any(|c| c.contains("config list")),
+                "Create action should trigger config refresh, got {ok_cmds:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            ctrl.poll_events(&ui);
+
+            // ActionFinished: failure with generic error_hint
+            fake.clear_log();
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(21);
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: 21,
+                    ok: false,
+                    cancelled: false,
+                    message: "Start VM failed".into(),
+                    error_hint: Some("Check GCP credentials".into()),
+                    error_recovery: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_error_hint().as_str(), "Check GCP credentials");
+            assert!(!state.get_error_hint_is_stockout());
+            let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(100));
+            ctrl.poll_events(&ui);
+
+            // ActionFinished: failure with SpotStockout error_recovery
+            fake.clear_log();
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(22);
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: 22,
+                    ok: false,
+                    cancelled: false,
+                    message: "Spot stockout".into(),
+                    error_hint: None,
+                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec!["us-central1-a".into(), "us-central1-b".into()],
+                    }),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(state.get_error_hint_is_stockout());
+            assert!(!state.get_error_hint().is_empty());
+            assert!(!state.get_error_hint_ondemand_label().is_empty());
+            let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(100));
+            ctrl.poll_events(&ui);
+
+            // ActionFinished: cancelled clears error_hint and marks banner_ok=true
+            fake.clear_log();
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(23);
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: 23,
+                    ok: false,
+                    cancelled: true,
+                    message: "Action cancelled by user".into(),
+                    error_hint: Some("ignored on cancel".into()),
+                    error_recovery: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), "Action cancelled by user");
+            assert!(state.get_error_hint().is_empty());
+            assert!(!state.get_error_hint_is_stockout());
+            let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(100));
+            ctrl.poll_events(&ui);
         });
     }
 }
