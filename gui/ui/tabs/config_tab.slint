@@ -377,7 +377,7 @@ export component ConfigTab inherits VerticalLayout {
                         accent: Theme.accent-amber;
                         bg: Theme.accent-amber-soft;
                     }
-                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "all") : StatusPill {
+                    if !AppState.streaming-dirty && (AppState.last-saved-section == "streaming" || AppState.last-saved-section == "streaming_preset" || AppState.last-saved-section == "all") : StatusPill {
                         text: "✓ Saved";
                         accent: Theme.accent-green;
                         bg: Theme.accent-green-soft;
@@ -428,7 +428,7 @@ export component ConfigTab inherits VerticalLayout {
                         "Custom"
                     ];
                     current-index <=> AppState.game-res-index;
-                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-res(self.current-index); }
+                    selected => { AppLogic.select-game-res(self.current-index); }
 
                     if AppState.game-res-index == 7 : LabeledLineEdit {
                         label: "Custom Resolution";
@@ -448,7 +448,7 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
                     current-index <=> AppState.game-fps-index;
-                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
+                    selected => { AppLogic.select-game-fps(self.current-index); }
 
                     if AppState.game-fps-index == 5 : LabeledLineEdit {
                         label: "Custom Frame Rate (FPS)";
@@ -479,7 +479,7 @@ export component ConfigTab inherits VerticalLayout {
                         "Custom"
                     ];
                     current-index <=> AppState.game-bitrate-index;
-                    selected => { AppState.streaming-dirty = true; AppLogic.select-game-bitrate(self.current-index); }
+                    selected => { AppLogic.select-game-bitrate(self.current-index); }
 
                     if AppState.game-bitrate-index == 9 : LabeledLineEdit {
                         label: "Custom Bitrate (kbps)";

@@ -1906,12 +1906,13 @@ impl AppController {
                         c.sync_vm_specs(&ui);
                         c.save_entries(
                             &ui,
-                            "streaming",
+                            "streaming_preset",
                             "Stream Resolution",
                             vec![("GAME_RES".into(), val.into())],
                             false,
                         );
                     } else {
+                        state.set_streaming_dirty(true);
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
                         c.sync_vm_specs(&ui);
                     }
@@ -1934,12 +1935,13 @@ impl AppController {
                         c.sync_vm_specs(&ui);
                         c.save_entries(
                             &ui,
-                            "streaming",
+                            "streaming_preset",
                             "Stream Frame Rate",
                             vec![("GAME_FPS".into(), val.into())],
                             false,
                         );
                     } else {
+                        state.set_streaming_dirty(true);
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
                         c.sync_vm_specs(&ui);
                     }
@@ -1969,12 +1971,13 @@ impl AppController {
                         c.sync_cost_estimator(&ui);
                         c.save_entries(
                             &ui,
-                            "streaming",
+                            "streaming_preset",
                             "Stream Bitrate",
                             vec![("GAME_BITRATE_KBPS".into(), val.into())],
                             false,
                         );
                     } else {
+                        state.set_streaming_dirty(true);
                         let kbps: f64 = state
                             .get_game_bitrate_kbps()
                             .trim()
@@ -2252,6 +2255,10 @@ impl AppController {
                                 .unwrap_or("");
                             state.set_saved_tailscale_auth_key(saved_ts.into());
                         }
+                        "streaming_preset" => {
+                            // Single-key preset auto-save must not clear streaming-dirty
+                            // or overwrite saved_tailscale_auth_key for unsaved sibling edits.
+                        }
                         "safety" => state.set_safety_dirty(false),
                         "github" => state.set_github_dirty(false),
                         "all" => {
@@ -2268,6 +2275,9 @@ impl AppController {
                     state.set_last_saved_section(section.clone().into());
                     self.update_setup_incomplete(ui);
                 } else {
+                    if section == "streaming_preset" {
+                        state.set_streaming_dirty(true);
+                    }
                     self.pending_nav = None;
                     if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
                     {
@@ -4076,6 +4086,9 @@ impl AppController {
         refresh_cloud: bool,
     ) {
         if !self.backend_ok || entries.is_empty() {
+            if !self.backend_ok && section == "streaming_preset" {
+                ui.global::<AppState>().set_streaming_dirty(true);
+            }
             return;
         }
         self.begin_save_settings();
@@ -9910,8 +9923,9 @@ exit /b 0\r\n",
             let state = ui.global::<AppState>();
             let logic = ui.global::<AppLogic>();
 
-            // Selecting a non-Custom preset persists via save_entries
-            state.set_streaming_dirty(true);
+            // Selecting a non-Custom preset from a clean card persists via save_entries
+            // without marking streaming-dirty, and sets last_saved_section to "streaming_preset"
+            assert!(!state.get_streaming_dirty());
             let (tx, rx) = mpsc::channel();
             logic.invoke_select_game_res(3); // 2560x1440
             {
@@ -9926,11 +9940,11 @@ exit /b 0\r\n",
                     "preset selection must trigger save_entries"
                 );
                 assert!(state.get_saving_config());
+                assert!(!state.get_streaming_dirty());
             }
 
-            // SettingsSaved for section "streaming" clears streaming-dirty
             tx.send(BackendEvent::SettingsSaved {
-                section: "streaming".into(),
+                section: "streaming_preset".into(),
                 ok: true,
                 message: "Stream Resolution saved to .env".into(),
                 detail: "GAME_RES=2560x1440".into(),
@@ -9939,18 +9953,29 @@ exit /b 0\r\n",
             .unwrap();
             ctrl_rc.borrow_mut().poll_events(&ui);
             assert!(!state.get_streaming_dirty());
+            assert_eq!(state.get_last_saved_section().as_str(), "streaming_preset");
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
             assert!(!state.get_saving_config());
             assert!(!state.get_busy());
 
-            // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
-            state.set_streaming_dirty(true);
+            // Selecting Custom on resolution, FPS, or bitrate does not trigger save_entries
+            // and marks streaming-dirty true
             logic.invoke_select_game_res(7); // Custom
             assert!(state.get_streaming_dirty());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
 
+            state.set_streaming_dirty(false);
+            logic.invoke_select_game_fps(5); // Custom
+            assert!(state.get_streaming_dirty());
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
+            state.set_streaming_dirty(false);
+            logic.invoke_select_game_bitrate(9); // Custom
+            assert!(state.get_streaming_dirty());
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+
             // Bitrate preset also triggers save_entries
-            state.set_streaming_dirty(true);
+            state.set_streaming_dirty(false);
             logic.invoke_select_game_bitrate(4); // 30000
             assert_eq!(
                 ctrl_rc
@@ -9961,16 +9986,141 @@ exit /b 0\r\n",
                 Some("30000")
             );
             assert!(ctrl_rc.borrow().saving_config_count > 0);
+            assert!(!state.get_streaming_dirty());
 
             // FPS preset also triggers save_entries
             ctrl_rc.borrow_mut().finish_save_settings();
-            state.set_streaming_dirty(true);
             logic.invoke_select_game_fps(3); // 120
             assert_eq!(
                 ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
                 Some("120")
             );
             assert!(ctrl_rc.borrow().saving_config_count > 0);
+            assert!(!state.get_streaming_dirty());
+        });
+    }
+
+    #[test]
+    fn streaming_preset_save_preserves_dirty_sibling_edits_and_reload_protection() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Seed saved Tailscale key in config & UI, then make an unsaved sibling edit
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.config
+                    .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-saved".into());
+                c.config
+                    .insert("TAILSCALE_HOSTNAME".into(), "saved-host".into());
+            }
+            state.set_saved_tailscale_auth_key("tskey-auth-saved".into());
+            state.set_tailscale_auth_key("tskey-auth-unsaved-edit".into());
+            state.set_tailscale_hostname("unsaved-host".into());
+            state.set_streaming_dirty(true);
+
+            // Select a non-Custom resolution preset while sibling fields are dirty
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_select_game_res(3); // 2560x1440
+            ctrl_rc.borrow_mut().rx = Some(rx);
+
+            // Preset save succeeds under "streaming_preset"
+            tx.send(BackendEvent::SettingsSaved {
+                section: "streaming_preset".into(),
+                ok: true,
+                message: "Stream Resolution saved to .env".into(),
+                detail: "GAME_RES=2560x1440".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+
+            // streaming-dirty, has_unsaved_changes, and saved_tailscale_auth_key must be preserved
+            assert!(
+                state.get_streaming_dirty(),
+                "preset save must not clear streaming-dirty for unsaved sibling edits"
+            );
+            assert!(state.get_has_unsaved_changes());
+            assert_eq!(
+                state.get_saved_tailscale_auth_key().as_str(),
+                "tskey-auth-saved"
+            );
+            assert_eq!(
+                state.get_tailscale_auth_key().as_str(),
+                "tskey-auth-unsaved-edit"
+            );
+
+            // A subsequent ConfigLoaded reload must not overwrite unsaved sibling edits
+            let mut reloaded = BTreeMap::new();
+            reloaded.insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-saved".into());
+            reloaded.insert("TAILSCALE_HOSTNAME".into(), "saved-host".into());
+            reloaded.insert("GAME_RES".into(), "2560x1440".into());
+            tx.send(BackendEvent::ConfigLoaded(reloaded)).unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+
+            assert!(state.get_streaming_dirty());
+            assert_eq!(
+                state.get_tailscale_auth_key().as_str(),
+                "tskey-auth-unsaved-edit",
+                "ConfigLoaded must not overwrite unsaved Tailscale Auth Key"
+            );
+            assert_eq!(
+                state.get_tailscale_hostname().as_str(),
+                "unsaved-host",
+                "ConfigLoaded must not overwrite unsaved Tailscale Hostname"
+            );
+
+            // Discarding unsaved changes keeps the saved preset and reverts sibling edits
+            ctrl_rc.borrow_mut().discard_unsaved_changes(&ui);
+            assert!(!state.get_streaming_dirty());
+            assert_eq!(state.get_game_res().as_str(), "2560x1440");
+            assert_eq!(state.get_tailscale_auth_key().as_str(), "tskey-auth-saved");
+            assert_eq!(state.get_tailscale_hostname().as_str(), "saved-host");
+        });
+    }
+
+    #[test]
+    fn streaming_preset_failed_save_or_unavailable_backend_marks_dirty() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Case 1: Backend returns SettingsSaved { ok: false } for "streaming_preset"
+            assert!(!state.get_streaming_dirty());
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_select_game_fps(3); // 120
+            ctrl_rc.borrow_mut().rx = Some(rx);
+            assert!(!state.get_streaming_dirty());
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "streaming_preset".into(),
+                ok: false,
+                message: "Failed to save Stream Frame Rate".into(),
+                detail: "permission denied".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+
+            assert!(
+                state.get_streaming_dirty(),
+                "failed streaming_preset write must mark streaming-dirty for retry"
+            );
+            assert!(state.get_has_unsaved_changes());
+
+            // Case 2: backend_ok == false when selecting a non-Custom preset
+            state.set_streaming_dirty(false);
+            ctrl_rc.borrow_mut().backend_ok = false;
+            logic.invoke_select_game_bitrate(4); // 30000
+            assert!(
+                state.get_streaming_dirty(),
+                "preset selection with backend_ok == false must mark streaming-dirty"
+            );
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
         });
     }
 
