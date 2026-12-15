@@ -180,3 +180,298 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }
+
+func TestWaitForStreamingReadySkipsPublicIPProbeWhileWaitingForTailscale(t *testing.T) {
+	var stderr bytes.Buffer
+	out := &output.Out{Stderr: &stderr, JSON: true}
+
+	tsAttempts := 0
+	var probedHosts []string
+
+	cfg := bootWaitConfig{
+		Timeout:          2 * time.Second,
+		PollInterval:     5 * time.Millisecond,
+		ProbeTimeout:     10 * time.Millisecond,
+		TailscaleHost:    "cloudrig-box",
+		TailscaleAuthKey: "tskey-auth-test",
+		ResolveTailscale: func(ctx context.Context, host string) string {
+			tsAttempts++
+			if tsAttempts >= 4 {
+				return "100.88.14.9"
+			}
+			return ""
+		},
+		ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			probedHosts = append(probedHosts, host)
+			if host == "54.169.42.18" {
+				t.Errorf("unexpected TCP probe against firewalled public IP %s before Tailscale resolved", host)
+				return false
+			}
+			return host == "100.88.14.9" && port == "47989"
+		},
+	}
+
+	res, err := waitForStreamingReady(context.Background(), cfg, out, "AWS EC2 VM", "54.169.42.18")
+	if err != nil {
+		t.Fatalf("waitForStreamingReady() error: %v", err)
+	}
+	if res.TargetHost != "100.88.14.9" || !res.ViaTailscale {
+		t.Fatalf("unexpected readiness result: %+v", res)
+	}
+	if len(probedHosts) != 1 || probedHosts[0] != "100.88.14.9" {
+		t.Fatalf("expected only Tailscale IP to be probed, got: %v", probedHosts)
+	}
+}
+
+func TestWaitForStreamingReadyBoundsResolveTailscaleContext(t *testing.T) {
+	t.Run("default budget bounds child context deadline", func(t *testing.T) {
+		var stderr bytes.Buffer
+		out := &output.Out{Stderr: &stderr, JSON: true}
+
+		var gotHasDeadline bool
+		var gotRemaining time.Duration
+
+		cfg := bootWaitConfig{
+			Timeout:          30 * time.Second,
+			PollInterval:     5 * time.Millisecond,
+			ProbeTimeout:     10 * time.Millisecond,
+			TailscaleHost:    "cloudrig-box",
+			TailscaleAuthKey: "tskey-auth-test",
+			ResolveTailscale: func(ctx context.Context, host string) string {
+				dl, ok := ctx.Deadline()
+				gotHasDeadline = ok
+				if ok {
+					gotRemaining = time.Until(dl)
+				}
+				return "100.88.14.9"
+			},
+			ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return true
+			},
+		}
+
+		res, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM cloudrig-box", "34.124.10.2")
+		if err != nil {
+			t.Fatalf("waitForStreamingReady() error: %v", err)
+		}
+		if res.TargetHost != "100.88.14.9" || !res.ViaTailscale {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !gotHasDeadline {
+			t.Fatal("expected ResolveTailscale context to have a bounded deadline")
+		}
+		if gotRemaining <= 0 || gotRemaining > defaultStatusTailscaleBudget+50*time.Millisecond {
+			t.Fatalf("expected child deadline within ~%v, got %v", defaultStatusTailscaleBudget, gotRemaining)
+		}
+	})
+
+	t.Run("child lookup timeout retries on next tick without cancelling loop", func(t *testing.T) {
+		var stderr bytes.Buffer
+		out := &output.Out{Stderr: &stderr, JSON: true}
+
+		attempts := 0
+		var firstCtxErr error
+
+		cfg := bootWaitConfig{
+			Timeout:                 2 * time.Second,
+			PollInterval:            5 * time.Millisecond,
+			ProbeTimeout:            10 * time.Millisecond,
+			TailscaleResolveTimeout: 25 * time.Millisecond,
+			TailscaleHost:           "cloudrig-box",
+			TailscaleAuthKey:        "tskey-auth-test",
+			ResolveTailscale: func(ctx context.Context, host string) string {
+				attempts++
+				if attempts == 1 {
+					<-ctx.Done()
+					firstCtxErr = ctx.Err()
+					return ""
+				}
+				return "100.88.14.9"
+			},
+			ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.88.14.9"
+			},
+		}
+
+		res, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM cloudrig-box", "34.124.10.2")
+		if err != nil {
+			t.Fatalf("expected retry after child lookup timeout, got error: %v", err)
+		}
+		if !errors.Is(firstCtxErr, context.DeadlineExceeded) {
+			t.Fatalf("expected first lookup child context to expire with DeadlineExceeded, got: %v", firstCtxErr)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 ResolveTailscale attempts, got %d", attempts)
+		}
+		if res.TargetHost != "100.88.14.9" || !res.ViaTailscale {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("caps lookup timeout to remaining boot deadline", func(t *testing.T) {
+		var stderr bytes.Buffer
+		out := &output.Out{Stderr: &stderr, JSON: true}
+
+		fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		var gotRemaining time.Duration
+		var gotHasDeadline bool
+
+		cfg := bootWaitConfig{
+			Timeout:                 100 * time.Millisecond,
+			PollInterval:            5 * time.Millisecond,
+			ProbeTimeout:            10 * time.Millisecond,
+			TailscaleResolveTimeout: 500 * time.Millisecond,
+			TailscaleHost:           "cloudrig-box",
+			TailscaleAuthKey:        "tskey-auth-test",
+			Now:                     func() time.Time { return fakeNow },
+			ResolveTailscale: func(ctx context.Context, host string) string {
+				dl, ok := ctx.Deadline()
+				gotHasDeadline = ok
+				if ok {
+					gotRemaining = time.Until(dl)
+				}
+				return "100.88.14.9"
+			},
+			ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return true
+			},
+		}
+
+		if _, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM cloudrig-box", "34.124.10.2"); err != nil {
+			t.Fatalf("waitForStreamingReady() error: %v", err)
+		}
+		if !gotHasDeadline {
+			t.Fatal("expected ResolveTailscale context to have a deadline")
+		}
+		if gotRemaining <= 0 || gotRemaining > 150*time.Millisecond {
+			t.Fatalf("expected child deadline capped near 100ms remaining boot timeout, got %v", gotRemaining)
+		}
+	})
+}
+
+func TestWaitForStreamingReadyDirectIPFallbackWithoutTailscale(t *testing.T) {
+	cases := []struct {
+		name   string
+		tsHost string
+		tsKey  string
+	}{
+		{
+			name:   "no tailscale host or auth key",
+			tsHost: "",
+			tsKey:  "",
+		},
+		{
+			name:   "tailscale host without auth key",
+			tsHost: "cloudrig-box",
+			tsKey:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			out := &output.Out{Stderr: &stderr, JSON: true}
+
+			var probedHosts []string
+			cfg := bootWaitConfig{
+				Timeout:          2 * time.Second,
+				PollInterval:     5 * time.Millisecond,
+				ProbeTimeout:     10 * time.Millisecond,
+				TailscaleHost:    tc.tsHost,
+				TailscaleAuthKey: tc.tsKey,
+				ResolveTailscale: func(ctx context.Context, host string) string {
+					return ""
+				},
+				ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+					probedHosts = append(probedHosts, host)
+					return host == "34.87.1.2" && port == "47989"
+				},
+			}
+
+			res, err := waitForStreamingReady(context.Background(), cfg, out, "GCP VM cloudrig-box", "34.87.1.2")
+			if err != nil {
+				t.Fatalf("waitForStreamingReady() error: %v", err)
+			}
+			if res.TargetHost != "34.87.1.2" || res.ViaTailscale {
+				t.Fatalf("expected direct IP fallback result, got %+v", res)
+			}
+			if len(probedHosts) != 1 || probedHosts[0] != "34.87.1.2" {
+				t.Fatalf("expected direct IP probe against 34.87.1.2, got %v", probedHosts)
+			}
+
+			events := parseNDJSON(t, stderr.String())
+			hasDirectOK := false
+			hasSunshineOK := false
+			for _, ev := range events {
+				if ev.ID == "network-wait" && ev.State == "ok" && strings.Contains(ev.Text, "Direct IP Ready (34.87.1.2)") {
+					hasDirectOK = true
+				}
+				if ev.ID == "sunshine-probe" && ev.State == "ok" && strings.Contains(ev.Text, "34.87.1.2:47989") {
+					hasSunshineOK = true
+				}
+			}
+			if !hasDirectOK || !hasSunshineOK {
+				t.Fatalf("expected Direct IP Ready and Sunshine Ready events, got: %+v", events)
+			}
+		})
+	}
+}
+
+func TestWaitForStreamingReadyPollLatencyWithoutFirewalledProbe(t *testing.T) {
+	var stderr bytes.Buffer
+	out := &output.Out{Stderr: &stderr, JSON: true}
+
+	const (
+		pollInterval = 20 * time.Millisecond
+		probeTimeout = 120 * time.Millisecond
+		offlineTicks = 3
+	)
+
+	tsAttempts := 0
+	publicProbeCalls := 0
+
+	cfg := bootWaitConfig{
+		Timeout:          5 * time.Second,
+		PollInterval:     pollInterval,
+		ProbeTimeout:     probeTimeout,
+		TailscaleHost:    "cloudrig-box",
+		TailscaleAuthKey: "tskey-auth-test",
+		ResolveTailscale: func(ctx context.Context, host string) string {
+			tsAttempts++
+			if tsAttempts > offlineTicks {
+				return "100.88.14.9"
+			}
+			return ""
+		},
+		ProbeTCPCtx: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			if host == "54.169.42.18" {
+				publicProbeCalls++
+				// Simulate a firewalled public IP dropping packets for the full probe timeout.
+				_ = sleepWithContext(ctx, timeout)
+				return false
+			}
+			return host == "100.88.14.9"
+		},
+	}
+
+	start := time.Now()
+	res, err := waitForStreamingReady(context.Background(), cfg, out, "AWS EC2 VM", "54.169.42.18")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("waitForStreamingReady() error: %v", err)
+	}
+	if res.TargetHost != "100.88.14.9" || !res.ViaTailscale {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if publicProbeCalls != 0 {
+		t.Fatalf("expected 0 public IP probe calls, got %d", publicProbeCalls)
+	}
+
+	// Previously each offline tick blocked for probeTimeout + pollInterval (3 * 140ms = 420ms).
+	// Skipping the firewalled public probe keeps total elapsed time close to 3 * pollInterval (60ms).
+	beforeMinLatency := offlineTicks * (probeTimeout + pollInterval)
+	maxExpectedLatency := beforeMinLatency / 2
+	if elapsed >= maxExpectedLatency {
+		t.Fatalf("expected poll loop to finish in <%v without firewalled probes (previous minimum %v), took %v", maxExpectedLatency, beforeMinLatency, elapsed)
+	}
+}
