@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
@@ -62,6 +63,30 @@ func TestParseTargetFlags(t *testing.T) {
 				InstanceID: "i-abc",
 			},
 		},
+		{
+			name: "provider space form with aws instance id",
+			args: []string{"--provider", "aws", "--instance-id", "i-0123456789abcdef0"},
+			want: targetFlags{
+				Provider:   "aws",
+				InstanceID: "i-0123456789abcdef0",
+			},
+		},
+		{
+			name: "provider equals form normalizes case and whitespace",
+			args: []string{"--provider=  AWS  "},
+			want: targetFlags{
+				Provider: "aws",
+			},
+		},
+		{
+			name: "provider gcp with name and zone",
+			args: []string{"--provider=GCP", "--name", "cloudrig-dev", "--zone", "asia-southeast1-a"},
+			want: targetFlags{
+				Provider: "gcp",
+				Name:     "cloudrig-dev",
+				Zone:     "asia-southeast1-a",
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -72,6 +97,248 @@ func TestParseTargetFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractPairPIN(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "pin only", args: []string{"1234"}, want: "1234"},
+		{name: "pin before provider and instance id", args: []string{"1234", "--provider", "aws", "--instance-id", "i-abc"}, want: "1234"},
+		{name: "pin after flags", args: []string{"--provider=aws", "--instance-id", "i-abc", "5678"}, want: "5678"},
+		{name: "missing pin", args: []string{"--provider", "aws"}, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractPairPIN(tc.args); got != tc.want {
+				t.Fatalf("extractPairPIN(%v) = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveActiveHostWithDeps(t *testing.T) {
+	t.Run("aws instance id resolves via aws.GetStatusByID without calling gcp", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER": "gcp",
+			"AWS_REGION":     "ap-southeast-1",
+		}}
+		gcpCalled := false
+		var gotRegion, gotID string
+		deps := hostResolverDeps{
+			resolveTailscaleIP: func(context.Context, string) string { return "" },
+			awsGetStatusByID: func(_ context.Context, region, instanceID string) (*aws.InstanceStatus, error) {
+				gotRegion, gotID = region, instanceID
+				return &aws.InstanceStatus{Exists: true, ExternalIP: "54.169.10.20"}, nil
+			},
+			awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected aws.GetStatus call when --instance-id is set")
+				return nil, nil
+			},
+			gcpGetStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				gcpCalled = true
+				return nil, nil
+			},
+		}
+
+		flags := parseTargetFlags([]string{"1234", "--provider", "aws", "--instance-id", "i-0123456789abcdef0"})
+		host := resolveActiveHostWithDeps(context.Background(), env, flags, deps)
+		if host != "54.169.10.20" {
+			t.Fatalf("host = %q, want 54.169.10.20", host)
+		}
+		if gotRegion != "ap-southeast-1" || gotID != "i-0123456789abcdef0" {
+			t.Fatalf("awsGetStatusByID called with (%q, %q), want (ap-southeast-1, i-0123456789abcdef0)", gotRegion, gotID)
+		}
+		if gcpCalled {
+			t.Fatal("expected GCP not to be called")
+		}
+	})
+
+	t.Run("provider aws without instance id resolves via aws.GetStatus without calling gcp", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER": "gcp",
+		}}
+		awsCalled := false
+		deps := hostResolverDeps{
+			resolveTailscaleIP: func(context.Context, string) string { return "" },
+			awsGetStatusByID: func(context.Context, string, string) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected awsGetStatusByID call")
+				return nil, nil
+			},
+			awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				awsCalled = true
+				return &aws.InstanceStatus{Exists: true, ExternalIP: "18.141.1.2"}, nil
+			},
+			gcpGetStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				t.Fatal("unexpected gcpGetStatus call when --provider aws is set")
+				return nil, nil
+			},
+		}
+
+		flags := parseTargetFlags([]string{"1234", "--provider", "aws"})
+		host := resolveActiveHostWithDeps(context.Background(), env, flags, deps)
+		if host != "18.141.1.2" {
+			t.Fatalf("host = %q, want 18.141.1.2", host)
+		}
+		if !awsCalled {
+			t.Fatal("expected awsGetStatus to be called")
+		}
+	})
+
+	t.Run("gcp name and zone target specific gcp vm", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "aws",
+			"GCP_INSTANCE_NAME": "default-box",
+		}}
+		var gotName, gotZone string
+		deps := hostResolverDeps{
+			resolveTailscaleIP: func(context.Context, string) string { return "" },
+			awsGetStatusByID: func(context.Context, string, string) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected awsGetStatusByID call")
+				return nil, nil
+			},
+			awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected awsGetStatus call")
+				return nil, nil
+			},
+			gcpGetStatus: func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				gotName, gotZone = name, zone
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.87.99.10"}, nil
+			},
+		}
+
+		flags := parseTargetFlags([]string{"1234", "--provider", "gcp", "--name", "cloudrig-l4", "--zone", "asia-southeast1-b"})
+		host := resolveActiveHostWithDeps(context.Background(), env, flags, deps)
+		if host != "34.87.99.10" {
+			t.Fatalf("host = %q, want 34.87.99.10", host)
+		}
+		if gotName != "cloudrig-l4" || gotZone != "asia-southeast1-b" {
+			t.Fatalf("gcpGetStatus called with (%q, %q), want (cloudrig-l4, asia-southeast1-b)", gotName, gotZone)
+		}
+	})
+
+	t.Run("no flags falls back to CLOUD_PROVIDER", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "gcp",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+		}}
+		var gotName string
+		deps := hostResolverDeps{
+			resolveTailscaleIP: func(context.Context, string) string { return "" },
+			awsGetStatusByID: func(context.Context, string, string) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected awsGetStatusByID call")
+				return nil, nil
+			},
+			awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatal("unexpected awsGetStatus call")
+				return nil, nil
+			},
+			gcpGetStatus: func(_ context.Context, _ *config.Env, name, _ string) (*gcp.InstanceStatus, error) {
+				gotName = name
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "35.198.1.2"}, nil
+			},
+		}
+
+		host := resolveActiveHostWithDeps(context.Background(), env, targetFlags{}, deps)
+		if host != "35.198.1.2" || gotName != "cloudrig-box" {
+			t.Fatalf("got host=%q name=%q, want 35.198.1.2 / cloudrig-box", host, gotName)
+		}
+	})
+}
+
+func TestHandleLogsWithDepsProviderRouting(t *testing.T) {
+	t.Run("provider aws without instance id queries aws console instead of gcp", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "gcp",
+			"AWS_INSTANCE_NAME": "cloudrig-aws",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		awsStatusCalled := false
+		awsConsoleCalled := false
+		deps := logsDeps{
+			hostDeps: hostResolverDeps{
+				resolveTailscaleIP: func(context.Context, string) string { return "" },
+				awsGetStatusByID: func(context.Context, string, string) (*aws.InstanceStatus, error) {
+					t.Fatal("unexpected awsGetStatusByID call when --instance-id is empty")
+					return nil, nil
+				},
+				awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+					awsStatusCalled = true
+					return &aws.InstanceStatus{
+						Exists:     true,
+						InstanceID: "i-0abc123",
+						Region:     "ap-southeast-1",
+						ExternalIP: "13.212.1.5",
+					}, nil
+				},
+			},
+			awsGetConsole: func(_ context.Context, region, instanceID string) (string, error) {
+				awsConsoleCalled = true
+				if region != "ap-southeast-1" || instanceID != "i-0abc123" {
+					t.Fatalf("awsGetConsole got (%q, %q), want (ap-southeast-1, i-0abc123)", region, instanceID)
+				}
+				return "[cloudrig] Bootstrap complete\r\n", nil
+			},
+			gcpGetSerialOutput: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, string, error) {
+				t.Fatal("unexpected GCP Serial Port 1 call when --provider aws is set")
+				return nil, "", nil
+			},
+		}
+
+		rc := handleLogsWithDeps(context.Background(), env, []string{"--provider", "aws"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if !awsStatusCalled || !awsConsoleCalled {
+			t.Fatalf("expected awsGetStatus (%v) and awsGetConsole (%v) to be called", awsStatusCalled, awsConsoleCalled)
+		}
+		var bs stream.BootstrapStatus
+		if err := json.Unmarshal(stdout.Bytes(), &bs); err != nil {
+			t.Fatalf("unmarshal bootstrap JSON: %v (raw=%s)", err, stdout.String())
+		}
+		if !bs.Ready || bs.Host != "13.212.1.5" {
+			t.Fatalf("got bootstrap status %+v, want ready=true host=13.212.1.5", bs)
+		}
+	})
+
+	t.Run("no provider flag preserves gcp default fallback", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "gcp",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+		}}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		gcpCalled := false
+		deps := logsDeps{
+			hostDeps: hostResolverDeps{
+				resolveTailscaleIP: func(context.Context, string) string { return "" },
+				awsGetStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+					t.Fatal("unexpected AWS call when CLOUD_PROVIDER=gcp")
+					return nil, nil
+				},
+			},
+			gcpGetSerialOutput: func(_ context.Context, _ *config.Env, name, _ string) (*gcp.InstanceStatus, string, error) {
+				gcpCalled = true
+				if name != "cloudrig-box" {
+					t.Fatalf("gcp name = %q, want cloudrig-box", name)
+				}
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.87.1.9"}, "[cloudrig] Installing drivers...\n", nil
+			},
+		}
+
+		rc := handleLogsWithDeps(context.Background(), env, nil, out, deps)
+		if rc != 0 {
+			t.Fatalf("rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if !gcpCalled {
+			t.Fatal("expected GCP Serial Port 1 to be called by default")
+		}
+	})
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {

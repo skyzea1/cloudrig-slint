@@ -1178,11 +1178,8 @@ impl AppController {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
                     if trimmed.len() == 4 {
-                        c.start_action(
-                            &ui,
-                            vec!["pair".into(), trimmed],
-                            "Moonlight PIN Pairing",
-                        );
+                        let args = c.build_pair_args(&trimmed);
+                        c.start_action(&ui, args, "Moonlight PIN Pairing");
                     } else {
                         let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
                         let state = ui.global::<AppState>();
@@ -1201,8 +1198,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     let target = c.active_vm_target();
-                    let mut target_args = Vec::new();
-                    c.append_target_flags(&mut target_args, &target);
+                    let target_args = c.build_bootstrap_target_args(&target);
                     let state = ui.global::<AppState>();
                     state.set_checking_bootstrap(true);
                     state.set_banner_ok(true);
@@ -2184,6 +2180,22 @@ impl AppController {
                 let key_count = map.len();
                 let dirty = DirtySections::from_state(&ui.global::<AppState>());
                 Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                let loaded_provider = self
+                    .config
+                    .get("CLOUD_PROVIDER")
+                    .map(|s| Provider::from_env(s));
+                let provider_changed =
+                    loaded_provider.is_some_and(|p| self.switch_provider_state(p));
+                if provider_changed {
+                    let state = ui.global::<AppState>();
+                    state.set_cloud_synced(false);
+                    state.set_cloud_syncing(self.backend_ok);
+                    state.set_provider_index(self.provider.to_index());
+                    state.set_provider_short(self.provider.short_label().into());
+                    state.set_has_quota_report(false);
+                    state.set_checking_quota(false);
+                    self.clear_error_hint(ui);
+                }
                 let toast_secs = parse_toast_timeout_secs(
                     self.config
                         .get("UI_TOAST_TIMEOUT_SEC")
@@ -2207,6 +2219,13 @@ impl AppController {
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
+                if provider_changed {
+                    self.sync_storage_models(ui);
+                    self.sync_multi_vm_and_inventory(ui);
+                    self.sync_safety_schedule_controls(ui);
+                    self.refresh_all(ui);
+                    self.schedule_status_poll_timer();
+                }
                 let skipped = dirty.dirty_labels();
                 if !skipped.is_empty() {
                     logs_dirty |= self.append_ui_log(
@@ -3003,6 +3022,9 @@ impl AppController {
         if !self.switch_provider_state(provider) {
             return;
         }
+        let provider_val = provider.as_str().to_string();
+        self.config
+            .insert("CLOUD_PROVIDER".into(), provider_val.clone());
         self.push_ui_log(
             ui,
             "ui",
@@ -3010,6 +3032,13 @@ impl AppController {
                 "Switched active cloud provider to {}",
                 provider.short_label()
             ),
+        );
+        self.save_entries(
+            ui,
+            "provider",
+            "Active Provider",
+            vec![("CLOUD_PROVIDER".into(), provider_val)],
+            false,
         );
         let state = ui.global::<AppState>();
         state.set_cloud_synced(false);
@@ -4718,6 +4747,24 @@ impl AppController {
             }
         }
         self.current_spot_usd_per_hr()
+    }
+
+    fn build_pair_args(&self, pin: &str) -> Vec<String> {
+        let target = self.active_vm_target();
+        let mut args = vec![
+            "pair".into(),
+            pin.into(),
+            "--provider".into(),
+            self.provider.as_str().into(),
+        ];
+        self.append_target_flags(&mut args, &target);
+        args
+    }
+
+    fn build_bootstrap_target_args(&self, target: &ActiveVmTarget) -> Vec<String> {
+        let mut target_args = vec!["--provider".into(), self.provider.as_str().into()];
+        self.append_target_flags(&mut target_args, target);
+        target_args
     }
 
     fn append_target_flags(&self, args: &mut Vec<String>, target: &ActiveVmTarget) {
@@ -10030,6 +10077,220 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn apply_provider_switch_persists_cloud_provider_and_updates_config() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.apply_provider_switch(&ui, Provider::Aws);
+            ctrl.rx = Some(rx);
+
+            assert_eq!(ctrl.provider, Provider::Aws);
+            assert_eq!(
+                ctrl.config.get("CLOUD_PROVIDER").map(String::as_str),
+                Some("aws")
+            );
+            assert_eq!(state.get_provider_index(), 1);
+            assert_eq!(state.get_provider_short().as_str(), "AWS");
+            assert!(
+                ctrl.saving_config_count > 0,
+                "switching provider must trigger save_entries for CLOUD_PROVIDER"
+            );
+            assert!(state.get_saving_config());
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "provider".into(),
+                ok: true,
+                message: "Active Provider saved to .env".into(),
+                detail: "CLOUD_PROVIDER=aws".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(!state.get_saving_config());
+        });
+    }
+
+    #[test]
+    fn config_loaded_hydrates_aws_provider_without_writing_env_and_preserves_dirty_sections() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            assert_eq!(ctrl.provider, Provider::Gcp);
+            let initial_gen = ctrl.provider_generation;
+
+            // Mark GCP section dirty to ensure hydration preserves dirty edits
+            ctrl.config.insert("GCP_DISK_GB".into(), "120".into());
+            state.set_gcp_disk_gb("120".into());
+            state.set_gcp_dirty(true);
+
+            let mut incoming = BTreeMap::new();
+            incoming.insert("CLOUD_PROVIDER".into(), "aws".into());
+            incoming.insert("AWS_SPOT".into(), "0".into());
+            incoming.insert("GCP_DISK_GB".into(), "60".into());
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.provider, Provider::Aws);
+            assert_eq!(state.get_provider_index(), 1);
+            assert_eq!(state.get_provider_short().as_str(), "AWS");
+            assert!(!state.get_use_spot());
+            assert!(
+                ctrl.provider_generation > initial_gen,
+                "hydrating a different provider must bump generation and refresh AWS state"
+            );
+            assert_eq!(
+                ctrl.saving_config_count, 0,
+                "ConfigLoaded hydration must not write .env"
+            );
+            assert_eq!(state.get_gcp_disk_gb().as_str(), "120");
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
+        });
+    }
+
+    #[test]
+    fn pair_and_bootstrap_args_include_provider_and_target_flags() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Aws;
+        ctrl.config
+            .insert("AWS_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.config
+            .insert("AWS_REGION".into(), "ap-southeast-1".into());
+
+        // Before cloud sync completes (no instance_id yet): bootstrap-log still includes --provider aws
+        let unsynced_target = ctrl.active_vm_target();
+        assert!(unsynced_target.instance_id.is_empty());
+        assert_eq!(
+            ctrl.build_bootstrap_target_args(&unsynced_target),
+            vec!["--provider", "aws"]
+        );
+        assert_eq!(
+            ctrl.build_pair_args("1234"),
+            vec!["pair", "1234", "--provider", "aws"]
+        );
+
+        // After cloud sync completes with a discovered AWS VM
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-1".into(),
+                instance_id: "i-0123456789abcdef0".into(),
+                status: "RUNNING".into(),
+                machine_type: "g4dn.xlarge".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-aws-1".into());
+        let synced_target = ctrl.active_vm_target();
+        assert_eq!(
+            ctrl.build_bootstrap_target_args(&synced_target),
+            vec!["--provider", "aws", "--instance-id", "i-0123456789abcdef0"]
+        );
+        assert_eq!(
+            ctrl.build_pair_args("5678"),
+            vec![
+                "pair",
+                "5678",
+                "--provider",
+                "aws",
+                "--instance-id",
+                "i-0123456789abcdef0"
+            ]
+        );
+
+        // GCP target includes --provider gcp alongside --name and --zone
+        ctrl.provider = Provider::Gcp;
+        ctrl.selected_vm_name = None;
+        ctrl.config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-gcp".into());
+        ctrl.config
+            .insert("GCP_ZONE".into(), "asia-southeast1-b".into());
+        let gcp_target = ctrl.active_vm_target();
+        assert_eq!(
+            ctrl.build_bootstrap_target_args(&gcp_target),
+            vec![
+                "--provider",
+                "gcp",
+                "--name",
+                "cloudrig-gcp",
+                "--zone",
+                "asia-southeast1-b"
+            ]
+        );
+        assert_eq!(
+            ctrl.build_pair_args("9012"),
+            vec![
+                "pair",
+                "9012",
+                "--provider",
+                "gcp",
+                "--name",
+                "cloudrig-gcp",
+                "--zone",
+                "asia-southeast1-b"
+            ]
+        );
+    }
+
+    #[test]
+    fn on_pair_sunshine_queues_provider_and_instance_id_for_aws() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.provider = Provider::Aws;
+                c.config
+                    .insert("AWS_INSTANCE_NAME".into(), "cloudrig-aws".into());
+                c.config
+                    .insert("AWS_REGION".into(), "ap-southeast-1".into());
+                c.aws_disc = Some(AwsDiscovery {
+                    instances: vec![CloudVmInfo {
+                        name: "cloudrig-aws".into(),
+                        instance_id: "i-0fedcba9876543210".into(),
+                        status: "RUNNING".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                c.selected_vm_name = Some("cloudrig-aws".into());
+            }
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+            // Mark a section dirty so start_action records the exact CLI args in pending_action
+            state.set_aws_dirty(true);
+
+            logic.invoke_pair_sunshine("4242".into());
+
+            let c = ctrl_rc.borrow();
+            assert_eq!(
+                c.pending_action,
+                Some(PendingAction {
+                    args: vec![
+                        "pair".into(),
+                        "4242".into(),
+                        "--provider".into(),
+                        "aws".into(),
+                        "--instance-id".into(),
+                        "i-0fedcba9876543210".into(),
+                    ],
+                    label: "Moonlight PIN Pairing".into(),
+                })
             );
         });
     }

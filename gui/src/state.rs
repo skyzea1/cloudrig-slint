@@ -31,6 +31,14 @@ impl Provider {
         }
     }
 
+    pub fn from_env(val: &str) -> Self {
+        if val.trim().eq_ignore_ascii_case("aws") {
+            Provider::Aws
+        } else {
+            Provider::Gcp
+        }
+    }
+
     pub fn from_index(index: i32) -> Self {
         if index == 1 {
             Provider::Aws
