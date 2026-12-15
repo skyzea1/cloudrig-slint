@@ -1841,9 +1841,12 @@ impl AppController {
         }
 
         {
+            let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_recheck_deps(move || {
-                backend::fetch_deps(ctrl.borrow().tx.clone());
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().begin_deps_check(&ui);
+                }
             });
         }
 
@@ -2131,7 +2134,7 @@ impl AppController {
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
-                    backend::fetch_deps(self.tx.clone());
+                    self.begin_deps_check(ui);
                     let gen = self.provider_generation;
                     self.request_status_poll();
                     self.schedule_status_poll_timer();
@@ -2388,7 +2391,29 @@ impl AppController {
             }
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
+                let state = ui.global::<AppState>();
+                state.set_deps_checking(false);
+                state.set_deps_error(SharedString::default());
                 self.sync_deps_model(ui);
+                self.update_setup_incomplete(ui);
+            }
+            BackendEvent::DepsError(err) => {
+                let cleaned = backend::clean_log_message(&err);
+                let message = if cleaned.is_empty() {
+                    "Dependency check failed.".to_string()
+                } else {
+                    cleaned
+                };
+                self.deps.clear();
+                let state = ui.global::<AppState>();
+                state.set_dep_rows(ModelRc::new(VecModel::<DepRow>::default()));
+                state.set_deps_checking(false);
+                state.set_deps_error(message.clone().into());
+                state.set_deps_all_ready(false);
+                state.set_deps_status_text("Check Failed".into());
+                logs_dirty |=
+                    self.append_log(format!("[ERROR] Dependency check failed: {message}"));
+                self.update_setup_incomplete(ui);
             }
             BackendEvent::BootstrapLoaded(bs) => {
                 self.bootstrap = bs;
@@ -2793,7 +2818,7 @@ impl AppController {
                         backend::fetch_aws_discover(self.tx.clone(), gen);
                     }
                 }
-                backend::fetch_deps(self.tx.clone());
+                self.begin_deps_check(ui);
                 if ok
                     && (message.contains("Custom")
                         || message.contains("Create")
@@ -3020,6 +3045,9 @@ impl AppController {
         state.set_has_quota_report(false);
         state.set_checking_quota(false);
         self.clear_error_hint(ui);
+        if !self.deps.is_empty() {
+            self.sync_deps_model(ui);
+        }
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
         self.sync_gpu_presets(ui);
@@ -6203,6 +6231,14 @@ impl AppController {
         state.set_snapshot_rows(ModelRc::new(VecModel::from(snap_rows)));
     }
 
+    fn begin_deps_check(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_deps_checking(true);
+        state.set_deps_error(SharedString::default());
+        state.set_deps_status_text("Checking...".into());
+        backend::fetch_deps(self.tx.clone());
+    }
+
     fn sync_deps_model(&self, ui: &AppWindow) {
         let rows: Vec<DepRow> = self
             .deps
@@ -6243,7 +6279,7 @@ impl AppController {
                 }
             })
             .collect();
-        let (all_ready, status_text) = compute_deps_readiness(&self.deps);
+        let (all_ready, status_text) = compute_deps_readiness(&self.deps, self.provider);
         let state = ui.global::<AppState>();
         state.set_dep_rows(ModelRc::new(VecModel::from(rows)));
         state.set_deps_all_ready(all_ready);
@@ -6321,21 +6357,31 @@ impl AppController {
     }
 
     fn update_setup_incomplete(&self, ui: &AppWindow) {
-        let incomplete = match self.provider {
+        let (deps_ready, _) = compute_deps_readiness(&self.deps, self.provider);
+        let cloud_ready = match self.provider {
             Provider::Gcp => {
-                self.config
+                !self
+                    .config
                     .get("GCP_PROJECT")
                     .map(|s| s.trim().is_empty())
                     .unwrap_or(true)
-                    || self
+                    && !self
                         .config
                         .get("GCP_CREDENTIALS_FILE")
                         .map(|s| s.trim().is_empty())
                         .unwrap_or(true)
             }
-            Provider::Aws => !self.has_aws_credentials(),
+            Provider::Aws => self.has_aws_credentials(),
         };
-        ui.global::<AppState>().set_setup_incomplete(incomplete);
+        let tailscale_ready = !self
+            .config
+            .get("TAILSCALE_AUTH_KEY")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        let incomplete = !(deps_ready && cloud_ready && tailscale_ready);
+        let state = ui.global::<AppState>();
+        state.set_cloud_setup_ready(cloud_ready);
+        state.set_setup_incomplete(incomplete);
     }
 
     fn has_aws_credentials(&self) -> bool {
@@ -6883,28 +6929,26 @@ fn format_schedule_preview(cron: &str, tz: &str) -> String {
     format_schedule_preview_for_provider(cron, tz, "GCP", false)
 }
 
-pub(crate) fn compute_deps_readiness(deps: &[DepStatus]) -> (bool, String) {
+pub(crate) fn compute_deps_readiness(deps: &[DepStatus], provider: Provider) -> (bool, String) {
     if deps.is_empty() {
         return (false, "Checking...".to_string());
     }
-    let required: Vec<&DepStatus> = deps
-        .iter()
-        .filter(|d| {
-            let name = d.name.to_ascii_lowercase();
-            name == "moonlight" || name == "tailscale"
-        })
-        .collect();
-    let check_set: Vec<&DepStatus> = if required.is_empty() {
-        deps.iter().collect()
-    } else {
-        required
+    let required_names: &[&str] = match provider {
+        Provider::Gcp => &["moonlight", "tailscale"],
+        Provider::Aws => &["moonlight", "tailscale", "aws"],
     };
-    let total = check_set.len();
-    let broken_count = check_set.iter().filter(|d| d.broken).count();
-    let ready_count = check_set
-        .iter()
-        .filter(|d| d.installed && !d.broken)
-        .count();
+    let total = required_names.len();
+    let mut broken_count = 0usize;
+    let mut ready_count = 0usize;
+    for req_name in required_names {
+        if let Some(dep) = deps.iter().find(|d| d.name.eq_ignore_ascii_case(req_name)) {
+            if dep.broken {
+                broken_count += 1;
+            } else if dep.installed {
+                ready_count += 1;
+            }
+        }
+    }
 
     if ready_count == total {
         (true, format!("✓ {ready_count}/{total} Ready"))
@@ -8135,11 +8179,15 @@ exit /b 0\r\n",
     #[test]
     fn deps_readiness_computes_required_tools() {
         assert_eq!(
-            compute_deps_readiness(&[]),
+            compute_deps_readiness(&[], Provider::Gcp),
+            (false, "Checking...".to_string())
+        );
+        assert_eq!(
+            compute_deps_readiness(&[], Provider::Aws),
             (false, "Checking...".to_string())
         );
 
-        let deps = vec![
+        let gcp_ready_aws_missing = vec![
             DepStatus {
                 name: "Moonlight".into(),
                 installed: true,
@@ -8158,10 +8206,51 @@ exit /b 0\r\n",
                 broken: false,
                 ..Default::default()
             },
+            DepStatus {
+                name: "gcloud".into(),
+                installed: false,
+                broken: true,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "ssh".into(),
+                installed: false,
+                broken: false,
+                ..Default::default()
+            },
         ];
         assert_eq!(
-            compute_deps_readiness(&deps),
+            compute_deps_readiness(&gcp_ready_aws_missing, Provider::Gcp),
             (true, "✓ 2/2 Ready".to_string())
+        );
+        assert_eq!(
+            compute_deps_readiness(&gcp_ready_aws_missing, Provider::Aws),
+            (false, "2/3 Required Installed".to_string())
+        );
+
+        let all_aws_ready = vec![
+            DepStatus {
+                name: "moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "aws".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&all_aws_ready, Provider::Aws),
+            (true, "✓ 3/3 Ready".to_string())
         );
 
         let missing = vec![
@@ -8179,7 +8268,7 @@ exit /b 0\r\n",
             },
         ];
         assert_eq!(
-            compute_deps_readiness(&missing),
+            compute_deps_readiness(&missing, Provider::Gcp),
             (false, "1/2 Required Installed".to_string())
         );
 
@@ -8198,9 +8287,194 @@ exit /b 0\r\n",
             },
         ];
         assert_eq!(
-            compute_deps_readiness(&broken),
+            compute_deps_readiness(&broken, Provider::Gcp),
             (false, "1/2 Ready · Repair Needed".to_string())
         );
+
+        let aws_broken = vec![
+            DepStatus {
+                name: "moonlight".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "tailscale".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            },
+            DepStatus {
+                name: "aws".into(),
+                installed: true,
+                broken: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            compute_deps_readiness(&aws_broken, Provider::Aws),
+            (false, "2/3 Ready · Repair Needed".to_string())
+        );
+    }
+
+    #[test]
+    fn deps_error_sets_error_state_logs_and_recovers_on_deps_loaded() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+            ctrl.config
+                .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/sa.json".into());
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-123".into());
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "moonlight".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "tailscale".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+            ];
+            ctrl.update_setup_incomplete(&ui);
+            let state = ui.global::<AppState>();
+            assert!(!state.get_setup_incomplete());
+            assert!(state.get_cloud_setup_ready());
+
+            let logs_dirty = ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::DepsError("cloudrig deps timed out".into()),
+            );
+            assert!(logs_dirty);
+            assert!(!state.get_deps_checking());
+            assert_eq!(state.get_deps_error().as_str(), "cloudrig deps timed out");
+            assert!(!state.get_deps_all_ready());
+            assert_eq!(state.get_deps_status_text().as_str(), "Check Failed");
+            assert_eq!(state.get_dep_rows().row_count(), 0);
+            assert!(state.get_setup_incomplete());
+            assert!(state.get_cloud_setup_ready());
+            assert!(ctrl.logs.entries.iter().any(|e| e
+                .text
+                .contains("[ERROR] Dependency check failed: cloudrig deps timed out")));
+
+            // Triggering manual recheck clears previous error and marks checking
+            ctrl.begin_deps_check(&ui);
+            assert!(state.get_deps_checking());
+            assert!(state.get_deps_error().is_empty());
+            assert_eq!(state.get_deps_status_text().as_str(), "Checking...");
+
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::DepsLoaded(vec![
+                    DepStatus {
+                        name: "moonlight".into(),
+                        installed: true,
+                        broken: false,
+                        ..Default::default()
+                    },
+                    DepStatus {
+                        name: "tailscale".into(),
+                        installed: true,
+                        broken: false,
+                        ..Default::default()
+                    },
+                ]),
+            );
+            assert!(!state.get_deps_checking());
+            assert!(state.get_deps_error().is_empty());
+            assert!(state.get_deps_all_ready());
+            assert_eq!(state.get_deps_status_text().as_str(), "✓ 2/2 Ready");
+            assert_eq!(state.get_dep_rows().row_count(), 2);
+            assert!(!state.get_setup_incomplete());
+        });
+    }
+
+    #[test]
+    fn update_setup_incomplete_requires_tools_cloud_and_tailscale_key() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // 1) Cloud credentials configured alone -> Step 2 configured, overall setup still incomplete
+            ctrl.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+            ctrl.config
+                .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/sa.json".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(state.get_setup_incomplete());
+
+            // 2) Add required local tools (optional gcloud/ssh missing) -> still incomplete without Tailscale key
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "moonlight".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "tailscale".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "gcloud".into(),
+                    installed: false,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "ssh".into(),
+                    installed: false,
+                    broken: false,
+                    ..Default::default()
+                },
+            ];
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(state.get_setup_incomplete());
+
+            // 3) Add TAILSCALE_AUTH_KEY -> all 3 steps complete on GCP
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-valid".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(!state.get_setup_incomplete());
+
+            // 4) Break moonlight -> setup becomes incomplete again while cloud-setup-ready stays true
+            ctrl.deps[0].broken = true;
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(state.get_setup_incomplete());
+            ctrl.deps[0].broken = false;
+
+            // 5) Remove cloud credentials -> both cloud-setup-ready and setup-incomplete reflect missing cloud auth
+            ctrl.config.remove("GCP_CREDENTIALS_FILE");
+            ctrl.update_setup_incomplete(&ui);
+            assert!(!state.get_cloud_setup_ready());
+            assert!(state.get_setup_incomplete());
+
+            // 6) Switch to AWS with active credentials (via status.exists) -> incomplete until aws CLI is installed
+            ctrl.provider = Provider::Aws;
+            ctrl.status.exists = true;
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(state.get_setup_incomplete());
+
+            ctrl.deps.push(DepStatus {
+                name: "aws".into(),
+                installed: true,
+                broken: false,
+                ..Default::default()
+            });
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_cloud_setup_ready());
+            assert!(!state.get_setup_incomplete());
+        });
     }
 
     #[test]

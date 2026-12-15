@@ -1356,6 +1356,8 @@ enum JsonFetchErrorPolicy {
     AwsSpend,
     Bootstrap,
     Latency,
+    Deps,
+    #[cfg(test)]
     Silent,
 }
 
@@ -1426,6 +1428,12 @@ fn dispatch_json_result<T, F>(
                         "Could not parse latency JSON: {e}"
                     )));
                 }
+                JsonFetchErrorPolicy::Deps => {
+                    let _ = tx.send(BackendEvent::DepsError(format!(
+                        "Could not parse dependency check JSON: {e}"
+                    )));
+                }
+                #[cfg(test)]
                 JsonFetchErrorPolicy::Silent => {}
             },
         },
@@ -1476,6 +1484,10 @@ fn dispatch_json_result<T, F>(
             JsonFetchErrorPolicy::Latency => {
                 let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
             }
+            JsonFetchErrorPolicy::Deps => {
+                let _ = tx.send(BackendEvent::DepsError(clean_log_message(&e)));
+            }
+            #[cfg(test)]
             JsonFetchErrorPolicy::Silent => {}
         },
     }
@@ -1625,7 +1637,7 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         None,
         ["deps", "--json"],
         BackendEvent::DepsLoaded,
-        JsonFetchErrorPolicy::Silent,
+        JsonFetchErrorPolicy::Deps,
     );
 }
 
@@ -2245,6 +2257,38 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             BackendEvent::DepsLoaded,
             JsonFetchErrorPolicy::Silent,
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_json_result_deps_policy_formats_parse_and_cleaned_cmd_errors() {
+        let (tx, rx) = mpsc::channel();
+        dispatch_json_result(
+            &tx,
+            Ok("invalid".to_string()),
+            BackendEvent::DepsLoaded,
+            JsonFetchErrorPolicy::Deps,
+        );
+        match rx.try_recv().expect("expected DepsError for parse") {
+            BackendEvent::DepsError(msg) => {
+                assert!(msg.starts_with("Could not parse dependency check JSON: "));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let raw_err = "cloudrig deps failed: Traceback (most recent call last):\n  File \"probe.py\", line 1\nOSError: permission denied\n";
+        dispatch_json_result(
+            &tx,
+            Err(raw_err.to_string()),
+            BackendEvent::DepsLoaded,
+            JsonFetchErrorPolicy::Deps,
+        );
+        match rx.try_recv().expect("expected DepsError for cmd") {
+            BackendEvent::DepsError(msg) => {
+                assert_eq!(msg, "cloudrig deps failed: OSError: permission denied");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         assert!(rx.try_recv().is_err());
     }
 

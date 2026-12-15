@@ -22,21 +22,27 @@ export component SetupTab inherits VerticalLayout {
                 }
                 StatusPill {
                     text: AppState.deps-status-text;
-                    accent: AppState.deps-all-ready ? Theme.accent-green : Theme.accent-amber;
-                    bg: AppState.deps-all-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    accent: AppState.deps-error != "" ? Theme.accent-red
+                        : AppState.deps-all-ready ? Theme.accent-green
+                        : Theme.accent-amber;
+                    bg: AppState.deps-error != "" ? Theme.accent-red-soft
+                        : AppState.deps-all-ready ? Theme.accent-green-soft
+                        : Theme.accent-amber-soft;
                 }
             }
 
             ActionButton {
-                text: "Recheck";
+                text: AppState.deps-checking ? "Checking..." : "Recheck";
                 compact: true;
-                enabled: AppState.backend-ok && !AppState.dep-installing;
+                enabled: AppState.backend-ok && !AppState.dep-installing && !AppState.deps-checking;
                 clicked => { AppLogic.recheck-deps(); }
             }
         }
 
         Text {
-            text: "Moonlight and Tailscale are required on your PC. Install or repair missing tools directly below without leaving Setup.";
+            text: AppState.provider-index == 1
+                ? "Moonlight, Tailscale, and AWS CLI are required on your PC. Install or repair missing tools directly below without leaving Setup."
+                : "Moonlight and Tailscale are required on your PC. Install or repair missing tools directly below without leaving Setup.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
             wrap: word-wrap;
@@ -86,7 +92,26 @@ export component SetupTab inherits VerticalLayout {
                 Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
             }
 
-            if AppState.dep-rows.length == 0 : Text {
+            if AppState.deps-error != "" : Rectangle {
+                background: Theme.accent-red-soft;
+                border-color: Theme.accent-red;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: "Dependency check failed: \{AppState.deps-error}";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            if AppState.dep-rows.length == 0 && AppState.deps-checking : Text {
                 text: "Checking installed local tools...";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
@@ -153,9 +178,9 @@ export component SetupTab inherits VerticalLayout {
                     bg: Theme.accent-amber-soft;
                 }
                 StatusPill {
-                    text: AppState.setup-incomplete ? "Needs Setup" : "✓ Configured";
-                    accent: AppState.setup-incomplete ? Theme.accent-amber : Theme.accent-green;
-                    bg: AppState.setup-incomplete ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                    text: AppState.cloud-setup-ready ? "✓ Configured" : "Needs Setup";
+                    accent: AppState.cloud-setup-ready ? Theme.accent-green : Theme.accent-amber;
+                    bg: AppState.cloud-setup-ready ? Theme.accent-green-soft : Theme.accent-amber-soft;
                 }
             }
         }

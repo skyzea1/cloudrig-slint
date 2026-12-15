@@ -504,6 +504,63 @@ export component AppWindow inherits Window {
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
+            // Shell-level error recovery hint strip (visible across all tabs for non-stockout hints)
+            if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
+                vertical-stretch: 0;
+                background: Theme.accent-red-soft;
+                border-color: Theme.accent-red;
+                border-width: 1px;
+                accessible-role: region;
+                accessible-label: "Error recovery hint";
+
+                HorizontalLayout {
+                    padding-left: Theme.space-lg;
+                    padding-right: Theme.space-lg;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Tip: \{AppState.error-hint}";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-sm;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        if AppState.active-tab == 0 && AppState.vm-running : ActionButton {
+                            text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                            variant: "secondary";
+                            compact: true;
+                            enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                            clicked => { AppLogic.check-bootstrap(); }
+                        }
+
+                        if AppState.active-tab == 0 && AppState.vm-running : ActionButton {
+                            text: "Stop VM";
+                            variant: "danger";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => { AppLogic.stop-box(); }
+                        }
+
+                        ActionButton {
+                            text: "Dismiss";
+                            variant: "secondary";
+                            compact: true;
+                            clicked => { AppLogic.dismiss-error-hint(); }
+                        }
+                    }
+                }
+            }
+
             // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
             if AppState.active-tab != 6 : content-scroll := ScrollView {
                 vertical-stretch: 1;

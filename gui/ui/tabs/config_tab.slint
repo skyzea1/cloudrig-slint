@@ -753,14 +753,28 @@ export component ConfigTab inherits VerticalLayout {
 
             HorizontalLayout {
                 alignment: space-between;
-                SectionHeading {
-                    text: "Windows Dependencies";
-                    level: 3;
+                spacing: Theme.space-sm;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    SectionHeading {
+                        text: "Windows Dependencies";
+                        level: 3;
+                    }
+                    StatusPill {
+                        text: AppState.deps-status-text;
+                        accent: AppState.deps-error != "" ? Theme.accent-red
+                            : AppState.deps-all-ready ? Theme.accent-green
+                            : Theme.accent-amber;
+                        bg: AppState.deps-error != "" ? Theme.accent-red-soft
+                            : AppState.deps-all-ready ? Theme.accent-green-soft
+                            : Theme.accent-amber-soft;
+                    }
                 }
                 ActionButton {
-                    text: "Recheck";
+                    text: AppState.deps-checking ? "Checking..." : "Recheck";
                     compact: true;
-                    enabled: AppState.backend-ok && !AppState.dep-installing;
+                    enabled: AppState.backend-ok && !AppState.dep-installing && !AppState.deps-checking;
                     clicked => { AppLogic.recheck-deps(); }
                 }
             }
@@ -807,6 +821,31 @@ export component ConfigTab inherits VerticalLayout {
                     Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
                     Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
                     Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
+                }
+
+                if AppState.deps-error != "" : Rectangle {
+                    background: Theme.accent-red-soft;
+                    border-color: Theme.accent-red;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: "Dependency check failed: \{AppState.deps-error}";
+                            color: Theme.accent-red;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                if AppState.dep-rows.length == 0 && AppState.deps-checking : Text {
+                    text: "Checking installed local tools...";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
                 }
 
                 for d[idx] in AppState.dep-rows : DataTableRow {

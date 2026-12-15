@@ -32,58 +32,6 @@ export component HomeTab inherits VerticalLayout {
         action-clicked => { AppLogic.dismiss-error-hint(); }
     }
 
-    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
-        vertical-stretch: 0;
-        background: Theme.accent-red-soft;
-        border-color: Theme.accent-red;
-        border-width: 1px;
-        border-radius: Theme.radius-md;
-
-        HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
-            alignment: space-between;
-
-            Text {
-                text: "Tip: \{AppState.error-hint}";
-                color: Theme.accent-red;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                wrap: word-wrap;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-
-                if AppState.vm-running : ActionButton {
-                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
-                    variant: "secondary";
-                    compact: true;
-                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
-                    clicked => { AppLogic.check-bootstrap(); }
-                }
-
-                if AppState.vm-running : ActionButton {
-                    text: "Stop VM";
-                    variant: "danger";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.stop-box(); }
-                }
-
-                ActionButton {
-                    text: "Dismiss";
-                    variant: "secondary";
-                    compact: true;
-                    clicked => { AppLogic.dismiss-error-hint(); }
-                }
-            }
-        }
-    }
-
     // Card 1: Hero Cloud Rig Launchpad
     Card {
         accessible-title: "\{AppState.provider-short} Cloud Rig";

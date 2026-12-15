@@ -463,6 +463,7 @@ pub enum BackendEvent {
         text: String,
     },
     DepsLoaded(Vec<DepStatus>),
+    DepsError(String),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
     GcpDiscovered {
