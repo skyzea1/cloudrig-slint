@@ -15,7 +15,9 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak as RcWeak};
@@ -70,6 +72,53 @@ pub(crate) fn extract_parenthesized_value(text: &str) -> Option<String> {
 pub(crate) fn format_elapsed_mm_ss(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+pub(crate) fn should_guard_window_close(
+    vm_running: bool,
+    active_vm_count: i32,
+    busy: bool,
+    has_pending_action: bool,
+    allow_close: bool,
+) -> bool {
+    if allow_close {
+        return false;
+    }
+    vm_running || active_vm_count > 0 || busy || has_pending_action
+}
+
+pub(crate) fn window_close_guard_reason(
+    vm_running: bool,
+    active_vm_count: i32,
+    busy: bool,
+    has_pending_action: bool,
+    auto_stop_on_exit: bool,
+) -> String {
+    let has_running_vm = vm_running || active_vm_count > 0;
+    let has_active_op = busy || has_pending_action;
+    let vm_phrase = if active_vm_count > 1 {
+        format!("{active_vm_count} cloud VMs are currently running")
+    } else {
+        "A cloud VM is currently running".to_string()
+    };
+
+    if has_running_vm && has_active_op {
+        if auto_stop_on_exit {
+            format!(
+                "{vm_phrase} and an action is still in progress (such as Start & Play waiting on Moonlight for Layer 1 Auto-Stop). Closing CloudRig now will leave your VM running and disable Layer 1 Auto-Stop."
+            )
+        } else {
+            format!(
+                "{vm_phrase} and an action is still in progress. Closing CloudRig now may interrupt the active operation and leave your cloud VM running."
+            )
+        }
+    } else if has_running_vm {
+        format!(
+            "{vm_phrase}. Closing CloudRig will leave it running and accruing cloud charges until stopped manually or by an in-VM/cloud auto-stop layer."
+        )
+    } else {
+        "An active CloudRig operation is still in progress. Closing now may interrupt the task or leave cloud resources unmanaged.".to_string()
+    }
 }
 
 fn toast_timeout_secs_from_index(idx: i32) -> u64 {
@@ -632,6 +681,7 @@ pub struct AppController {
     all_logs_model: Rc<VecModel<LogRow>>,
     recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
+    allow_close: bool,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
@@ -708,6 +758,7 @@ impl AppController {
             all_logs_model: Rc::new(VecModel::default()),
             recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
+            allow_close: false,
             self_weak: None,
             tx,
             rx: Some(rx),
@@ -1060,13 +1111,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_stop_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "stop".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Stop VM ({})", target.name);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut().stop_active_vm(&ui);
                 }
             });
         }
@@ -2091,6 +2136,57 @@ impl AppController {
                 }
             });
         }
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_close_cancel(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.allow_close = false;
+                    ui.global::<AppState>().set_confirm_close_open(false);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_close_exit(move || {
+                if let Some(ui) = weak.upgrade() {
+                    {
+                        let mut c = ctrl.borrow_mut();
+                        c.allow_close = true;
+                        ui.global::<AppState>().set_confirm_close_open(false);
+                    }
+                    let _ = ui.hide();
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_close_stop_vm(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.allow_close = false;
+                    ui.global::<AppState>().set_confirm_close_open(false);
+                    c.stop_active_vm(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            ui.window().on_close_requested(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().handle_close_requested(&ui)
+                } else {
+                    CloseRequestResponse::HideWindow
+                }
+            });
+        }
     }
 
     pub fn poll_events(&mut self, ui: &AppWindow) {
@@ -2692,6 +2788,7 @@ impl AppController {
                             std::process::Command::new(p).spawn().map(|_| ())
                         }) {
                             Ok(()) => {
+                                self.allow_close = true;
                                 let _ = ui.hide();
                             }
                             Err(err_msg) => {
@@ -2902,6 +2999,50 @@ impl AppController {
 
     fn is_action_busy(&self) -> bool {
         self.action_in_flight || self.dep_installing
+    }
+
+    fn stop_active_vm(&mut self, ui: &AppWindow) {
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "stop".into()];
+        self.append_target_flags(&mut args, &target);
+        let label = format!("Stop VM ({})", target.name);
+        self.start_action(ui, args, &label);
+    }
+
+    fn handle_close_requested(&mut self, ui: &AppWindow) -> CloseRequestResponse {
+        let state = ui.global::<AppState>();
+        let vm_running = state.get_vm_running();
+        let active_vm_count = state.get_active_vm_count();
+        let busy = self.effective_busy() || state.get_busy();
+        let has_pending_action = self.pending_action.is_some();
+
+        if self.allow_close {
+            self.allow_close = false;
+            state.set_confirm_close_open(false);
+            return CloseRequestResponse::HideWindow;
+        }
+
+        if should_guard_window_close(
+            vm_running,
+            active_vm_count,
+            busy,
+            has_pending_action,
+            self.allow_close,
+        ) {
+            let reason = window_close_guard_reason(
+                vm_running,
+                active_vm_count,
+                busy,
+                has_pending_action,
+                state.get_auto_stop_on_exit(),
+            );
+            state.set_confirm_close_reason(reason.into());
+            state.set_confirm_close_open(true);
+            CloseRequestResponse::KeepWindowShown
+        } else {
+            CloseRequestResponse::HideWindow
+        }
     }
 
     fn effective_busy(&self) -> bool {
@@ -10030,6 +10171,167 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn should_guard_window_close_covers_idle_active_and_bypass_states() {
+        // Idle state allows immediate close
+        assert!(!should_guard_window_close(false, 0, false, false, false));
+
+        // Running VM or active VM count guards close
+        assert!(should_guard_window_close(true, 0, false, false, false));
+        assert!(should_guard_window_close(false, 1, false, false, false));
+        assert!(should_guard_window_close(false, 2, false, false, false));
+
+        // Busy action or pending action guards close
+        assert!(should_guard_window_close(false, 0, true, false, false));
+        assert!(should_guard_window_close(false, 0, false, true, false));
+
+        // Confirmed exit bypasses guard even when VM is running and busy
+        assert!(!should_guard_window_close(true, 2, true, true, true));
+    }
+
+    #[test]
+    fn window_close_guard_allows_idle_exit() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            state.set_vm_running(false);
+            state.set_active_vm_count(0);
+            state.set_busy(false);
+
+            let resp = ctrl.handle_close_requested(&ui);
+            assert!(matches!(resp, CloseRequestResponse::HideWindow));
+            assert!(!state.get_confirm_close_open());
+        });
+    }
+
+    #[test]
+    fn window_close_guard_blocks_running_vm_and_supports_cancel_stop_and_exit() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Simulate a running VM
+            state.set_vm_running(true);
+            state.set_active_vm_count(1);
+            state.set_busy(false);
+
+            // Closing while VM is running opens the modal and keeps window shown
+            let resp = ctrl_rc.borrow_mut().handle_close_requested(&ui);
+            assert!(matches!(resp, CloseRequestResponse::KeepWindowShown));
+            assert!(state.get_confirm_close_open());
+            assert!(
+                state.get_confirm_close_reason().contains("running"),
+                "reason should explain running VM: {}",
+                state.get_confirm_close_reason()
+            );
+
+            // Cancelling closes the modal and keeps allow_close reset
+            ctrl_rc.borrow_mut().allow_close = true;
+            logic.invoke_confirm_close_cancel();
+            assert!(!state.get_confirm_close_open());
+            assert!(!ctrl_rc.borrow().allow_close);
+
+            // Subsequent close request is still guarded after cancel
+            let resp = ctrl_rc.borrow_mut().handle_close_requested(&ui);
+            assert!(matches!(resp, CloseRequestResponse::KeepWindowShown));
+            assert!(state.get_confirm_close_open());
+
+            // Confirming "Stop VM" closes modal and starts stop action
+            logic.invoke_confirm_close_stop_vm();
+            assert!(!state.get_confirm_close_open());
+            assert!(!ctrl_rc.borrow().allow_close);
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_busy());
+            assert!(state.get_banner_text().as_str().contains("Stop VM"));
+        });
+    }
+
+    #[test]
+    fn window_close_guard_blocks_busy_action_and_allows_confirmed_exit_bypass() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Simulate busy action without a running VM
+            ctrl_rc.borrow_mut().action_in_flight = true;
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            let resp = ctrl_rc.borrow_mut().handle_close_requested(&ui);
+            assert!(matches!(resp, CloseRequestResponse::KeepWindowShown));
+            assert!(state.get_confirm_close_open());
+            assert!(!state.get_confirm_close_reason().is_empty());
+
+            // Confirming "Exit Anyway" sets allow_close, closes modal, and bypasses next close check
+            logic.invoke_confirm_close_exit();
+            assert!(!state.get_confirm_close_open());
+            assert!(ctrl_rc.borrow().allow_close);
+
+            let resp = ctrl_rc.borrow_mut().handle_close_requested(&ui);
+            assert!(matches!(resp, CloseRequestResponse::HideWindow));
+            assert!(
+                !ctrl_rc.borrow().allow_close,
+                "allow_close should reset after being consumed"
+            );
+        });
+    }
+
+    #[test]
+    fn window_close_modal_keyboard_focus_trap_and_escape() {
+        use slint::platform::{Key, WindowEvent};
+
+        fn send_key(window: &slint::Window, text: impl Into<SharedString>) {
+            let text = text.into();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        }
+
+        run_on_slint_thread(|ui| {
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(1140.0, 760.0));
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+
+            // 1. Running VM (Stop VM visible): CloseRequested opens modal, Escape dismisses it
+            state.set_vm_running(true);
+            state.set_active_vm_count(1);
+            state.set_busy(false);
+            win.dispatch_event(WindowEvent::CloseRequested);
+            assert!(state.get_confirm_close_open());
+
+            send_key(win, Key::Escape);
+            assert!(
+                !state.get_confirm_close_open(),
+                "Escape should dismiss ConfirmCloseModal"
+            );
+            assert!(!ctrl_rc.borrow().allow_close);
+
+            // 2. Running VM: Tab cycles Keep Open -> Stop VM -> Exit Anyway -> Keep Open
+            win.dispatch_event(WindowEvent::CloseRequested);
+            assert!(state.get_confirm_close_open());
+            send_key(win, Key::Tab); // Keep Open -> Stop VM
+            send_key(win, Key::Return);
+            assert!(!state.get_confirm_close_open());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_busy());
+
+            // 3. Busy (Stop VM hidden): Tab skips hidden Stop VM (Keep Open -> Exit Anyway)
+            win.dispatch_event(WindowEvent::CloseRequested);
+            assert!(state.get_confirm_close_open());
+            send_key(win, Key::Tab); // Keep Open -> Exit Anyway
+            send_key(win, Key::Space);
+            assert!(!state.get_confirm_close_open());
+            assert!(
+                ctrl_rc.borrow().allow_close,
+                "Tab + Space while busy should activate Exit Anyway"
             );
         });
     }

@@ -162,6 +162,147 @@ component UnsavedChangesModal inherits Rectangle {
     }
 }
 
+component ConfirmCloseModal inherits Rectangle {
+    in property <string> reason: "";
+    in property <bool> can-stop-vm: false;
+    callback cancel();
+    callback stop-vm();
+    callback exit-anyway();
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000aa;
+
+    init => {
+        keep-btn.focus-button();
+    }
+
+    TouchArea {
+        clicked => {
+            if (!keep-btn.has-focus && !stop-btn.has-focus && !exit-btn.has-focus) {
+                keep-btn.focus-button();
+            }
+        }
+    }
+
+    modal-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (exit-btn.has-focus) {
+                        if (root.can-stop-vm) {
+                            stop-btn.focus-button();
+                        } else {
+                            keep-btn.focus-button();
+                        }
+                    } else if (stop-btn.has-focus) {
+                        keep-btn.focus-button();
+                    } else {
+                        exit-btn.focus-button();
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (keep-btn.has-focus) {
+                        if (root.can-stop-vm) {
+                            stop-btn.focus-button();
+                        } else {
+                            exit-btn.focus-button();
+                        }
+                    } else if (stop-btn.has-focus) {
+                        exit-btn.focus-button();
+                    } else {
+                        keep-btn.focus-button();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 490px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card;
+                    border-color: Theme.accent-amber;
+                    border-width: 1px;
+                    border-radius: Theme.radius-lg;
+
+                    accessible-role: groupbox;
+                    accessible-label: "Confirm Exit CloudRig";
+                    accessible-description: root.reason;
+
+                    VerticalLayout {
+                        padding: Theme.space-xl;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        SectionHeading {
+                            text: "Active Session Running";
+                            level: 2;
+                        }
+
+                        Text {
+                            text: root.reason;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-body;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: end;
+
+                            keep-btn := ActionButton {
+                                text: "Keep Open";
+                                variant: "secondary";
+                                clicked => { root.cancel(); }
+                            }
+
+                            HorizontalLayout {
+                                spacing: root.can-stop-vm ? Theme.space-sm : 0px;
+                                alignment: end;
+
+                                stop-btn := ActionButton {
+                                    text: "Stop VM";
+                                    variant: "primary";
+                                    visible: root.can-stop-vm;
+                                    enabled: root.can-stop-vm;
+                                    width: root.can-stop-vm ? self.preferred-width : 0px;
+                                    clicked => { root.stop-vm(); }
+                                }
+
+                                exit-btn := ActionButton {
+                                    text: "Exit Anyway";
+                                    variant: "danger";
+                                    clicked => { root.exit-anyway(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     in property <image> window-icon;
     function restore-focus-after-unsaved-modal() {
@@ -779,6 +920,23 @@ export component AppWindow inherits Window {
         save => {
             AppLogic.unsaved-modal-save();
             root.restore-focus-after-unsaved-modal();
+        }
+    }
+
+    // Window Close Guard Confirmation Modal (active cloud VM or in-progress action)
+    if AppState.confirm-close-open : ConfirmCloseModal {
+        reason: AppState.confirm-close-reason;
+        can-stop-vm: !AppState.busy && (AppState.vm-running || AppState.active-vm-count > 0);
+        cancel => {
+            AppLogic.confirm-close-cancel();
+            root.restore-focus-after-unsaved-modal();
+        }
+        stop-vm => {
+            AppLogic.confirm-close-stop-vm();
+            root.restore-focus-after-unsaved-modal();
+        }
+        exit-anyway => {
+            AppLogic.confirm-close-exit();
         }
     }
 }

@@ -110,6 +110,10 @@ export global AppState {
     in-out property <bool> confirm-destroy-open: false;
     in-out property <bool> destroy-include-resources: false;
 
+    // Confirm window close modal
+    in-out property <bool> confirm-close-open: false;
+    in-out property <string> confirm-close-reason: "";
+
     // Top-bar update badge
     in-out property <bool> update-available: false;
     in-out property <string> latest-version: "";
@@ -337,6 +341,9 @@ export global AppLogic {
     callback stop-box();
     callback create-box();
     callback confirm-destroy-box(bool);
+    callback confirm-close-cancel();
+    callback confirm-close-exit();
+    callback confirm-close-stop-vm();
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
     callback play-own-pc();
