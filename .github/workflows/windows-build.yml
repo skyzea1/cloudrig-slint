@@ -200,7 +200,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist/cloudrig-slint-gui.exe "release/cloudrig-slint-gui-$tag.exe" -Force
           Copy-Item dist/cloudrig.exe "release/cloudrig-slint-cli-$tag.exe" -Force
-          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
+          if (Test-Path zip-stage) {
+            Remove-Item -Recurse -Force zip-stage
+          }
+          New-Item -ItemType Directory -Force -Path zip-stage/cli | Out-Null
+          Copy-Item dist/cloudrig-slint-gui.exe zip-stage/cloudrig-slint-gui.exe -Force
+          Copy-Item .env.example zip-stage/.env.example -Force
+          Copy-Item README* zip-stage/ -Force
+          Copy-Item dist/cloudrig.exe zip-stage/cli/cloudrig.exe -Force
+          Compress-Archive -Path zip-stage/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)
         shell: pwsh

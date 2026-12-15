@@ -1,4 +1,5 @@
 use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -176,27 +177,78 @@ pub fn set_test_backend_override(path: Option<PathBuf>) {
     *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
 }
 
-fn resolve_backend_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "cloudrig.exe"
-            } else {
-                "cloudrig"
-            });
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    #[cfg(all(windows, has_bundled_backend))]
-    if let Some(extracted) = extract_embedded_backend() {
-        return extracted;
-    }
-    PathBuf::from(if cfg!(windows) {
+const BACKEND_OVERRIDE_ENV: &str = "CLOUDRIG_BACKEND";
+
+fn backend_binary_name() -> &'static str {
+    if cfg!(windows) {
         "cloudrig.exe"
     } else {
         "cloudrig"
+    }
+}
+
+fn resolve_backend_path_with<F>(
+    override_env: Option<&OsStr>,
+    current_exe_dir: Option<&Path>,
+    extract_embedded: F,
+) -> PathBuf
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
+    if let Some(raw) = override_env {
+        let candidate = match raw.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            None => {
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                }
+            }
+        };
+        if let Some(path) = candidate {
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+
+    if let Some(extracted) = extract_embedded() {
+        return extracted;
+    }
+
+    let bin_name = backend_binary_name();
+    if let Some(dir) = current_exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+
+    PathBuf::from(bin_name)
+}
+
+fn resolve_backend_path() -> PathBuf {
+    let override_env = std::env::var_os(BACKEND_OVERRIDE_ENV);
+    let current_exe = std::env::current_exe().ok();
+    let current_exe_dir = current_exe.as_deref().and_then(Path::parent);
+
+    resolve_backend_path_with(override_env.as_deref(), current_exe_dir, || {
+        #[cfg(all(windows, has_bundled_backend))]
+        {
+            extract_embedded_backend()
+        }
+        #[cfg(not(all(windows, has_bundled_backend)))]
+        {
+            None
+        }
     })
 }
 
@@ -2795,5 +2847,109 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn resolve_backend_prefers_embedded_over_sibling() {
+        let exe_dir = make_temp_dir("resolve-exe-dir");
+        let cache_dir = make_temp_dir("resolve-cache-dir");
+        let sibling = exe_dir.join(backend_binary_name());
+        std::fs::write(&sibling, b"stale-sibling-backend").unwrap();
+
+        let resolved = resolve_backend_path_with(None, Some(&exe_dir), || {
+            extract_backend_to_dir(&cache_dir, "v0.9.8", b"fresh-embedded-backend")
+        });
+
+        assert_eq!(resolved, cache_dir.join("cloudrig-v0.9.8.exe"));
+        assert!(resolved.is_file());
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn resolve_backend_falls_back_to_sibling_when_embedded_unavailable() {
+        let exe_dir = make_temp_dir("resolve-sibling-fallback");
+        let sibling = exe_dir.join(backend_binary_name());
+        std::fs::write(&sibling, b"local-dev-backend").unwrap();
+
+        let resolved = resolve_backend_path_with(None, Some(&exe_dir), || None);
+
+        assert_eq!(resolved, sibling);
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn resolve_backend_falls_back_to_path_when_embedded_and_sibling_missing() {
+        let exe_dir = make_temp_dir("resolve-path-fallback");
+
+        let resolved = resolve_backend_path_with(None, Some(&exe_dir), || None);
+        assert_eq!(resolved, PathBuf::from(backend_binary_name()));
+
+        let resolved_no_dir = resolve_backend_path_with(None, None, || None);
+        assert_eq!(resolved_no_dir, PathBuf::from(backend_binary_name()));
+
+        // A directory matching the binary name next to the exe must not be treated as a binary.
+        let sibling_dir = exe_dir.join(backend_binary_name());
+        std::fs::create_dir(&sibling_dir).unwrap();
+        let resolved_dir_ignored = resolve_backend_path_with(None, Some(&exe_dir), || None);
+        assert_eq!(resolved_dir_ignored, PathBuf::from(backend_binary_name()));
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn resolve_backend_override_takes_precedence_over_embedded_and_sibling() {
+        let exe_dir = make_temp_dir("resolve-override");
+        let sibling = exe_dir.join(backend_binary_name());
+        let custom = exe_dir.join("custom-cloudrig-bin");
+        std::fs::write(&sibling, b"sibling").unwrap();
+        std::fs::write(&custom, b"custom-override").unwrap();
+
+        let mut extract_called = false;
+        let padded = format!("  {}  ", custom.display());
+        let resolved = resolve_backend_path_with(Some(OsStr::new(&padded)), Some(&exe_dir), || {
+            extract_called = true;
+            Some(exe_dir.join("should-not-be-used.exe"))
+        });
+
+        assert_eq!(resolved, custom);
+        assert!(
+            !extract_called,
+            "valid override should short-circuit embedded extraction"
+        );
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn resolve_backend_ignores_invalid_override_values() {
+        let exe_dir = make_temp_dir("resolve-invalid-override");
+        let sibling = exe_dir.join(backend_binary_name());
+        let embedded = exe_dir.join("cloudrig-v0.9.8.exe");
+        std::fs::write(&sibling, b"sibling").unwrap();
+        std::fs::write(&embedded, b"embedded").unwrap();
+
+        let missing = exe_dir.join("does-not-exist");
+
+        // Missing file override falls through to embedded extraction.
+        let resolved_missing =
+            resolve_backend_path_with(Some(missing.as_os_str()), Some(&exe_dir), || {
+                Some(embedded.clone())
+            });
+        assert_eq!(resolved_missing, embedded);
+
+        // Directory override falls through to sibling when embedded is unavailable.
+        let resolved_dir =
+            resolve_backend_path_with(Some(exe_dir.as_os_str()), Some(&exe_dir), || None);
+        assert_eq!(resolved_dir, sibling);
+
+        // Whitespace-only override falls through to sibling when embedded is unavailable.
+        let resolved_blank =
+            resolve_backend_path_with(Some(OsStr::new("   ")), Some(&exe_dir), || None);
+        assert_eq!(resolved_blank, sibling);
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
     }
 }
