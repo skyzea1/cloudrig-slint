@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -195,19 +196,36 @@ func TestValidateGameResAndFPS(t *testing.T) {
 }
 
 func TestValidateCronAndTimezone(t *testing.T) {
-	validCrons := []string{
+	validSharedCrons := []string{
 		"0 4 * * *",
 		"30 23 * * 0-5",
-		"*/15 2-4 1,15 * 7",
 		"0 0 1 1 *",
 		"5/10 12 * 1-12/2 1,3,5",
 	}
-	for _, c := range validCrons {
+	for _, c := range validSharedCrons {
 		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg != "" {
 			t.Errorf("expected GCP_DAILY_STOP_CRON=%q valid, got %q", c, msg)
 		}
 		if msg := Validate("AWS_DAILY_STOP_CRON", c); msg != "" {
 			t.Errorf("expected AWS_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+	}
+
+	// Standard 5-field cron with both day-of-month and day-of-week set is valid
+	// for GCP Cloud Scheduler, but must be rejected for AWS EventBridge Scheduler.
+	gcpOnlyCrons := []string{
+		"*/15 2-4 1,15 * 7",
+		"0 4 15 * 1",
+	}
+	for _, c := range gcpOnlyCrons {
+		if msg := Validate("GCP_DAILY_STOP_CRON", c); msg != "" {
+			t.Errorf("expected GCP_DAILY_STOP_CRON=%q valid, got %q", c, msg)
+		}
+		msg := Validate("AWS_DAILY_STOP_CRON", c)
+		if msg == "" {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q rejected when both day-of-month and day-of-week are set", c)
+		} else if !strings.Contains(msg, "*") {
+			t.Errorf("expected AWS_DAILY_STOP_CRON=%q error to explain '*' requirement, got %q", c, msg)
 		}
 	}
 
@@ -269,6 +287,53 @@ func TestValidateCronAndTimezone(t *testing.T) {
 		}
 		if msg := Validate("AWS_TIMEZONE", tz); msg == "" {
 			t.Errorf("expected AWS_TIMEZONE=%q rejected", tz)
+		}
+	}
+}
+
+func TestValidationGoldenFixtures(t *testing.T) {
+	type goldenCase struct {
+		Name  string `json:"name"`
+		Key   string `json:"key"`
+		Value string `json:"value"`
+		Valid bool   `json:"valid"`
+	}
+	type goldenFile struct {
+		Cases []goldenCase `json:"cases"`
+	}
+
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "fixtures", "validation_golden.json"))
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var fixture goldenFile
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse golden fixture: %v", err)
+	}
+	if len(fixture.Cases) == 0 {
+		t.Fatalf("golden fixture must contain test cases")
+	}
+
+	seenKeys := make(map[string]bool)
+	for _, tc := range fixture.Cases {
+		seenKeys[tc.Key] = true
+		msg := Validate(tc.Key, tc.Value)
+		gotValid := msg == ""
+		if gotValid != tc.Valid {
+			t.Errorf("case %q (%s=%q): got valid=%v (msg=%q), want valid=%v", tc.Name, tc.Key, tc.Value, gotValid, msg, tc.Valid)
+		}
+	}
+
+	for _, requiredKey := range []string{
+		"GCP_DAILY_STOP_CRON",
+		"AWS_DAILY_STOP_CRON",
+		"GCP_TIMEZONE",
+		"AWS_TIMEZONE",
+		"GAME_IDLE_MIN",
+		"GAME_MAX_SESSION_HOURS",
+	} {
+		if !seenKeys[requiredKey] {
+			t.Errorf("golden fixture missing required key %q", requiredKey)
 		}
 	}
 }

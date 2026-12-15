@@ -324,7 +324,7 @@ func EnsureDailyStopSchedule(ctx context.Context, env *config.Env, instanceID st
 // creates or updates its EventBridge Scheduler daily stop rule.
 func AttachDailyStopSchedule(ctx context.Context, env *config.Env) error {
 	cronExpr := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON"))
-	if msg := config.ValidateCron(cronExpr); msg != "" {
+	if msg := config.ValidateAWSCron(cronExpr); msg != "" {
 		return fmt.Errorf("invalid AWS_DAILY_STOP_CRON %q: %s", cronExpr, msg)
 	}
 	tz := cmp.Or(strings.TrimSpace(env.Get("AWS_TIMEZONE")), "UTC")

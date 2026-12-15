@@ -577,6 +577,7 @@ pub struct AppController {
     status_synced: bool,
     discovery_synced: bool,
     saving_config_count: usize,
+    pending_save_entries: VecDeque<(String, Vec<(String, String)>)>,
     dep_installing: bool,
     post_save_action: PostSaveAction,
     pending_action: Option<PendingAction>,
@@ -655,6 +656,7 @@ impl AppController {
             status_synced: false,
             discovery_synced: false,
             saving_config_count: 0,
+            pending_save_entries: VecDeque::new(),
             dep_installing: false,
             post_save_action: PostSaveAction::None,
             pending_action: None,
@@ -2232,12 +2234,21 @@ impl AppController {
             } => {
                 self.finish_save_settings();
                 self.sync_busy_state(ui);
+                let pending_entries = self
+                    .pending_save_entries
+                    .iter()
+                    .position(|(s, _)| s == &section)
+                    .and_then(|pos| self.pending_save_entries.remove(pos))
+                    .map(|(_, entries)| entries);
                 let state = ui.global::<AppState>();
                 if !self.is_action_busy() {
                     state.set_banner_ok(ok);
                     state.set_banner_text(message.clone().into());
                 }
                 if ok {
+                    if let Some(entries) = pending_entries {
+                        self.apply_config_entries(&entries);
+                    }
                     match section.as_str() {
                         "gcp" => state.set_gcp_dirty(false),
                         "aws" => state.set_aws_dirty(false),
@@ -2256,6 +2267,9 @@ impl AppController {
                         "github" => state.set_github_dirty(false),
                         "all" => {
                             self.clear_all_dirty_flags(ui);
+                            if let Some(saved_gh) = self.config.get("GITHUB_TOKEN") {
+                                state.set_github_token(saved_gh.clone().into());
+                            }
                             let saved_ts = self
                                 .config
                                 .get("TAILSCALE_AUTH_KEY")
@@ -2267,6 +2281,13 @@ impl AppController {
                     }
                     state.set_last_saved_section(section.clone().into());
                     self.update_setup_incomplete(ui);
+                    if matches!(
+                        section.as_str(),
+                        "gcp" | "aws" | "windows" | "streaming" | "all"
+                    ) {
+                        self.sync_vm_specs(ui);
+                        self.sync_cost_estimator(ui);
+                    }
                 } else {
                     self.pending_nav = None;
                     if section == "all" && self.post_save_action == PostSaveAction::CreateOrStartBox
@@ -4078,6 +4099,8 @@ impl AppController {
         if !self.backend_ok || entries.is_empty() {
             return;
         }
+        self.pending_save_entries
+            .push_back((section.to_string(), entries.clone()));
         self.begin_save_settings();
         self.sync_busy_state(ui);
         if !self.is_action_busy() {
@@ -4166,10 +4189,6 @@ impl AppController {
     fn save_gcp_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(
             ui,
             "gcp",
@@ -4182,9 +4201,6 @@ impl AppController {
     fn save_aws_settings(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(
             ui,
             "aws",
@@ -4198,8 +4214,6 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
         self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
     }
 
@@ -4207,7 +4221,6 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.apply_config_entries(&entries);
         self.save_entries(ui, "own", "Own PC settings", entries, false);
     }
 
@@ -4215,9 +4228,6 @@ impl AppController {
         let state = ui.global::<AppState>();
         let entries =
             settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
@@ -4250,6 +4260,39 @@ impl AppController {
         !has_errors
     }
 
+    fn validate_inactive_provider_schedule(&self, ui: &AppWindow) -> Option<String> {
+        let state = ui.global::<AppState>();
+        let (provider_label, cron_key, cron_val, tz_key, tz_val, is_aws) = match self.provider {
+            Provider::Gcp => (
+                "AWS",
+                "AWS_DAILY_STOP_CRON",
+                state.get_aws_daily_stop_cron().to_string(),
+                "AWS_TIMEZONE",
+                state.get_aws_timezone().to_string(),
+                true,
+            ),
+            Provider::Aws => (
+                "GCP",
+                "GCP_DAILY_STOP_CRON",
+                state.get_gcp_daily_stop_cron().to_string(),
+                "GCP_TIMEZONE",
+                state.get_gcp_timezone().to_string(),
+                false,
+            ),
+        };
+        if let Some(err) = validation::validate_cron(&cron_val, is_aws) {
+            return Some(format!(
+                "Fix invalid {provider_label} schedule ({cron_key}): {err}"
+            ));
+        }
+        if let Some(err) = validation::validate_timezone(&tz_val) {
+            return Some(format!(
+                "Fix invalid {provider_label} schedule ({tz_key}): {err}"
+            ));
+        }
+        None
+    }
+
     fn collect_safety_entries(&self, ui: &AppWindow) -> Vec<(String, String)> {
         let state = ui.global::<AppState>();
         settings::serialize_safety_settings(
@@ -4269,7 +4312,6 @@ impl AppController {
             return;
         }
         let entries = self.collect_safety_entries(ui);
-        self.apply_config_entries(&entries);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
@@ -4323,6 +4365,13 @@ impl AppController {
             self.show_toast(ui, false, msg);
             return;
         }
+        if let Some(msg) = self.validate_inactive_provider_schedule(ui) {
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.clone().into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
         let state = ui.global::<AppState>();
         let clean_gh = updater::sanitize_token(&state.get_github_token());
         let all = settings::AllSettings {
@@ -4336,15 +4385,10 @@ impl AppController {
             own_pc: Self::own_pc_settings_from_state(&state),
             streaming: Self::streaming_settings_from_state(&state),
             safety: Self::safety_settings_from_state(&state),
-            github_token: clean_gh.clone(),
+            github_token: clean_gh,
             ui_toast_timeout_sec: self.toast_timer.timeout_secs().to_string(),
         };
         let entries = settings::serialize_all_settings(&all);
-        self.apply_config_entries(&entries);
-        state.set_github_token(clean_gh.into());
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
         if self.backend_ok && !entries.is_empty() {
             self.post_save_action = post_action;
         }
@@ -9756,11 +9800,27 @@ exit /b 0\r\n",
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
             let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
 
             state.set_gcp_disk_gb("90".into());
             state.set_gcp_games_disk_gb("250".into());
             state.set_gcp_disk_type_index(1); // pd-ssd
             ctrl.save_gcp_settings(&ui);
+            assert_ne!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("90"),
+                "self.config must not mutate before SettingsSaved ok=true"
+            );
+            tx.send(BackendEvent::SettingsSaved {
+                section: "gcp".into(),
+                ok: true,
+                message: "GCP settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
             assert_eq!(
                 ctrl.config.get("GCP_DISK_GB").map(String::as_str),
                 Some("90")
@@ -9774,10 +9834,23 @@ exit /b 0\r\n",
                 Some("pd-ssd")
             );
 
-            ctrl.saving_config_count = 0;
             state.set_aws_disk_gb("150".into());
             state.set_aws_disk_type_index(2); // io2
             ctrl.save_aws_settings(&ui);
+            assert_ne!(
+                ctrl.config.get("AWS_DISK_GB").map(String::as_str),
+                Some("150"),
+                "self.config must not mutate before SettingsSaved ok=true"
+            );
+            tx.send(BackendEvent::SettingsSaved {
+                section: "aws".into(),
+                ok: true,
+                message: "AWS settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
             assert_eq!(
                 ctrl.config.get("AWS_DISK_GB").map(String::as_str),
                 Some("150")
@@ -9814,9 +9887,10 @@ exit /b 0\r\n",
                     label: "Create Box".into(),
                 })
             );
-            assert_eq!(
+            assert_ne!(
                 ctrl.config.get("GCP_DISK_GB").map(String::as_str),
-                Some("120")
+                Some("120"),
+                "self.config must not mutate before SettingsSaved ok=true"
             );
 
             // Second action while busy/pending must be rejected
@@ -9826,7 +9900,7 @@ exit /b 0\r\n",
                 Some("Create Box")
             );
 
-            // Deliver SettingsSaved ok=true -> clears dirty flags and starts queued Create Box
+            // Deliver SettingsSaved ok=true -> commits config, clears dirty flags, and starts queued Create Box
             tx.send(BackendEvent::SettingsSaved {
                 section: "all".into(),
                 ok: true,
@@ -9837,6 +9911,10 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
 
+            assert_eq!(
+                ctrl.config.get("GCP_DISK_GB").map(String::as_str),
+                Some("120")
+            );
             assert!(ctrl.pending_action.is_none());
             assert!(!state.get_gcp_dirty());
             assert!(ctrl.action_in_flight);
@@ -10007,12 +10085,13 @@ exit /b 0\r\n",
                     label: "Arm GCP Daily Stop".into(),
                 })
             );
-            assert_eq!(
+            assert_ne!(
                 ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
-                Some("30 3 * * *")
+                Some("30 3 * * *"),
+                "self.config must not mutate before SettingsSaved ok=true"
             );
 
-            // SettingsSaved ok=true clears safety_dirty and starts Arm GCP Daily Stop
+            // SettingsSaved ok=true commits config, clears safety_dirty, and starts Arm GCP Daily Stop
             tx.send(BackendEvent::SettingsSaved {
                 section: "all".into(),
                 ok: true,
@@ -10023,6 +10102,10 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
 
+            assert_eq!(
+                ctrl.config.get("GCP_DAILY_STOP_CRON").map(String::as_str),
+                Some("30 3 * * *")
+            );
             assert!(ctrl.pending_action.is_none());
             assert!(!state.get_safety_dirty());
             assert!(ctrl.action_in_flight);
@@ -10030,6 +10113,136 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn save_all_settings_blocks_invalid_inactive_provider_schedule() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Active provider is GCP with valid GCP schedule, but inactive AWS cron has both dom & dow set.
+            ctrl.provider = Provider::Gcp;
+            state.set_gcp_daily_stop_cron("0 4 15 * 1".into());
+            state.set_gcp_timezone("US/Eastern".into());
+            state.set_aws_daily_stop_cron("*/15 2-4 1,15 * 7".into());
+            state.set_aws_timezone("Singapore".into());
+            state.set_safety_dirty(true);
+
+            ctrl.save_all_settings_with_refresh(&ui, false);
+
+            assert_eq!(
+                ctrl.saving_config_count, 0,
+                "invalid inactive AWS cron must block save before spawning backend"
+            );
+            assert!(ctrl.pending_save_entries.is_empty());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state
+                    .get_banner_text()
+                    .as_str()
+                    .contains("AWS_DAILY_STOP_CRON"),
+                "banner error should name AWS_DAILY_STOP_CRON, got: {}",
+                state.get_banner_text()
+            );
+
+            // Fix AWS cron, break AWS timezone.
+            state.set_aws_daily_stop_cron("0 4 * * *".into());
+            state.set_aws_timezone("Mars/Olympus_Mons".into());
+            ctrl.save_all_settings_with_refresh(&ui, false);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(ctrl.pending_save_entries.is_empty());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("AWS_TIMEZONE"),
+                "banner error should name AWS_TIMEZONE, got: {}",
+                state.get_banner_text()
+            );
+
+            // Active provider is AWS with valid AWS schedule, but inactive GCP timezone is invalid.
+            ctrl.provider = Provider::Aws;
+            state.set_aws_timezone("Asia/Calcutta".into());
+            state.set_gcp_timezone("Local".into());
+            ctrl.save_all_settings_with_refresh(&ui, false);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(ctrl.pending_save_entries.is_empty());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("GCP_TIMEZONE"),
+                "banner error should name GCP_TIMEZONE, got: {}",
+                state.get_banner_text()
+            );
+        });
+    }
+
+    #[test]
+    fn failed_settings_saved_preserves_config_derived_views_and_dirty_flags() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Establish baseline persisted config and derived UI state.
+            ctrl.config.insert("GCP_DISK_GB".into(), "60".into());
+            ctrl.config.insert("GCP_GAMES_DISK_GB".into(), "100".into());
+            ctrl.config
+                .insert("GCP_DISK_TYPE".into(), "pd-balanced".into());
+            ctrl.config
+                .insert("GAME_BITRATE_KBPS".into(), "20000".into());
+            ctrl.push_config_to_ui(&ui);
+            ctrl.sync_vm_specs(&ui);
+            ctrl.sync_cost_estimator(&ui);
+
+            let baseline_config = ctrl.config.clone();
+            let baseline_storage = state.get_spec_storage_text().to_string();
+            let baseline_stream = state.get_spec_stream_text().to_string();
+            let baseline_egress = state.get_egress_tip().to_string();
+
+            // Mutate UI inputs and mark dirty, then attempt Save All Settings.
+            state.set_gcp_disk_gb("240".into());
+            state.set_gcp_disk_type_index(1); // pd-ssd
+            state.set_game_bitrate_kbps("50000".into());
+            state.set_gcp_dirty(true);
+            state.set_streaming_dirty(true);
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.save_all_settings_with_refresh(&ui, false);
+            ctrl.rx = Some(rx);
+
+            assert_eq!(ctrl.saving_config_count, 1);
+            // Before SettingsSaved arrives, self.config and derived views must be unchanged.
+            assert_eq!(ctrl.config, baseline_config);
+            assert_eq!(state.get_spec_storage_text().as_str(), baseline_storage);
+            assert_eq!(state.get_spec_stream_text().as_str(), baseline_stream);
+            assert_eq!(state.get_egress_tip().as_str(), baseline_egress);
+
+            // Simulate backend failure.
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: false,
+                message: "Failed to save All settings: permission denied".into(),
+                detail: "write failed".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(ctrl.pending_save_entries.is_empty());
+            assert_eq!(ctrl.config, baseline_config);
+            assert_eq!(state.get_spec_storage_text().as_str(), baseline_storage);
+            assert_eq!(state.get_spec_stream_text().as_str(), baseline_stream);
+            assert_eq!(state.get_egress_tip().as_str(), baseline_egress);
+            assert!(
+                state.get_gcp_dirty(),
+                "gcp_dirty must remain set on failure"
+            );
+            assert!(
+                state.get_streaming_dirty(),
+                "streaming_dirty must remain set on failure"
             );
         });
     }
