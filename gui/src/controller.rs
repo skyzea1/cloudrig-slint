@@ -306,6 +306,56 @@ struct PendingAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveActionKind {
+    DepInstall,
+    CloudInventory,
+    CloudVmState,
+    LocalStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PostActionRefresh {
+    fetch_status: bool,
+    fetch_discover: bool,
+    fetch_deps: bool,
+    fetch_config: bool,
+}
+
+impl PostActionRefresh {
+    fn for_action(kind: ActiveActionKind, ok: bool, message: &str) -> Self {
+        match kind {
+            ActiveActionKind::DepInstall => Self {
+                fetch_status: false,
+                fetch_discover: false,
+                fetch_deps: true,
+                fetch_config: false,
+            },
+            ActiveActionKind::CloudInventory => Self {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: ok
+                    && (message.contains("Custom")
+                        || message.contains("Create")
+                        || message.contains("On-Demand")),
+            },
+            ActiveActionKind::CloudVmState => Self {
+                fetch_status: true,
+                fetch_discover: false,
+                fetch_deps: false,
+                fetch_config: false,
+            },
+            ActiveActionKind::LocalStream => Self {
+                fetch_status: false,
+                fetch_discover: false,
+                fetch_deps: false,
+                fetch_config: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingNav {
     Tab(i32),
     ConfigSection(i32),
@@ -616,6 +666,7 @@ pub struct AppController {
     active_process: Option<Arc<backend::ActiveProcess>>,
     next_action_id: u64,
     active_action_id: Option<u64>,
+    active_action_kind: Option<ActiveActionKind>,
     status_in_flight_gen: [Option<u64>; 2],
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
@@ -692,6 +743,7 @@ impl AppController {
             active_process: None,
             next_action_id: 0,
             active_action_id: None,
+            active_action_kind: None,
             status_in_flight_gen: [None, None],
             status_poll_timer: Timer::default(),
             boot_elapsed_timer: Timer::default(),
@@ -1865,6 +1917,7 @@ impl AppController {
                     }
                     let action_id = c.allocate_action_id();
                     c.active_action_id = Some(action_id);
+                    c.active_action_kind = Some(ActiveActionKind::DepInstall);
                     c.dep_installing = true;
                     let verb = if force_reinstall {
                         "Reinstalling"
@@ -2712,6 +2765,9 @@ impl AppController {
                 stage,
             } => {
                 self.dep_installing = true;
+                if self.active_action_kind.is_none() {
+                    self.active_action_kind = Some(ActiveActionKind::DepInstall);
+                }
                 self.sync_busy_state(ui);
                 let state = ui.global::<AppState>();
                 let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
@@ -2742,6 +2798,11 @@ impl AppController {
                     return logs_dirty;
                 }
                 let was_dep_install = self.dep_installing;
+                let action_kind = self.active_action_kind.unwrap_or(if was_dep_install {
+                    ActiveActionKind::DepInstall
+                } else {
+                    ActiveActionKind::CloudInventory
+                });
                 self.finish_action();
                 if self.boot_wait_active {
                     self.reset_boot_stepper(ui, false);
@@ -2783,22 +2844,25 @@ impl AppController {
                     "[ERROR]"
                 };
                 logs_dirty |= self.append_log(format!("{log_prefix} {message}"));
+                let refresh = PostActionRefresh::for_action(action_kind, ok, &message);
                 let gen = self.provider_generation;
-                self.request_status_poll();
-                match self.provider {
-                    Provider::Gcp => {
-                        backend::fetch_gcp_discover(self.tx.clone(), gen);
-                    }
-                    Provider::Aws => {
-                        backend::fetch_aws_discover(self.tx.clone(), gen);
+                if refresh.fetch_status {
+                    self.request_status_poll();
+                }
+                if refresh.fetch_discover {
+                    match self.provider {
+                        Provider::Gcp => {
+                            backend::fetch_gcp_discover(self.tx.clone(), gen);
+                        }
+                        Provider::Aws => {
+                            backend::fetch_aws_discover(self.tx.clone(), gen);
+                        }
                     }
                 }
-                backend::fetch_deps(self.tx.clone());
-                if ok
-                    && (message.contains("Custom")
-                        || message.contains("Create")
-                        || message.contains("On-Demand"))
-                {
+                if refresh.fetch_deps {
+                    backend::fetch_deps(self.tx.clone());
+                }
+                if refresh.fetch_config {
                     backend::fetch_config(self.tx.clone());
                 }
             }
@@ -2940,6 +3004,7 @@ impl AppController {
 
     fn finish_action(&mut self) {
         self.active_action_id = None;
+        self.active_action_kind = None;
         self.action_in_flight = false;
         self.dep_installing = false;
         self.active_process = None;
@@ -3289,6 +3354,7 @@ impl AppController {
         // Disassociate the cancelled action immediately so its late ActionFinished
         // cannot clear `action_in_flight` if the user starts a new action right away.
         self.active_action_id = None;
+        self.active_action_kind = None;
         if let Some(proc_handle) = self.active_process.take() {
             proc_handle.cancel();
         }
@@ -3345,6 +3411,41 @@ impl AppController {
             }
         }
     }
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
+    fn classify_action_args(&self, args: &[String]) -> ActiveActionKind {
+        let first = args.first().map(String::as_str).unwrap_or("");
+        let second = args.get(1).map(String::as_str).unwrap_or("");
+        match first {
+            "own" | "pair" => ActiveActionKind::LocalStream,
+            "gcp" | "aws" => match second {
+                "create" | "destroy" | "image" | "snapshot" => ActiveActionKind::CloudInventory,
+                "stop" => {
+                    let active = self.active_vm_target();
+                    let stops_other_vm = match first {
+                        "gcp" => Self::flag_value(args, "--name")
+                            .is_some_and(|name| !name.is_empty() && name != active.name),
+                        "aws" => Self::flag_value(args, "--instance-id")
+                            .is_some_and(|id| !id.is_empty() && id != active.instance_id),
+                        _ => false,
+                    };
+                    if stops_other_vm {
+                        ActiveActionKind::CloudInventory
+                    } else {
+                        ActiveActionKind::CloudVmState
+                    }
+                }
+                "start" | "open" | "watchdog" => ActiveActionKind::CloudVmState,
+                _ => ActiveActionKind::CloudInventory,
+            },
+            _ => ActiveActionKind::CloudInventory,
+        }
+    }
+
     fn start_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
         if !self.backend_ok {
             self.push_ui_log(
@@ -3381,7 +3482,9 @@ impl AppController {
             }
             return;
         }
+        let action_kind = self.classify_action_args(&args);
         let action_id = self.begin_action();
+        self.active_action_kind = Some(action_kind);
         self.push_ui_log(
             ui,
             "ui",
@@ -10031,6 +10134,413 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn post_action_refresh_plan_matches_action_kind_matrix() {
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::DepInstall,
+                true,
+                "Installed Moonlight"
+            ),
+            PostActionRefresh {
+                fetch_status: false,
+                fetch_discover: false,
+                fetch_deps: true,
+                fetch_config: false,
+            }
+        );
+        // Failed or cancelled DepInstall still refreshes local deps so partial installs stay accurate.
+        assert_eq!(
+            PostActionRefresh::for_action(ActiveActionKind::DepInstall, false, "Create cancelled"),
+            PostActionRefresh {
+                fetch_status: false,
+                fetch_discover: false,
+                fetch_deps: true,
+                fetch_config: false,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(ActiveActionKind::CloudVmState, true, "Stop VM"),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: false,
+                fetch_deps: false,
+                fetch_config: false,
+            }
+        );
+        // CloudVmState never triggers fetch_config even if the message contains "Create".
+        assert_eq!(
+            PostActionRefresh::for_action(ActiveActionKind::CloudVmState, true, "Create"),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: false,
+                fetch_deps: false,
+                fetch_config: false,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::CloudInventory,
+                true,
+                "Create Cloud VM succeeded"
+            ),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: true,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::CloudInventory,
+                true,
+                "Launch On-Demand succeeded"
+            ),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: true,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::CloudInventory,
+                true,
+                "Save Custom GCP Image succeeded"
+            ),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: true,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::CloudInventory,
+                false,
+                "Create Cloud VM failed"
+            ),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: false,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(
+                ActiveActionKind::CloudInventory,
+                true,
+                "Delete VM succeeded"
+            ),
+            PostActionRefresh {
+                fetch_status: true,
+                fetch_discover: true,
+                fetch_deps: false,
+                fetch_config: false,
+            }
+        );
+        assert_eq!(
+            PostActionRefresh::for_action(ActiveActionKind::LocalStream, true, "Play Own PC"),
+            PostActionRefresh {
+                fetch_status: false,
+                fetch_discover: false,
+                fetch_deps: false,
+                fetch_config: false,
+            }
+        );
+    }
+
+    #[test]
+    fn classify_action_args_maps_subcommands_and_non_active_vm_stops() {
+        let mut ctrl = AppController::new();
+        ctrl.provider = Provider::Gcp;
+        ctrl.config
+            .insert("GCP_INSTANCE_NAME".into(), "cloudrig-box".into());
+        ctrl.config
+            .insert("GCP_ZONE".into(), "asia-southeast1-a".into());
+
+        for args in [
+            vec!["gcp".into(), "create".into()],
+            vec!["gcp".into(), "create".into(), "--on-demand".into()],
+            vec!["gcp".into(), "destroy".into(), "--include-disks".into()],
+            vec!["gcp".into(), "image".into(), "create".into()],
+            vec!["gcp".into(), "snapshot".into(), "create".into()],
+            vec!["aws".into(), "create".into()],
+            vec!["aws".into(), "destroy".into()],
+        ] {
+            assert_eq!(
+                ctrl.classify_action_args(&args),
+                ActiveActionKind::CloudInventory,
+                "expected CloudInventory for {args:?}"
+            );
+        }
+
+        for args in [
+            vec!["gcp".into(), "start".into()],
+            vec!["gcp".into(), "stop".into()],
+            vec![
+                "gcp".into(),
+                "stop".into(),
+                "--name".into(),
+                "cloudrig-box".into(),
+            ],
+            vec!["gcp".into(), "open".into()],
+            vec!["gcp".into(), "watchdog".into()],
+            vec!["aws".into(), "start".into()],
+            vec!["aws".into(), "stop".into()],
+            vec!["aws".into(), "open".into()],
+            vec!["aws".into(), "watchdog".into()],
+        ] {
+            assert_eq!(
+                ctrl.classify_action_args(&args),
+                ActiveActionKind::CloudVmState,
+                "expected CloudVmState for {args:?}"
+            );
+        }
+
+        // Stopping a non-active GCP VM from multi-VM inventory classifies as CloudInventory.
+        assert_eq!(
+            ctrl.classify_action_args(&[
+                "gcp".into(),
+                "stop".into(),
+                "--name".into(),
+                "cloudrig-other".into(),
+                "--zone".into(),
+                "asia-southeast1-b".into(),
+            ]),
+            ActiveActionKind::CloudInventory
+        );
+
+        // Stopping a non-active AWS VM from multi-VM inventory classifies as CloudInventory.
+        ctrl.provider = Provider::Aws;
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![CloudVmInfo {
+                name: "cloudrig-aws-1".into(),
+                instance_id: "i-active".into(),
+                status: "RUNNING".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("cloudrig-aws-1".into());
+        assert_eq!(
+            ctrl.classify_action_args(&[
+                "aws".into(),
+                "stop".into(),
+                "--instance-id".into(),
+                "i-active".into(),
+            ]),
+            ActiveActionKind::CloudVmState
+        );
+        assert_eq!(
+            ctrl.classify_action_args(&[
+                "aws".into(),
+                "stop".into(),
+                "--instance-id".into(),
+                "i-other".into(),
+            ]),
+            ActiveActionKind::CloudInventory
+        );
+
+        for args in [
+            vec!["own".into(), "open".into()],
+            vec!["pair".into(), "1234".into()],
+        ] {
+            assert_eq!(
+                ctrl.classify_action_args(&args),
+                ActiveActionKind::LocalStream,
+                "expected LocalStream for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_finished_scopes_post_action_probes_by_action_kind() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            // 1. DepInstall -> 1 probe: `deps --json` (both ok=true and ok=false/cancelled=true).
+            for (ok, cancelled, msg) in [
+                (true, false, "Installed Moonlight"),
+                (false, true, "Dependency install cancelled"),
+            ] {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                let action_id = ctrl.allocate_action_id();
+                ctrl.active_action_id = Some(action_id);
+                ctrl.active_action_kind = Some(ActiveActionKind::DepInstall);
+                ctrl.dep_installing = true;
+                fake.clear_log();
+
+                ctrl.tx
+                    .send(BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        message: msg.into(),
+                        error_hint: None,
+                        error_recovery: None,
+                    })
+                    .unwrap();
+                ctrl.poll_events(&ui);
+
+                let _ = fake.wait_for_invocations(1, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(150));
+                let cmds = fake.invocations();
+                ctrl.poll_events(&ui);
+
+                assert!(ctrl.active_action_kind.is_none());
+                assert_eq!(
+                    cmds,
+                    vec!["deps --json".to_string()],
+                    "DepInstall (ok={ok}, cancelled={cancelled}) must spawn only deps --json, got: {cmds:?}"
+                );
+            }
+
+            // Helper to wait for the real ActionFinished emitted by backend::run_action after
+            // clearing the initial action invocation from FakeBackend's log.
+            let finish_started_action = |ctrl: &mut AppController, ui: &AppWindow| {
+                let _ = fake.wait_for_invocations(1, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(50));
+                fake.clear_log();
+                let start = Instant::now();
+                while ctrl.action_in_flight && start.elapsed() < Duration::from_secs(5) {
+                    ctrl.poll_events(ui);
+                    if ctrl.action_in_flight {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                assert!(
+                    !ctrl.action_in_flight,
+                    "expected ActionFinished to clear action_in_flight"
+                );
+            };
+
+            // 2. CloudVmState (start/stop/open/watchdog) -> 1 probe: `gcp status --json`.
+            {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
+                assert_eq!(
+                    ctrl.active_action_kind,
+                    Some(ActiveActionKind::CloudVmState)
+                );
+                finish_started_action(&mut ctrl, &ui);
+
+                let _ = fake.wait_for_invocations(1, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(150));
+                let cmds = fake.invocations();
+                ctrl.poll_events(&ui);
+
+                assert!(ctrl.active_action_kind.is_none());
+                assert_eq!(
+                    cmds,
+                    vec!["gcp status --json".to_string()],
+                    "CloudVmState must spawn only gcp status --json, got: {cmds:?}"
+                );
+            }
+
+            // 3. CloudInventory (destroy) -> 2 probes: `gcp status --json` and `gcp discover --json`.
+            {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                ctrl.start_action(&ui, vec!["gcp".into(), "destroy".into()], "Delete VM");
+                assert_eq!(
+                    ctrl.active_action_kind,
+                    Some(ActiveActionKind::CloudInventory)
+                );
+                finish_started_action(&mut ctrl, &ui);
+
+                let _ = fake.wait_for_invocations(2, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(150));
+                let cmds = fake.invocations();
+                ctrl.poll_events(&ui);
+
+                assert!(ctrl.active_action_kind.is_none());
+                assert_eq!(
+                    cmds.len(),
+                    2,
+                    "CloudInventory (destroy) must spawn exactly 2 probes (status + discover), got: {cmds:?}"
+                );
+                assert!(cmds.iter().any(|c| c == "gcp status --json"));
+                assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+                assert!(
+                    !cmds.iter().any(|c| c.starts_with("deps")),
+                    "CloudInventory must not spawn deps --json, got: {cmds:?}"
+                );
+            }
+
+            // 4. CloudInventory (create) -> status + discover + config (path & list), still no deps probe.
+            {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                ctrl.start_action(&ui, vec!["gcp".into(), "create".into()], "Create Cloud VM");
+                assert_eq!(
+                    ctrl.active_action_kind,
+                    Some(ActiveActionKind::CloudInventory)
+                );
+                finish_started_action(&mut ctrl, &ui);
+
+                let _ = fake.wait_for_invocations(4, Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(150));
+                let cmds = fake.invocations();
+                ctrl.poll_events(&ui);
+
+                assert!(ctrl.active_action_kind.is_none());
+                assert_eq!(
+                    cmds.len(),
+                    4,
+                    "CloudInventory (create) must spawn status + discover + config path/list, got: {cmds:?}"
+                );
+                assert!(cmds.iter().any(|c| c == "gcp status --json"));
+                assert!(cmds.iter().any(|c| c == "gcp discover --json"));
+                assert!(cmds.iter().any(|c| c == "config path"));
+                assert!(cmds.iter().any(|c| c == "config list --json"));
+                assert!(!cmds.iter().any(|c| c.starts_with("deps")));
+            }
+
+            // 5. LocalStream (own / pair) -> 0 probes.
+            for (args, label) in [
+                (vec!["own".into(), "open".into()], "Play Own PC"),
+                (vec!["pair".into(), "1234".into()], "Moonlight PIN Pairing"),
+            ] {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                ctrl.start_action(&ui, args, label);
+                assert_eq!(ctrl.active_action_kind, Some(ActiveActionKind::LocalStream));
+                finish_started_action(&mut ctrl, &ui);
+
+                std::thread::sleep(Duration::from_millis(150));
+                let cmds = fake.invocations();
+                ctrl.poll_events(&ui);
+
+                assert!(ctrl.active_action_kind.is_none());
+                assert!(
+                    cmds.is_empty(),
+                    "LocalStream ({label}) must spawn 0 probes, got: {cmds:?}"
+                );
+            }
+
+            // 6. cancel_wait clears active_action_kind immediately.
+            {
+                let mut ctrl = new_test_controller();
+                ctrl.provider = Provider::Gcp;
+                ctrl.start_boot_wait_action(&ui, vec!["gcp".into(), "open".into()], "Start & Play");
+                assert_eq!(
+                    ctrl.active_action_kind,
+                    Some(ActiveActionKind::CloudVmState)
+                );
+                ctrl.cancel_wait(&ui);
+                assert!(ctrl.active_action_id.is_none());
+                assert!(ctrl.active_action_kind.is_none());
+            }
         });
     }
 }
