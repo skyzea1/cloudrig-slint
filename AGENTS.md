@@ -28,8 +28,10 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
   go test -race ./...
   ```
   (Use `go test -v -race ./...` for verbose test output.)
-- **Build Windows CLI binary (matches CI):**
+- **Build Windows CLI binary (matches CI; requires PowerShell 7.4+ for strict native error handling):**
   ```powershell
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $true
   New-Item -ItemType Directory -Force -Path dist, gui/assets | Out-Null
   go build -ldflags="-s -w" -o dist/cloudrig.exe ./cmd/cloudrig
   Copy-Item dist/cloudrig.exe gui/assets/cloudrig.exe -Force
@@ -55,8 +57,10 @@ Run all commands below from the **repository root** unless noted otherwise. Ever
   ```sh
   cargo metadata --manifest-path gui/Cargo.toml --locked --format-version 1 > /dev/null
   ```
-- **Build release GUI binary (matches CI, locked; requires `gui/assets/cloudrig.exe` to bundle CLI):**
+- **Build release GUI binary (matches CI, locked; requires `gui/assets/cloudrig.exe` to bundle CLI and PowerShell 7.4+ for strict native error handling):**
   ```powershell
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $true
   Set-Location gui
   cargo build --release --locked
   ```
@@ -126,6 +130,7 @@ Every push to `main` cuts an automated versioned Windows release (with patch/min
 ## Guardrails
 
 - **Strict mode only:** Do not weaken, disable, or bypass `gofmt`, `go vet`, `go test`, `cargo fmt --check`, or `cargo clippy --all-targets -- -D warnings`.
+- **Strict PowerShell native errors (PowerShell 7.4+):** Both `verify` and `build-windows` in `.github/workflows/windows-build.yml` enforce `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` via job-level `defaults.run.shell`. Do not override the job default with a plain `shell: pwsh`, enable the same preference variables in local PowerShell build scripts, and materialize native command output into an array (`@(...)`) before piping to early-terminating cmdlets such as `Select-Object -First 1`.
 - **Preserve existing lint directives:** Keep intentional lint attributes such as `#[allow(clippy::too_many_arguments)]` in `gui/build.rs`.
 - **Never commit secrets:** The `secret-files` pre-commit hook blocks staged paths matching `.gitignore` credential patterns (`.env`, `*.pem`, `*.key`, `*service-account*.json`, `gcp-key.json`). Keep `.env.example` sanitized.
 - **Native Windows stack:** Keep tooling and scripts compatible with native Windows PowerShell and Git Bash without introducing Python, WSL, or Docker dependencies.

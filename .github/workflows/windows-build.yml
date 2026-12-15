@@ -20,6 +20,9 @@ jobs:
     name: Verify Go & Rust
     runs-on: windows-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
     permissions:
       contents: read
 
@@ -36,7 +39,6 @@ jobs:
           check-latest: true
 
       - name: Format, vet & test Go backend
-        shell: pwsh
         run: |
           $unformatted = gofmt -l .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -61,7 +63,6 @@ jobs:
           workspaces: gui
 
       - name: Format, lint & test Rust Slint GUI
-        shell: pwsh
         working-directory: gui
         run: |
           cargo fmt --check
@@ -77,6 +78,9 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
     permissions:
       contents: read
       id-token: write
@@ -94,12 +98,12 @@ jobs:
 
       - name: Compute next semantic version
         id: ver
-        shell: pwsh
         run: |
           if ($env:GITHUB_REF -and $env:GITHUB_REF.StartsWith("refs/tags/v")) {
             $tag = $env:GITHUB_REF_NAME
           } else {
-            $latest = git tag -l "v*.*.*" --sort=-v:refname | Select-Object -First 1
+            $tags = @(git tag -l "v*.*.*" --sort=-v:refname)
+            $latest = $tags | Select-Object -First 1
             if (-not $latest) {
               $tag = "v0.5.0"
             } else {
@@ -140,7 +144,6 @@ jobs:
           check-latest: true
 
       - name: Build Go backend (cloudrig.exe)
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
@@ -159,7 +162,6 @@ jobs:
 
       - name: Derive Ed25519 release public key
         id: signing_key
-        shell: pwsh
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -181,7 +183,6 @@ jobs:
           Write-Host "Embedded Ed25519 release public key: $pubkey"
 
       - name: Build single-file Rust Slint GUI (cloudrig-slint-gui.exe)
-        shell: pwsh
         working-directory: gui
         env:
           CLOUDRIG_VERSION: ${{ steps.ver.outputs.tag }}
@@ -192,7 +193,6 @@ jobs:
           Copy-Item target/release/cloudrig-gui.exe ../dist/cloudrig-slint-gui.exe -Force
 
       - name: Package versioned release assets
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
@@ -205,7 +205,6 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
@@ -240,7 +239,6 @@ jobs:
           }
 
       - name: Generate and sign SHA256SUMS.txt
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
@@ -302,14 +300,14 @@ jobs:
           retention-days: 30
 
       - name: Generate Release Summary
-        shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           HAS_SIGNING_KEY: ${{ steps.signing_key.outputs.has_key }}
         run: |
           $tag = $env:RELEASE_TAG
           $repo = $env:GITHUB_REPOSITORY
-          $prev = git tag -l "v*.*.*" --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          $tags = @(git tag -l "v*.*.*" --sort=-v:refname)
+          $prev = $tags | Where-Object { $_ -ne $tag } | Select-Object -First 1
           $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
 
