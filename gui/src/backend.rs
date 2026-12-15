@@ -1,7 +1,7 @@
 use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +18,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Bounded timeout for short JSON query commands (status, discover, quota, config, etc.).
 const JSON_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Grace period after closing child stdin for cooperative shutdown (e.g. `stopVMDetached`).
+const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(30);
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn configured_action_timeout() -> Duration {
@@ -29,25 +31,52 @@ fn configured_action_timeout() -> Duration {
         .unwrap_or(ACTION_TIMEOUT)
 }
 
-/// Tracks an active backend CLI subprocess so the GUI can cancel a slow boot
-/// wait cleanly without leaving orphaned background processes.
+fn is_open_action(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("open"))
+        || (args.len() >= 2 && matches!(args[0].as_str(), "gcp" | "aws") && args[1] == "open")
+}
+
+fn action_timeout_for_args(args: &[String]) -> Option<Duration> {
+    if is_open_action(args) {
+        None
+    } else {
+        Some(configured_action_timeout())
+    }
+}
+
+/// Tracks an active backend CLI subprocess so the GUI can request cooperative
+/// cancellation via stdin EOF and fall back to hard-kill after the grace period.
 #[derive(Default)]
 pub struct ActiveProcess {
     pid: Mutex<Option<u32>>,
+    stdin: Mutex<Option<ChildStdin>>,
     cancelled: AtomicBool,
 }
+
+#[allow(dead_code)]
+pub type ActionCancelHandle = Arc<ActiveProcess>;
 
 impl ActiveProcess {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    pub fn set_pid(&self, pid: u32) {
+    pub fn attach(&self, pid: u32, stdin: Option<ChildStdin>) {
         if let Ok(mut guard) = self.pid.lock() {
             *guard = Some(pid);
         }
         if self.is_cancelled() {
-            kill_process_tree(pid);
+            // Drop stdin immediately so the newly spawned child sees EOF right away.
+            drop(stdin);
+            self.close_stdin();
+        } else if let Ok(mut guard) = self.stdin.lock() {
+            *guard = stdin;
+        }
+    }
+
+    pub fn close_stdin(&self) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            let _ = guard.take();
         }
     }
 
@@ -57,11 +86,7 @@ impl ActiveProcess {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.pid.lock() {
-            if let Some(pid) = *guard {
-                kill_process_tree(pid);
-            }
-        }
+        self.close_stdin();
     }
 }
 
@@ -1020,28 +1045,46 @@ fn format_timeout(timeout: Duration) -> String {
 
 fn wait_child_with_timeout(
     child: &mut Child,
-    timeout: Duration,
+    timeout: Option<Duration>,
     cancel_handle: Option<&ActiveProcess>,
+    cancel_grace: Duration,
 ) -> WaitOutcome {
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut cancel_deadline: Option<Instant> = None;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return WaitOutcome::Exited(status),
             Ok(None) => {
-                if cancel_handle.is_some_and(|h| h.is_cancelled()) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return WaitOutcome::Cancelled;
+                if let Some(handle) = cancel_handle {
+                    if handle.is_cancelled() {
+                        handle.close_stdin();
+                        let grace_end =
+                            *cancel_deadline.get_or_insert_with(|| Instant::now() + cancel_grace);
+                        let now = Instant::now();
+                        if now >= grace_end {
+                            kill_process_tree(child.id());
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return WaitOutcome::Cancelled;
+                        }
+                        let remaining = grace_end.saturating_duration_since(now);
+                        thread::sleep(CHILD_WAIT_POLL_INTERVAL.min(remaining));
+                        continue;
+                    }
                 }
-                let now = Instant::now();
-                if now >= deadline {
-                    kill_process_tree(child.id());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return WaitOutcome::TimedOut;
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        kill_process_tree(child.id());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return WaitOutcome::TimedOut;
+                    }
+                    let remaining = dl.saturating_duration_since(now);
+                    thread::sleep(CHILD_WAIT_POLL_INTERVAL.min(remaining));
+                } else {
+                    thread::sleep(CHILD_WAIT_POLL_INTERVAL);
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(CHILD_WAIT_POLL_INTERVAL.min(remaining));
             }
             Err(e) => return WaitOutcome::WaitError(e),
         }
@@ -1053,16 +1096,24 @@ pub fn run_action(
     action_id: u64,
     args: Vec<String>,
     label: impl Into<String>,
-) -> Arc<ActiveProcess> {
+) -> ActionCancelHandle {
     let label = label.into();
-    let timeout = configured_action_timeout();
+    let timeout = action_timeout_for_args(&args);
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
         let bin = find_backend();
         let mut cmd = hidden_command(&bin);
-        cmd.arg("--json").args(&args);
-        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+        cmd.arg("--json").arg("--cancel-on-stdin-eof").args(&args);
+        run_action_command_blocking(
+            tx,
+            action_id,
+            cmd,
+            label,
+            timeout,
+            CANCEL_GRACE_PERIOD,
+            worker_handle,
+        );
     });
     proc_handle
 }
@@ -1073,13 +1124,33 @@ fn run_action_with_command(
     action_id: u64,
     cmd: Command,
     label: impl Into<String>,
-    timeout: Duration,
-) -> Arc<ActiveProcess> {
+    timeout: Option<Duration>,
+) -> ActionCancelHandle {
+    run_action_with_command_and_grace(tx, action_id, cmd, label, timeout, CANCEL_GRACE_PERIOD)
+}
+
+#[cfg(all(test, unix))]
+fn run_action_with_command_and_grace(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    cmd: Command,
+    label: impl Into<String>,
+    timeout: Option<Duration>,
+    cancel_grace: Duration,
+) -> ActionCancelHandle {
     let label = label.into();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+        run_action_command_blocking(
+            tx,
+            action_id,
+            cmd,
+            label,
+            timeout,
+            cancel_grace,
+            worker_handle,
+        );
     });
     proc_handle
 }
@@ -1089,7 +1160,8 @@ fn run_action_command_blocking(
     action_id: u64,
     mut cmd: Command,
     label: String,
-    timeout: Duration,
+    timeout: Option<Duration>,
+    cancel_grace: Duration,
     worker_handle: Arc<ActiveProcess>,
 ) {
     if worker_handle.is_cancelled() {
@@ -1104,7 +1176,9 @@ fn run_action_command_blocking(
         return;
     }
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1121,7 +1195,8 @@ fn run_action_command_blocking(
         }
     };
 
-    worker_handle.set_pid(child.id());
+    let child_stdin = child.stdin.take();
+    worker_handle.attach(child.id(), child_stdin);
 
     // Drain stdout and stderr concurrently on dedicated helper threads so
     // large output on either pipe can never deadlock on OS pipe buffers.
@@ -1151,6 +1226,11 @@ fn run_action_command_blocking(
                 }
                 if let Some(ev) = parse_ndjson_line(trimmed) {
                     if ev.t == "step" && !ev.id.is_empty() {
+                        if ev.id == "moonlight" {
+                            let active = !ev.state.eq_ignore_ascii_case("ok");
+                            let _ =
+                                stderr_tx.send(BackendEvent::SessionActive { action_id, active });
+                        }
                         let _ = stderr_tx.send(BackendEvent::StageEvent {
                             action_id,
                             id: ev.id.clone(),
@@ -1191,8 +1271,9 @@ fn run_action_command_blocking(
         })
     });
 
-    match wait_child_with_timeout(&mut child, timeout, Some(&worker_handle)) {
+    match wait_child_with_timeout(&mut child, timeout, Some(&worker_handle), cancel_grace) {
         WaitOutcome::Cancelled => {
+            worker_handle.close_stdin();
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
@@ -1203,19 +1284,21 @@ fn run_action_command_blocking(
             });
         }
         WaitOutcome::TimedOut => {
+            worker_handle.close_stdin();
+            let timeout_label = format_timeout(timeout.unwrap_or(ACTION_TIMEOUT));
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
                 cancelled: false,
-                message: format!("{label} timed out after {}.", format_timeout(timeout)),
+                message: format!("{label} timed out after {timeout_label}."),
                 error_hint: Some(format!(
-                    "{label} exceeded the {} timeout and was terminated. Check your network connection or cloud console and try again.",
-                    format_timeout(timeout)
+                    "{label} exceeded the {timeout_label} timeout and was terminated. Check your network connection or cloud console and try again."
                 )),
                 error_recovery: None,
             });
         }
         WaitOutcome::WaitError(e) => {
+            worker_handle.close_stdin();
             let _ = tx.send(BackendEvent::ActionFinished {
                 action_id,
                 ok: false,
@@ -1226,7 +1309,14 @@ fn run_action_command_blocking(
             });
         }
         WaitOutcome::Exited(status) => {
-            let cancelled = worker_handle.is_cancelled();
+            worker_handle.close_stdin();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            let last_error_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let cancelled = worker_handle.is_cancelled() || status.code() == Some(130);
             if cancelled {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     action_id,
@@ -1238,12 +1328,6 @@ fn run_action_command_blocking(
                 });
                 return;
             }
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            let last_error_text = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
             let ok = status.success();
             let (hint, recovery) = if ok {
                 (None, None)
@@ -1289,7 +1373,7 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Outpu
         })
     });
 
-    match wait_child_with_timeout(&mut child, timeout, None) {
+    match wait_child_with_timeout(&mut child, Some(timeout), None, CANCEL_GRACE_PERIOD) {
         WaitOutcome::Exited(status) => {
             let stdout = stdout_handle
                 .and_then(|h| h.join().ok())
@@ -2050,8 +2134,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 "#;
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
-        let _proc =
-            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+        let _proc = run_action_with_command(
+            tx,
+            1,
+            cmd,
+            "Large Output Test",
+            Some(Duration::from_secs(10)),
+        );
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut finished = None;
@@ -2076,7 +2165,8 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let (tx, rx) = mpsc::channel();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "sleep 5"]);
-        let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
+        let _proc =
+            run_action_with_command(tx, 2, cmd, "Timeout Test", Some(Duration::from_millis(150)));
 
         let started = Instant::now();
         let mut finished = None;
@@ -2105,8 +2195,14 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let (tx, rx) = mpsc::channel();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "sleep 5"]);
-        let proc_handle =
-            run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
+        let proc_handle = run_action_with_command_and_grace(
+            tx,
+            3,
+            cmd,
+            "Cancel Test",
+            Some(Duration::from_secs(10)),
+            Duration::from_millis(150),
+        );
 
         thread::sleep(Duration::from_millis(80));
         proc_handle.cancel();
@@ -2400,7 +2496,8 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             "-c",
             "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
         ]);
-        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+        let _handle =
+            run_action_with_command(tx, 7, cmd, "LargePipeTest", Some(Duration::from_secs(10)));
 
         let mut saw_stage = false;
         let mut finished = None;
@@ -2442,7 +2539,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg("30");
         let _handle =
-            run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
+            run_action_with_command(tx, 9, cmd, "TimeoutTest", Some(Duration::from_millis(150)));
 
         let ev = rx
             .recv_timeout(Duration::from_secs(5))
@@ -2684,8 +2781,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
-        let _handle =
-            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(10));
+        let _handle = run_action_with_command(
+            tx,
+            101,
+            cmd,
+            "Large output test",
+            Some(Duration::from_secs(10)),
+        );
 
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
@@ -2740,8 +2842,13 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
-        let _handle =
-            run_action_with_command(tx, 102, cmd, "Stalled action", Duration::from_millis(200));
+        let _handle = run_action_with_command(
+            tx,
+            102,
+            cmd,
+            "Stalled action",
+            Some(Duration::from_millis(200)),
+        );
 
         let ev = rx
             .recv_timeout(Duration::from_secs(5))
@@ -2795,5 +2902,203 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn open_actions_are_exempt_from_action_timeout() {
+        for open_args in [
+            vec!["open".to_string()],
+            vec!["gcp".to_string(), "open".to_string()],
+            vec![
+                "aws".to_string(),
+                "open".to_string(),
+                "--instance-id".to_string(),
+                "i-123".to_string(),
+            ],
+        ] {
+            assert!(
+                action_timeout_for_args(&open_args).is_none(),
+                "expected open action {open_args:?} to have no timeout"
+            );
+        }
+
+        for bounded_args in [
+            vec!["gcp".to_string(), "create".to_string()],
+            vec!["gcp".to_string(), "start".to_string()],
+            vec!["gcp".to_string(), "stop".to_string()],
+            vec!["aws".to_string(), "destroy".to_string()],
+            vec!["own".to_string(), "open".to_string()],
+            vec!["pair".to_string(), "1234".to_string()],
+        ] {
+            assert!(
+                action_timeout_for_args(&bounded_args).is_some(),
+                "expected non-open action {bounded_args:?} to preserve bounded timeout"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_with_none_timeout_does_not_kill_running_process() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '{\"t\":\"step\",\"id\":\"moonlight\",\"state\":\"running\",\"text\":\"Launching Moonlight\"}\\n' >&2; sleep 0.3; printf '{\"t\":\"step\",\"id\":\"moonlight\",\"state\":\"ok\",\"text\":\"Moonlight session ended\"}\\n' >&2",
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let _handle = run_action_with_command(tx, 201, cmd, "OpenSession", None);
+
+        let mut saw_session_active = false;
+        let mut saw_session_inactive = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+                match ev {
+                    BackendEvent::SessionActive {
+                        action_id: 201,
+                        active,
+                    } => {
+                        if active {
+                            saw_session_active = true;
+                        } else {
+                            saw_session_inactive = true;
+                        }
+                    }
+                    BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        ..
+                    } => {
+                        finished = Some((action_id, ok, cancelled));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_session_active,
+            "expected SessionActive(true) on moonlight step"
+        );
+        assert!(
+            saw_session_inactive,
+            "expected SessionActive(false) on moonlight ok step"
+        );
+        assert_eq!(finished, Some((201, true, false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_cancel_closes_stdin_and_allows_cooperative_exit() {
+        // Child blocks reading stdin until EOF, then logs cleanup and exits 130.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '{\"t\":\"step\",\"id\":\"moonlight\",\"state\":\"running\",\"text\":\"Streaming\"}\\n' >&2; cat >/dev/null; printf '{\"t\":\"step\",\"id\":\"auto-stop\",\"state\":\"ok\",\"text\":\"VM stopped\"}\\n' >&2; exit 130",
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let handle = run_action_with_command_and_grace(
+            tx,
+            202,
+            cmd,
+            "CooperativeCancel",
+            None,
+            Duration::from_secs(5),
+        );
+
+        let mut saw_moonlight = false;
+        let mut saw_cleanup_log = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    BackendEvent::SessionActive {
+                        action_id: 202,
+                        active: true,
+                    } => {
+                        saw_moonlight = true;
+                        handle.cancel();
+                    }
+                    BackendEvent::LogLine(line) if line.contains("VM stopped") => {
+                        saw_cleanup_log = true;
+                    }
+                    BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        ..
+                    } => {
+                        finished = Some((action_id, ok, cancelled));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            saw_moonlight,
+            "expected moonlight SessionActive before cancel"
+        );
+        assert!(
+            saw_cleanup_log,
+            "expected cooperative child cleanup log to flush before ActionFinished"
+        );
+        assert_eq!(finished, Some((202, false, true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_cancel_falls_back_to_kill_when_child_ignores_stdin_eof() {
+        // Child ignores stdin EOF and sleeps for 30s.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'started\\n'; sleep 30"]);
+
+        let (tx, rx) = mpsc::channel();
+        let handle = run_action_with_command_and_grace(
+            tx,
+            203,
+            cmd,
+            "StubbornChild",
+            None,
+            Duration::from_millis(150),
+        );
+
+        let start = Instant::now();
+        let mut cancelled_sent = false;
+        let mut finished = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    BackendEvent::LogLine(line) if line == "started" && !cancelled_sent => {
+                        cancelled_sent = true;
+                        handle.cancel();
+                    }
+                    BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        ..
+                    } => {
+                        finished = Some((action_id, ok, cancelled));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(cancelled_sent, "expected child to start before cancelling");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected hard-kill fallback after grace period"
+        );
+        assert_eq!(finished, Some((203, false, true)));
     }
 }

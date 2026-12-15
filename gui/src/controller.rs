@@ -572,6 +572,8 @@ pub struct AppController {
     backend_bin_path: String,
     copying_logs: bool,
     action_in_flight: bool,
+    action_cancelling: bool,
+    session_active: bool,
     cloud_synced: bool,
     cloud_syncing: bool,
     status_synced: bool,
@@ -581,6 +583,7 @@ pub struct AppController {
     post_save_action: PostSaveAction,
     pending_action: Option<PendingAction>,
     pending_action_boot_wait: bool,
+    post_cancel_action: Option<PendingAction>,
     updating: bool,
     testing_latency: bool,
     update_check_manual: bool,
@@ -650,6 +653,8 @@ impl AppController {
             backend_bin_path: String::new(),
             copying_logs: false,
             action_in_flight: false,
+            action_cancelling: false,
+            session_active: false,
             cloud_synced: false,
             cloud_syncing: true,
             status_synced: false,
@@ -659,6 +664,7 @@ impl AppController {
             post_save_action: PostSaveAction::None,
             pending_action: None,
             pending_action_boot_wait: false,
+            post_cancel_action: None,
             updating: false,
             testing_latency: false,
             update_check_manual: false,
@@ -1048,9 +1054,19 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_cancel_action(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().cancel_action(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_cancel_wait(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().cancel_wait(&ui);
+                    ctrl.borrow_mut().cancel_action(&ui);
                 }
             });
         }
@@ -1060,13 +1076,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_stop_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "stop".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Stop VM ({})", target.name);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut().stop_active_box(&ui);
                 }
             });
         }
@@ -2386,6 +2396,21 @@ impl AppController {
                     self.apply_stage_event(ui, &id, &state, &text);
                 }
             }
+            BackendEvent::SessionActive { action_id, active } => {
+                if self.is_active_action(action_id) {
+                    self.session_active = active;
+                    let state = ui.global::<AppState>();
+                    state.set_session_active(active);
+                    if active {
+                        if self.boot_wait_active {
+                            self.reset_boot_stepper(ui, false);
+                        }
+                        if !state.get_vm_running() {
+                            state.set_vm_running(true);
+                        }
+                    }
+                }
+            }
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
                 self.sync_deps_model(ui);
@@ -2801,6 +2826,9 @@ impl AppController {
                 {
                     backend::fetch_config(self.tx.clone());
                 }
+                if let Some(next_action) = self.post_cancel_action.take() {
+                    self.start_action(ui, next_action.args, &next_action.label);
+                }
             }
         }
         logs_dirty
@@ -2911,6 +2939,8 @@ impl AppController {
     fn sync_busy_state(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         state.set_busy(self.is_action_busy() || self.pending_action.is_some());
+        state.set_action_cancelling(self.action_cancelling);
+        state.set_session_active(self.session_active);
         state.set_saving_config(self.saving_config_count > 0);
         state.set_dep_installing(self.dep_installing);
     }
@@ -2935,12 +2965,16 @@ impl AppController {
         let action_id = self.allocate_action_id();
         self.active_action_id = Some(action_id);
         self.action_in_flight = true;
+        self.action_cancelling = false;
+        self.session_active = false;
         action_id
     }
 
     fn finish_action(&mut self) {
         self.active_action_id = None;
         self.action_in_flight = false;
+        self.action_cancelling = false;
+        self.session_active = false;
         self.dep_installing = false;
         self.active_process = None;
     }
@@ -3285,21 +3319,63 @@ impl AppController {
         self.start_action(ui, args, label);
     }
 
-    fn cancel_wait(&mut self, ui: &AppWindow) {
-        // Disassociate the cancelled action immediately so its late ActionFinished
-        // cannot clear `action_in_flight` if the user starts a new action right away.
-        self.active_action_id = None;
-        if let Some(proc_handle) = self.active_process.take() {
+    fn is_auto_stop_enabled(&self) -> bool {
+        !matches!(
+            self.config.get("GAME_AUTO_STOP_ON_EXIT").map(|s| s.trim()),
+            Some("0" | "false" | "FALSE" | "no" | "NO")
+        )
+    }
+
+    fn stop_active_box(&mut self, ui: &AppWindow) {
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "stop".into()];
+        self.append_target_flags(&mut args, &target);
+        let label = format!("Stop VM ({})", target.name);
+
+        if self.session_active && self.action_in_flight {
+            if !self.is_auto_stop_enabled() {
+                self.post_cancel_action = Some(PendingAction { args, label });
+            }
+            self.cancel_action(ui);
+            return;
+        }
+
+        self.start_action(ui, args, &label);
+    }
+
+    fn cancel_action(&mut self, ui: &AppWindow) {
+        if self.action_cancelling {
+            return;
+        }
+        if !self.action_in_flight {
+            if self.pending_action.take().is_some() {
+                self.pending_action_boot_wait = false;
+                if self.boot_wait_active {
+                    self.reset_boot_stepper(ui, false);
+                }
+                self.sync_busy_state(ui);
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(true);
+                state.set_banner_text("Pending action cancelled.".into());
+                self.push_ui_log(ui, "warn", "User cancelled pending action.");
+            }
+            return;
+        }
+
+        self.action_cancelling = true;
+        if let Some(ref proc_handle) = self.active_process {
             proc_handle.cancel();
         }
-        self.reset_boot_stepper(ui, false);
-        self.action_in_flight = false;
         self.sync_busy_state(ui);
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
-        state.set_banner_text("Boot wait cancelled — refreshing VM status...".into());
-        self.push_ui_log(ui, "warn", "User cancelled Start & Play boot wait.");
-        self.request_status_poll();
+        state.set_banner_text("Cancelling action — waiting for graceful shutdown...".into());
+        self.push_ui_log(
+            ui,
+            "warn",
+            "User requested cancellation — waiting for backend cleanup...",
+        );
     }
 
     fn config_key_section(key: &str) -> Option<ConfigSection> {
@@ -6530,7 +6606,7 @@ impl AppController {
             if at_word_boundary {
                 for &key in ENV_KEYS {
                     let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                    if i + klen < len && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes()) {
                         let val_start = i + klen;
                         let val_end = Self::consume_value_token(bytes, val_start);
                         if val_end > val_start {
@@ -10031,6 +10107,127 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn start_and_play_stores_cancel_handle_and_cancel_action_updates_state() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.tx = tx.clone();
+            ctrl.rx = Some(rx);
+
+            ctrl.start_boot_wait_action(
+                &ui,
+                vec!["gcp".into(), "open".into()],
+                "Start & Play (cloudrig-box)",
+            );
+
+            assert!(ctrl.action_in_flight);
+            assert!(ctrl.boot_wait_active);
+            assert!(state.get_busy());
+            assert!(!state.get_action_cancelling());
+            assert!(!state.get_session_active());
+            let action_id = ctrl
+                .active_action_id
+                .expect("start_and_play must allocate an active action_id");
+            let cancel_handle = ctrl
+                .active_process
+                .as_ref()
+                .expect("start_and_play must store an active_process cancel handle")
+                .clone();
+            assert!(!cancel_handle.is_cancelled());
+
+            // Session becomes active when moonlight step starts.
+            tx.send(BackendEvent::SessionActive {
+                action_id,
+                active: true,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(ctrl.session_active);
+            assert!(state.get_session_active());
+            assert!(!ctrl.boot_wait_active);
+            assert!(state.get_vm_running());
+            assert!(state.get_busy());
+
+            // Cooperative cancel sets action_cancelling and cancels the handle without dropping action_in_flight.
+            ctrl.cancel_action(&ui);
+            assert!(cancel_handle.is_cancelled());
+            assert!(ctrl.action_cancelling);
+            assert!(state.get_action_cancelling());
+            assert!(ctrl.action_in_flight);
+            assert!(state.get_busy());
+
+            // Second cancel click is ignored (no double-cancellation).
+            let log_count_before = ctrl.logs.len();
+            ctrl.cancel_action(&ui);
+            assert_eq!(ctrl.logs.len(), log_count_before);
+
+            // ActionFinished clears busy, action_cancelling, session_active, and active_process.
+            tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: true,
+                message: "Start & Play (cloudrig-box) cancelled.".into(),
+                error_hint: None,
+                error_recovery: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.action_in_flight);
+            assert!(!ctrl.action_cancelling);
+            assert!(!ctrl.session_active);
+            assert!(ctrl.active_process.is_none());
+            assert!(!state.get_busy());
+            assert!(!state.get_action_cancelling());
+            assert!(!state.get_session_active());
+            assert!(state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("cancelled"));
+        });
+    }
+
+    #[test]
+    fn stop_active_box_during_active_session_cancels_or_queues_stop() {
+        run_on_slint_thread(|ui| {
+            // Case 1: Auto-stop ON -> Stop VM cancels active open session so stopVMDetached runs.
+            let mut ctrl = new_test_controller();
+            ctrl.config
+                .insert("GAME_AUTO_STOP_ON_EXIT".into(), "1".into());
+            let action_id = ctrl.begin_action();
+            let handle = backend::ActiveProcess::new();
+            ctrl.active_process = Some(handle.clone());
+            ctrl.session_active = true;
+            ctrl.sync_busy_state(&ui);
+
+            ctrl.stop_active_box(&ui);
+            assert!(handle.is_cancelled());
+            assert!(ctrl.action_cancelling);
+            assert!(ctrl.post_cancel_action.is_none());
+            assert_eq!(ctrl.active_action_id, Some(action_id));
+
+            // Case 2: Auto-stop OFF -> Stop VM cancels active open session AND queues explicit stop.
+            let mut ctrl2 = new_test_controller();
+            ctrl2
+                .config
+                .insert("GAME_AUTO_STOP_ON_EXIT".into(), "0".into());
+            let action_id2 = ctrl2.begin_action();
+            let handle2 = backend::ActiveProcess::new();
+            ctrl2.active_process = Some(handle2.clone());
+            ctrl2.session_active = true;
+            ctrl2.sync_busy_state(&ui);
+
+            ctrl2.stop_active_box(&ui);
+            assert!(handle2.is_cancelled());
+            assert!(ctrl2.action_cancelling);
+            assert!(
+                ctrl2.post_cancel_action.is_some(),
+                "expected explicit stop command to be queued when auto-stop is disabled"
+            );
+            assert_eq!(ctrl2.active_action_id, Some(action_id2));
         });
     }
 }

@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -433,5 +435,100 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	cancel()
 	if probeTCPContext(cancelledCtx, host, port, time.Second) {
 		t.Fatal("expected probeTCPContext to return false for cancelled context")
+	}
+}
+
+func TestRunWithStdinEOFCancelsRootContextAndTriggersStopVMDetached(t *testing.T) {
+	origGCPHandler := gcpHandler
+	defer func() { gcpHandler = origGCPHandler }()
+
+	t.Setenv("CLOUD_PROVIDER", "gcp")
+	t.Setenv("GCP_PROJECT", "demo-proj")
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+
+	stopCalled := false
+	var stopCtxErr error
+	moonlightStarted := make(chan struct{})
+
+	gcpHandler = func(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+		if len(args) == 0 || args[0] != "open" {
+			t.Fatalf("expected open subcommand, got %v", args)
+		}
+		return runOpenSession(ctx, out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          true,
+			AutoStop:           true,
+			MinSessionDuration: 5 * time.Second,
+			StopTimeout:        30 * time.Second,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(lctx context.Context, target string, waitForExit bool) error {
+				close(moonlightStarted)
+				<-lctx.Done()
+				return &stream.MoonlightExitError{Err: lctx.Err(), Cancelled: true}
+			},
+			StopVM: func(stopCtx context.Context) error {
+				stopCalled = true
+				stopCtxErr = stopCtx.Err()
+				return nil
+			},
+		})
+	}
+
+	rcCh := make(chan int, 1)
+	go func() {
+		rcCh <- runWithStdin(context.Background(), []string{"--json", "--cancel-on-stdin-eof", "open"}, pr)
+	}()
+
+	select {
+	case <-moonlightStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Moonlight session to start")
+	}
+
+	// Closing stdin simulates cooperative cancel from the GUI.
+	_ = pw.Close()
+
+	select {
+	case rc := <-rcCh:
+		if rc != 130 {
+			t.Fatalf("expected rc=130 after stdin EOF cancel, got %d", rc)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runWithStdin to exit after stdin EOF")
+	}
+
+	if !stopCalled {
+		t.Fatal("expected stopVMDetached to invoke StopVM on stdin EOF cancellation")
+	}
+	if stopCtxErr != nil {
+		t.Fatalf("expected detached stopCtx to remain active, got %v", stopCtxErr)
+	}
+}
+
+func TestRunWithStdinEOFOpenPipeExitsZeroNormally(t *testing.T) {
+	origGCPHandler := gcpHandler
+	defer func() { gcpHandler = origGCPHandler }()
+
+	t.Setenv("CLOUD_PROVIDER", "gcp")
+	t.Setenv("GCP_PROJECT", "demo-proj")
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	gcpHandler = func(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+		if ctx.Err() != nil {
+			t.Fatalf("expected active context while stdin is open, got %v", ctx.Err())
+		}
+		return 0
+	}
+
+	rc := runWithStdin(context.Background(), []string{"--json", "--cancel-on-stdin-eof", "gcp", "status"}, pr)
+	if rc != 0 {
+		t.Fatalf("expected rc=0 for normal completion with open stdin, got %d", rc)
 	}
 }

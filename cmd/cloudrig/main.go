@@ -43,13 +43,38 @@ func main() {
 	os.Exit(rc)
 }
 
-func run(ctx context.Context, rawArgs []string) (rc int) {
+func contextWithStdinEOFCancel(parent context.Context, r io.Reader) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if r == nil {
+		return ctx, cancel
+	}
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			_, err := r.Read(buf)
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func run(ctx context.Context, rawArgs []string) int {
+	return runWithStdin(ctx, rawArgs, os.Stdin)
+}
+
+func runWithStdin(ctx context.Context, rawArgs []string, stdin io.Reader) (rc int) {
 	jsonMode := os.Getenv("CLOUDRIG_JSON") == "1" || os.Getenv("AYIS_JSON") == "1"
+	cancelOnStdinEOF := false
 	var args []string
 	for _, a := range rawArgs {
 		switch a {
 		case "--json":
 			jsonMode = true
+		case "--cancel-on-stdin-eof":
+			cancelOnStdinEOF = true
 		case "--version":
 			fmt.Printf("cloudrig %s\nevents %d\n", version, contract.EventsVersion)
 			return 0
@@ -64,6 +89,12 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		default:
 			args = append(args, a)
 		}
+	}
+
+	if cancelOnStdinEOF && len(args) > 0 && args[0] != "config" && args[0] != "help" && args[0] != "-h" && args[0] != "--help" {
+		var cancelStdin context.CancelFunc
+		ctx, cancelStdin = contextWithStdinEOFCancel(ctx, stdin)
+		defer cancelStdin()
 	}
 
 	out := &output.Out{Stdout: os.Stdout, Stderr: os.Stderr, JSON: jsonMode}

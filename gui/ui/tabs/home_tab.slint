@@ -70,7 +70,7 @@ export component HomeTab inherits VerticalLayout {
                     text: "Stop VM";
                     variant: "danger";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: (!AppState.busy || AppState.session-active) && !AppState.action-cancelling && AppState.backend-ok;
                     clicked => { AppLogic.stop-box(); }
                 }
 
@@ -468,9 +468,9 @@ export component HomeTab inherits VerticalLayout {
                 if AppState.boot-wait-active : VerticalLayout {
                     alignment: start;
                     ActionButton {
-                        text: "Cancel Wait";
+                        text: AppState.action-cancelling ? "Cancelling..." : "Cancel Wait";
                         variant: "secondary";
-                        enabled: true;
+                        enabled: !AppState.action-cancelling;
                         clicked => { AppLogic.cancel-wait(); }
                     }
                 }
@@ -507,7 +507,7 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: "Stop VM";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
+                        enabled: (!AppState.busy || AppState.session-active) && !AppState.action-cancelling && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
                         clicked => { AppLogic.stop-box(); }
                     }
                 }

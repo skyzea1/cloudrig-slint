@@ -419,7 +419,7 @@ export component AppWindow inherits Window {
                             variant: "primary";
                             height: 36px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: (!AppState.busy || AppState.session-active) && AppState.backend-ok;
                             clicked => { AppLogic.sync-cloud(); }
                         }
                     }
@@ -492,12 +492,26 @@ export component AppWindow inherits Window {
                     }
 
                     if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend) : Text {
-                        text: "Working...";
+                        text: AppState.action-cancelling ? "Cancelling..."
+                            : AppState.session-active ? "Streaming..."
+                            : "Working...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;
                         font-weight: 700;
                         vertical-alignment: center;
                         accessible-live-region: AccessibleLiveness.polite;
+                    }
+
+                    if AppState.busy && !AppState.updating && !AppState.dep-installing : VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            text: AppState.action-cancelling ? "Cancelling..." : "Cancel";
+                            variant: "secondary";
+                            height: 24px;
+                            compact: true;
+                            enabled: !AppState.action-cancelling;
+                            clicked => { AppLogic.cancel-action(); }
+                        }
                     }
                 }
             }

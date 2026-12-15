@@ -462,6 +462,10 @@ pub enum BackendEvent {
         state: String,
         text: String,
     },
+    SessionActive {
+        action_id: u64,
+        active: bool,
+    },
     DepsLoaded(Vec<DepStatus>),
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
