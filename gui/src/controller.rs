@@ -2345,6 +2345,7 @@ impl AppController {
                 }
                 self.status = st;
                 self.status_synced = true;
+                self.update_setup_incomplete(ui);
                 self.update_running_since_for_active_target(ui);
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
@@ -2522,6 +2523,7 @@ impl AppController {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
                     return false;
                 }
+                self.update_setup_incomplete(ui);
                 self.discovery_synced = true;
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
@@ -3034,6 +3036,7 @@ impl AppController {
     }
 
     fn refresh_all(&mut self, ui: &AppWindow) {
+        self.update_setup_incomplete(ui);
         if !self.backend_ok {
             return;
         }
@@ -6918,35 +6921,141 @@ pub(crate) fn compute_deps_readiness(deps: &[DepStatus]) -> (bool, String) {
     }
 }
 
+pub(crate) fn resolve_aws_shared_paths(
+    is_windows: bool,
+    shared_creds_env: Option<&str>,
+    shared_cfg_env: Option<&str>,
+    home_env: Option<&str>,
+    userprofile_env: Option<&str>,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let non_empty = |v: Option<&str>| {
+        v.filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let home_dir = if is_windows {
+        non_empty(userprofile_env).or_else(|| non_empty(home_env))
+    } else {
+        non_empty(home_env).or_else(|| non_empty(userprofile_env))
+    };
+    let shared_creds = non_empty(shared_creds_env).or_else(|| {
+        home_dir
+            .as_ref()
+            .map(|h| h.join(".aws").join("credentials"))
+    });
+    let shared_cfg = non_empty(shared_cfg_env)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".aws").join("config")));
+    (shared_creds, shared_cfg)
+}
+
+pub(crate) fn resolve_aws_profile<'a>(
+    aws_profile_env: Option<&'a str>,
+    aws_default_profile_env: Option<&'a str>,
+) -> &'a str {
+    aws_profile_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            aws_default_profile_env
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default")
+}
+
+fn parse_ini_section_header(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let trailing = rest[end + 1..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';') {
+        return None;
+    }
+    Some(rest[..end].trim())
+}
+
+fn config_section_matches_profile(header: &str, profile: &str) -> bool {
+    if profile == "default" && header == "default" {
+        return true;
+    }
+    if let Some(rest) = header.strip_prefix("profile") {
+        if rest.starts_with(char::is_whitespace) && rest.trim() == profile {
+            return true;
+        }
+    }
+    false
+}
+
+fn ini_profile_has_aws_credentials(content: &str, profile: &str, is_config: bool) -> bool {
+    let mut in_active_section = false;
+    let mut has_access_key = false;
+    let mut has_secret_key = false;
+    let mut has_cred_process = false;
+    let mut has_sso_start_url = false;
+    let mut has_sso_session = false;
+    let mut has_role_arn = false;
+
+    for raw_line in content.trim_start_matches('\u{feff}').lines() {
+        let l = raw_line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+            continue;
+        }
+        if let Some(header) = parse_ini_section_header(l) {
+            in_active_section = if is_config {
+                config_section_matches_profile(header, profile)
+            } else {
+                header == profile
+            };
+            continue;
+        }
+        if !in_active_section {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let non_empty = !v.trim().is_empty();
+            match key.as_str() {
+                "aws_access_key_id" => has_access_key = non_empty,
+                "aws_secret_access_key" => has_secret_key = non_empty,
+                "credential_process" => has_cred_process = non_empty,
+                "sso_start_url" if is_config => has_sso_start_url = non_empty,
+                "sso_session" if is_config => has_sso_session = non_empty,
+                "role_arn" if is_config => has_role_arn = non_empty,
+                _ => {}
+            }
+        }
+    }
+
+    (has_access_key && has_secret_key)
+        || has_cred_process
+        || (is_config && (has_sso_start_url || has_sso_session || has_role_arn))
+}
+
 pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool {
     let env_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
     let env_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
-    let shared_creds = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".aws").join("credentials"))
-        });
-    let shared_cfg = std::env::var("AWS_CONFIG_FILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".aws").join("config"))
-        });
+    let shared_creds_env = std::env::var("AWS_SHARED_CREDENTIALS_FILE").ok();
+    let shared_cfg_env = std::env::var("AWS_CONFIG_FILE").ok();
+    let home_env = std::env::var("HOME").ok();
+    let userprofile_env = std::env::var("USERPROFILE").ok();
+    let (shared_creds, shared_cfg) = resolve_aws_shared_paths(
+        cfg!(windows),
+        shared_creds_env.as_deref(),
+        shared_cfg_env.as_deref(),
+        home_env.as_deref(),
+        userprofile_env.as_deref(),
+    );
+    let aws_profile_env = std::env::var("AWS_PROFILE").ok();
+    let aws_default_profile_env = std::env::var("AWS_DEFAULT_PROFILE").ok();
+    let active_profile = resolve_aws_profile(
+        aws_profile_env.as_deref(),
+        aws_default_profile_env.as_deref(),
+    );
     has_aws_credentials_in(
         config,
         env_key.as_deref(),
         env_secret.as_deref(),
         shared_creds.as_deref(),
         shared_cfg.as_deref(),
+        active_profile,
     )
 }
 
@@ -6956,6 +7065,7 @@ pub(crate) fn has_aws_credentials_in(
     env_secret: Option<&str>,
     credentials_path: Option<&std::path::Path>,
     config_path: Option<&std::path::Path>,
+    profile: &str,
 ) -> bool {
     let cfg_key = config
         .get("AWS_ACCESS_KEY_ID")
@@ -6973,45 +7083,24 @@ pub(crate) fn has_aws_credentials_in(
     {
         return true;
     }
+    let active_profile = {
+        let trimmed = profile.trim();
+        if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        }
+    };
     if let Some(path) = credentials_path {
         if let Ok(content) = std::fs::read_to_string(path) {
-            let has_key = content.lines().any(|line| {
-                let l = line.trim();
-                if l.starts_with('#') || l.starts_with(';') {
-                    return false;
-                }
-                if let Some((k, v)) = l.split_once('=') {
-                    let key = k.trim().to_ascii_lowercase();
-                    (key == "aws_access_key_id" || key == "credential_process")
-                        && !v.trim().is_empty()
-                } else {
-                    false
-                }
-            });
-            if has_key {
+            if ini_profile_has_aws_credentials(&content, active_profile, false) {
                 return true;
             }
         }
     }
     if let Some(path) = config_path {
         if let Ok(content) = std::fs::read_to_string(path) {
-            let has_sso_or_proc = content.lines().any(|line| {
-                let l = line.trim();
-                if l.starts_with('#') || l.starts_with(';') {
-                    return false;
-                }
-                if let Some((k, v)) = l.split_once('=') {
-                    let key = k.trim().to_ascii_lowercase();
-                    (key == "sso_start_url"
-                        || key == "credential_process"
-                        || key == "role_arn"
-                        || key == "aws_access_key_id")
-                        && !v.trim().is_empty()
-                } else {
-                    false
-                }
-            });
-            if has_sso_or_proc {
+            if ini_profile_has_aws_credentials(&content, active_profile, true) {
                 return true;
             }
         }
@@ -8091,13 +8180,16 @@ exit /b 0\r\n",
     #[test]
     fn aws_credentials_missing_returns_false() {
         let cfg = BTreeMap::new();
-        assert!(!has_aws_credentials_in(&cfg, None, None, None, None));
+        assert!(!has_aws_credentials_in(
+            &cfg, None, None, None, None, "default"
+        ));
         assert!(!has_aws_credentials_in(
             &cfg,
             Some("AKIAONLYKEY"),
             None,
             None,
-            None
+            None,
+            "default"
         ));
     }
 
@@ -8109,11 +8201,14 @@ exit /b 0\r\n",
             Some("AKIA123456"),
             Some("secret123"),
             None,
-            None
+            None,
+            "default"
         ));
         cfg.insert("AWS_ACCESS_KEY_ID".into(), "AKIA999".into());
         cfg.insert("AWS_SECRET_ACCESS_KEY".into(), "sec999".into());
-        assert!(has_aws_credentials_in(&cfg, None, None, None, None));
+        assert!(has_aws_credentials_in(
+            &cfg, None, None, None, None, "default"
+        ));
     }
 
     #[test]
@@ -8125,11 +8220,318 @@ exit /b 0\r\n",
             "[default]\naws_access_key_id = AKIATEST\naws_secret_access_key = SECRET\n",
         )
         .unwrap();
-        assert!(has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&tmp),
+            None,
+            "default"
+        ));
 
         std::fs::write(&tmp, "[default]\n# commented out\naws_access_key_id =\n").unwrap();
-        assert!(!has_aws_credentials_in(&cfg, None, None, Some(&tmp), None));
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&tmp),
+            None,
+            "default"
+        ));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn aws_shared_path_resolution_windows_and_non_windows() {
+        // Windows prefers USERPROFILE over HOME (even when HOME is set or empty).
+        let (creds, cfg) = resolve_aws_shared_paths(
+            true,
+            None,
+            None,
+            Some("/home/wrong"),
+            Some("C:\\Users\\Alice"),
+        );
+        assert_eq!(
+            creds,
+            Some(
+                std::path::PathBuf::from("C:\\Users\\Alice")
+                    .join(".aws")
+                    .join("credentials")
+            )
+        );
+        assert_eq!(
+            cfg,
+            Some(
+                std::path::PathBuf::from("C:\\Users\\Alice")
+                    .join(".aws")
+                    .join("config")
+            )
+        );
+
+        // Windows ignores empty/whitespace HOME and falls back to HOME if USERPROFILE is blank.
+        let (creds, cfg) = resolve_aws_shared_paths(
+            true,
+            Some("  "),
+            Some(""),
+            Some("   "),
+            Some("C:\\Users\\Bob"),
+        );
+        assert_eq!(
+            creds,
+            Some(
+                std::path::PathBuf::from("C:\\Users\\Bob")
+                    .join(".aws")
+                    .join("credentials")
+            )
+        );
+        assert_eq!(
+            cfg,
+            Some(
+                std::path::PathBuf::from("C:\\Users\\Bob")
+                    .join(".aws")
+                    .join("config")
+            )
+        );
+
+        let (creds, _) =
+            resolve_aws_shared_paths(true, None, None, Some("D:\\HomeFallback"), Some("   "));
+        assert_eq!(
+            creds,
+            Some(
+                std::path::PathBuf::from("D:\\HomeFallback")
+                    .join(".aws")
+                    .join("credentials")
+            )
+        );
+
+        // Non-Windows prefers HOME over USERPROFILE, falling back when HOME is empty/blank.
+        let (creds, cfg) = resolve_aws_shared_paths(
+            false,
+            None,
+            None,
+            Some("/home/alice"),
+            Some("/mnt/userprofile"),
+        );
+        assert_eq!(
+            creds,
+            Some(std::path::PathBuf::from("/home/alice/.aws/credentials"))
+        );
+        assert_eq!(
+            cfg,
+            Some(std::path::PathBuf::from("/home/alice/.aws/config"))
+        );
+
+        let (creds, _) =
+            resolve_aws_shared_paths(false, None, None, Some("  "), Some("/mnt/userprofile"));
+        assert_eq!(
+            creds,
+            Some(std::path::PathBuf::from(
+                "/mnt/userprofile/.aws/credentials"
+            ))
+        );
+
+        // Explicit AWS_SHARED_CREDENTIALS_FILE and AWS_CONFIG_FILE take top priority.
+        let (creds, cfg) = resolve_aws_shared_paths(
+            true,
+            Some("E:\\custom\\creds"),
+            Some("E:\\custom\\config"),
+            Some("/home/alice"),
+            Some("C:\\Users\\Alice"),
+        );
+        assert_eq!(creds, Some(std::path::PathBuf::from("E:\\custom\\creds")));
+        assert_eq!(cfg, Some(std::path::PathBuf::from("E:\\custom\\config")));
+
+        // All empty/unset -> None.
+        assert_eq!(
+            resolve_aws_shared_paths(true, Some(""), Some(" "), Some(""), Some(" ")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn aws_profile_resolution_precedence() {
+        assert_eq!(resolve_aws_profile(Some("dev"), Some("staging")), "dev");
+        assert_eq!(resolve_aws_profile(Some("  dev  "), Some("staging")), "dev");
+        assert_eq!(resolve_aws_profile(Some("   "), Some("staging")), "staging");
+        assert_eq!(resolve_aws_profile(None, Some("  staging ")), "staging");
+        assert_eq!(resolve_aws_profile(None, Some("")), "default");
+        assert_eq!(resolve_aws_profile(None, None), "default");
+    }
+
+    #[test]
+    fn aws_ini_profile_scoping_and_secret_key_pairing() {
+        let cfg = BTreeMap::new();
+        let pid = std::process::id();
+        let creds_path = std::env::temp_dir().join(format!("cloudrig_test_aws_creds_scoped_{pid}"));
+        let config_path =
+            std::env::temp_dir().join(format!("cloudrig_test_aws_config_scoped_{pid}"));
+
+        // Partial static key in [default] must return false; complete key in [work] must only match "work".
+        std::fs::write(
+            &creds_path,
+            "\u{feff}[default]\naws_access_key_id = AKIAONLY\n; aws_secret_access_key = COMMENTED\n\n[work] # active work profile\naws_access_key_id = AKIAWORK\naws_secret_access_key = SECRETWORK\n\n[proc]\ncredential_process = /usr/local/bin/get-creds\n",
+        )
+        .unwrap();
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&creds_path),
+            None,
+            "default"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&creds_path),
+            None,
+            "work"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&creds_path),
+            None,
+            "proc"
+        ));
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            Some(&creds_path),
+            None,
+            "other"
+        ));
+
+        // Config file: [default] and [profile <name>] matching, including sso_start_url, sso_session, role_arn, credential_process, static keys.
+        std::fs::write(
+            &config_path,
+            "[sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\n\n[default]\nregion = us-east-1\naws_access_key_id = AKIAINCOMPLETE\n\n[profile sso-direct]\nsso_start_url = https://example.awsapps.com/start\n\n[profile sso-ref]\nsso_session = corp\n\n[profile assumed]\nrole_arn = arn:aws:iam::123456789012:role/Dev\n\n[profile proc-cfg]\ncredential_process = /usr/bin/aws-vault\n\n[profile static-cfg]\naws_access_key_id = AKIACFG\naws_secret_access_key = SECRETCFG\n\n[missing-prefix]\nrole_arn = arn:aws:iam::123456789012:role/Ignored\n",
+        )
+        .unwrap();
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "default"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "sso-direct"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "sso-ref"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "assumed"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "proc-cfg"
+        ));
+        assert!(has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "static-cfg"
+        ));
+        assert!(!has_aws_credentials_in(
+            &cfg,
+            None,
+            None,
+            None,
+            Some(&config_path),
+            "missing-prefix"
+        ));
+
+        let _ = std::fs::remove_file(&creds_path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn aws_setup_incomplete_refreshes_on_sync_status_and_discover_error() {
+        run_on_ui_thread(|| {
+            // 1. refresh_all immediately refreshes setup_incomplete.
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            ctrl.provider = Provider::Aws;
+            ctrl.backend_ok = false; // avoid spawning background processes during unit test
+            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.config
+                .insert("AWS_ACCESS_KEY_ID".into(), "AKIA_SYNC".into());
+            ctrl.config
+                .insert("AWS_SECRET_ACCESS_KEY".into(), "SECRET_SYNC".into());
+            ctrl.refresh_all(&ui);
+            assert!(
+                !ui.global::<AppState>().get_setup_incomplete(),
+                "refresh_all should immediately refresh setup_incomplete"
+            );
+
+            // 2. StatusLoaded refreshes setup_incomplete when status.exists is true.
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            ctrl.provider = Provider::Aws;
+            ctrl.provider_generation = 1;
+            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.tx
+                .send(BackendEvent::StatusLoaded {
+                    provider: Provider::Aws,
+                    generation: 1,
+                    status: BoxStatus {
+                        exists: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(
+                !ui.global::<AppState>().get_setup_incomplete(),
+                "StatusLoaded should refresh setup_incomplete"
+            );
+
+            // 3. AwsDiscoverError refreshes setup_incomplete even when cloud discovery fails.
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            ctrl.provider = Provider::Aws;
+            ctrl.provider_generation = 2;
+            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.config
+                .insert("AWS_ACCESS_KEY_ID".into(), "AKIA_ERR".into());
+            ctrl.config
+                .insert("AWS_SECRET_ACCESS_KEY".into(), "SECRET_ERR".into());
+            ctrl.tx
+                .send(BackendEvent::AwsDiscoverError {
+                    generation: 2,
+                    error: "offline".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(
+                !ui.global::<AppState>().get_setup_incomplete(),
+                "AwsDiscoverError should refresh setup_incomplete"
+            );
+        });
     }
 
     #[test]
