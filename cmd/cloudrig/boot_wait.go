@@ -25,6 +25,8 @@ type vmStatusSnapshot struct {
 	Exists     bool
 	Status     string
 	ExternalIP string
+	VMLabel    string
+	Zone       string
 }
 
 type bootWaitConfig struct {
