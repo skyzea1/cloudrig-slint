@@ -426,11 +426,32 @@ pub enum ErrorRecovery {
     SpotStockout { exhausted_zones: Vec<String> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendSource {
+    EnvOverride,
+    Embedded,
+    Sibling,
+    PathLookup,
+}
+
+impl BackendSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env_override",
+            Self::Embedded => "embedded",
+            Self::Sibling => "sibling",
+            Self::PathLookup => "path",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum BackendEvent {
     BackendChecked {
         available: bool,
         bin_path: String,
+        source: BackendSource,
+        extract_error: Option<String>,
     },
     ClipboardCopied {
         ok: bool,
