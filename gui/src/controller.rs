@@ -15,7 +15,7 @@ use crate::{
     ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
     ResourceRow, SnapshotRow, APP_VERSION,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak as RcWeak};
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
 const RECENT_LOG_COUNT: usize = 6;
+const LOGS_TAB_INDEX: i32 = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -434,6 +435,55 @@ impl StoredLog {
     }
 }
 
+#[derive(Clone, Debug)]
+struct AppendDelta {
+    appended: StoredLog,
+    evicted: Option<StoredLog>,
+}
+
+fn apply_recent_log_delta(
+    recent_logs_model: &VecModel<LogRow>,
+    delta: &AppendDelta,
+    recent_limit: usize,
+) {
+    if recent_limit == 0 {
+        return;
+    }
+    while recent_logs_model.row_count() >= recent_limit {
+        recent_logs_model.remove(0);
+    }
+    recent_logs_model.push(delta.appended.to_log_row());
+}
+
+fn apply_all_logs_delta(
+    all_logs_model: &VecModel<LogRow>,
+    delta: &AppendDelta,
+    filter_index: i32,
+    newest_first: bool,
+) -> bool {
+    let mut changed = false;
+    if let Some(evicted) = &delta.evicted {
+        if evicted.matches_filter(filter_index) {
+            let count = all_logs_model.row_count();
+            if count > 0 {
+                let remove_idx = if newest_first { count - 1 } else { 0 };
+                all_logs_model.remove(remove_idx);
+                changed = true;
+            }
+        }
+    }
+    if delta.appended.matches_filter(filter_index) {
+        let row = delta.appended.to_log_row();
+        if newest_first {
+            all_logs_model.insert(0, row);
+        } else {
+            all_logs_model.push(row);
+        }
+        changed = true;
+    }
+    changed
+}
+
 struct LogBuffer {
     entries: VecDeque<StoredLog>,
     recent_log_dedup: HashMap<String, Instant>,
@@ -451,26 +501,34 @@ impl LogBuffer {
         }
     }
 
-    fn append(&mut self, line: String) -> bool {
+    fn append(&mut self, line: String) -> Option<AppendDelta> {
         self.append_at(line, Instant::now(), AppController::utc_hms)
     }
 
-    fn append_at(&mut self, line: String, now: Instant, utc_hms: impl FnOnce() -> String) -> bool {
+    fn append_at(
+        &mut self,
+        line: String,
+        now: Instant,
+        utc_hms: impl FnOnce() -> String,
+    ) -> Option<AppendDelta> {
         let (has_ts, body) = parse_log_line(&line);
         if body.is_empty() {
-            return false;
+            return None;
         }
 
         // Deduplicate identical messages arriving within 5 seconds (e.g., overlapping status + discovery warnings)
         if let Some(&prev) = self.recent_log_dedup.get(&body) {
             if now.duration_since(prev) < Duration::from_secs(5) {
-                return false;
+                return None;
             }
         }
         self.recent_log_dedup.insert(body.clone(), now);
         if self.recent_log_dedup.len() > 200 {
             self.recent_log_dedup
                 .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(15));
+        }
+        if self.max_lines == 0 {
+            return None;
         }
 
         let formatted = if has_ts {
@@ -482,15 +540,18 @@ impl LogBuffer {
         if entry.is_error {
             self.error_count += 1;
         }
+        let appended = entry.clone();
         self.entries.push_back(entry);
+        let mut evicted = None;
         while self.entries.len() > self.max_lines {
-            if let Some(evicted) = self.entries.pop_front() {
-                if evicted.is_error {
+            if let Some(old) = self.entries.pop_front() {
+                if old.is_error {
                     self.error_count = self.error_count.saturating_sub(1);
                 }
+                evicted = Some(old);
             }
         }
-        true
+        Some(AppendDelta { appended, evicted })
     }
 
     #[cfg(test)]
@@ -527,6 +588,19 @@ impl LogBuffer {
 
     fn iter_texts(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| entry.text.as_str())
+    }
+
+    fn collect_filtered_rows(&self, filter_index: i32, newest_first: bool) -> Vec<LogRow> {
+        let mut filtered: Vec<LogRow> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.matches_filter(filter_index))
+            .map(StoredLog::to_log_row)
+            .collect();
+        if newest_first {
+            filtered.reverse();
+        }
+        filtered
     }
 
     fn collect_rows(
@@ -630,6 +704,7 @@ pub struct AppController {
     logs: LogBuffer,
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
+    all_logs_model_dirty: bool,
     recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
 
@@ -706,6 +781,7 @@ impl AppController {
             logs: LogBuffer::new(MAX_LOG_LINES),
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
+            all_logs_model_dirty: false,
             recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
             self_weak: None,
@@ -1999,7 +2075,7 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     c.log_filter_index = idx;
                     ui.global::<AppState>().set_log_filter_index(idx);
-                    c.sync_log_models(&ui);
+                    c.rebuild_all_logs_model(&ui);
                 }
             });
         }
@@ -2013,7 +2089,7 @@ impl AppController {
                     c.log_newest_first = !c.log_newest_first;
                     ui.global::<AppState>()
                         .set_log_newest_first(c.log_newest_first);
-                    c.sync_log_models(&ui);
+                    c.rebuild_all_logs_model(&ui);
                 }
             });
         }
@@ -2100,17 +2176,15 @@ impl AppController {
             }
         }
         let queue = Arc::clone(&self.event_queue);
-        let mut logs_dirty = false;
         queue.drain(|ev| {
-            logs_dirty |= self.handle_backend_event(ui, ev);
+            self.handle_backend_event(ui, ev);
         });
-        if logs_dirty {
-            self.sync_log_models(ui);
+        if ui.global::<AppState>().get_active_tab() == LOGS_TAB_INDEX && self.all_logs_model_dirty {
+            self.rebuild_all_logs_model(ui);
         }
     }
 
-    fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
-        let mut logs_dirty = false;
+    fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) {
         match ev {
             BackendEvent::BackendChecked {
                 available,
@@ -2152,7 +2226,7 @@ impl AppController {
                     if self.backend_ok { "ready" } else { "missing" },
                     self.backend_bin_path
                 );
-                logs_dirty |= self.append_ui_log(startup_level, startup_msg);
+                self.push_ui_log_deferred(ui, startup_level, startup_msg);
             }
             BackendEvent::ClipboardCopied {
                 ok,
@@ -2164,7 +2238,8 @@ impl AppController {
                 if ok {
                     state.set_banner_ok(true);
                     state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                    logs_dirty |= self.append_ui_log(
+                    self.push_ui_log_deferred(
+                        ui,
                         "ok",
                         format!("Copied {line_count} log lines to clipboard."),
                     );
@@ -2172,8 +2247,7 @@ impl AppController {
                     let err = error.unwrap_or_else(|| "unknown clipboard error".into());
                     state.set_banner_ok(false);
                     state.set_banner_text(format!("Failed to copy logs: {err}").into());
-                    logs_dirty |=
-                        self.append_ui_log("error", format!("Clipboard copy failed: {err}"));
+                    self.push_ui_log_deferred(ui, "error", format!("Clipboard copy failed: {err}"));
                 }
             }
             BackendEvent::ConfigPathLoaded(path) => {
@@ -2209,7 +2283,8 @@ impl AppController {
                 self.sync_cost_estimator(ui);
                 let skipped = dirty.dirty_labels();
                 if !skipped.is_empty() {
-                    logs_dirty |= self.append_ui_log(
+                    self.push_ui_log_deferred(
+                        ui,
                         "ui",
                         format!(
                             "Preserved unsaved edits in dirty section(s) during config reload: {}.",
@@ -2218,7 +2293,8 @@ impl AppController {
                     );
                 }
                 let env_path = self.env_path.clone();
-                logs_dirty |= self.append_ui_log(
+                self.push_ui_log_deferred(
+                    ui,
                     "ui",
                     format!("Configuration loaded ({key_count} keys from {env_path})."),
                 );
@@ -2275,10 +2351,10 @@ impl AppController {
                     }
                 }
                 self.show_toast(ui, ok, message.clone());
-                logs_dirty |= self.append_log(format!(
-                    "{} [CONFIG] {detail}",
-                    if ok { "[OK]" } else { "[ERROR]" }
-                ));
+                self.push_log_deferred(
+                    ui,
+                    format!("{} [CONFIG] {detail}", if ok { "[OK]" } else { "[ERROR]" }),
+                );
                 let had_pending_nav =
                     ok && self.saving_config_count == 0 && self.pending_nav.is_some();
                 if had_pending_nav {
@@ -2307,7 +2383,7 @@ impl AppController {
                             state.set_banner_ok(false);
                             state.set_banner_text(err_msg.clone().into());
                             self.show_toast(ui, false, err_msg.clone());
-                            logs_dirty |= self.append_log(format!("[ERROR] [CONFIG] {err_msg}"));
+                            self.push_log_deferred(ui, format!("[ERROR] [CONFIG] {err_msg}"));
                         }
                     }
                 } else if self.pending_action.is_none()
@@ -2341,7 +2417,7 @@ impl AppController {
                 }
                 // Discard stale status responses from an older provider generation.
                 if !self.is_current_provider_event(provider, generation) {
-                    return logs_dirty;
+                    return;
                 }
                 self.status = st;
                 self.status_synced = true;
@@ -2360,7 +2436,7 @@ impl AppController {
                     self.status_in_flight_gen[slot] = None;
                 }
                 if !self.is_current_provider_event(provider, generation) {
-                    return logs_dirty;
+                    return;
                 }
                 let msg = format!("{} status sync failed: {error}", provider.short_label());
                 let state = ui.global::<AppState>();
@@ -2370,7 +2446,7 @@ impl AppController {
                     state.set_error_hint(hint.into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
                 self.status_synced = true;
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
@@ -2413,8 +2489,11 @@ impl AppController {
                 };
                 state.set_banner_ok(true);
                 state.set_banner_text(status_msg.clone().into());
-                logs_dirty |=
-                    self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                self.push_ui_log_deferred(
+                    ui,
+                    if self.bootstrap.ready { "ok" } else { "ui" },
+                    status_msg,
+                );
             }
             BackendEvent::BootstrapError(err) => {
                 let state = ui.global::<AppState>();
@@ -2423,18 +2502,18 @@ impl AppController {
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::GcpDiscovered {
                 generation,
                 discovery: disc,
             } => {
                 if !self.is_current_provider_event(Provider::Gcp, generation) {
-                    return false;
+                    return;
                 }
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
-                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
+                    self.push_log_deferred(ui, format!("[WARN] [BACKEND] {clean}"));
                 }
                 self.snapshots = disc.snapshots.clone();
                 self.gcp_disc = Some(disc);
@@ -2457,7 +2536,7 @@ impl AppController {
                             self.snapshots.len(),
                             d.presets.len()
                         );
-                    logs_dirty |= self.append_ui_log("ui", summary);
+                    self.push_ui_log_deferred(ui, "ui", summary);
                 }
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(true);
@@ -2465,7 +2544,7 @@ impl AppController {
             }
             BackendEvent::GcpDiscoverError { generation, error } => {
                 if !self.is_current_provider_event(Provider::Gcp, generation) {
-                    return false;
+                    return;
                 }
                 self.discovery_synced = true;
                 self.maybe_finish_cloud_sync(ui);
@@ -2479,18 +2558,18 @@ impl AppController {
                     state.set_error_hint(hint.into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::AwsDiscovered {
                 generation,
                 discovery: disc,
             } => {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
-                    return false;
+                    return;
                 }
                 for w in &disc.warnings {
                     let clean = backend::clean_log_message(w);
-                    logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
+                    self.push_log_deferred(ui, format!("[WARN] [BACKEND] {clean}"));
                 }
                 self.aws_disc = Some(disc);
                 self.update_setup_incomplete(ui);
@@ -2512,7 +2591,7 @@ impl AppController {
                         d.disks.len(),
                         d.presets.len()
                     );
-                    logs_dirty |= self.append_ui_log("ui", summary);
+                    self.push_ui_log_deferred(ui, "ui", summary);
                 }
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(true);
@@ -2520,7 +2599,7 @@ impl AppController {
             }
             BackendEvent::AwsDiscoverError { generation, error } => {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
-                    return false;
+                    return;
                 }
                 self.discovery_synced = true;
                 self.maybe_finish_cloud_sync(ui);
@@ -2534,7 +2613,7 @@ impl AppController {
                     state.set_error_hint(hint.into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::QuotaLoaded {
                 provider,
@@ -2542,7 +2621,7 @@ impl AppController {
                 report: rep,
             } => {
                 if !self.is_current_provider_event(provider, generation) {
-                    return false;
+                    return;
                 }
                 ui.global::<AppState>().set_checking_quota(false);
                 self.quota_report = Some(rep);
@@ -2554,7 +2633,7 @@ impl AppController {
                 error,
             } => {
                 if !self.is_current_provider_event(provider, generation) {
-                    return false;
+                    return;
                 }
                 let state = ui.global::<AppState>();
                 state.set_checking_quota(false);
@@ -2565,7 +2644,7 @@ impl AppController {
                     state.set_error_hint(hint.into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::AwsSpendLoaded(rep) => {
                 ui.global::<AppState>().set_checking_spend(false);
@@ -2583,7 +2662,7 @@ impl AppController {
                     state.set_error_hint(hint.into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::LatencyLoaded(rep) => {
                 self.testing_latency = false;
@@ -2622,8 +2701,7 @@ impl AppController {
                     state.set_banner_ok(reachable_count > 0);
                     state.set_banner_text(msg.clone().into());
                 }
-                logs_dirty |=
-                    self.append_ui_log(if reachable_count > 0 { "ok" } else { "warn" }, msg);
+                self.push_ui_log_deferred(ui, if reachable_count > 0 { "ok" } else { "warn" }, msg);
             }
             BackendEvent::LatencyError(err) => {
                 self.testing_latency = false;
@@ -2635,7 +2713,7 @@ impl AppController {
                     state.set_banner_text(msg.clone().into());
                 }
                 self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                self.push_ui_log_deferred(ui, "warn", msg);
             }
             BackendEvent::UpdateChecked(info) => {
                 self.update_info = Some(info);
@@ -2683,8 +2761,10 @@ impl AppController {
                 }
                 state.set_banner_ok(ok);
                 state.set_banner_text(message.clone().into());
-                logs_dirty |=
-                    self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
+                self.push_log_deferred(
+                    ui,
+                    format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }),
+                );
                 if ok {
                     if let Some(exe) = restart_exe {
                         let exe_path = std::path::PathBuf::from(&exe);
@@ -2700,7 +2780,7 @@ impl AppController {
                                 state.set_update_progress_text(SharedString::default());
                                 state.set_banner_ok(false);
                                 state.set_banner_text(err_msg.clone().into());
-                                logs_dirty |= self.append_log(format!("[ERROR] {err_msg}"));
+                                self.push_log_deferred(ui, format!("[ERROR] {err_msg}"));
                             }
                         }
                     }
@@ -2726,7 +2806,7 @@ impl AppController {
                 state.set_banner_text(stage.into());
             }
             BackendEvent::LogLine(line) => {
-                logs_dirty |= self.append_log(line);
+                self.push_log_deferred(ui, line);
             }
             BackendEvent::ActionFinished {
                 action_id,
@@ -2739,7 +2819,7 @@ impl AppController {
                 // Ignore late ActionFinished events from previously cancelled actions
                 // so they cannot clobber `action_in_flight` or state for a newly started action.
                 if !self.is_active_action(action_id) {
-                    return logs_dirty;
+                    return;
                 }
                 let was_dep_install = self.dep_installing;
                 self.finish_action();
@@ -2782,7 +2862,7 @@ impl AppController {
                 } else {
                     "[ERROR]"
                 };
-                logs_dirty |= self.append_log(format!("{log_prefix} {message}"));
+                self.push_log_deferred(ui, format!("{log_prefix} {message}"));
                 let gen = self.provider_generation;
                 self.request_status_poll();
                 match self.provider {
@@ -2803,7 +2883,6 @@ impl AppController {
                 }
             }
         }
-        logs_dirty
     }
 
     fn start_session_timer(&mut self, ui: &AppWindow) {
@@ -2840,6 +2919,13 @@ impl AppController {
         state.set_github_dirty(false);
     }
 
+    fn activate_tab(&mut self, ui: &AppWindow, target_tab: i32) {
+        if target_tab == LOGS_TAB_INDEX && self.all_logs_model_dirty {
+            self.rebuild_all_logs_model(ui);
+        }
+        ui.global::<AppState>().set_active_tab(target_tab);
+    }
+
     fn request_tab_switch(&mut self, ui: &AppWindow, target_tab: i32) {
         let state = ui.global::<AppState>();
         if state.get_active_tab() == target_tab {
@@ -2853,7 +2939,7 @@ impl AppController {
             state.set_unsaved_modal_open(true);
             return;
         }
-        state.set_active_tab(target_tab);
+        self.activate_tab(ui, target_tab);
     }
 
     fn request_config_section(&mut self, ui: &AppWindow, target_section: i32) {
@@ -2889,7 +2975,7 @@ impl AppController {
         };
         match nav {
             PendingNav::Tab(tab) => {
-                ui.global::<AppState>().set_active_tab(tab);
+                self.activate_tab(ui, tab);
             }
             PendingNav::ConfigSection(section) => {
                 ui.global::<AppState>().set_config_section(section);
@@ -6370,7 +6456,7 @@ impl AppController {
         format!("{h:02}:{m:02}:{s:02}")
     }
 
-    fn append_ui_log(&mut self, level: &str, message: impl AsRef<str>) -> bool {
+    fn append_ui_log(&mut self, level: &str, message: impl AsRef<str>) -> Option<AppendDelta> {
         let msg = message.as_ref();
         let tag = match level {
             "error" => "[ERROR] [UI]",
@@ -6383,8 +6469,14 @@ impl AppController {
     }
 
     fn push_ui_log(&mut self, ui: &AppWindow, level: &str, message: impl AsRef<str>) {
-        if self.append_ui_log(level, message) {
-            self.sync_log_models(ui);
+        if let Some(delta) = self.append_ui_log(level, message) {
+            self.apply_log_delta(ui, &delta);
+        }
+    }
+
+    fn push_ui_log_deferred(&mut self, ui: &AppWindow, level: &str, message: impl AsRef<str>) {
+        if let Some(delta) = self.append_ui_log(level, message) {
+            self.apply_log_delta_inner(ui, &delta, true);
         }
     }
 
@@ -6710,18 +6802,77 @@ impl AppController {
         }
     }
 
-    fn append_log(&mut self, line: String) -> bool {
+    fn append_log(&mut self, line: String) -> Option<AppendDelta> {
         let redacted = Self::redact_secrets(&line, &self.config);
         self.logs.append(redacted)
     }
 
     fn push_log(&mut self, ui: &AppWindow, line: String) {
-        if self.append_log(line) {
-            self.sync_log_models(ui);
+        if let Some(delta) = self.append_log(line) {
+            self.apply_log_delta(ui, &delta);
         }
     }
 
-    fn sync_log_models(&self, ui: &AppWindow) {
+    fn push_log_deferred(&mut self, ui: &AppWindow, line: String) {
+        if let Some(delta) = self.append_log(line) {
+            self.apply_log_delta_inner(ui, &delta, true);
+        }
+    }
+
+    fn apply_log_delta(&mut self, ui: &AppWindow, delta: &AppendDelta) {
+        self.apply_log_delta_inner(ui, delta, false);
+    }
+
+    fn apply_log_delta_inner(
+        &mut self,
+        ui: &AppWindow,
+        delta: &AppendDelta,
+        defer_dirty_rebuild: bool,
+    ) {
+        let recent_limit = RECENT_LOG_COUNT.min(self.logs.max_lines);
+        apply_recent_log_delta(&self.recent_logs_model, delta, recent_limit);
+
+        let state = ui.global::<AppState>();
+        state.set_log_total_count(self.logs.len() as i32);
+        state.set_log_error_count(self.logs.error_count() as i32);
+
+        if state.get_active_tab() != LOGS_TAB_INDEX {
+            self.all_logs_model_dirty = true;
+            return;
+        }
+
+        if self.all_logs_model_dirty {
+            if !defer_dirty_rebuild {
+                self.rebuild_all_logs_model(ui);
+            }
+            return;
+        }
+
+        if apply_all_logs_delta(
+            &self.all_logs_model,
+            delta,
+            self.log_filter_index,
+            self.log_newest_first,
+        ) {
+            state.set_log_shown_count(self.all_logs_model.row_count() as i32);
+        }
+    }
+
+    fn rebuild_all_logs_model(&mut self, ui: &AppWindow) {
+        let filtered = self
+            .logs
+            .collect_filtered_rows(self.log_filter_index, self.log_newest_first);
+        let shown_count = filtered.len() as i32;
+        self.all_logs_model.set_vec(filtered);
+        self.all_logs_model_dirty = false;
+
+        let state = ui.global::<AppState>();
+        state.set_log_total_count(self.logs.len() as i32);
+        state.set_log_shown_count(shown_count);
+        state.set_log_error_count(self.logs.error_count() as i32);
+    }
+
+    fn sync_log_models(&mut self, ui: &AppWindow) {
         let (filtered, recent) = self.logs.collect_rows(
             self.log_filter_index,
             self.log_newest_first,
@@ -6732,6 +6883,7 @@ impl AppController {
         let error_count = self.logs.error_count() as i32;
 
         self.all_logs_model.set_vec(filtered);
+        self.all_logs_model_dirty = false;
         self.recent_logs_model.set_vec(recent);
 
         let state = ui.global::<AppState>();
@@ -8703,42 +8855,54 @@ exit /b 0\r\n",
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let t0 = Instant::now();
 
-        assert!(!buf.append_at("   ".to_string(), t0, fixed_ts));
-        assert!(!buf.append_at("[12:00:00]   ".to_string(), t0, fixed_ts));
+        assert!(buf.append_at("   ".to_string(), t0, fixed_ts).is_none());
+        assert!(buf
+            .append_at("[12:00:00]   ".to_string(), t0, fixed_ts)
+            .is_none());
         assert!(buf.is_empty());
 
         // First append succeeds; duplicate within 5s is ignored
-        assert!(buf.append_at("[WARN] disk low".to_string(), t0, fixed_ts));
-        assert!(!buf.append_at(
-            "[WARN] disk low".to_string(),
-            t0 + Duration::from_secs(4),
-            fixed_ts
-        ));
-        assert!(!buf.append_at(
-            "[12:00:04] [WARN] disk low".to_string(),
-            t0 + Duration::from_secs(4),
-            fixed_ts
-        ));
+        assert!(buf
+            .append_at("[WARN] disk low".to_string(), t0, fixed_ts)
+            .is_some());
+        assert!(buf
+            .append_at(
+                "[WARN] disk low".to_string(),
+                t0 + Duration::from_secs(4),
+                fixed_ts
+            )
+            .is_none());
+        assert!(buf
+            .append_at(
+                "[12:00:04] [WARN] disk low".to_string(),
+                t0 + Duration::from_secs(4),
+                fixed_ts
+            )
+            .is_none());
         assert_eq!(buf.len(), 1);
 
         // Same message at >= 5s is accepted again
-        assert!(buf.append_at(
-            "[WARN] disk low".to_string(),
-            t0 + Duration::from_secs(5),
-            fixed_ts
-        ));
+        assert!(buf
+            .append_at(
+                "[WARN] disk low".to_string(),
+                t0 + Duration::from_secs(5),
+                fixed_ts
+            )
+            .is_some());
         assert_eq!(buf.len(), 2);
 
         // Exceed 200 distinct entries to trigger 15s dedup map pruning
         for i in 0..205 {
-            assert!(buf.append_at(format!("msg-{i}"), t0, fixed_ts));
+            assert!(buf.append_at(format!("msg-{i}"), t0, fixed_ts).is_some());
         }
         assert!(buf.recent_log_dedup.len() > 200);
 
         // At t0 + 16s, adding one more entry prunes all t0 entries (16s >= 15s)
         // while keeping "[WARN] disk low" (inserted at t0 + 5s, 11s < 15s) and "fresh-msg".
         let t16 = t0 + Duration::from_secs(16);
-        assert!(buf.append_at("fresh-msg".to_string(), t16, fixed_ts));
+        assert!(buf
+            .append_at("fresh-msg".to_string(), t16, fixed_ts)
+            .is_some());
         assert_eq!(buf.recent_log_dedup.len(), 2);
         assert!(buf.recent_log_dedup.contains_key("[WARN] disk low"));
         assert!(buf.recent_log_dedup.contains_key("fresh-msg"));
@@ -8749,15 +8913,31 @@ exit /b 0\r\n",
         let mut buf = LogBuffer::new(4);
         let t0 = Instant::now();
 
-        assert!(buf.append_at("[ERROR] err-1".to_string(), t0, fixed_ts));
-        assert!(buf.append_at("[INFO] info-2".to_string(), t0, fixed_ts));
-        assert!(buf.append_at("[ERR] err-3".to_string(), t0, fixed_ts));
-        assert!(buf.append_at("[OK] ok-4".to_string(), t0, fixed_ts));
+        assert!(buf
+            .append_at("[ERROR] err-1".to_string(), t0, fixed_ts)
+            .is_some());
+        assert!(buf
+            .append_at("[INFO] info-2".to_string(), t0, fixed_ts)
+            .is_some());
+        assert!(buf
+            .append_at("[ERR] err-3".to_string(), t0, fixed_ts)
+            .is_some());
+        assert!(buf
+            .append_at("[OK] ok-4".to_string(), t0, fixed_ts)
+            .is_some());
         assert_eq!(buf.len(), 4);
         assert_eq!(buf.error_count(), 2);
 
         // Pushing 5th evicts err-1 -> error_count drops to 1
-        assert!(buf.append_at("[WARN] warn-5".to_string(), t0, fixed_ts));
+        let delta5 = buf
+            .append_at("[WARN] warn-5".to_string(), t0, fixed_ts)
+            .expect("5th append should produce delta");
+        assert!(delta5
+            .evicted
+            .as_ref()
+            .expect("5th append should evict err-1")
+            .text
+            .contains("err-1"));
         assert_eq!(buf.len(), 4);
         assert_eq!(buf.error_count(), 1);
         let texts: Vec<&str> = buf.iter_texts().collect();
@@ -8765,15 +8945,33 @@ exit /b 0\r\n",
         assert!(texts[3].contains("warn-5"));
 
         // Pushing 6th evicts info-2 -> error_count stays 1
-        assert!(buf.append_at("[INFO] info-6".to_string(), t0, fixed_ts));
+        let delta6 = buf
+            .append_at("[INFO] info-6".to_string(), t0, fixed_ts)
+            .expect("6th append should produce delta");
+        assert!(delta6
+            .evicted
+            .as_ref()
+            .expect("6th append should evict info-2")
+            .text
+            .contains("info-2"));
         assert_eq!(buf.error_count(), 1);
 
         // Pushing 7th evicts err-3 -> error_count drops to 0
-        assert!(buf.append_at("[INFO] info-7".to_string(), t0, fixed_ts));
+        let delta7 = buf
+            .append_at("[INFO] info-7".to_string(), t0, fixed_ts)
+            .expect("7th append should produce delta");
+        assert!(delta7
+            .evicted
+            .as_ref()
+            .expect("7th append should evict err-3")
+            .text
+            .contains("err-3"));
         assert_eq!(buf.error_count(), 0);
 
         // Push an error then clear() -> error_count resets to 0
-        assert!(buf.append_at("[ERROR] err-8".to_string(), t0, fixed_ts));
+        assert!(buf
+            .append_at("[ERROR] err-8".to_string(), t0, fixed_ts)
+            .is_some());
         assert_eq!(buf.error_count(), 1);
         buf.clear();
         assert!(buf.is_empty());
@@ -8795,7 +8993,7 @@ exit /b 0\r\n",
             "[12:00:07] [OK] [UI] ui-ok-seven",
         ];
         for l in lines {
-            assert!(buf.append_at(l.to_string(), t0, fixed_ts));
+            assert!(buf.append_at(l.to_string(), t0, fixed_ts).is_some());
         }
         assert_eq!(buf.error_count(), 2);
 
@@ -8853,7 +9051,7 @@ exit /b 0\r\n",
             } else {
                 format!("[BACKEND] burst line {i}")
             };
-            logs_dirty |= buf.append_at(line, t0, fixed_ts);
+            logs_dirty |= buf.append_at(line, t0, fixed_ts).is_some();
         }
         if logs_dirty {
             let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
@@ -8880,12 +9078,16 @@ exit /b 0\r\n",
 
         // A second drain pass containing only duplicates and empty lines should NOT trigger a sync
         let mut dup_dirty = false;
-        dup_dirty |= buf.append_at("   ".to_string(), t0 + Duration::from_secs(1), fixed_ts);
-        dup_dirty |= buf.append_at(
-            "[ERROR] burst line 0".to_string(),
-            t0 + Duration::from_secs(1),
-            fixed_ts,
-        );
+        dup_dirty |= buf
+            .append_at("   ".to_string(), t0 + Duration::from_secs(1), fixed_ts)
+            .is_some();
+        dup_dirty |= buf
+            .append_at(
+                "[ERROR] burst line 0".to_string(),
+                t0 + Duration::from_secs(1),
+                fixed_ts,
+            )
+            .is_some();
         assert!(!dup_dirty);
     }
 
@@ -8950,7 +9152,7 @@ exit /b 0\r\n",
         let t0 = Instant::now();
         let mut dirty = false;
         for line in &lines {
-            dirty |= buf.append_at(line.clone(), t0, fixed_ts);
+            dirty |= buf.append_at(line.clone(), t0, fixed_ts).is_some();
         }
         if dirty {
             let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
@@ -8970,6 +9172,330 @@ exit /b 0\r\n",
         eprintln!(
             "600-line burst timing: before={before_elapsed:?}, after={after_elapsed:?} ({:.1}x faster)",
             before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9)
+        );
+    }
+
+    fn model_rows(model: &VecModel<LogRow>) -> Vec<(String, String)> {
+        (0..model.row_count())
+            .map(|idx| {
+                let row = model.row_data(idx).unwrap();
+                (row.text.to_string(), row.level.to_string())
+            })
+            .collect()
+    }
+
+    fn vec_rows(rows: &[LogRow]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|row| (row.text.to_string(), row.level.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn incremental_log_updates_match_collect_rows_across_filters_orders_and_eviction() {
+        let t0 = Instant::now();
+        let make_line = |i: usize| match i % 6 {
+            0 => format!("[UI] ui event {i}"),
+            1 => format!("[WARN] [BACKEND] warn event {i}"),
+            2 => format!("[ERROR] [CONFIG] config err {i}"),
+            3 => format!("[OK] [BACKEND] ok event {i}"),
+            4 => format!("[ERR] backend err {i}"),
+            _ => format!("plain info {i}"),
+        };
+
+        // Test all 4 filter modes x both sort orders x (max_lines < RECENT_LOG_COUNT and > RECENT_LOG_COUNT)
+        for max_lines in [4usize, 12usize] {
+            let recent_limit = RECENT_LOG_COUNT.min(max_lines);
+            for filter_index in 0..=3 {
+                for newest_first in [false, true] {
+                    let mut buf = LogBuffer::new(max_lines);
+                    let all_model = Rc::new(VecModel::<LogRow>::default());
+                    let recent_model = Rc::new(VecModel::<LogRow>::default());
+
+                    for i in 0..(max_lines * 3 + 5) {
+                        let line = make_line(i);
+                        if let Some(delta) = buf.append_at(line.clone(), t0, fixed_ts) {
+                            apply_recent_log_delta(&recent_model, &delta, recent_limit);
+                            apply_all_logs_delta(&all_model, &delta, filter_index, newest_first);
+                        }
+                        // Duplicate within 5s should produce None and leave models untouched
+                        assert!(buf
+                            .append_at(line, t0 + Duration::from_secs(1), fixed_ts)
+                            .is_none());
+
+                        let (expected_all, expected_recent) =
+                            buf.collect_rows(filter_index, newest_first, RECENT_LOG_COUNT);
+                        assert_eq!(
+                            model_rows(&all_model),
+                            vec_rows(&expected_all),
+                            "all_logs parity mismatch (max_lines={max_lines}, filter={filter_index}, newest_first={newest_first}, step={i})"
+                        );
+                        assert_eq!(
+                            model_rows(&recent_model),
+                            vec_rows(&expected_recent),
+                            "recent_logs parity mismatch (max_lines={max_lines}, filter={filter_index}, newest_first={newest_first}, step={i})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify MAX_LOG_LINES eviction parity at full capacity
+        let mut buf = LogBuffer::new(MAX_LOG_LINES);
+        let all_model = Rc::new(VecModel::<LogRow>::default());
+        let recent_model = Rc::new(VecModel::<LogRow>::default());
+        for i in 0..(MAX_LOG_LINES + 40) {
+            let delta = buf
+                .append_at(make_line(i), t0, fixed_ts)
+                .expect("distinct line should append");
+            apply_recent_log_delta(&recent_model, &delta, RECENT_LOG_COUNT.min(MAX_LOG_LINES));
+            apply_all_logs_delta(&all_model, &delta, 1, true);
+        }
+        let (expected_all, expected_recent) = buf.collect_rows(1, true, RECENT_LOG_COUNT);
+        assert_eq!(model_rows(&all_model), vec_rows(&expected_all));
+        assert_eq!(model_rows(&recent_model), vec_rows(&expected_recent));
+    }
+
+    #[test]
+    fn lazy_logs_tab_sync_skips_hidden_mutations_and_syncs_on_tab_open() {
+        run_on_slint_thread(|ui| {
+            let ctrl = AppController::init_and_bind(&ui);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Start on Home tab (0): LogsTab (6) is hidden.
+            assert_eq!(state.get_active_tab(), 0);
+
+            {
+                let mut c = ctrl.borrow_mut();
+                // Detach from background startup threads spawned by init_and_bind
+                // so startup events cannot race with deterministic log assertions.
+                c.event_queue = Arc::new(CoalescingEventQueue::new());
+                c.logs.clear();
+                c.sync_log_models(&ui);
+                assert!(!c.all_logs_model_dirty);
+                assert_eq!(c.all_logs_model.row_count(), 0);
+                assert_eq!(c.recent_logs_model.row_count(), 0);
+
+                // Push 8 lines while LogsTab is hidden (mixing push_log, push_ui_log, and poll_events)
+                for i in 0..4 {
+                    c.push_log(&ui, format!("[12:00:0{i}] [BACKEND] hidden line {i}"));
+                }
+                c.push_ui_log(&ui, "error", "hidden ui error");
+                for i in 5..8 {
+                    let _ = c.event_queue.push(BackendEvent::LogLine(format!(
+                        "[12:00:0{i}] [WARN] [BACKEND] hidden warn {i}"
+                    )));
+                }
+                c.poll_events(&ui);
+
+                // all_logs_model MUST remain untouched while hidden, but dirty flag, recent_logs_model, and counts update
+                assert!(c.all_logs_model_dirty);
+                assert_eq!(c.all_logs_model.row_count(), 0);
+                assert_eq!(c.recent_logs_model.row_count(), RECENT_LOG_COUNT);
+                assert_eq!(state.get_log_total_count(), 8);
+                assert_eq!(state.get_log_error_count(), 1);
+            }
+
+            // Open LogsTab via AppLogic.request-tab-switch(6): lazy sync must populate all_logs_model before activating tab 6
+            logic.invoke_request_tab_switch(LOGS_TAB_INDEX);
+            assert_eq!(state.get_active_tab(), LOGS_TAB_INDEX);
+            {
+                let c = ctrl.borrow();
+                assert!(!c.all_logs_model_dirty);
+                let (expected_all, expected_recent) =
+                    c.logs
+                        .collect_rows(c.log_filter_index, c.log_newest_first, RECENT_LOG_COUNT);
+                assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
+                assert_eq!(model_rows(&c.recent_logs_model), vec_rows(&expected_recent));
+                assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
+            }
+
+            // While on LogsTab (newest-first, filter=0), streaming lines update incrementally
+            {
+                let mut c = ctrl.borrow_mut();
+                let _ = c.event_queue.push(BackendEvent::LogLine(
+                    "[12:01:00] [ERROR] active stream err".into(),
+                ));
+                c.poll_events(&ui);
+                assert!(!c.all_logs_model_dirty);
+                assert_eq!(c.all_logs_model.row_count(), 9);
+                assert_eq!(state.get_log_shown_count(), 9);
+                assert_eq!(state.get_log_total_count(), 9);
+                assert_eq!(state.get_log_error_count(), 2);
+                assert!(c
+                    .all_logs_model
+                    .row_data(0)
+                    .unwrap()
+                    .text
+                    .contains("active stream err"));
+            }
+
+            // Filter change rebuilds all_logs_model without resetting recent_logs_model
+            let recent_before_filter = model_rows(&ctrl.borrow().recent_logs_model);
+            logic.invoke_select_log_filter(1); // Warn / Error only
+            {
+                let c = ctrl.borrow();
+                assert_eq!(model_rows(&c.recent_logs_model), recent_before_filter);
+                let expected_filtered = c.logs.collect_filtered_rows(1, c.log_newest_first);
+                assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_filtered));
+                assert_eq!(state.get_log_shown_count(), expected_filtered.len() as i32);
+            }
+
+            // Non-matching line while on LogsTab skips all_logs_model mutation
+            let shown_before_non_match = state.get_log_shown_count();
+            {
+                let mut c = ctrl.borrow_mut();
+                c.push_ui_log(&ui, "ui", "non-matching info on warn filter");
+                assert_eq!(c.all_logs_model.row_count() as i32, shown_before_non_match);
+                assert_eq!(state.get_log_shown_count(), shown_before_non_match);
+                assert_eq!(state.get_log_total_count(), 10);
+            }
+
+            // Order toggle reverses all_logs_model without touching recent_logs_model
+            let recent_before_toggle = model_rows(&ctrl.borrow().recent_logs_model);
+            logic.invoke_toggle_log_order();
+            {
+                let c = ctrl.borrow();
+                assert!(!c.log_newest_first);
+                assert_eq!(model_rows(&c.recent_logs_model), recent_before_toggle);
+                let expected_filtered = c.logs.collect_filtered_rows(1, false);
+                assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_filtered));
+            }
+
+            // Test PendingNav::Tab(LOGS_TAB_INDEX) via unsaved changes modal discard
+            logic.invoke_select_log_filter(0);
+            logic.invoke_request_tab_switch(5); // Config tab
+            assert_eq!(state.get_active_tab(), 5);
+            state.set_gcp_dirty(true);
+            logic.invoke_request_tab_switch(LOGS_TAB_INDEX);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 5);
+            {
+                let mut c = ctrl.borrow_mut();
+                c.push_log(
+                    &ui,
+                    "[12:02:00] [BACKEND] queued before modal discard".into(),
+                );
+                assert!(c.all_logs_model_dirty);
+            }
+            logic.invoke_unsaved_modal_discard();
+            assert_eq!(state.get_active_tab(), LOGS_TAB_INDEX);
+            {
+                let c = ctrl.borrow();
+                assert!(!c.all_logs_model_dirty);
+                let expected_all = c
+                    .logs
+                    .collect_filtered_rows(c.log_filter_index, c.log_newest_first);
+                assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
+                assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
+            }
+
+            // Test dirty fallback on tab 6 when poll_events drains a burst after direct set_active_tab
+            logic.invoke_request_tab_switch(0);
+            {
+                let mut c = ctrl.borrow_mut();
+                c.push_log(
+                    &ui,
+                    "[12:03:00] [BACKEND] hidden before direct tab set".into(),
+                );
+                assert!(c.all_logs_model_dirty);
+            }
+            state.set_active_tab(LOGS_TAB_INDEX);
+            {
+                let mut c = ctrl.borrow_mut();
+                for i in 0..5 {
+                    let _ = c.event_queue.push(BackendEvent::LogLine(format!(
+                        "[12:03:0{}] [BACKEND] dirty burst line {i}",
+                        i + 1
+                    )));
+                }
+                c.poll_events(&ui);
+                assert!(!c.all_logs_model_dirty);
+                let expected_all = c
+                    .logs
+                    .collect_filtered_rows(c.log_filter_index, c.log_newest_first);
+                assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
+                assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
+            }
+        });
+    }
+
+    #[test]
+    fn single_line_600_wakeups_before_vs_after_timing() {
+        let lines: Vec<String> = (0..MAX_LOG_LINES)
+            .map(|i| {
+                if i % 20 == 0 {
+                    format!("[ERROR] [BACKEND] streaming wakeup {i}")
+                } else if i % 10 == 0 {
+                    format!("[WARN] [BACKEND] streaming wakeup {i}")
+                } else {
+                    format!("[BACKEND] streaming wakeup {i}")
+                }
+            })
+            .collect();
+        let t0 = Instant::now();
+
+        // Before: full collect_rows + VecModel::set_vec on every single-line wakeup
+        let before_start = Instant::now();
+        let mut before_buf = LogBuffer::new(MAX_LOG_LINES);
+        let before_all = Rc::new(VecModel::<LogRow>::default());
+        let before_recent = Rc::new(VecModel::<LogRow>::default());
+        for line in &lines {
+            if before_buf.append_at(line.clone(), t0, fixed_ts).is_some() {
+                let (filtered, recent) = before_buf.collect_rows(0, true, RECENT_LOG_COUNT);
+                before_all.set_vec(filtered);
+                before_recent.set_vec(recent);
+            }
+        }
+        let before_elapsed = before_start.elapsed();
+
+        // After (hidden LogsTab): incremental recent_logs_model + dirty flag, then single lazy sync on tab open
+        let hidden_start = Instant::now();
+        let mut hidden_buf = LogBuffer::new(MAX_LOG_LINES);
+        let hidden_all = Rc::new(VecModel::<LogRow>::default());
+        let hidden_recent = Rc::new(VecModel::<LogRow>::default());
+        let mut hidden_dirty = false;
+        let recent_limit = RECENT_LOG_COUNT.min(MAX_LOG_LINES);
+        for line in &lines {
+            if let Some(delta) = hidden_buf.append_at(line.clone(), t0, fixed_ts) {
+                apply_recent_log_delta(&hidden_recent, &delta, recent_limit);
+                hidden_dirty = true;
+            }
+        }
+        if hidden_dirty {
+            hidden_all.set_vec(hidden_buf.collect_filtered_rows(0, true));
+        }
+        let hidden_elapsed = hidden_start.elapsed();
+
+        // After (active LogsTab): incremental recent_logs_model + incremental all_logs_model on every wakeup
+        let active_start = Instant::now();
+        let mut active_buf = LogBuffer::new(MAX_LOG_LINES);
+        let active_all = Rc::new(VecModel::<LogRow>::default());
+        let active_recent = Rc::new(VecModel::<LogRow>::default());
+        for line in &lines {
+            if let Some(delta) = active_buf.append_at(line.clone(), t0, fixed_ts) {
+                apply_recent_log_delta(&active_recent, &delta, recent_limit);
+                apply_all_logs_delta(&active_all, &delta, 0, true);
+            }
+        }
+        let active_elapsed = active_start.elapsed();
+
+        assert_eq!(model_rows(&hidden_all), model_rows(&before_all));
+        assert_eq!(model_rows(&hidden_recent), model_rows(&before_recent));
+        assert_eq!(model_rows(&active_all), model_rows(&before_all));
+        assert_eq!(model_rows(&active_recent), model_rows(&before_recent));
+        assert!(
+            hidden_elapsed < before_elapsed,
+            "expected hidden LogsTab lazy sync ({hidden_elapsed:?}) to be faster than full set_vec rebuilds ({before_elapsed:?})"
+        );
+        assert!(
+            active_elapsed < before_elapsed,
+            "expected active LogsTab incremental updates ({active_elapsed:?}) to be faster than full set_vec rebuilds ({before_elapsed:?})"
+        );
+        eprintln!(
+            "600 single-line wakeups: before={before_elapsed:?}, hidden_lazy={hidden_elapsed:?} ({:.1}x faster), active_incremental={active_elapsed:?} ({:.1}x faster)",
+            before_elapsed.as_secs_f64() / hidden_elapsed.as_secs_f64().max(1e-9),
+            before_elapsed.as_secs_f64() / active_elapsed.as_secs_f64().max(1e-9),
         );
     }
 
