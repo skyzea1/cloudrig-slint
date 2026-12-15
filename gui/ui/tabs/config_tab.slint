@@ -7,13 +7,15 @@ export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
-    // Sub-section segmented bar (fixed height so it never stretches vertically)
+    // Sub-section segmented bar (min-height with vertical-stretch: 0 so it grows with DPI without stretching)
     HorizontalLayout {
         alignment: space-between;
-        height: 40px;
+        min-height: 40px;
+        vertical-stretch: 0;
 
         Rectangle {
-            height: 38px;
+            min-height: 38px;
+            vertical-stretch: 0;
             background: Theme.bg-card;
             border-color: Theme.border-subtle;
             border-width: 1px;
@@ -149,7 +151,7 @@ export component ConfigTab inherits VerticalLayout {
                         Text { text: "Attaches NVIDIA RTX Virtual Workstation license for Windows."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
                     }
                     CheckBox {
-                        height: 28px;
+                        min-height: 28px;
                         text: "Enable vWS GPU license";
                         accessible-description: "Attaches NVIDIA RTX Virtual Workstation license for Windows.";
                         checked <=> AppState.gcp-vws-gpu;
@@ -528,7 +530,7 @@ export component ConfigTab inherits VerticalLayout {
                         Text { text: "Displays live decode latency, FPS, and packet loss in Moonlight."; color: Theme.text-muted; font-size: Theme.font-xs; wrap: word-wrap; }
                     }
                     CheckBox {
-                        height: 28px;
+                        min-height: 28px;
                         text: "Show FPS / latency / packet-loss HUD";
                         accessible-description: "Displays live decode latency, FPS, and packet loss in Moonlight.";
                         checked <=> AppState.game-perf-overlay;
@@ -806,7 +808,7 @@ export component ConfigTab inherits VerticalLayout {
                     Text { text: "Tool"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
                     Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
                     Text { text: "Location / Notes"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
-                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
+                    Text { text: "Action"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 130px; accessible-role: none; }
                 }
 
                 for d[idx] in AppState.dep-rows : DataTableRow {
@@ -854,7 +856,7 @@ export component ConfigTab inherits VerticalLayout {
 
 // Sticky bottom Save / Discard bar for ConfigTab (mounted pinned below ScrollView in AppWindow)
 export component ConfigSaveBar inherits Rectangle {
-    height: 58px;
+    min-height: 58px;
     vertical-stretch: 0;
     background: Theme.bg-sidebar;
     border-color: Theme.accent-amber;

@@ -10,27 +10,22 @@ export component SpendingTab inherits VerticalLayout {
     Card {
         accessible-title: "Monthly Cost & Streaming Egress Estimator";
 
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-sm;
+        SectionHeading {
+            text: "Monthly Cost & Streaming Egress Estimator";
+            level: 2;
+            wrap: word-wrap;
+        }
 
-            SectionHeading {
-                text: "Monthly Cost & Streaming Egress Estimator";
-                level: 2;
-            }
-
-            LabeledComboBox {
-                label: "Target VM:";
-                accessible-name-override: "Target VM";
-                hint: "Choose which VM configuration to estimate monthly costs for.";
-                show-hint: false;
-                row-spacing: Theme.space-sm;
-                input-width: 280px;
-                input-height: 32px;
-                model: AppState.estimator-vm-options;
-                current-index <=> AppState.selected-estimator-vm-index;
-                selected => { AppLogic.select-estimator-vm(self.current-index); }
-            }
+        LabeledComboBox {
+            label: "Target VM:";
+            accessible-name-override: "Target VM";
+            hint: "Choose which VM configuration to estimate monthly costs for.";
+            show-hint: false;
+            row-spacing: Theme.space-sm;
+            input-height: 32px;
+            model: AppState.estimator-vm-options;
+            current-index <=> AppState.selected-estimator-vm-index;
+            selected => { AppLogic.select-estimator-vm(self.current-index); }
         }
 
         LabeledSlider {
@@ -55,7 +50,7 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if root.width >= 760px : HorizontalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -79,6 +74,42 @@ export component SpendingTab inherits VerticalLayout {
                 value: AppState.monthly-total-text;
                 subtext: AppState.fx-rate-sub;
                 value-color: Theme.accent-sky;
+            }
+        }
+
+        if root.width < 760px : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "GPU COMPUTE";
+                    value: AppState.monthly-compute-text;
+                    subtext: AppState.monthly-compute-sub;
+                }
+                MetricTile {
+                    label: "PERSISTENT DISK";
+                    value: AppState.monthly-disk-text;
+                    subtext: AppState.monthly-disk-sub;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "STREAM EGRESS";
+                    value: AppState.monthly-egress-text;
+                    subtext: AppState.monthly-egress-sub;
+                    value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+                }
+                MetricTile {
+                    label: "EST. MONTHLY TOTAL";
+                    value: AppState.monthly-total-text;
+                    subtext: AppState.fx-rate-sub;
+                    value-color: Theme.accent-sky;
+                }
             }
         }
 

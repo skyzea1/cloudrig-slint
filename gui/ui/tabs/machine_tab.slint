@@ -33,7 +33,7 @@ export component MachineTab inherits VerticalLayout {
 
             // View Mode Toggle: Step-by-Step vs Show All
             Rectangle {
-                height: 36px;
+                min-height: 36px;
                 vertical-stretch: 0;
                 background: Theme.bg-input;
                 border-color: Theme.border-subtle;
@@ -59,7 +59,7 @@ export component MachineTab inherits VerticalLayout {
 
         // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
         if !AppState.machine-show-all : Rectangle {
-            height: 40px;
+            min-height: 40px;
             vertical-stretch: 0;
             background: Theme.bg-input;
             border-color: Theme.border-subtle;
@@ -215,7 +215,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             Rectangle {
-                height: 38px;
+                min-height: 38px;
                 vertical-stretch: 0;
                 background: Theme.bg-input;
                 border-color: Theme.border-subtle;
@@ -415,7 +415,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             Rectangle {
-                height: 38px;
+                min-height: 38px;
                 vertical-stretch: 0;
                 background: Theme.bg-input;
                 border-color: Theme.border-subtle;
@@ -456,7 +456,7 @@ export component MachineTab inherits VerticalLayout {
             }
 
             Rectangle {
-                height: 38px;
+                min-height: 38px;
                 vertical-stretch: 0;
                 background: Theme.bg-input;
                 border-color: Theme.border-subtle;
@@ -728,7 +728,7 @@ export component MachineTab inherits VerticalLayout {
                     font-weight: 600;
                 }
                 Rectangle {
-                    height: 36px;
+                    min-height: 36px;
                     vertical-stretch: 0;
                     background: Theme.bg-input;
                     border-color: Theme.border-subtle;
@@ -921,7 +921,7 @@ export component MachineTab inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if root.width >= 760px : HorizontalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -945,6 +945,42 @@ export component MachineTab inherits VerticalLayout {
                 value: AppState.monthly-total-text;
                 subtext: AppState.fx-rate-sub;
                 value-color: Theme.accent-sky;
+            }
+        }
+
+        if root.width < 760px : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "GPU COMPUTE";
+                    value: AppState.monthly-compute-text;
+                    subtext: AppState.monthly-compute-sub;
+                }
+                MetricTile {
+                    label: "PERSISTENT DISK";
+                    value: AppState.monthly-disk-text;
+                    subtext: AppState.monthly-disk-sub;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "STREAM EGRESS";
+                    value: AppState.monthly-egress-text;
+                    subtext: AppState.monthly-egress-sub;
+                    value-color: AppState.monthly-egress-free ? Theme.accent-green : Theme.accent-amber;
+                }
+                MetricTile {
+                    label: "EST. MONTHLY TOTAL";
+                    value: AppState.monthly-total-text;
+                    subtext: AppState.fx-rate-sub;
+                    value-color: Theme.accent-sky;
+                }
             }
         }
 

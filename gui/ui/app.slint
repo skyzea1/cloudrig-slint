@@ -106,7 +106,7 @@ component UnsavedChangesModal inherits Rectangle {
                 alignment: center;
 
                 Rectangle {
-                    width: 470px;
+                    width: min(470px, root.width - 48px);
                     vertical-stretch: 0;
                     background: Theme.bg-card;
                     border-color: Theme.accent-amber;
@@ -303,14 +303,16 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             alignment: start;
 
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                y: 4px;
-                                border-radius: 3px;
-                                background: !AppState.backend-ok ? Theme.accent-red
-                                    : AppState.setup-incomplete ? Theme.accent-amber
-                                    : Theme.accent-green;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: !AppState.backend-ok ? Theme.accent-red
+                                        : AppState.setup-incomplete ? Theme.accent-amber
+                                        : Theme.accent-green;
+                                }
                             }
                             Text {
                                 text: !AppState.backend-ok ? "Offline"
@@ -318,6 +320,7 @@ export component AppWindow inherits Window {
                                     : "Connected";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-xs;
+                                vertical-alignment: center;
                             }
                         }
                     }
@@ -337,7 +340,7 @@ export component AppWindow inherits Window {
 
             // Top Action Bar
             Rectangle {
-                height: 58px;
+                min-height: 58px;
                 vertical-stretch: 0;
                 background: Theme.bg-sidebar;
 
@@ -355,7 +358,8 @@ export component AppWindow inherits Window {
                         border-color: Theme.border-subtle;
                         border-width: 1px;
                         border-radius: Theme.radius-sm;
-                        height: 36px;
+                        min-height: 36px;
+                        vertical-stretch: 0;
 
                         HorizontalLayout {
                             padding: 3px;
@@ -385,7 +389,7 @@ export component AppWindow inherits Window {
                                     : "Updating...")
                                 : "Update to \{AppState.latest-version}";
                             variant: "success";
-                            height: 36px;
+                            min-height: 36px;
                             compact: true;
                             enabled: !AppState.updating;
                             clicked => { AppLogic.start-update(); }
@@ -396,7 +400,8 @@ export component AppWindow inherits Window {
                             border-color: Theme.border-subtle;
                             border-width: 1px;
                             border-radius: Theme.radius-sm;
-                            height: 36px;
+                            min-height: 36px;
+                            vertical-stretch: 0;
 
                             HorizontalLayout {
                                 padding: 3px;
@@ -417,7 +422,7 @@ export component AppWindow inherits Window {
                         ActionButton {
                             text: "Sync Cloud";
                             variant: "primary";
-                            height: 36px;
+                            min-height: 36px;
                             compact: true;
                             enabled: !AppState.busy && AppState.backend-ok;
                             clicked => { AppLogic.sync-cloud(); }
@@ -430,7 +435,7 @@ export component AppWindow inherits Window {
 
             // Live Status Banner Strip
             Rectangle {
-                height: 34px;
+                min-height: 34px;
                 vertical-stretch: 0;
                 background: Theme.bg-card;
                 accessible-role: region;
@@ -440,18 +445,22 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
                     spacing: Theme.space-sm;
                     alignment: start;
 
-                    Rectangle {
-                        accessible-role: none;
-                        width: 8px;
-                        height: 8px;
-                        y: 13px;
-                        border-radius: 4px;
-                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
-                            ? Theme.accent-sky
-                            : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            accessible-role: none;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                                ? Theme.accent-sky
+                                : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                        }
                     }
 
                     Text {
@@ -543,6 +552,7 @@ export component AppWindow inherits Window {
 
     // Floating Save / Feedback Toast Notification (bottom-right)
     if AppState.toast-visible : AccessibleToast {
+        width: min(380px, root.width - 48px);
         x: root.width - self.width - 24px;
         y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
         message: AppState.toast-text;
@@ -610,7 +620,7 @@ export component AppWindow inherits Window {
                     alignment: center;
 
                     Rectangle {
-                        width: 490px;
+                        width: min(560px, root.width - 48px);
                         vertical-stretch: 0;
                         background: Theme.bg-card;
                         border-color: Theme.accent-red;
@@ -725,13 +735,40 @@ export component AppWindow inherits Window {
                                 border-radius: Theme.radius-sm;
                                 vertical-stretch: 0;
 
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        AppState.destroy-include-resources = !AppState.destroy-include-resources;
+                                        confirm-destroy-checkbox.focus();
+                                    }
+                                }
+
                                 HorizontalLayout {
                                     padding: 10px;
-                                    confirm-destroy-checkbox := CheckBox {
+                                    spacing: Theme.space-sm;
+                                    alignment: start;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        confirm-destroy-checkbox := CheckBox {
+                                            text: "";
+                                            checked <=> AppState.destroy-include-resources;
+                                            accessible-label: AppState.provider-index == 0
+                                                ? "Include disks and related resources (games disk, snapshots, daily schedule)"
+                                                : "Include detached CloudRig EBS volumes and related resources";
+                                        }
+                                    }
+
+                                    Text {
                                         text: AppState.provider-index == 0
                                             ? "Include disks and related resources (games disk, snapshots, daily schedule)"
                                             : "Include detached CloudRig EBS volumes and related resources";
-                                        checked <=> AppState.destroy-include-resources;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-sm;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        accessible-role: none;
                                     }
                                 }
                             }

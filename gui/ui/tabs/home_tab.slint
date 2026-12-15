@@ -102,7 +102,7 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.active-target-name != "" : Rectangle {
-                    height: 24px;
+                    min-height: 24px;
                     vertical-stretch: 0;
                     background: AppState.active-target-is-selected ? Theme.accent-sky-soft : Theme.bg-input;
                     border-color: AppState.active-target-is-selected ? Theme.accent-sky : Theme.border-strong;
@@ -188,8 +188,8 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        // 4-Column KPI Strip
-        HorizontalLayout {
+        // Responsive 4-Column / 2x2 KPI Strip
+        if root.width >= 760px : HorizontalLayout {
             spacing: Theme.space-sm;
 
             MetricTile {
@@ -211,6 +211,40 @@ export component HomeTab inherits VerticalLayout {
                 value-color: AppState.boot-wait-active ? Theme.accent-sky
                     : AppState.vm-running ? Theme.accent-green
                     : Theme.text-muted;
+            }
+        }
+
+        if root.width < 760px : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "LOCATION";
+                    value: AppState.vm-location;
+                }
+                MetricTile {
+                    label: "MACHINE TYPE";
+                    value: AppState.vm-shape;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                MetricTile {
+                    label: "EST. HOURLY RATE";
+                    value: AppState.vm-spot-rate;
+                    value-color: Theme.accent-sky;
+                }
+                MetricTile {
+                    label: "SESSION TIMER";
+                    value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                    value-color: AppState.boot-wait-active ? Theme.accent-sky
+                        : AppState.vm-running ? Theme.accent-green
+                        : Theme.text-muted;
+                }
             }
         }
 
@@ -566,12 +600,14 @@ export component HomeTab inherits VerticalLayout {
                     border-color: Theme.border-subtle;
                     border-width: 1px;
                     border-radius: Theme.radius-sm;
-                    height: 26px;
+                    min-height: 26px;
                     vertical-stretch: 0;
 
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
                         Text {
                             text: AppState.own-host != "" ? AppState.own-host : "Not configured";
                             color: AppState.own-host != "" ? Theme.text-secondary : Theme.text-muted;

@@ -41,7 +41,7 @@ export component SafetyTab inherits VerticalLayout {
             alignment: start;
 
             CheckBox {
-                height: 28px;
+                min-height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
                 enabled: !AppState.busy && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
@@ -202,7 +202,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.arm-daily-stop(); }
@@ -318,7 +318,7 @@ export component SafetyTab inherits VerticalLayout {
                         alignment: end;
                         ActionButton {
                             text: "Arm Daily Stop";
-                            height: 34px;
+                            min-height: 34px;
                             compact: true;
                             enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.arm-daily-stop(); }
@@ -360,7 +360,7 @@ export component SafetyTab inherits VerticalLayout {
             }
 
             CheckBox {
-                height: 26px;
+                min-height: 26px;
                 text: "Use custom cron schedule (advanced)";
                 checked <=> AppState.use-custom-cron;
                 toggled => { AppLogic.toggle-custom-cron(self.checked); }
@@ -459,11 +459,11 @@ export component SafetyTab inherits VerticalLayout {
                 HorizontalLayout {
                     padding: 6px;
                     spacing: 8px;
-                    Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 2; accessible-role: none; }
-                    Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 120px; accessible-role: none; }
-                    Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 60px; accessible-role: none; }
-                    Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
-                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 90px; accessible-role: none; }
+                    Text { text: "Quota / Metric"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
+                    Text { text: "Scope / Code"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 96px; accessible-role: none; }
+                    Text { text: "Limit"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 52px; accessible-role: none; }
+                    Text { text: "Usage"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 72px; accessible-role: none; }
+                    Text { text: "Status"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; width: 78px; accessible-role: none; }
                     Text { text: "Note"; color: Theme.text-muted; font-size: Theme.font-xs; font-weight: 700; horizontal-stretch: 1; accessible-role: none; }
                 }
 
@@ -475,19 +475,19 @@ export component SafetyTab inherits VerticalLayout {
                         ? "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}, Note: \{q.note}"
                         : "Limit: \{q.limit-text}, Usage: \{q.usage-text}, Status: \{q.ok ? "OK" : "NEED QUOTA"}";
 
-                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 2; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 120px; vertical-alignment: center; overflow: elide; }
-                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 60px; vertical-alignment: center; }
-                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 90px; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.label; color: Theme.text-primary; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.scope; color: Theme.text-muted; font-size: Theme.font-xs; width: 96px; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.limit-text; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 700; width: 52px; vertical-alignment: center; }
+                    Text { text: q.usage-text; color: Theme.text-secondary; font-size: Theme.font-xs; width: 72px; vertical-alignment: center; overflow: elide; }
                     Text {
                         text: q.ok ? "OK" : "NEED QUOTA";
                         color: q.ok ? Theme.accent-green : Theme.accent-red;
                         font-size: Theme.font-xs;
                         font-weight: 700;
-                        width: 90px;
+                        width: 78px;
                         vertical-alignment: center;
                     }
-                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    Text { text: q.note; color: Theme.text-muted; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                 }
             }
         }
