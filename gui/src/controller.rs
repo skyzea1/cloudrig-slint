@@ -26,7 +26,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
-const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -529,30 +528,12 @@ impl LogBuffer {
         self.entries.iter().map(|entry| entry.text.as_str())
     }
 
-    fn collect_rows(
-        &self,
-        filter_index: i32,
-        newest_first: bool,
-        recent_limit: usize,
-    ) -> (Vec<LogRow>, Vec<LogRow>) {
-        let total = self.entries.len();
-        let recent_start = total.saturating_sub(recent_limit);
-        let mut filtered = Vec::with_capacity(total);
-        let mut recent = Vec::with_capacity(total - recent_start);
+    fn collect_rows(&self, filter_index: i32, newest_first: bool) -> Vec<LogRow> {
+        let mut filtered = Vec::with_capacity(self.entries.len());
 
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let matches_filter = entry.matches_filter(filter_index);
-            let in_recent = idx >= recent_start;
-            if matches_filter || in_recent {
-                let row = entry.to_log_row();
-                if matches_filter && in_recent {
-                    recent.push(row.clone());
-                    filtered.push(row);
-                } else if matches_filter {
-                    filtered.push(row);
-                } else {
-                    recent.push(row);
-                }
+        for entry in &self.entries {
+            if entry.matches_filter(filter_index) {
+                filtered.push(entry.to_log_row());
             }
         }
 
@@ -560,7 +541,7 @@ impl LogBuffer {
             filtered.reverse();
         }
 
-        (filtered, recent)
+        filtered
     }
 }
 
@@ -630,7 +611,6 @@ pub struct AppController {
     logs: LogBuffer,
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
-    recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
@@ -706,7 +686,6 @@ impl AppController {
             logs: LogBuffer::new(MAX_LOG_LINES),
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
-            recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
             self_weak: None,
             tx,
@@ -728,7 +707,6 @@ impl AppController {
             ctrl.ui_weak = Some(ui.as_weak());
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
-            state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
             state.set_app_version(APP_VERSION.into());
             state.set_backend_ok(ctrl.backend_ok);
             state.set_cloud_synced(ctrl.cloud_synced);
@@ -1443,56 +1421,6 @@ impl AppController {
             logic.on_save_and_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_and_create_box(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_gcp_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_gcp_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_aws_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_aws_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_windows_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_windows_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_own_pc_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_own_pc_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_streaming_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_streaming_settings(&ui);
                 }
             });
         }
@@ -2239,10 +2167,6 @@ impl AppController {
                 }
                 if ok {
                     match section.as_str() {
-                        "gcp" => state.set_gcp_dirty(false),
-                        "aws" => state.set_aws_dirty(false),
-                        "windows" => state.set_windows_dirty(false),
-                        "own" => state.set_own_dirty(false),
                         "streaming" => {
                             state.set_streaming_dirty(false);
                             let saved_ts = self
@@ -4161,64 +4085,6 @@ impl AppController {
             aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
             aws_timezone: state.get_aws_timezone().to_string(),
         }
-    }
-
-    fn save_gcp_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "gcp",
-            "GCP settings",
-            entries,
-            self.provider == Provider::Gcp,
-        );
-    }
-
-    fn save_aws_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "aws",
-            "AWS settings",
-            entries,
-            self.provider == Provider::Aws,
-        );
-    }
-
-    fn save_windows_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
-    }
-
-    fn save_own_pc_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.save_entries(ui, "own", "Own PC settings", entries, false);
-    }
-
-    fn save_streaming_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
     fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
@@ -6722,17 +6588,14 @@ impl AppController {
     }
 
     fn sync_log_models(&self, ui: &AppWindow) {
-        let (filtered, recent) = self.logs.collect_rows(
-            self.log_filter_index,
-            self.log_newest_first,
-            RECENT_LOG_COUNT,
-        );
+        let filtered = self
+            .logs
+            .collect_rows(self.log_filter_index, self.log_newest_first);
         let shown_count = filtered.len() as i32;
         let total_count = self.logs.len() as i32;
         let error_count = self.logs.error_count() as i32;
 
         self.all_logs_model.set_vec(filtered);
-        self.recent_logs_model.set_vec(recent);
 
         let state = ui.global::<AppState>();
         state.set_log_total_count(total_count);
@@ -8800,7 +8663,7 @@ exit /b 0\r\n",
         assert_eq!(buf.error_count(), 2);
 
         // Mode 0: All, oldest-first
-        let (all_oldest, recent) = buf.collect_rows(0, false, RECENT_LOG_COUNT);
+        let all_oldest = buf.collect_rows(0, false);
         assert_eq!(all_oldest.len(), 7);
         assert_eq!(all_oldest[0].text.as_str(), lines[0]);
         assert_eq!(all_oldest[0].level.as_str(), "ui");
@@ -8811,28 +8674,23 @@ exit /b 0\r\n",
         assert_eq!(all_oldest[5].level.as_str(), "info");
         assert_eq!(all_oldest[6].level.as_str(), "ok");
 
-        // Recent is always last RECENT_LOG_COUNT in chronological order
-        assert_eq!(recent.len(), RECENT_LOG_COUNT);
-        assert_eq!(recent[0].text.as_str(), lines[1]);
-        assert_eq!(recent[5].text.as_str(), lines[6]);
-
         // Mode 0: All, newest-first
-        let (all_newest, _) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+        let all_newest = buf.collect_rows(0, true);
         assert_eq!(all_newest[0].text.as_str(), lines[6]);
         assert_eq!(all_newest[6].text.as_str(), lines[0]);
 
         // Mode 1: Warn / Error
-        let (warn_err, _) = buf.collect_rows(1, false, RECENT_LOG_COUNT);
+        let warn_err = buf.collect_rows(1, false);
         let warn_err_texts: Vec<&str> = warn_err.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(warn_err_texts, vec![lines[1], lines[2], lines[4]]);
 
         // Mode 2: UI & Config
-        let (ui_cfg, _) = buf.collect_rows(2, false, RECENT_LOG_COUNT);
+        let ui_cfg = buf.collect_rows(2, false);
         let ui_cfg_texts: Vec<&str> = ui_cfg.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(ui_cfg_texts, vec![lines[0], lines[2], lines[6]]);
 
         // Mode 3: Backend CLI
-        let (backend_only, _) = buf.collect_rows(3, false, RECENT_LOG_COUNT);
+        let backend_only = buf.collect_rows(3, false);
         let backend_texts: Vec<&str> = backend_only.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(backend_texts, vec![lines[1], lines[3], lines[4], lines[5]]);
     }
@@ -8841,7 +8699,6 @@ exit /b 0\r\n",
     fn burst_drain_performs_single_sync_and_linear_work() {
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let all_model = Rc::new(VecModel::<LogRow>::default());
-        let recent_model = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
 
         // Simulate one poll_events drain pass of 600 distinct lines
@@ -8856,9 +8713,8 @@ exit /b 0\r\n",
             logs_dirty |= buf.append_at(line, t0, fixed_ts);
         }
         if logs_dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             all_model.set_vec(filtered);
-            recent_model.set_vec(recent);
             sync_calls += 1;
         }
 
@@ -8866,14 +8722,8 @@ exit /b 0\r\n",
         assert_eq!(buf.len(), MAX_LOG_LINES);
         assert_eq!(buf.error_count(), MAX_LOG_LINES / 10);
         assert_eq!(all_model.row_count(), MAX_LOG_LINES);
-        assert_eq!(recent_model.row_count(), RECENT_LOG_COUNT);
         assert!(all_model
             .row_data(0)
-            .unwrap()
-            .text
-            .contains("burst line 599"));
-        assert!(recent_model
-            .row_data(RECENT_LOG_COUNT - 1)
             .unwrap()
             .text
             .contains("burst line 599"));
@@ -8907,7 +8757,6 @@ exit /b 0\r\n",
         let before_start = Instant::now();
         let mut naive_logs: Vec<String> = Vec::new();
         let mut naive_all = ModelRc::new(VecModel::<LogRow>::default());
-        let mut naive_recent = ModelRc::new(VecModel::<LogRow>::default());
         let mut naive_errors = 0i32;
         for line in &lines {
             naive_logs.push(format!("[12:00:00] {line}"));
@@ -8935,10 +8784,7 @@ exit /b 0\r\n",
                 .count() as i32;
             let mut filtered: Vec<LogRow> = naive_logs.iter().map(to_row).collect();
             filtered.reverse();
-            let start = naive_logs.len().saturating_sub(RECENT_LOG_COUNT);
-            let recent: Vec<LogRow> = naive_logs[start..].iter().map(to_row).collect();
             naive_all = ModelRc::new(VecModel::from(filtered));
-            naive_recent = ModelRc::new(VecModel::from(recent));
         }
         let before_elapsed = before_start.elapsed();
 
@@ -8946,23 +8792,20 @@ exit /b 0\r\n",
         let after_start = Instant::now();
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let opt_all = Rc::new(VecModel::<LogRow>::default());
-        let opt_recent = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
         let mut dirty = false;
         for line in &lines {
             dirty |= buf.append_at(line.clone(), t0, fixed_ts);
         }
         if dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             opt_all.set_vec(filtered);
-            opt_recent.set_vec(recent);
         }
         let opt_errors = buf.error_count() as i32;
         let after_elapsed = after_start.elapsed();
 
         assert_eq!(opt_errors, naive_errors);
         assert_eq!(opt_all.row_count(), naive_all.row_count());
-        assert_eq!(opt_recent.row_count(), naive_recent.row_count());
         assert!(
             after_elapsed < before_elapsed,
             "expected batched ring buffer ({after_elapsed:?}) to be faster than naive per-line sync ({before_elapsed:?})"
@@ -9760,7 +9603,7 @@ exit /b 0\r\n",
             state.set_gcp_disk_gb("90".into());
             state.set_gcp_games_disk_gb("250".into());
             state.set_gcp_disk_type_index(1); // pd-ssd
-            ctrl.save_gcp_settings(&ui);
+            ctrl.save_all_settings_with_refresh(&ui, false);
             assert_eq!(
                 ctrl.config.get("GCP_DISK_GB").map(String::as_str),
                 Some("90")
@@ -9777,7 +9620,7 @@ exit /b 0\r\n",
             ctrl.saving_config_count = 0;
             state.set_aws_disk_gb("150".into());
             state.set_aws_disk_type_index(2); // io2
-            ctrl.save_aws_settings(&ui);
+            ctrl.save_all_settings_with_refresh(&ui, false);
             assert_eq!(
                 ctrl.config.get("AWS_DISK_GB").map(String::as_str),
                 Some("150")
