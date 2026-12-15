@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, CalloutBanner, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -32,6 +32,109 @@ export {
     LogRow,
     ActiveVmRow,
     ResourceRow,
+}
+
+component ErrorHintBanner inherits VerticalLayout {
+    spacing: Theme.space-sm;
+    vertical-stretch: 0;
+
+    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
+        message: AppState.error-hint;
+        secondary-action-label: "Retry Spot";
+        primary-action-label: AppState.error-hint-ondemand-label;
+        action-label: "Dismiss";
+        action-ghost: true;
+        actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
+        show-alert-icon: true;
+        accent: Theme.accent-red;
+        text-color: #FFDAD6;
+        bg: Theme.accent-red-soft;
+        secondary-action-clicked => { AppLogic.retry-spot-create(); }
+        primary-action-clicked => { AppLogic.launch-on-demand(); }
+        action-clicked => { AppLogic.dismiss-error-hint(); }
+    }
+
+    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
+        vertical-stretch: 0;
+        background: Theme.accent-red-soft;
+        border-color: Theme.accent-red;
+        border-width: 1px;
+        border-radius: Theme.radius-md;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+                horizontal-stretch: 1;
+                alignment: start;
+
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    border-width: 1.5px;
+                    border-color: Theme.accent-red;
+                    background: transparent;
+                    y: (parent.height - self.height) / 2;
+
+                    Text {
+                        accessible-role: none;
+                        text: "!";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "Tip: \{AppState.error-hint}";
+                    color: #FFDAD6;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                if AppState.vm-running : ActionButton {
+                    text: "Check Bootstrap";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.checking-bootstrap && AppState.backend-ok;
+                    loading: AppState.checking-bootstrap;
+                    loading-text: "Checking...";
+                    clicked => { AppLogic.check-bootstrap(); }
+                }
+
+                if AppState.vm-running : ActionButton {
+                    text: "Stop VM";
+                    variant: "warning";
+                    compact: true;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                    loading-text: "Stopping...";
+                    clicked => { AppLogic.stop-box(); }
+                }
+
+                ActionButton {
+                    text: "Dismiss";
+                    variant: "secondary";
+                    compact: true;
+                    clicked => { AppLogic.dismiss-error-hint(); }
+                }
+            }
+        }
+    }
 }
 
 component UnsavedChangesModal inherits Rectangle {
@@ -151,7 +254,9 @@ component UnsavedChangesModal inherits Rectangle {
                             save-btn := ActionButton {
                                 text: "Save Changes";
                                 variant: "primary";
-                                enabled: !AppState.busy;
+                                enabled: !AppState.saving-config;
+                                loading: AppState.saving-config;
+                                loading-text: "Saving...";
                                 clicked => { root.save(); }
                             }
                         }
@@ -164,6 +269,7 @@ component UnsavedChangesModal inherits Rectangle {
 
 export component AppWindow inherits Window {
     in property <image> window-icon;
+    property <bool> show-save-bar: (AppState.active-tab == 2 || AppState.active-tab == 3 || AppState.active-tab == 5) && AppState.has-unsaved-changes;
     function restore-focus-after-unsaved-modal() {
         if (AppState.active-tab == 0) {
             nav-home.focus-nav();
@@ -419,7 +525,9 @@ export component AppWindow inherits Window {
                             variant: "primary";
                             height: 36px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: !AppState.cloud-sync-busy && AppState.backend-ok;
+                            loading: AppState.cloud-sync-busy;
+                            loading-text: "Syncing...";
                             clicked => { AppLogic.sync-cloud(); }
                         }
                     }
@@ -449,7 +557,7 @@ export component AppWindow inherits Window {
                         height: 8px;
                         y: 13px;
                         border-radius: 4px;
-                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                        background: (AppState.vm-action-busy || AppState.cloud-sync-busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend || AppState.testing-latency)
                             ? Theme.accent-sky
                             : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
                     }
@@ -490,15 +598,6 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                     }
-
-                    if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend) : Text {
-                        text: "Working...";
-                        color: Theme.accent-sky;
-                        font-size: Theme.font-xs;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                        accessible-live-region: AccessibleLiveness.polite;
-                    }
                 }
             }
 
@@ -514,6 +613,8 @@ export component AppWindow inherits Window {
                     padding: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
+
+                    if AppState.error-hint != "" : ErrorHintBanner { }
 
                     if AppState.active-tab == 0 : HomeTab { }
                     if AppState.active-tab == 1 : SetupTab { }
@@ -531,20 +632,22 @@ export component AppWindow inherits Window {
                 padding: Theme.space-lg;
                 spacing: Theme.space-md;
 
+                if AppState.error-hint != "" : ErrorHintBanner { }
+
                 LogsTab {
                     vertical-stretch: 1;
                 }
             }
 
-            // Sticky Unified Save / Discard Bar for ConfigTab
-            if AppState.active-tab == 5 && AppState.has-unsaved-changes : ConfigSaveBar { }
+            // Sticky Unified Save / Discard Bar for MachineTab, SafetyTab, and ConfigTab
+            if root.show-save-bar : ConfigSaveBar { }
         }
     }
 
     // Floating Save / Feedback Toast Notification (bottom-right)
     if AppState.toast-visible : AccessibleToast {
         x: root.width - self.width - 24px;
-        y: root.height - self.height - ((AppState.active-tab == 5 && AppState.has-unsaved-changes) ? 74px : 24px);
+        y: root.height - self.height - (root.show-save-bar ? 74px : 24px);
         message: AppState.toast-text;
         ok: AppState.toast-ok;
         dismiss => { AppLogic.dismiss-toast(); }

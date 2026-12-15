@@ -43,7 +43,7 @@ export component SafetyTab inherits VerticalLayout {
             CheckBox {
                 height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.saving-config && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
@@ -204,7 +204,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -320,7 +322,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -384,7 +388,9 @@ export component SafetyTab inherits VerticalLayout {
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy && !AppState.safety-has-errors;
+                enabled: !AppState.saving-config && !AppState.safety-has-errors;
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-safety-settings(); }
             }
         }
@@ -418,6 +424,8 @@ export component SafetyTab inherits VerticalLayout {
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-quota && AppState.backend-ok;
+                    loading: AppState.checking-quota;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.check-quotas(); }
                 }
                 if AppState.quota-console-url != "" : ActionButton {

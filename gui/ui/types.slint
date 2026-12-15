@@ -70,6 +70,9 @@ export global AppState {
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
     in-out property <bool> busy: false;
+    in-out property <bool> vm-action-busy: false;
+    in-out property <bool> cloud-sync-busy: false;
+    in-out property <string> active-action-kind: "";
     in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
     in-out property <bool> checking-quota: false;
@@ -253,15 +256,15 @@ export global AppState {
     in-out property <int> selected-estimator-vm-index: 0;
     in-out property <float> hours-per-week: 10.0;
     in-out property <string> monthly-hours-label: "(43 hrs/month)";
-    in-out property <string> monthly-compute-text: "RM 30.80";
-    in-out property <string> monthly-compute-sub: "RM 0.71/hr Spot";
-    in-out property <string> monthly-disk-text: "RM 56.96";
-    in-out property <string> monthly-disk-sub: "160 GB Balanced SSD";
-    in-out property <string> monthly-egress-text: "RM 0.00";
+    in-out property <string> monthly-compute-text: "--";
+    in-out property <string> monthly-compute-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-disk-text: "--";
+    in-out property <string> monthly-disk-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-egress-text: "--";
     in-out property <bool> monthly-egress-free: true;
-    in-out property <string> monthly-egress-sub: "9.0 GB/hr (389 GB/mo @ 20 Mbps)";
-    in-out property <string> monthly-total-text: "RM 87.76 ($19.72)";
-    in-out property <string> fx-rate-sub: "FX: 1 USD = RM 4.45";
+    in-out property <string> monthly-egress-sub: "Sync cloud to estimate";
+    in-out property <string> monthly-total-text: "--";
+    in-out property <string> fx-rate-sub: "Sync cloud to estimate";
     in-out property <string> egress-tip: "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier.";
 
     in-out property <bool> has-aws-spend: false;

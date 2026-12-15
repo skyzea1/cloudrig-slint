@@ -16,74 +16,6 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
-        message: AppState.error-hint;
-        secondary-action-label: "Retry Spot";
-        primary-action-label: AppState.error-hint-ondemand-label;
-        action-label: "Dismiss";
-        action-ghost: true;
-        actions-enabled: !AppState.busy && AppState.backend-ok;
-        show-alert-icon: true;
-        accent: Theme.accent-red;
-        text-color: #FFDAD6;
-        bg: Theme.accent-red-soft;
-        secondary-action-clicked => { AppLogic.retry-spot-create(); }
-        primary-action-clicked => { AppLogic.launch-on-demand(); }
-        action-clicked => { AppLogic.dismiss-error-hint(); }
-    }
-
-    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
-        vertical-stretch: 0;
-        background: Theme.accent-red-soft;
-        border-color: Theme.accent-red;
-        border-width: 1px;
-        border-radius: Theme.radius-md;
-
-        HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
-            alignment: space-between;
-
-            Text {
-                text: "Tip: \{AppState.error-hint}";
-                color: Theme.accent-red;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                wrap: word-wrap;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-
-                if AppState.vm-running : ActionButton {
-                    text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
-                    variant: "secondary";
-                    compact: true;
-                    enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
-                    clicked => { AppLogic.check-bootstrap(); }
-                }
-
-                if AppState.vm-running : ActionButton {
-                    text: "Stop VM";
-                    variant: "danger";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.stop-box(); }
-                }
-
-                ActionButton {
-                    text: "Dismiss";
-                    variant: "secondary";
-                    compact: true;
-                    clicked => { AppLogic.dismiss-error-hint(); }
-                }
-            }
-        }
-    }
-
     // Card 1: Hero Cloud Rig Launchpad
     Card {
         accessible-title: "\{AppState.provider-short} Cloud Rig";
@@ -183,7 +115,7 @@ export component HomeTab inherits VerticalLayout {
                 text: vm.selected ? "● \{vm.name}" : vm.name;
                 variant: vm.selected ? "primary" : "secondary";
                 compact: true;
-                enabled: !vm.selected && !AppState.busy;
+                enabled: !vm.selected && !AppState.vm-action-busy;
                 clicked => { AppLogic.select-active-vm(vm.name); }
             }
         }
@@ -481,7 +413,9 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: "Start & Play";
                         variant: "success";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "start-play";
+                        loading-text: "Starting...";
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {
@@ -497,7 +431,9 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && (AppState.vm-missing || !AppState.vm-running);
+                        loading: AppState.vm-action-busy && (AppState.active-action-kind == "create-vm" || AppState.active-action-kind == "start-vm");
+                        loading-text: AppState.vm-missing ? "Creating..." : "Starting...";
                         clicked => { AppLogic.create-box(); }
                     }
                 }
@@ -507,7 +443,9 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: "Stop VM";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && AppState.vm-running;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                        loading-text: "Stopping...";
                         clicked => { AppLogic.stop-box(); }
                     }
                 }
@@ -521,14 +459,18 @@ export component HomeTab inherits VerticalLayout {
                 if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
                     text: "Save Custom Image";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "bake-image";
+                    loading-text: "Saving Image...";
                     clicked => { AppLogic.bake-gcp-image(); }
                 }
 
                 ActionButton {
                     text: "Delete VM";
                     variant: "danger";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && !AppState.vm-missing;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "delete-vm";
+                    loading-text: "Deleting...";
                     clicked => { AppState.confirm-destroy-open = true; }
                 }
             }
@@ -590,7 +532,9 @@ export component HomeTab inherits VerticalLayout {
                     text: "Play Own PC";
                     variant: "primary";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "play-own-pc";
+                    loading-text: "Launching...";
                     clicked => { AppLogic.play-own-pc(); }
                 }
                 ActionButton {
@@ -680,14 +624,18 @@ export component HomeTab inherits VerticalLayout {
                 text: "Pair Moonlight";
                 variant: "primary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
+                enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.pair-pin != "";
+                loading: AppState.vm-action-busy && AppState.active-action-kind == "pair-sunshine";
+                loading-text: "Pairing...";
                 clicked => { AppLogic.pair-sunshine(AppState.pair-pin); }
             }
 
             ActionButton {
-                text: AppState.checking-bootstrap ? "Checking..." : "Check Bootstrap";
+                text: "Check Bootstrap";
                 compact: true;
-                enabled: !AppState.busy && !AppState.checking-bootstrap && AppState.backend-ok;
+                enabled: !AppState.checking-bootstrap && AppState.backend-ok;
+                loading: AppState.checking-bootstrap;
+                loading-text: "Checking...";
                 clicked => { AppLogic.check-bootstrap(); }
             }
         }

@@ -168,27 +168,34 @@ component FocusRing inherits Rectangle {
 
 export component ActionButton inherits Rectangle {
     in property <string> text;
-    in property <string> accessible-name: root.text;
-    in property <string> variant: "secondary"; // "primary" | "success" | "danger" | "secondary" | "ghost"
+    in property <string> accessible-name: root.display-text;
+    in property <string> variant: "secondary"; // "primary" | "success" | "warning" | "danger" | "secondary" | "ghost"
     in property <bool> enabled: true;
+    in property <bool> loading: false;
+    in property <string> loading-text: "Working...";
     in property <bool> compact: false;
     out property <bool> has-hover: ta.has-hover;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
+    property <bool> is-interactive: root.enabled && !root.loading;
+    property <string> display-text: root.loading
+        ? (root.loading-text != "" ? root.loading-text : root.text)
+        : root.text;
+
     forward-focus: fs;
 
     public function focus-button() {
-        if (root.enabled) {
+        if (root.is-interactive) {
             fs.focus();
         }
     }
 
     accessible-role: button;
     accessible-label: root.accessible-name;
-    accessible-enabled: root.enabled;
+    accessible-enabled: root.is-interactive;
     accessible-action-default => {
-        if (root.enabled) {
+        if (root.is-interactive) {
             root.clicked();
         }
     }
@@ -196,6 +203,7 @@ export component ActionButton inherits Rectangle {
     property <color> base-bg:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber-soft
         : root.variant == "danger" ? Theme.accent-red-soft
         : root.variant == "ghost" ? transparent
         : Theme.bg-card-alt;
@@ -203,6 +211,7 @@ export component ActionButton inherits Rectangle {
     property <color> hover-bg:
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
+        : root.variant == "warning" ? Theme.accent-amber-soft.brighter(0.2)
         : root.variant == "danger" ? Theme.danger-hover-bg
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
@@ -210,34 +219,37 @@ export component ActionButton inherits Rectangle {
     property <color> border-col:
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : root.variant == "ghost" ? transparent
         : Theme.border-strong;
 
     property <color> label-col:
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
+        : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
         : Theme.text-primary;
 
-    background: !root.enabled ? Theme.bg-input
+    background: root.loading ? root.base-bg
+        : !root.enabled ? Theme.bg-input
         : ta.pressed ? root.base-bg.darker(0.15)
         : ta.has-hover ? root.hover-bg
         : root.base-bg;
-    border-color: !root.enabled ? Theme.border-subtle : root.border-col;
+    border-color: root.loading ? root.border-col : (!root.enabled ? Theme.border-subtle : root.border-col);
     border-width: root.variant == "ghost" ? 0px : 1px;
     height: root.compact ? 32px : 36px;
     vertical-stretch: 0;
     border-radius: Theme.radius-sm;
-    opacity: root.enabled ? 1.0 : 0.48;
+    opacity: root.loading ? 0.92 : (root.enabled ? 1.0 : 0.48);
 
     animate background { duration: 150ms; easing: ease-out; }
 
     fs := FocusScope {
         x: 0px;
         width: 0px;
-        enabled: root.enabled;
+        enabled: root.is-interactive;
         key-pressed(event) => {
-            if (root.enabled && (event.text == Key.Return || event.text == Key.Space)) {
+            if (root.is-interactive && (event.text == Key.Return || event.text == Key.Space)) {
                 root.clicked();
                 return accept;
             }
@@ -246,12 +258,12 @@ export component ActionButton inherits Rectangle {
     }
 
     FocusRing {
-        active: fs.has-focus && root.enabled;
+        active: fs.has-focus && root.is-interactive;
         radius: root.border-radius;
     }
     ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.is-interactive;
+        mouse-cursor: root.is-interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 
@@ -260,14 +272,24 @@ export component ActionButton inherits Rectangle {
         padding-right: root.compact ? 11px : 14px;
         padding-top: root.compact ? 4px : 6px;
         padding-bottom: root.compact ? 4px : 6px;
+        spacing: 6px;
         alignment: center;
+
+        if root.loading : Text {
+            accessible-role: none;
+            text: "↻";
+            color: root.label-col;
+            font-size: root.compact ? Theme.font-xs : Theme.font-sm;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
 
         Text {
             accessible-role: none;
-            text: root.text;
-            color: !root.enabled ? Theme.text-muted : root.label-col;
+            text: root.display-text;
+            color: root.loading ? root.label-col : (!root.enabled ? Theme.text-muted : root.label-col);
             font-size: root.compact ? Theme.font-xs : Theme.font-sm;
-            font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "danger") ? 700 : 600;
+            font-weight: (root.variant == "success" || root.variant == "primary" || root.variant == "warning" || root.variant == "danger") ? 700 : 600;
             vertical-alignment: center;
             horizontal-alignment: center;
         }

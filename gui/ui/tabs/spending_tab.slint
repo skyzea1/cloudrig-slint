@@ -201,9 +201,11 @@ export component SpendingTab inherits VerticalLayout {
 
                     if vm.running : ActionButton {
                         text: "Stop";
-                        variant: "danger";
+                        variant: "warning";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                        loading-text: "Stopping...";
                         clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
                     }
                 }
@@ -281,6 +283,8 @@ export component SpendingTab inherits VerticalLayout {
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-spend && AppState.backend-ok;
+                    loading: AppState.checking-spend;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.refresh-aws-spend(); }
                 }
                 if AppState.aws-billing-url != "" : ActionButton {
@@ -341,7 +345,9 @@ export component SpendingTab inherits VerticalLayout {
             if AppState.provider-index == 0 : ActionButton {
                 text: "Create Snapshot Now";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                loading: AppState.vm-action-busy && AppState.active-action-kind == "create-snapshot";
+                loading-text: "Creating...";
                 clicked => { AppLogic.create-gcp-snapshot(); }
             }
         }

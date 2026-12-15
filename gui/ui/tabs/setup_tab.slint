@@ -124,7 +124,7 @@ export component SetupTab inherits VerticalLayout {
                             : (d.broken ? "Reinstall" : "Install (winget)");
                         variant: d.broken ? "primary" : "secondary";
                         compact: true;
-                        enabled: !AppState.busy && !AppState.dep-installing;
+                        enabled: !AppState.dep-installing;
                         clicked => { AppLogic.install-dep(d.winget-id, d.name, d.broken); }
                     }
                 }
@@ -262,13 +262,15 @@ export component SetupTab inherits VerticalLayout {
             ActionButton {
                 text: "Save & Sync Cloud";
                 variant: "success";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config && !AppState.cloud-sync-busy;
+                loading: AppState.saving-config || AppState.cloud-sync-busy;
+                loading-text: AppState.saving-config ? "Saving..." : "Syncing...";
                 clicked => { AppLogic.save-and-sync-cloud(); }
             }
             if AppState.has-unsaved-changes : ActionButton {
                 text: "Discard";
                 variant: "secondary";
-                enabled: !AppState.busy;
+                enabled: !AppState.saving-config;
                 clicked => { AppLogic.discard-unsaved-changes(); }
             }
         }
