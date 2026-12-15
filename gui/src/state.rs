@@ -128,6 +128,8 @@ pub struct SnapshotInfo {
     #[serde(default)]
     pub disk_size_gb: String,
     #[serde(default)]
+    pub storage_mb: i64,
+    #[serde(default)]
     pub created_at: String,
 }
 
@@ -261,6 +263,8 @@ pub struct GcpDiscovery {
     pub schedules: Vec<ScheduleInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
 }
@@ -305,6 +309,8 @@ pub struct AwsDiscovery {
     pub disks: Vec<AwsDiskInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
 }
@@ -357,7 +363,42 @@ pub struct AwsSpendReport {
     #[serde(default)]
     pub fx_rate: f64,
     #[serde(default)]
+    pub fx_fallback: bool,
+    #[serde(default)]
     pub available: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub console_url: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GcpSpendReport {
+    #[serde(default)]
+    pub period_start: String,
+    #[serde(default)]
+    pub period_end: String,
+    #[serde(default)]
+    pub total_usd: f64,
+    #[serde(default)]
+    pub total_myr: f64,
+    #[serde(default)]
+    pub compute_usd: f64,
+    #[serde(default)]
+    pub storage_usd: f64,
+    #[serde(default)]
+    pub monthly_storage_burn_usd: f64,
+    #[serde(default)]
+    pub fx_rate: f64,
+    #[serde(default)]
+    pub fx_fallback: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub estimated: bool,
+    #[serde(default)]
+    pub session_count: i32,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -493,6 +534,8 @@ pub enum BackendEvent {
     },
     AwsSpendLoaded(AwsSpendReport),
     AwsSpendError(String),
+    GcpSpendLoaded(GcpSpendReport),
+    GcpSpendError(String),
     LatencyLoaded(LatencyReport),
     LatencyError(String),
     UpdateChecked(UpdateInfo),

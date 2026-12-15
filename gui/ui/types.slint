@@ -110,6 +110,10 @@ export global AppState {
     in-out property <bool> confirm-destroy-open: false;
     in-out property <bool> destroy-include-resources: false;
 
+    // Budget cap override confirmation modal
+    in-out property <bool> budget-override-modal-open: false;
+    in-out property <string> budget-override-message: "";
+
     // Top-bar update badge
     in-out property <bool> update-available: false;
     in-out property <string> latest-version: "";
@@ -229,6 +233,9 @@ export global AppState {
     in-out property <bool> auto-stop-on-exit: true;
     in-out property <string> game-idle-min: "15";
     in-out property <string> game-max-session-hours: "6";
+    in-out property <string> monthly-budget-usd: "0";
+    in-out property <string> session-budget-usd: "0";
+    in-out property <string> budget-alert-pct: "80";
     in-out property <string> gcp-daily-stop-cron: "0 4 * * *";
     in-out property <string> gcp-timezone: "Asia/Kuala_Lumpur";
     in-out property <string> aws-daily-stop-cron: "0 4 * * *";
@@ -239,6 +246,9 @@ export global AppState {
     in-out property <string> schedule-preview: "Schedule preview: Stops your GCP VM every day at 4:00 AM (Asia/Kuala_Lumpur).";
     in-out property <string> safety-idle-error: "";
     in-out property <string> safety-max-session-error: "";
+    in-out property <string> safety-monthly-budget-error: "";
+    in-out property <string> safety-session-budget-error: "";
+    in-out property <string> safety-budget-alert-error: "";
     in-out property <string> safety-cron-error: "";
     in-out property <string> safety-timezone-error: "";
     in-out property <bool> safety-has-errors: false;
@@ -262,6 +272,7 @@ export global AppState {
     in-out property <string> monthly-egress-sub: "9.0 GB/hr (389 GB/mo @ 20 Mbps)";
     in-out property <string> monthly-total-text: "RM 87.76 ($19.72)";
     in-out property <string> fx-rate-sub: "FX: 1 USD = RM 4.45";
+    in-out property <bool> fx-is-fallback: false;
     in-out property <string> egress-tip: "GCP Standard Network Tier includes 200 GiB/month free internet egress (then ~$0.085/GB). Lower Moonlight bitrate in Config to stay inside the free tier.";
 
     in-out property <bool> has-aws-spend: false;
@@ -270,6 +281,22 @@ export global AppState {
     in-out property <string> aws-spend-period: "";
     in-out property <string> aws-spend-note: "";
     in-out property <string> aws-billing-url: "";
+
+    in-out property <bool> has-gcp-spend: false;
+    in-out property <string> gcp-spend-total: "";
+    in-out property <string> gcp-spend-period: "";
+    in-out property <string> gcp-spend-breakdown: "";
+    in-out property <string> gcp-spend-note: "";
+    in-out property <string> gcp-billing-url: "https://console.cloud.google.com/billing";
+
+    in-out property <bool> has-monthly-budget: false;
+    in-out property <float> budget-progress: 0.0;
+    in-out property <int> budget-percent: 0;
+    in-out property <string> budget-progress-text: "";
+    in-out property <string> budget-progress-level: "ok"; // "ok" | "warn" | "error"
+
+    in-out property <string> storage-burn-total-text: "";
+    in-out property <string> storage-burn-detail-text: "";
 
     in-out property <[DiskRow]> disk-rows: [];
     in-out property <[SnapshotRow]> snapshot-rows: [];
@@ -337,6 +364,8 @@ export global AppLogic {
     callback stop-box();
     callback create-box();
     callback confirm-destroy-box(bool);
+    callback confirm-budget-override();
+    callback cancel-budget-override();
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
     callback play-own-pc();
@@ -381,6 +410,8 @@ export global AppLogic {
     callback set-hours-per-week(float);
     callback refresh-aws-spend();
     callback open-aws-billing();
+    callback refresh-gcp-spend();
+    callback open-gcp-billing();
     callback create-gcp-snapshot();
 
     // Config & Wizard actions

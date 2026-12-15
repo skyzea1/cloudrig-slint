@@ -21,6 +21,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -75,6 +76,7 @@ type DiscoveryResult struct {
 	Firewalls   []FirewallInfo  `json:"firewalls"`
 	Schedules   []ScheduleInfo  `json:"schedules"`
 	USDToMYR    float64         `json:"usd_to_myr,omitempty"`
+	FXFallback  bool            `json:"fx_fallback,omitempty"`
 	LivePricing bool            `json:"live_pricing,omitempty"`
 	Warnings    []string        `json:"warnings,omitempty"`
 }
@@ -117,16 +119,17 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	// Fetch FX rate concurrently while obtaining the OAuth2 access token.
 	var (
-		fxRate float64
-		tok    string
-		tokExp time.Time
-		tokErr error
-		initWG sync.WaitGroup
+		fxRate     float64
+		fxFallback bool
+		tok        string
+		tokExp     time.Time
+		tokErr     error
+		initWG     sync.WaitGroup
 	)
 	initWG.Add(2)
 	go func() {
 		defer initWG.Done()
-		fxRate = fx.FetchUSDToMYR(ctx, httpClient)
+		fxRate, fxFallback = fx.FetchUSDToMYRWithStatus(ctx, httpClient)
 	}()
 	go func() {
 		defer initWG.Done()
@@ -134,6 +137,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	initWG.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 
 	if tokErr != nil {
 		res.Warnings = append(res.Warnings, tokErr.Error())
@@ -342,6 +346,23 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		}
 		if snapsErr == nil {
 			res.Snapshots = snaps
+		}
+		if disksErr == nil || snapsErr == nil {
+			diskUsages := make([]ledger.DiskUsage, 0, len(res.Disks))
+			for _, d := range res.Disks {
+				diskUsages = append(diskUsages, ledger.DiskUsage{
+					SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+					DiskType: d.Type,
+				})
+			}
+			snapUsages := make([]ledger.SnapshotUsage, 0, len(res.Snapshots))
+			for _, s := range res.Snapshots {
+				snapUsages = append(snapUsages, ledger.SnapshotUsage{
+					StorageMB:  s.StorageMB,
+					DiskSizeGB: ledger.ParseSizeGB(s.DiskSizeGB),
+				})
+			}
+			ledger.UpdateStorageBestEffort("gcp", diskUsages, snapUsages, time.Now().UTC())
 		}
 		res.Firewalls = firewalls
 		res.Schedules = schedules

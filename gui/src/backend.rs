@@ -1354,6 +1354,7 @@ enum JsonFetchErrorPolicy {
         generation: u64,
     },
     AwsSpend,
+    GcpSpend,
     Bootstrap,
     Latency,
     Silent,
@@ -1416,6 +1417,11 @@ fn dispatch_json_result<T, F>(
                         "Could not parse AWS spend JSON: {e}"
                     )));
                 }
+                JsonFetchErrorPolicy::GcpSpend => {
+                    let _ = tx.send(BackendEvent::GcpSpendError(format!(
+                        "Could not parse GCP spend JSON: {e}"
+                    )));
+                }
                 JsonFetchErrorPolicy::Bootstrap => {
                     let _ = tx.send(BackendEvent::BootstrapError(format!(
                         "Could not parse bootstrap status: {e}"
@@ -1469,6 +1475,9 @@ fn dispatch_json_result<T, F>(
             }
             JsonFetchErrorPolicy::AwsSpend => {
                 let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
+            }
+            JsonFetchErrorPolicy::GcpSpend => {
+                let _ = tx.send(BackendEvent::GcpSpendError(clean_log_message(&e)));
             }
             JsonFetchErrorPolicy::Bootstrap => {
                 let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
@@ -1572,6 +1581,16 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
         ["aws", "spend", "--json"],
         BackendEvent::AwsSpendLoaded,
         JsonFetchErrorPolicy::AwsSpend,
+    );
+}
+
+pub fn fetch_gcp_spend(tx: Sender<BackendEvent>) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["gcp", "spend", "--json"],
+        BackendEvent::GcpSpendLoaded,
+        JsonFetchErrorPolicy::GcpSpend,
     );
 }
 

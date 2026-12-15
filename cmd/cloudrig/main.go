@@ -18,12 +18,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/contract"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/latency"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -424,11 +426,12 @@ func extractSerialBootstrapLines(raw string) (bool, []string) {
 }
 
 type targetFlags struct {
-	Name       string
-	Zone       string
-	InstanceID string
-	ImageName  string
-	IncludeAll bool
+	Name           string
+	Zone           string
+	InstanceID     string
+	ImageName      string
+	IncludeAll     bool
+	OverrideBudget bool
 }
 
 func parseTargetFlags(args []string) targetFlags {
@@ -457,6 +460,8 @@ func parseTargetFlags(args []string) targetFlags {
 			}
 		case "--include-disks", "--all", "--purge":
 			f.IncludeAll = true
+		case "--override-budget":
+			f.OverrideBudget = true
 		}
 	}
 	return f
@@ -735,6 +740,14 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		fmt.Printf("GCP Projects: %d | Zones: %d | VMs: %d | Disks: %d | Snapshots: %d\n",
 			len(disc.Projects), len(disc.Zones), len(disc.Instances), len(disc.Disks), len(disc.Snapshots))
 		return 0
+	case "spend":
+		rep := ledger.BuildSpendReport(ctx, env, "gcp", time.Now().UTC())
+		if out.JSON {
+			return printJSONOrFail(out, rep)
+		}
+		fmt.Printf("GCP Estimated Month-to-Date Spend (%s .. %s): $%.2f (~RM %.2f) [Compute: $%.2f, Storage MTD: $%.2f, Ongoing Storage: $%.2f/mo]\n",
+			rep.PeriodStart, rep.PeriodEnd, rep.TotalUSD, rep.TotalMYR, rep.ComputeUSD, rep.StorageUSD, rep.MonthlyStorageBurnUSD)
+		return 0
 	case "machines":
 		disc := gcp.Discover(ctx, env)
 		if out.JSON {
@@ -883,6 +896,10 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		startedVM := false
 		if st.Status != "RUNNING" {
+			if err := checkMonthlyBudgetBeforeLaunch(env, out, "gcp", flags.OverrideBudget, time.Now().UTC()); err != nil {
+				out.Die(err.Error())
+				return 1
+			}
 			out.Step("vm-start", fmt.Sprintf("Starting GCP VM %s in %s...", targetName, cmp.Or(c.Zone, st.Zone)))
 			if err := c.StartInstance(ctx, targetName); err != nil {
 				if sub == "open" && ctx.Err() != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1" {
@@ -895,6 +912,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				return 1
 			}
 			startedVM = true
+			ledger.RecordStartBestEffort("gcp", targetName, cmp.Or(c.Zone, st.Zone), "", st.MachineType, st.EstHourlyUSD, time.Now().UTC())
 			out.OK("vm-start", fmt.Sprintf("GCP VM %s is running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
 		} else {
 			out.OK("vm-start", fmt.Sprintf("GCP VM %s is already running in %s", targetName, cmp.Or(c.Zone, st.Zone)))
@@ -931,8 +949,14 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
-				return c.StopInstance(stopCtx, targetName)
+			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, st.EstHourlyUSD, refreshIP, func(stopCtx context.Context) error {
+				err := c.StopInstance(stopCtx, targetName)
+				if err == nil {
+					ledger.RecordStopBestEffort("gcp", targetName, "", time.Now().UTC(), "auto-stop")
+				}
+				return err
+			}, func(reason string) {
+				ledger.RecordStopBestEffort("gcp", targetName, "", time.Now().UTC(), reason)
 			})
 		}
 		return 0
@@ -965,6 +989,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(err)
 			return 1
 		}
+		ledger.RecordStopBestEffort("gcp", targetName, "", time.Now().UTC(), "manual-stop")
 		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped in %s", targetName, c.Zone))
 		return 0
 	case "destroy", "delete":
@@ -1357,6 +1382,10 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		startedVM := false
 		if st.Status != "RUNNING" {
+			if err := checkMonthlyBudgetBeforeLaunch(env, out, "aws", flags.OverrideBudget, time.Now().UTC()); err != nil {
+				out.Die(err.Error())
+				return 1
+			}
 			out.Step("vm-start", fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
 			if flags.InstanceID != "" {
 				err = aws.StartInstanceByID(ctx, region, flags.InstanceID)
@@ -1374,6 +1403,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				return 1
 			}
 			startedVM = true
+			ledger.RecordStartBestEffort("aws", st.Name, region, cmp.Or(flags.InstanceID, st.InstanceID), st.MachineType, st.EstHourlyUSD, time.Now().UTC())
 			out.OK("vm-start", fmt.Sprintf("%s is running", vmLabel))
 		} else {
 			out.OK("vm-start", fmt.Sprintf("%s is already running", vmLabel))
@@ -1426,7 +1456,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
+			stopAWSWithLedger := func(stopCtx context.Context) error {
+				err := stopAWS(stopCtx)
+				if err == nil {
+					ledger.RecordStopBestEffort("aws", st.Name, cmp.Or(flags.InstanceID, st.InstanceID), time.Now().UTC(), "auto-stop")
+				}
+				return err
+			}
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, st.EstHourlyUSD, refreshIP, stopAWSWithLedger, func(reason string) {
+				ledger.RecordStopBestEffort("aws", st.Name, cmp.Or(flags.InstanceID, st.InstanceID), time.Now().UTC(), reason)
+			})
 		}
 		return 0
 	case "stop":
@@ -1463,6 +1502,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(stopErr)
 			return 1
 		}
+		ledger.RecordStopBestEffort("aws", env.Get("AWS_INSTANCE_NAME"), strings.TrimSpace(instID), time.Now().UTC(), "manual-stop")
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":

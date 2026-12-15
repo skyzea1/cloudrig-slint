@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 )
 
 const awsSpotCacheTTL = time.Hour
@@ -53,16 +55,20 @@ type DiskInfo struct {
 
 // DiscoveryResult holds live AWS account metadata for GUI dropdown selectors.
 type DiscoveryResult struct {
-	Provider  string          `json:"provider"`
-	Regions   []string        `json:"regions"`
-	Presets   []MachineOption `json:"presets"`
-	Instances []VMInfo        `json:"instances"`
-	Disks     []DiskInfo      `json:"disks"`
-	USDToMYR  float64         `json:"usd_to_myr,omitempty"`
-	Warnings  []string        `json:"warnings,omitempty"`
+	Provider   string          `json:"provider"`
+	Regions    []string        `json:"regions"`
+	Presets    []MachineOption `json:"presets"`
+	Instances  []VMInfo        `json:"instances"`
+	Disks      []DiskInfo      `json:"disks"`
+	USDToMYR   float64         `json:"usd_to_myr,omitempty"`
+	FXFallback bool            `json:"fx_fallback,omitempty"`
+	Warnings   []string        `json:"warnings,omitempty"`
 }
 
-var fetchUSDToMYRFunc = fx.FetchUSDToMYR
+var (
+	fetchUSDToMYRFunc       func(context.Context, *http.Client) float64
+	fetchUSDToMYRStatusFunc = fx.FetchUSDToMYRWithStatus
+)
 
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
@@ -79,6 +85,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	var (
 		fxRate      float64
+		fxFallback  bool
 		rawReg      []byte
 		regErr      error
 		livePresets []MachineOption
@@ -90,7 +97,11 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		fxRate = fetchUSDToMYRFunc(ctx, nil)
+		if fetchUSDToMYRFunc != nil {
+			fxRate = fetchUSDToMYRFunc(ctx, nil)
+		} else {
+			fxRate, fxFallback = fetchUSDToMYRStatusFunc(ctx, nil)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -113,6 +124,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 
 	if regErr != nil {
 		res.Warnings = append(res.Warnings, regErr.Error())
@@ -144,6 +156,17 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}
 	res.Instances = instances
 	res.Disks = disks
+
+	if len(disks) > 0 {
+		usages := make([]ledger.DiskUsage, 0, len(disks))
+		for _, d := range disks {
+			usages = append(usages, ledger.DiskUsage{
+				SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+				DiskType: d.Type,
+			})
+		}
+		ledger.UpdateStorageBestEffort("aws", usages, nil, time.Now().UTC())
+	}
 
 	return res
 }

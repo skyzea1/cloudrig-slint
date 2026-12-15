@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -64,6 +65,11 @@ type openSessionConfig struct {
 	TailscaleKey  string
 	AutoStop      bool
 
+	HourlyUSD        float64
+	SessionBudgetUSD float64
+	BudgetAlertPct   float64
+	OnBudgetStop     func(reason string)
+
 	ResolveTailscaleIP func(ctx context.Context, hostname string) string
 	RefreshIP          func(ctx context.Context) (string, error)
 	ProbeTCP           func(ctx context.Context, host, port string, timeout time.Duration) bool
@@ -114,14 +120,55 @@ func (c *openSessionConfig) withDefaults() openSessionConfig {
 	return cfg
 }
 
+// checkMonthlyBudget evaluates month-to-date spend against MONTHLY_BUDGET_USD
+// and BUDGET_ALERT_PCT. It warns at the alert threshold and returns an error
+// blocking launch when the monthly cap is reached unless overrideBudget is true.
+func checkMonthlyBudget(out *output.Out, provider string, mtdSpend, monthlyCap, alertPct float64, overrideBudget bool) error {
+	if monthlyCap <= 0 {
+		return nil
+	}
+	prov := strings.ToUpper(strings.TrimSpace(provider))
+	if mtdSpend >= monthlyCap {
+		out.Warn(fmt.Sprintf("Monthly budget cap reached for %s: $%.2f spent vs $%.2f cap.", prov, mtdSpend, monthlyCap))
+		if overrideBudget {
+			out.Warn("Monthly budget override confirmed (--override-budget) — continuing launch.")
+			return nil
+		}
+		return fmt.Errorf("monthly budget cap reached ($%.2f / $%.2f for %s); pass --override-budget to launch anyway", mtdSpend, monthlyCap, prov)
+	}
+	if alertPct > 0 {
+		pct := (mtdSpend / monthlyCap) * 100.0
+		if pct >= alertPct {
+			out.Warn(fmt.Sprintf("Monthly budget alert for %s: $%.2f / $%.2f (%.0f%% of monthly cap).", prov, mtdSpend, monthlyCap, pct))
+		}
+	}
+	return nil
+}
+
+func checkMonthlyBudgetBeforeLaunch(env *config.Env, out *output.Out, provider string, overrideBudget bool, now time.Time) error {
+	monthlyCap := env.GetFloat("MONTHLY_BUDGET_USD", 0)
+	if monthlyCap <= 0 {
+		return nil
+	}
+	alertPct := env.GetFloat("BUDGET_ALERT_PCT", 80)
+	l, err := ledger.Load(ledger.DefaultPath())
+	if err != nil {
+		return nil
+	}
+	summary := l.MonthToDateSummary(provider, now)
+	return checkMonthlyBudget(out, provider, summary.TotalUSD, monthlyCap, alertPct, overrideBudget)
+}
+
 func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
 	out *output.Out,
 	vmLabel, fallbackIP string,
 	startedVM bool,
+	hourlyUSD float64,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
+	onBudgetStop func(reason string),
 ) int {
 	bootCfg := defaultBootWaitConfig(env)
 	return runOpenSession(ctx, out, openSessionConfig{
@@ -131,6 +178,10 @@ func openWithMoonlight(
 		TailscaleHost:    bootCfg.TailscaleHost,
 		TailscaleKey:     bootCfg.TailscaleAuthKey,
 		AutoStop:         env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
+		HourlyUSD:        hourlyUSD,
+		SessionBudgetUSD: env.GetFloat("SESSION_BUDGET_USD", 0),
+		BudgetAlertPct:   env.GetFloat("BUDGET_ALERT_PCT", 80),
+		OnBudgetStop:     onBudgetStop,
 		ReadinessTimeout: bootCfg.Timeout,
 		PollInterval:     bootCfg.PollInterval,
 		ProbeTimeout:     bootCfg.ProbeTimeout,
@@ -186,14 +237,79 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 	}
 
 	target := res.TargetHost
+	hasSessionCap := cfg.SessionBudgetUSD > 0 && cfg.HourlyUSD > 0
+	waitForExit := cfg.AutoStop || hasSessionCap
 	if cfg.AutoStop {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
+	} else if hasSessionCap {
+		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (session budget cap: $%.2f)", target, cfg.SessionBudgetUSD))
 	} else {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s", target))
 	}
 
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+
+	budgetStopCh := make(chan string, 1)
+	if hasSessionCap {
+		capDuration := time.Duration((cfg.SessionBudgetUSD / cfg.HourlyUSD) * float64(time.Hour))
+		if capDuration < time.Millisecond {
+			capDuration = time.Millisecond
+		}
+		go func() {
+			var alertTimer *time.Timer
+			if cfg.BudgetAlertPct > 0 && cfg.BudgetAlertPct < 100 {
+				alertDur := time.Duration(float64(capDuration) * (cfg.BudgetAlertPct / 100.0))
+				if alertDur > 0 && alertDur < capDuration {
+					alertTimer = time.NewTimer(alertDur)
+					defer alertTimer.Stop()
+					select {
+					case <-sessionCtx.Done():
+						return
+					case <-alertTimer.C:
+						out.Warn(fmt.Sprintf("Session budget alert: reached %.0f%% of $%.2f session cap for %s.", cfg.BudgetAlertPct, cfg.SessionBudgetUSD, cfg.VMLabel))
+					}
+					capDuration -= alertDur
+				}
+			}
+			capTimer := time.NewTimer(capDuration)
+			defer capTimer.Stop()
+			select {
+			case <-sessionCtx.Done():
+				return
+			case <-capTimer.C:
+				reason := fmt.Sprintf("Session budget cap reached ($%.2f) — auto-stopping %s to halt GPU billing...", cfg.SessionBudgetUSD, cfg.VMLabel)
+				select {
+				case budgetStopCh <- reason:
+				default:
+				}
+				cancelSession()
+			}
+		}()
+	}
+
 	startedAt := cfg.Now()
-	err = cfg.LaunchMoonlight(ctx, target, cfg.AutoStop)
+	err = cfg.LaunchMoonlight(sessionCtx, target, waitForExit)
+	cancelSession()
+
+	var budgetReason string
+	select {
+	case budgetReason = <-budgetStopCh:
+	default:
+	}
+
+	if budgetReason != "" {
+		out.Warn(budgetReason)
+		if cfg.StopVM != nil {
+			if stopErr := stopVMDetached(ctx, out, cfg.VMLabel, cfg.StopTimeout, budgetReason, cfg.StopVM); stopErr != nil {
+				return 1
+			}
+		}
+		if cfg.OnBudgetStop != nil {
+			cfg.OnBudgetStop(budgetReason)
+		}
+		return 0
+	}
 
 	var exitErr *stream.MoonlightExitError
 	isPostLaunchErr := errors.As(err, &exitErr)
