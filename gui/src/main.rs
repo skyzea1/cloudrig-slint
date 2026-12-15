@@ -247,4 +247,149 @@ mod a11y_tests {
             );
         });
     }
+
+    #[test]
+    fn semantic_wrappers_tab_headers_and_data_tables_smoke_and_keyboard() {
+        controller::run_on_slint_thread(|ui| {
+            let win = ui.window();
+            win.set_size(slint::LogicalSize::new(1160.0, 760.0));
+
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            let config_section_selected = Rc::new(Cell::new(-1));
+            let log_filter_selected = Rc::new(Cell::new(-1));
+            let active_vm_selected = Rc::new(RefCell::new(String::new()));
+
+            {
+                let config_section_selected = config_section_selected.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_request_config_section(move |idx| {
+                    config_section_selected.set(idx);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_config_section(idx);
+                    }
+                });
+            }
+            {
+                let log_filter_selected = log_filter_selected.clone();
+                let ui_weak = ui.as_weak();
+                logic.on_select_log_filter(move |idx| {
+                    log_filter_selected.set(idx);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.global::<AppState>().set_log_filter_index(idx);
+                    }
+                });
+            }
+            {
+                let active_vm_selected = active_vm_selected.clone();
+                logic.on_select_active_vm(move |name| {
+                    *active_vm_selected.borrow_mut() = name.to_string();
+                });
+            }
+
+            // Exercise NavItem accessible-badge states across Home, Setup, Config, and Logs
+            state.set_active_vm_count(2);
+            state.set_setup_incomplete(true);
+            state.set_gcp_dirty(true);
+            assert!(state.get_has_unsaved_changes());
+            state.set_log_error_count(1);
+            state.set_cloud_synced(true);
+            state.set_cloud_syncing(false);
+
+            // Populate SpendingTab Active VMs DataTable
+            let vms = slint::ModelRc::new(slint::VecModel::from(vec![
+                ActiveVmRow {
+                    name: "rig-l4-spot-01".into(),
+                    location: "asia-southeast1-b".into(),
+                    instance_id: "1001".into(),
+                    machine_type: "g2-standard-4".into(),
+                    status: "RUNNING".into(),
+                    running: true,
+                    ip: "100.64.0.10".into(),
+                    hourly_rate: "RM 1.15/hr".into(),
+                    selected: true,
+                },
+                ActiveVmRow {
+                    name: "rig-l4-spot-02".into(),
+                    location: "asia-southeast1-c".into(),
+                    instance_id: "1002".into(),
+                    machine_type: "g2-standard-4".into(),
+                    status: "TERMINATED".into(),
+                    running: false,
+                    ip: "".into(),
+                    hourly_rate: "RM 0.00/hr".into(),
+                    selected: false,
+                },
+            ]));
+            state.set_active_vms(vms);
+
+            // Populate SafetyTab Cloud Resource Inventory DataTable
+            let resources = slint::ModelRc::new(slint::VecModel::from(vec![
+                ResourceRow {
+                    kind: "Disk".into(),
+                    name: "rig-l4-spot-01".into(),
+                    detail: "200 GB pd-balanced · asia-southeast1-b".into(),
+                    status: "READY".into(),
+                    warn: false,
+                },
+                ResourceRow {
+                    kind: "Snapshot".into(),
+                    name: "rig-backup-01".into(),
+                    detail: "120 GB · asia-southeast1".into(),
+                    status: "BILLING".into(),
+                    warn: true,
+                },
+            ]));
+            state.set_resource_inventory(resources);
+
+            // Traverse all 7 tabs to ensure level-2 headers, SegmentedGroups, and DataTables mount cleanly
+            for tab in 0..=6 {
+                state.set_active_tab(tab);
+                if tab == 2 {
+                    state.set_machine_show_all(false);
+                    for step in 0..=3 {
+                        state.set_machine_wizard_step(step);
+                    }
+                    state.set_machine_show_all(true);
+                }
+            }
+
+            // Switch to ConfigTab (5) and verify keyboard activation inside its SegmentedGroup
+            state.set_active_tab(5);
+            state.set_config_section(0);
+            state.set_backend_ok(true);
+            state.set_busy(false);
+            let mut switched_config_section = false;
+            for _ in 0..30 {
+                send_key(win, Key::Tab);
+                send_key(win, Key::Return);
+                if config_section_selected.get() == 1 {
+                    switched_config_section = true;
+                    break;
+                }
+            }
+            assert!(
+                switched_config_section,
+                "Tools & Updates SegmentedOption inside ConfigTab SegmentedGroup should activate via keyboard"
+            );
+
+            // Switch to LogsTab (6) and verify error pluralization state
+            state.set_active_tab(6);
+            state.set_log_error_count(3);
+            let mut selected_filter = false;
+            for _ in 0..30 {
+                send_key(win, Key::Tab);
+                send_key(win, Key::Space);
+                if log_filter_selected.get() > 0 {
+                    selected_filter = true;
+                    break;
+                }
+            }
+            assert!(
+                selected_filter,
+                "Filter SegmentedOption inside LogsTab SegmentedGroup should activate via keyboard"
+            );
+        });
+    }
 }

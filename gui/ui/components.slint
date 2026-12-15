@@ -62,6 +62,8 @@ export component DataTable inherits Rectangle {
     in property <string> label;
     in property <string> description: "";
     in property <int> row-count: 0;
+    in property <length> table-padding: 8px;
+    in property <length> table-spacing: 4px;
 
     background: Theme.bg-input;
     border-color: Theme.border-subtle;
@@ -75,8 +77,8 @@ export component DataTable inherits Rectangle {
     accessible-item-count: root.row-count;
 
     VerticalLayout {
-        padding: 8px;
-        spacing: 4px;
+        padding: root.table-padding;
+        spacing: root.table-spacing;
         @children
     }
 }
@@ -89,11 +91,14 @@ export component DataTableRow inherits Rectangle {
     in property <length> row-spacing: 8px;
     in property <string> row-label;
     in property <string> row-description: "";
-
-    background: root.selected ? Theme.accent-green-soft
+    in property <color> row-background: root.selected ? Theme.accent-green-soft
         : (Math.mod(root.row-index, 2) == 1 ? Theme.bg-card : transparent);
-    border-color: root.selected ? Theme.accent-green : transparent;
-    border-width: root.selected ? 1px : 0px;
+    in property <color> row-border-color: root.selected ? Theme.accent-green : transparent;
+    in property <length> row-border-width: root.selected ? 1px : 0px;
+
+    background: root.row-background;
+    border-color: root.row-border-color;
+    border-width: root.row-border-width;
     border-radius: Theme.radius-sm;
     vertical-stretch: 0;
 
@@ -274,6 +279,30 @@ export component ActionButton inherits Rectangle {
     }
 }
 
+export component SegmentedGroup inherits Rectangle {
+    in property <string> label;
+    in property <string> description: "";
+    in property <length> group-padding: 3px;
+    in property <length> group-spacing: 4px;
+
+    height: 36px;
+    vertical-stretch: 0;
+    background: Theme.bg-input;
+    border-color: Theme.border-subtle;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+
+    accessible-role: groupbox;
+    accessible-label: root.label;
+    accessible-description: root.description;
+
+    HorizontalLayout {
+        padding: root.group-padding;
+        spacing: root.group-spacing;
+        @children
+    }
+}
+
 export component SegmentedOption inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
@@ -352,6 +381,7 @@ export component SegmentedOption inherits Rectangle {
 export component NavItem inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
+    in property <string> accessible-badge: root.badge;
     in property <bool> active: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
@@ -364,7 +394,7 @@ export component NavItem inherits Rectangle {
 
     accessible-role: tab;
     accessible-label: root.label;
-    accessible-description: root.badge;
+    accessible-description: root.accessible-badge;
     accessible-checked: root.active;
     accessible-item-selectable: true;
     accessible-item-selected: root.active;

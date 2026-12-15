@@ -12,7 +12,7 @@ import {
     ActiveVmRow,
     ResourceRow,
 } from "types.slint";
-import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
+import { ActionButton, NavItem, SectionHeading, SegmentedGroup, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
 import { SetupTab } from "tabs/setup_tab.slint";
 import { MachineTab } from "tabs/machine_tab.slint";
@@ -164,6 +164,14 @@ component UnsavedChangesModal inherits Rectangle {
 
 export component AppWindow inherits Window {
     in property <image> window-icon;
+    property <string> active-tab-name:
+        AppState.active-tab == 0 ? "Home"
+        : AppState.active-tab == 1 ? "Setup"
+        : AppState.active-tab == 2 ? "Machine"
+        : AppState.active-tab == 3 ? "Safety"
+        : AppState.active-tab == 4 ? "Spending"
+        : AppState.active-tab == 5 ? "Config"
+        : "Logs";
     function restore-focus-after-unsaved-modal() {
         if (AppState.active-tab == 0) {
             nav-home.focus-nav();
@@ -230,46 +238,57 @@ export component AppWindow inherits Window {
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
                 // Navigation Items
-                VerticalLayout {
-                    spacing: 4px;
-                    nav-home := NavItem {
-                        label: "Home";
-                        badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
-                        active: AppState.active-tab == 0;
-                        clicked => { AppLogic.request-tab-switch(0); }
-                    }
-                    nav-setup := NavItem {
-                        label: "Setup";
-                        badge: AppState.setup-incomplete ? "!" : "";
-                        active: AppState.active-tab == 1;
-                        clicked => { AppLogic.request-tab-switch(1); }
-                    }
-                    nav-machine := NavItem {
-                        label: "Machine";
-                        active: AppState.active-tab == 2;
-                        clicked => { AppLogic.request-tab-switch(2); }
-                    }
-                    nav-safety := NavItem {
-                        label: "Safety";
-                        active: AppState.active-tab == 3;
-                        clicked => { AppLogic.request-tab-switch(3); }
-                    }
-                    nav-spending := NavItem {
-                        label: "Spending";
-                        active: AppState.active-tab == 4;
-                        clicked => { AppLogic.request-tab-switch(4); }
-                    }
-                    nav-config := NavItem {
-                        label: "Config";
-                        badge: AppState.has-unsaved-changes ? "●" : "";
-                        active: AppState.active-tab == 5;
-                        clicked => { AppLogic.request-tab-switch(5); }
-                    }
-                    nav-logs := NavItem {
-                        label: "Logs";
-                        badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
-                        active: AppState.active-tab == 6;
-                        clicked => { AppLogic.request-tab-switch(6); }
+                Rectangle {
+                    background: transparent;
+                    vertical-stretch: 0;
+                    accessible-role: tab-list;
+                    accessible-label: "Primary navigation";
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        nav-home := NavItem {
+                            label: "Home";
+                            badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} LIVE" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "LIVE" : "");
+                            accessible-badge: AppState.active-vm-count > 1 ? "\{AppState.active-vm-count} live VMs" : ((AppState.vm-running || AppState.active-vm-count == 1) ? "1 live VM" : "");
+                            active: AppState.active-tab == 0;
+                            clicked => { AppLogic.request-tab-switch(0); }
+                        }
+                        nav-setup := NavItem {
+                            label: "Setup";
+                            badge: AppState.setup-incomplete ? "!" : "";
+                            accessible-badge: AppState.setup-incomplete ? "Setup incomplete" : "";
+                            active: AppState.active-tab == 1;
+                            clicked => { AppLogic.request-tab-switch(1); }
+                        }
+                        nav-machine := NavItem {
+                            label: "Machine";
+                            active: AppState.active-tab == 2;
+                            clicked => { AppLogic.request-tab-switch(2); }
+                        }
+                        nav-safety := NavItem {
+                            label: "Safety";
+                            active: AppState.active-tab == 3;
+                            clicked => { AppLogic.request-tab-switch(3); }
+                        }
+                        nav-spending := NavItem {
+                            label: "Spending";
+                            active: AppState.active-tab == 4;
+                            clicked => { AppLogic.request-tab-switch(4); }
+                        }
+                        nav-config := NavItem {
+                            label: "Config";
+                            badge: AppState.has-unsaved-changes ? "●" : "";
+                            accessible-badge: AppState.has-unsaved-changes ? "Unsaved changes" : "";
+                            active: AppState.active-tab == 5;
+                            clicked => { AppLogic.request-tab-switch(5); }
+                        }
+                        nav-logs := NavItem {
+                            label: "Logs";
+                            badge: AppState.log-error-count > 0 ? "\{AppState.log-error-count} ERR" : "";
+                            accessible-badge: AppState.log-error-count == 1 ? "1 error" : (AppState.log-error-count > 1 ? "\{AppState.log-error-count} errors" : "");
+                            active: AppState.active-tab == 6;
+                            clicked => { AppLogic.request-tab-switch(6); }
+                        }
                     }
                 }
 
@@ -350,26 +369,21 @@ export component AppWindow inherits Window {
                     alignment: space-between;
 
                     // Provider Switcher
-                    Rectangle {
-                        background: Theme.bg-input;
-                        border-color: Theme.border-subtle;
-                        border-width: 1px;
-                        border-radius: Theme.radius-sm;
+                    SegmentedGroup {
+                        label: "Cloud provider";
                         height: 36px;
+                        group-padding: 3px;
+                        group-spacing: 4px;
 
-                        HorizontalLayout {
-                            padding: 3px;
-                            spacing: 4px;
-                            SegmentedOption {
-                                text: "GCP Spot GPU";
-                                active: AppState.provider-index == 0;
-                                clicked => { AppLogic.select-provider(0); }
-                            }
-                            SegmentedOption {
-                                text: "AWS Spot GPU";
-                                active: AppState.provider-index == 1;
-                                clicked => { AppLogic.select-provider(1); }
-                            }
+                        SegmentedOption {
+                            text: "GCP Spot GPU";
+                            active: AppState.provider-index == 0;
+                            clicked => { AppLogic.select-provider(0); }
+                        }
+                        SegmentedOption {
+                            text: "AWS Spot GPU";
+                            active: AppState.provider-index == 1;
+                            clicked => { AppLogic.select-provider(1); }
                         }
                     }
 
@@ -391,26 +405,21 @@ export component AppWindow inherits Window {
                             clicked => { AppLogic.start-update(); }
                         }
 
-                        Rectangle {
-                            background: Theme.bg-input;
-                            border-color: Theme.border-subtle;
-                            border-width: 1px;
-                            border-radius: Theme.radius-sm;
+                        SegmentedGroup {
+                            label: "Display currency";
                             height: 36px;
+                            group-padding: 3px;
+                            group-spacing: 2px;
 
-                            HorizontalLayout {
-                                padding: 3px;
-                                spacing: 2px;
-                                SegmentedOption {
-                                    text: "RM";
-                                    active: AppState.currency-index == 0;
-                                    clicked => { AppLogic.select-currency(0); }
-                                }
-                                SegmentedOption {
-                                    text: "USD";
-                                    active: AppState.currency-index == 1;
-                                    clicked => { AppLogic.select-currency(1); }
-                                }
+                            SegmentedOption {
+                                text: "RM";
+                                active: AppState.currency-index == 0;
+                                clicked => { AppLogic.select-currency(0); }
+                            }
+                            SegmentedOption {
+                                text: "USD";
+                                active: AppState.currency-index == 1;
+                                clicked => { AppLogic.select-currency(1); }
                             }
                         }
 
@@ -504,35 +513,44 @@ export component AppWindow inherits Window {
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
-            // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
-            if AppState.active-tab != 6 : content-scroll := ScrollView {
+            // Active Tab Viewport
+            Rectangle {
                 vertical-stretch: 1;
                 horizontal-stretch: 1;
+                background: transparent;
+                accessible-role: tab-panel;
+                accessible-label: root.active-tab-name;
 
-                VerticalLayout {
-                    width: content-scroll.visible-width;
+                // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
+                if AppState.active-tab != 6 : content-scroll := ScrollView {
+                    width: 100%;
+                    height: 100%;
+
+                    VerticalLayout {
+                        width: content-scroll.visible-width;
+                        padding: Theme.space-lg;
+                        spacing: Theme.space-md;
+                        alignment: start;
+
+                        if AppState.active-tab == 0 : HomeTab { }
+                        if AppState.active-tab == 1 : SetupTab { }
+                        if AppState.active-tab == 2 : MachineTab { }
+                        if AppState.active-tab == 3 : SafetyTab { }
+                        if AppState.active-tab == 4 : SpendingTab { }
+                        if AppState.active-tab == 5 : ConfigTab { }
+                    }
+                }
+
+                // LogsTab bypasses outer ScrollView so it owns a single flexible ScrollView filling the viewport height
+                if AppState.active-tab == 6 : VerticalLayout {
+                    width: 100%;
+                    height: 100%;
                     padding: Theme.space-lg;
                     spacing: Theme.space-md;
-                    alignment: start;
 
-                    if AppState.active-tab == 0 : HomeTab { }
-                    if AppState.active-tab == 1 : SetupTab { }
-                    if AppState.active-tab == 2 : MachineTab { }
-                    if AppState.active-tab == 3 : SafetyTab { }
-                    if AppState.active-tab == 4 : SpendingTab { }
-                    if AppState.active-tab == 5 : ConfigTab { }
-                }
-            }
-
-            // LogsTab bypasses outer ScrollView so it owns a single flexible ScrollView filling the viewport height
-            if AppState.active-tab == 6 : VerticalLayout {
-                vertical-stretch: 1;
-                horizontal-stretch: 1;
-                padding: Theme.space-lg;
-                spacing: Theme.space-md;
-
-                LogsTab {
-                    vertical-stretch: 1;
+                    LogsTab {
+                        vertical-stretch: 1;
+                    }
                 }
             }
 

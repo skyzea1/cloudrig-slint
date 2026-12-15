@@ -1,38 +1,48 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedGroup, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
+
+    VerticalLayout {
+        spacing: 2px;
+        vertical-stretch: 0;
+
+        SectionHeading {
+            text: "Configuration";
+            level: 2;
+        }
+        Text {
+            text: "Manage cloud credentials, streaming parameters, and local tools.";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+        }
+    }
 
     // Sub-section segmented bar (fixed height so it never stretches vertically)
     HorizontalLayout {
         alignment: space-between;
         height: 40px;
 
-        Rectangle {
+        SegmentedGroup {
+            label: "Configuration section";
             height: 38px;
-            background: Theme.bg-card;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+            group-padding: 4px;
+            group-spacing: 4px;
 
-            HorizontalLayout {
-                padding: 4px;
-                spacing: 4px;
-
-                SegmentedOption {
-                    text: "Cloud & Streaming";
-                    active: AppState.config-section == 0;
-                    clicked => { AppLogic.request-config-section(0); }
-                }
-                SegmentedOption {
-                    text: "Tools & Updates";
-                    active: AppState.config-section == 1;
-                    clicked => { AppLogic.request-config-section(1); }
-                }
+            SegmentedOption {
+                text: "Cloud & Streaming";
+                active: AppState.config-section == 0;
+                clicked => { AppLogic.request-config-section(0); }
+            }
+            SegmentedOption {
+                text: "Tools & Updates";
+                active: AppState.config-section == 1;
+                clicked => { AppLogic.request-config-section(1); }
             }
         }
 

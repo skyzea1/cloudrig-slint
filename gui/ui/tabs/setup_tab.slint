@@ -6,6 +6,22 @@ export component SetupTab inherits VerticalLayout {
     spacing: Theme.space-md;
     alignment: start;
 
+    VerticalLayout {
+        spacing: 2px;
+        vertical-stretch: 0;
+
+        SectionHeading {
+            text: "First-Time Setup";
+            level: 2;
+        }
+        Text {
+            text: "Install local streaming tools and connect your cloud provider credentials.";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+        }
+    }
+
     // Step 1 — Install Local Tools (with embedded Windows dependency checklist & live readiness pill)
     Card {
         accessible-title: "Step 1 — Install Local Tools";

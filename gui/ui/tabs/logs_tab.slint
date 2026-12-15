@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { SectionHeading, ActionButton, SegmentedOption, StatusPill } from "../components.slint";
+import { SectionHeading, ActionButton, SegmentedGroup, SegmentedOption, StatusPill } from "../components.slint";
 
 export component LogsTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -79,38 +79,32 @@ export component LogsTab inherits VerticalLayout {
         spacing: Theme.space-sm;
         vertical-stretch: 0;
 
-        Rectangle {
+        SegmentedGroup {
+            label: "Log filter";
             height: 36px;
-            vertical-stretch: 0;
             background: Theme.bg-card;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+            group-padding: 3px;
+            group-spacing: 4px;
 
-            HorizontalLayout {
-                padding: 3px;
-                spacing: 4px;
-
-                SegmentedOption {
-                    text: "All";
-                    active: AppState.log-filter-index == 0;
-                    clicked => { AppLogic.select-log-filter(0); }
-                }
-                SegmentedOption {
-                    text: "Warn / Error";
-                    active: AppState.log-filter-index == 1;
-                    clicked => { AppLogic.select-log-filter(1); }
-                }
-                SegmentedOption {
-                    text: "UI & Config";
-                    active: AppState.log-filter-index == 2;
-                    clicked => { AppLogic.select-log-filter(2); }
-                }
-                SegmentedOption {
-                    text: "Backend CLI";
-                    active: AppState.log-filter-index == 3;
-                    clicked => { AppLogic.select-log-filter(3); }
-                }
+            SegmentedOption {
+                text: "All";
+                active: AppState.log-filter-index == 0;
+                clicked => { AppLogic.select-log-filter(0); }
+            }
+            SegmentedOption {
+                text: "Warn / Error";
+                active: AppState.log-filter-index == 1;
+                clicked => { AppLogic.select-log-filter(1); }
+            }
+            SegmentedOption {
+                text: "UI & Config";
+                active: AppState.log-filter-index == 2;
+                clicked => { AppLogic.select-log-filter(2); }
+            }
+            SegmentedOption {
+                text: "Backend CLI";
+                active: AppState.log-filter-index == 3;
+                clicked => { AppLogic.select-log-filter(3); }
             }
         }
 

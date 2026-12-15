@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedGroup, SegmentedOption, MetricTile, LabeledComboBox, LabeledLineEdit } from "../components.slint";
 
 export component MachineTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -32,68 +32,55 @@ export component MachineTab inherits VerticalLayout {
             }
 
             // View Mode Toggle: Step-by-Step vs Show All
-            Rectangle {
+            SegmentedGroup {
+                label: "Wizard view mode";
                 height: 36px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
+                group-padding: 3px;
+                group-spacing: 3px;
 
-                HorizontalLayout {
-                    padding: 3px;
-                    spacing: 3px;
-                    SegmentedOption {
-                        text: "Step-by-Step";
-                        active: !AppState.machine-show-all;
-                        clicked => { AppState.machine-show-all = false; }
-                    }
-                    SegmentedOption {
-                        text: "Show All";
-                        active: AppState.machine-show-all;
-                        clicked => { AppState.machine-show-all = true; }
-                    }
+                SegmentedOption {
+                    text: "Step-by-Step";
+                    active: !AppState.machine-show-all;
+                    clicked => { AppState.machine-show-all = false; }
+                }
+                SegmentedOption {
+                    text: "Show All";
+                    active: AppState.machine-show-all;
+                    clicked => { AppState.machine-show-all = true; }
                 }
             }
         }
 
         // 4-Stage Wizard Stepper Bar (clickable like GCP Compute Engine left-nav / stepper)
-        if !AppState.machine-show-all : Rectangle {
+        if !AppState.machine-show-all : SegmentedGroup {
+            label: "VM setup wizard steps";
             height: 40px;
-            vertical-stretch: 0;
-            background: Theme.bg-input;
-            border-color: Theme.border-subtle;
-            border-width: 1px;
-            border-radius: Theme.radius-sm;
+            group-padding: 4px;
+            group-spacing: 4px;
 
-            HorizontalLayout {
-                padding: 4px;
-                spacing: 4px;
-
-                SegmentedOption {
-                    horizontal-stretch: 1;
-                    text: "1. OS & Storage";
-                    active: AppState.machine-wizard-step == 0;
-                    clicked => { AppState.machine-wizard-step = 0; }
-                }
-                SegmentedOption {
-                    horizontal-stretch: 1;
-                    text: "2. Provisioning";
-                    active: AppState.machine-wizard-step == 1;
-                    clicked => { AppState.machine-wizard-step = 1; }
-                }
-                SegmentedOption {
-                    horizontal-stretch: 1;
-                    text: "3. Region & GPU";
-                    active: AppState.machine-wizard-step == 2;
-                    clicked => { AppState.machine-wizard-step = 2; }
-                }
-                SegmentedOption {
-                    horizontal-stretch: 1;
-                    text: "4. Review";
-                    active: AppState.machine-wizard-step == 3;
-                    clicked => { AppState.machine-wizard-step = 3; }
-                }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "1. OS & Storage";
+                active: AppState.machine-wizard-step == 0;
+                clicked => { AppState.machine-wizard-step = 0; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "2. Provisioning";
+                active: AppState.machine-wizard-step == 1;
+                clicked => { AppState.machine-wizard-step = 1; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "3. Region & GPU";
+                active: AppState.machine-wizard-step == 2;
+                clicked => { AppState.machine-wizard-step = 2; }
+            }
+            SegmentedOption {
+                horizontal-stretch: 1;
+                text: "4. Review";
+                active: AppState.machine-wizard-step == 3;
+                clicked => { AppState.machine-wizard-step = 3; }
             }
         }
 
@@ -214,29 +201,23 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            SegmentedGroup {
+                label: "Operating system mode";
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
+                group-padding: 4px;
+                group-spacing: 4px;
 
-                HorizontalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    SegmentedOption {
-                        text: "Linux (Ubuntu 22.04 + Steam)";
-                        active: AppState.vm-os-mode-index == 0;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => { AppLogic.select-vm-os-mode(0); }
-                    }
-                    SegmentedOption {
-                        text: "Windows 11 Pro (Automated Setup)";
-                        active: AppState.vm-os-mode-index == 1;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => { AppLogic.select-vm-os-mode(1); }
-                    }
+                SegmentedOption {
+                    text: "Linux (Ubuntu 22.04 + Steam)";
+                    active: AppState.vm-os-mode-index == 0;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.select-vm-os-mode(0); }
+                }
+                SegmentedOption {
+                    text: "Windows 11 Pro (Automated Setup)";
+                    active: AppState.vm-os-mode-index == 1;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.select-vm-os-mode(1); }
                 }
             }
         }
@@ -414,29 +395,23 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            SegmentedGroup {
+                label: "Provisioning model";
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
+                group-padding: 4px;
+                group-spacing: 4px;
 
-                HorizontalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    SegmentedOption {
-                        text: "Spot VM (60–90% cheaper)";
-                        active: AppState.use-spot;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => { AppLogic.toggle-spot(true); }
-                    }
-                    SegmentedOption {
-                        text: "Standard On-Demand";
-                        active: !AppState.use-spot;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => { AppLogic.toggle-spot(false); }
-                    }
+                SegmentedOption {
+                    text: "Spot VM (60–90% cheaper)";
+                    active: AppState.use-spot;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.toggle-spot(true); }
+                }
+                SegmentedOption {
+                    text: "Standard On-Demand";
+                    active: !AppState.use-spot;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.toggle-spot(false); }
                 }
             }
         }
@@ -455,34 +430,28 @@ export component MachineTab inherits VerticalLayout {
                 width: 110px;
             }
 
-            Rectangle {
+            SegmentedGroup {
+                label: "GCP network tier";
                 height: 38px;
-                vertical-stretch: 0;
-                background: Theme.bg-input;
-                border-color: Theme.border-subtle;
-                border-width: 1px;
-                border-radius: Theme.radius-sm;
+                group-padding: 4px;
+                group-spacing: 4px;
 
-                HorizontalLayout {
-                    padding: 4px;
-                    spacing: 4px;
-                    SegmentedOption {
-                        text: "STANDARD (200 GiB/mo free)";
-                        active: AppState.gcp-network-tier-index == 0;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 0;
-                            AppLogic.save-all-settings();
-                        }
+                SegmentedOption {
+                    text: "STANDARD (200 GiB/mo free)";
+                    active: AppState.gcp-network-tier-index == 0;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => {
+                        AppState.gcp-network-tier-index = 0;
+                        AppLogic.save-all-settings();
                     }
-                    SegmentedOption {
-                        text: "PREMIUM (Lowest latency)";
-                        active: AppState.gcp-network-tier-index == 1;
-                        enabled: !AppState.busy && AppState.backend-ok;
-                        clicked => {
-                            AppState.gcp-network-tier-index = 1;
-                            AppLogic.save-all-settings();
-                        }
+                }
+                SegmentedOption {
+                    text: "PREMIUM (Lowest latency)";
+                    active: AppState.gcp-network-tier-index == 1;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => {
+                        AppState.gcp-network-tier-index = 1;
+                        AppLogic.save-all-settings();
                     }
                 }
             }
@@ -727,32 +696,26 @@ export component MachineTab inherits VerticalLayout {
                     font-size: Theme.font-xs;
                     font-weight: 600;
                 }
-                Rectangle {
+                SegmentedGroup {
+                    label: "GPU vendor filter";
                     height: 36px;
-                    vertical-stretch: 0;
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-sm;
+                    group-padding: 3px;
+                    group-spacing: 3px;
 
-                    HorizontalLayout {
-                        padding: 3px;
-                        spacing: 3px;
-                        SegmentedOption {
-                            text: "All";
-                            active: AppState.gpu-filter-index == 0;
-                            clicked => { AppLogic.select-gpu-filter(0); }
-                        }
-                        SegmentedOption {
-                            text: "NVIDIA";
-                            active: AppState.gpu-filter-index == 1;
-                            clicked => { AppLogic.select-gpu-filter(1); }
-                        }
-                        SegmentedOption {
-                            text: "Other";
-                            active: AppState.gpu-filter-index == 2;
-                            clicked => { AppLogic.select-gpu-filter(2); }
-                        }
+                    SegmentedOption {
+                        text: "All";
+                        active: AppState.gpu-filter-index == 0;
+                        clicked => { AppLogic.select-gpu-filter(0); }
+                    }
+                    SegmentedOption {
+                        text: "NVIDIA";
+                        active: AppState.gpu-filter-index == 1;
+                        clicked => { AppLogic.select-gpu-filter(1); }
+                    }
+                    SegmentedOption {
+                        text: "Other";
+                        active: AppState.gpu-filter-index == 2;
+                        clicked => { AppLogic.select-gpu-filter(2); }
                     }
                 }
             }
