@@ -112,6 +112,7 @@ export global AppState {
 
     // Top-bar update badge
     in-out property <bool> update-available: false;
+    in-out property <bool> can-self-update: false;
     in-out property <string> latest-version: "";
     in-out property <string> update-status-text: "Checking for updates...";
     in-out property <string> update-status-level: "info"; // "ok" | "warn" | "error" | "info"

@@ -81,6 +81,7 @@ jobs:
       attestations: write
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
+      has_key: ${{ steps.signing_key.outputs.has_key }}
 
     steps:
       - name: Checkout repository
@@ -354,7 +355,9 @@ jobs:
           if ($env:HAS_SIGNING_KEY -eq 'true') {
             $lines += '- **Signed Checksums:** `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` (Ed25519)'
           } else {
-            $lines += '- **SHA-256 Checksums:** `SHA256SUMS.txt`'
+            $lines += '- **SHA-256 Checksums:** `SHA256SUMS.txt` (unsigned prerelease — no `SHA256SUMS.txt.sig`)'
+            $lines += ''
+            $lines += '> **Note:** This build was published without an Ed25519 release signature (`RELEASE_SIGNING_KEY` was not configured). Unsigned builds require manual installation from GitHub Releases and cannot self-update.'
           }
           $lines += ''
           $lines += '### Verification'
@@ -410,8 +413,8 @@ jobs:
           tag_name: ${{ needs.build-windows.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: CloudRig Slint ${{ needs.build-windows.outputs.tag }}
-          prerelease: false
-          make_latest: true
+          prerelease: ${{ needs.build-windows.outputs.has_key != 'true' }}
+          make_latest: ${{ needs.build-windows.outputs.has_key == 'true' }}
           body_path: release_notes.txt
           files: |
             release/cloudrig-setup-${{ needs.build-windows.outputs.tag }}.exe

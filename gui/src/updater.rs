@@ -237,6 +237,43 @@ pub fn release_public_key_bytes() -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+/// Returns a user-facing reason why verified 1-click self-update is unavailable,
+/// or `None` when both the embedded Ed25519 release public key and signed release
+/// assets (`asset_api_url`, `checksums_api_url`, `signature_api_url`) are present.
+pub fn self_update_unavailable_reason(info: &UpdateInfo) -> Option<String> {
+    self_update_unavailable_reason_with_key(info, release_public_key_bytes().is_ok())
+}
+
+/// Returns `true` when this binary has a valid embedded Ed25519 release public key
+/// and the release metadata includes the GUI asset, `SHA256SUMS.txt`, and `SHA256SUMS.txt.sig`.
+pub fn can_self_update(info: &UpdateInfo) -> bool {
+    self_update_unavailable_reason(info).is_none()
+}
+
+pub(crate) fn self_update_unavailable_reason_with_key(
+    info: &UpdateInfo,
+    has_embedded_pubkey: bool,
+) -> Option<String> {
+    if !has_embedded_pubkey {
+        return Some(
+            "This build does not include an embedded release signing key — download updates manually from GitHub Releases."
+                .to_string(),
+        );
+    }
+    if !info.has_self_update_assets() {
+        if info.asset_api_url.trim().is_empty() {
+            return Some(
+                "This release does not include a portable GUI executable — download updates manually from GitHub Releases."
+                    .to_string(),
+            );
+        }
+        return Some(format!(
+            "This release is missing {CHECKSUMS_ASSET_NAME} or {CHECKSUMS_SIG_ASSET_NAME} — download updates manually from GitHub Releases."
+        ));
+    }
+    None
+}
+
 /// Verifies an Ed25519 signature over `manifest_bytes` using `pubkey_bytes`.
 /// Accepts either a raw 64-byte signature or a 128-character hex-encoded signature.
 pub fn verify_manifest_signature(
@@ -1921,5 +1958,63 @@ mod tests {
         std::env::set_current_dir(&orig_cwd).expect("restore cwd");
         let _ = fs::remove_dir_all(&dir);
         res.expect("relative path test failed");
+    }
+
+    #[test]
+    fn self_update_requires_embedded_pubkey_and_signed_assets() {
+        let complete = UpdateInfo {
+            latest_version: "v0.9.8".to_string(),
+            update_available: true,
+            release_url: format!("{RELEASES_PAGE_URL}/tag/v0.9.8"),
+            asset_name: "cloudrig-slint-gui-v0.9.8.exe".to_string(),
+            asset_api_url: format!(
+                "https://api.github.com/repos/{GITHUB_REPO}/releases/assets/101"
+            ),
+            checksums_api_url: format!(
+                "https://api.github.com/repos/{GITHUB_REPO}/releases/assets/102"
+            ),
+            signature_api_url: format!(
+                "https://api.github.com/repos/{GITHUB_REPO}/releases/assets/103"
+            ),
+            ..Default::default()
+        };
+
+        assert!(complete.has_self_update_assets());
+        assert_eq!(
+            self_update_unavailable_reason_with_key(&complete, true),
+            None
+        );
+
+        let no_key_reason = self_update_unavailable_reason_with_key(&complete, false)
+            .expect("missing embedded key must block self-update");
+        assert!(no_key_reason.contains("signing key"));
+
+        if release_public_key_bytes().is_err() {
+            assert!(
+                !can_self_update(&complete),
+                "unsigned build without embedded pubkey must not allow self-update"
+            );
+        }
+
+        let mut missing_sig = complete.clone();
+        missing_sig.signature_api_url.clear();
+        assert!(!missing_sig.has_self_update_assets());
+        let sig_reason = self_update_unavailable_reason_with_key(&missing_sig, true)
+            .expect("missing signature_api_url must block self-update");
+        assert!(sig_reason.contains(CHECKSUMS_SIG_ASSET_NAME));
+
+        let mut missing_sums = complete.clone();
+        missing_sums.checksums_api_url.clear();
+        assert!(!missing_sums.has_self_update_assets());
+        let sums_reason = self_update_unavailable_reason_with_key(&missing_sums, true)
+            .expect("missing checksums_api_url must block self-update");
+        assert!(sums_reason.contains(CHECKSUMS_ASSET_NAME));
+
+        let mut missing_asset = complete;
+        missing_asset.asset_api_url.clear();
+        assert!(!missing_asset.has_self_update_assets());
+        let asset_reason = self_update_unavailable_reason_with_key(&missing_asset, true)
+            .expect("missing asset_api_url must block self-update");
+        assert!(asset_reason.contains("portable GUI executable"));
     }
 }

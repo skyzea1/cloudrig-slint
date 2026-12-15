@@ -740,8 +740,10 @@ export component ConfigTab inherits VerticalLayout {
                 ActionButton {
                     text: AppState.updating
                         ? "Downloading... \{AppState.update-progress-percent}%"
-                        : "Download, Update & Restart";
-                    variant: "success";
+                        : AppState.can-self-update
+                            ? "Download, Update & Restart"
+                            : "Open Release Page";
+                    variant: AppState.can-self-update ? "success" : "secondary";
                     enabled: !AppState.updating;
                     clicked => { AppLogic.start-update(); }
                 }

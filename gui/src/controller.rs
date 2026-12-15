@@ -3521,38 +3521,37 @@ impl AppController {
     }
 
     fn start_update(&mut self, ui: &AppWindow) {
+        self.start_update_with_opener(ui, backend::open_url);
+    }
+
+    fn start_update_with_opener<F>(&mut self, ui: &AppWindow, open_url: F)
+    where
+        F: FnOnce(&str),
+    {
         if self.updating {
             return;
         }
-        let Some((
-            asset_url,
-            asset_name,
-            checksums_url,
-            signature_url,
-            release_url,
-            latest_ver,
-            asset_size,
-        )) = self.update_info.as_ref().map(|info| {
-            (
-                info.asset_api_url.clone(),
-                info.asset_name.clone(),
-                info.checksums_api_url.clone(),
-                info.signature_api_url.clone(),
-                info.release_url.clone(),
-                info.latest_version.clone(),
-                info.asset_size,
-            )
-        })
-        else {
+        let Some(info) = self.update_info.clone() else {
             return;
         };
-        if asset_url.is_empty() {
-            let safe_url = if updater::validate_release_url(&release_url).is_ok() {
-                release_url.as_str()
+        if let Some(reason) = updater::self_update_unavailable_reason(&info) {
+            let safe_url = if updater::validate_release_url(&info.release_url).is_ok() {
+                info.release_url.as_str()
             } else {
                 updater::RELEASES_PAGE_URL
             };
-            backend::open_url(safe_url);
+            let state = ui.global::<AppState>();
+            let version_label = if info.latest_version.trim().is_empty() {
+                "latest"
+            } else {
+                info.latest_version.as_str()
+            };
+            state.set_banner_ok(true);
+            state.set_banner_text(
+                format!("Opening GitHub Releases for manual download ({version_label})...").into(),
+            );
+            self.push_ui_log(ui, "warn", format!("{reason} Opening {safe_url}"));
+            open_url(safe_url);
             return;
         }
         self.updating = true;
@@ -3560,7 +3559,7 @@ impl AppController {
         state.set_updating(true);
         state.set_update_progress(0.0);
         state.set_update_progress_percent(0);
-        let init_msg = format!("Downloading CloudRig {latest_ver}...");
+        let init_msg = format!("Downloading CloudRig {}...", info.latest_version);
         state.set_update_progress_text(init_msg.clone().into());
         state.set_banner_ok(true);
         state.set_banner_text(init_msg.into());
@@ -3568,16 +3567,19 @@ impl AppController {
         self.push_ui_log(
             ui,
             "ui",
-            format!("Starting verified update download for CloudRig {latest_ver}..."),
+            format!(
+                "Starting verified update download for CloudRig {}...",
+                info.latest_version
+            ),
         );
         updater::apply_update(
             self.tx.clone(),
-            asset_url,
-            asset_name,
-            checksums_url,
-            signature_url,
-            latest_ver,
-            asset_size,
+            info.asset_api_url,
+            info.asset_name,
+            info.checksums_api_url,
+            info.signature_api_url,
+            info.latest_version,
+            info.asset_size,
             token,
         );
     }
@@ -6279,7 +6281,10 @@ impl AppController {
         let Some(info) = &self.update_info else {
             return;
         };
+        let can_self_update =
+            info.update_available && info.error.is_none() && updater::can_self_update(info);
         state.set_update_available(info.update_available);
+        state.set_can_self_update(can_self_update);
         state.set_latest_version(info.latest_version.clone().into());
         state.set_release_notes(Self::format_release_notes(&info.release_notes).into());
 
@@ -6288,13 +6293,24 @@ impl AppController {
         } else if let Some(hint) = &info.private_hint {
             (hint.clone(), "warn", true)
         } else if info.update_available {
-            let mb = info.asset_size as f64 / (1024.0 * 1024.0);
-            let m = if info.asset_size > 0 {
-                format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
+            if let Some(reason) = updater::self_update_unavailable_reason(info) {
+                (
+                    format!(
+                        "Update available: {} — manual download required. {reason}",
+                        info.latest_version
+                    ),
+                    "warn",
+                    true,
+                )
             } else {
-                format!("Update available: {}", info.latest_version)
-            };
-            (m, "ok", true)
+                let mb = info.asset_size as f64 / (1024.0 * 1024.0);
+                let m = if info.asset_size > 0 {
+                    format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
+                } else {
+                    format!("Update available: {}", info.latest_version)
+                };
+                (m, "ok", true)
+            }
         } else {
             (
                 format!(
@@ -6485,7 +6501,7 @@ impl AppController {
                     ("--creds", 2usize),
                 ] {
                     let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
+                    if i + flen < len && bytes[i..i + flen].eq_ignore_ascii_case(flag.as_bytes()) {
                         let sep_start = i + flen;
                         let mut sep_end = sep_start;
                         if bytes[sep_start] == b'=' {
@@ -6530,7 +6546,7 @@ impl AppController {
             if at_word_boundary {
                 for &key in ENV_KEYS {
                     let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
+                    if i + klen < len && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes()) {
                         let val_start = i + klen;
                         let val_end = Self::consume_value_token(bytes, val_start);
                         if val_end > val_start {
@@ -10031,6 +10047,104 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn unsigned_or_incomplete_update_sets_manual_fallback_and_opens_validated_url() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let valid_release_url = format!("{}/tag/v0.9.8", updater::RELEASES_PAGE_URL);
+            let base_info = UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                release_url: valid_release_url.clone(),
+                asset_name: "cloudrig-slint-gui-v0.9.8.exe".into(),
+                asset_api_url: format!(
+                    "https://api.github.com/repos/{}/releases/assets/101",
+                    updater::GITHUB_REPO
+                ),
+                checksums_api_url: format!(
+                    "https://api.github.com/repos/{}/releases/assets/102",
+                    updater::GITHUB_REPO
+                ),
+                signature_api_url: format!(
+                    "https://api.github.com/repos/{}/releases/assets/103",
+                    updater::GITHUB_REPO
+                ),
+                ..Default::default()
+            };
+
+            // 1. Missing signature_api_url -> manual fallback to validated release URL
+            let mut missing_sig = base_info.clone();
+            missing_sig.signature_api_url.clear();
+            ctrl.update_info = Some(missing_sig);
+            ctrl.sync_update_ui(&ui);
+            assert!(state.get_update_available());
+            assert!(!state.get_can_self_update());
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+            assert!(state
+                .get_update_status_text()
+                .as_str()
+                .contains("manual download required"));
+
+            let mut opened = None;
+            ctrl.start_update_with_opener(&ui, |url| opened = Some(url.to_string()));
+            assert_eq!(opened.as_deref(), Some(valid_release_url.as_str()));
+            assert!(!ctrl.updating);
+            assert!(!state.get_updating());
+            assert!(ctrl
+                .logs
+                .collect_rows(0, true, 10)
+                .0
+                .iter()
+                .any(|entry| entry.level == "warn"
+                    && entry.text.as_str().contains(&valid_release_url)));
+
+            // 2. Missing checksums_api_url -> manual fallback to validated release URL
+            let mut missing_sums = base_info.clone();
+            missing_sums.checksums_api_url.clear();
+            ctrl.update_info = Some(missing_sums);
+            ctrl.sync_update_ui(&ui);
+            assert!(state.get_update_available());
+            assert!(!state.get_can_self_update());
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+
+            let mut opened = None;
+            ctrl.start_update_with_opener(&ui, |url| opened = Some(url.to_string()));
+            assert_eq!(opened.as_deref(), Some(valid_release_url.as_str()));
+            assert!(!ctrl.updating);
+            assert!(!state.get_updating());
+
+            // 3. Complete signed release on unsigned build (empty embedded pubkey) -> manual fallback
+            if updater::release_public_key_bytes().is_err() {
+                ctrl.update_info = Some(base_info.clone());
+                ctrl.sync_update_ui(&ui);
+                assert!(state.get_update_available());
+                assert!(!state.get_can_self_update());
+                assert_eq!(state.get_update_status_level().as_str(), "warn");
+
+                let mut opened = None;
+                ctrl.start_update_with_opener(&ui, |url| opened = Some(url.to_string()));
+                assert_eq!(opened.as_deref(), Some(valid_release_url.as_str()));
+                assert!(!ctrl.updating);
+                assert!(!state.get_updating());
+            }
+
+            // 4. Untrusted release_url -> falls back to RELEASES_PAGE_URL
+            let mut untrusted = base_info;
+            untrusted.signature_api_url.clear();
+            untrusted.release_url = "https://evil.example/cloudrig".into();
+            ctrl.update_info = Some(untrusted);
+            ctrl.sync_update_ui(&ui);
+            assert!(!state.get_can_self_update());
+
+            let mut opened = None;
+            ctrl.start_update_with_opener(&ui, |url| opened = Some(url.to_string()));
+            assert_eq!(opened.as_deref(), Some(updater::RELEASES_PAGE_URL));
+            assert!(!ctrl.updating);
+            assert!(!state.get_updating());
         });
     }
 }

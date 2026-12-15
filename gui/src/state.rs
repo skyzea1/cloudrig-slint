@@ -409,6 +409,17 @@ pub struct UpdateInfo {
     pub error: Option<String>,
 }
 
+impl UpdateInfo {
+    /// Returns `true` when the release metadata contains all assets required for
+    /// verified 1-click self-update (`asset_api_url`, `checksums_api_url`, and
+    /// `signature_api_url` are all non-empty).
+    pub fn has_self_update_assets(&self) -> bool {
+        !self.asset_api_url.trim().is_empty()
+            && !self.checksums_api_url.trim().is_empty()
+            && !self.signature_api_url.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NdjsonEvent {
     #[serde(default)]

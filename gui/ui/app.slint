@@ -383,8 +383,10 @@ export component AppWindow inherits Window {
                                 ? (AppState.update-progress-percent > 0
                                     ? "Updating \{AppState.update-progress-percent}%"
                                     : "Updating...")
-                                : "Update to \{AppState.latest-version}";
-                            variant: "success";
+                                : AppState.can-self-update
+                                    ? "Update to \{AppState.latest-version}"
+                                    : "Download \{AppState.latest-version}";
+                            variant: AppState.can-self-update ? "success" : "secondary";
                             height: 36px;
                             compact: true;
                             enabled: !AppState.updating;
