@@ -15,7 +15,7 @@ var (
 	reFlagSecret     = regexp.MustCompile(`(?i)(--(?:password|authkey|user-data)(?:=|[ \t]+))` + shellValuePattern)
 	reCredsFlag      = regexp.MustCompile(`(?i)(--creds(?:=|[ \t]+))(` + shellValuePattern + `)(?:[ \t]+` + shellValuePattern + `)?`)
 	reEnvSecret      = regexp.MustCompile(`(?i)\b((?:CLOUDRIG_TS_AUTH_KEY|CLOUDRIG_SUNSHINE_PASS|TAILSCALE_AUTH_KEY|SUNSHINE_PASS|WIN_PASSWORD|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_ACCESS_KEY_ID)=)` + shellValuePattern)
-	reAuthBearer     = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)[^\s'",;}\[\]()]+`)
+	reAuthBearer     = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|token)\s+)[^\s'",;}\[\]()]+`)
 	reAWSAccessKeyID = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)
 	reGoogleOAuth2   = regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]+`)
 	reTokenPrefix    = regexp.MustCompile(`\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|tskey-)[A-Za-z0-9_-]+`)

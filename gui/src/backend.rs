@@ -1623,6 +1623,10 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+fn config_list_args() -> &'static [&'static str] {
+    &["config", "list", "--json", "--reveal-secrets"]
+}
+
 pub fn fetch_config(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         if let Ok(path) = run_json_cmd(&["config", "path"]) {
@@ -1631,7 +1635,7 @@ pub fn fetch_config(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(&["config", "list", "--json"]);
+        let result = run_json_cmd(config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -3298,5 +3302,13 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn config_list_args_requests_revealed_secrets() {
+        assert_eq!(
+            config_list_args(),
+            &["config", "list", "--json", "--reveal-secrets"]
+        );
     }
 }

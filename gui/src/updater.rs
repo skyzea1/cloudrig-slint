@@ -1020,6 +1020,179 @@ fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_github_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn redact_authorization_headers(input: &str) -> String {
+    const HEADER: &str = "authorization:";
+    const SCHEMES: &[&str] = &["bearer", "basic", "token"];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_boundary = i == 0 || !is_github_token_char(bytes[i - 1]);
+        if at_word_boundary && starts_with_ignore_ascii_case(&input[i..], HEADER) {
+            out.push_str(&input[i..i + HEADER.len()]);
+            i += HEADER.len();
+
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+
+            for scheme in SCHEMES {
+                if starts_with_ignore_ascii_case(&input[i..], scheme)
+                    && i + scheme.len() < bytes.len()
+                    && matches!(bytes[i + scheme.len()], b' ' | b'\t')
+                {
+                    out.push_str(&input[i..i + scheme.len()]);
+                    i += scheme.len();
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+
+            let val_start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace() || ch == '"' || ch == '\'' {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > val_start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_github_tokens(input: &str) -> String {
+    const PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_boundary = i == 0 || !is_github_token_char(bytes[i - 1]);
+        if at_word_boundary {
+            let mut matched = false;
+            for prefix in PREFIXES {
+                if input[i..].starts_with(prefix) {
+                    let val_start = i + prefix.len();
+                    let mut end = val_start;
+                    while end < bytes.len() && is_github_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end > val_start {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_presigned_url_query_tokens(input: &str) -> String {
+    const PARAMS: &[&str] = &[
+        "token",
+        "access_token",
+        "jwt",
+        "sig",
+        "signature",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "auth",
+        "api_key",
+        "apikey",
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'?' | b'&') {
+            out.push(bytes[i] as char);
+            i += 1;
+            for param in PARAMS {
+                if starts_with_ignore_ascii_case(&input[i..], param)
+                    && i + param.len() < bytes.len()
+                    && bytes[i + param.len()] == b'='
+                {
+                    out.push_str(&input[i..i + param.len() + 1]);
+                    i += param.len() + 1;
+                    let val_start = i;
+                    while i < bytes.len() {
+                        let ch = input[i..].chars().next().unwrap();
+                        if ch.is_whitespace()
+                            || matches!(ch, '&' | '#' | '\'' | '"' | '>' | ')' | ']' | ',')
+                        {
+                            break;
+                        }
+                        i += ch.len_utf8();
+                    }
+                    if i > val_start {
+                        out.push_str("[REDACTED]");
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_curl_stderr(stderr: &str, active_token: &str) -> String {
+    let mut s = stderr.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+
+    let trimmed_token = active_token.trim();
+    if !trimmed_token.is_empty() {
+        s = s.replace(trimmed_token, "[REDACTED]");
+    }
+
+    s = redact_authorization_headers(&s);
+    s = redact_github_tokens(&s);
+    s = redact_presigned_url_query_tokens(&s);
+    s
+}
+
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
 /// is strictly scoped to `api.github.com`. Returns `Ok(None)` if the response was HTTP 200
 /// (body written to `dest_path`), or `Ok(Some(redirect_url))` if a validated HTTPS redirect
@@ -1039,7 +1212,8 @@ fn resolve_asset_download(
     if !out.status.success() {
         let _ = fs::remove_file(dest_path);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Asset request failed: {}", stderr.trim()));
+        let detail = redact_curl_stderr(&stderr, token);
+        return Err(format!("Asset request failed: {detail}"));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1094,7 +1268,8 @@ fn download_small_asset(
         if !out.status.success() {
             let _ = fs::remove_file(dest_path);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Asset download failed: {}", stderr.trim()));
+            let detail = redact_curl_stderr(&stderr, token);
+            return Err(format!("Asset download failed: {detail}"));
         }
     }
 
@@ -1246,7 +1421,7 @@ pub fn check_for_updates(
                     ));
                 } else if code.is_empty() || code == "000" || !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    let detail = err.trim();
+                    let detail = redact_curl_stderr(&err, &token);
                     info.error = Some(if detail.is_empty() {
                         "Could not reach GitHub API (check internet connection).".to_string()
                     } else {
@@ -1511,7 +1686,8 @@ pub fn apply_update(
                 .unwrap_or_default();
 
             if !status.success() {
-                send_error(format!("Download failed: {}", err_buf.trim()));
+                let detail = redact_curl_stderr(&err_buf, &token);
+                send_error(format!("Download failed: {detail}"));
                 return;
             }
         }
@@ -2901,5 +3077,63 @@ mod tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+
+#[test]
+    fn redact_curl_stderr_scrubs_tokens_headers_and_presigned_urls() {
+        let active = "custom_active_secret_98765";
+        let raw = concat!(
+            "  curl: (22) The requested URL returned error: 403
+",
+            "Authorization: Bearer custom_active_secret_98765
+",
+            "authorization: token ghp_AbCdEf1234567890
+",
+            "Authorization: Basic dXNlcjpwYXNz
+",
+            "leak github_pat_11AAAAAA_secretvalue and gho_OAuthToken999
+",
+            "URL https://objects.githubusercontent.com/a/b?jwt=eyJhbGciOiJIUzI1NiJ9.payload.sig&sig=AzureSasSig%3D&X-Amz-Signature=deadbeef&X-Amz-Security-Token=sts_tok&ok=1  "
+        );
+
+        let got = redact_curl_stderr(raw, active);
+
+        for forbidden in [
+            active,
+            "ghp_AbCdEf1234567890",
+            "dXNlcjpwYXNz",
+            "github_pat_11AAAAAA_secretvalue",
+            "gho_OAuthToken999",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "AzureSasSig%3D",
+            "deadbeef",
+            "sts_tok",
+        ] {
+            assert!(
+                !got.contains(forbidden),
+                "redact_curl_stderr leaked {forbidden:?} in: {got}"
+            );
+        }
+
+        assert!(got.contains("curl: (22) The requested URL returned error: 403"));
+        assert!(got.contains("Authorization: Bearer [REDACTED]"));
+        assert!(got.contains("authorization: token [REDACTED]"));
+        assert!(got.contains("Authorization: Basic [REDACTED]"));
+        assert!(got.contains("jwt=[REDACTED]"));
+        assert!(got.contains("sig=[REDACTED]"));
+        assert!(got.contains("X-Amz-Signature=[REDACTED]"));
+        assert!(got.contains("X-Amz-Security-Token=[REDACTED]"));
+        assert!(got.contains("&ok=1"));
+    }
+
+    #[test]
+    fn redact_curl_stderr_preserves_plain_errors_and_handles_unicode() {
+        let raw = "  curl: (6) Could not resolve host: api.github.com — réseau indisponible  ";
+        let got = redact_curl_stderr(raw, "");
+        assert_eq!(
+            got,
+            "curl: (6) Could not resolve host: api.github.com — réseau indisponible"
+        );
+        assert_eq!(redact_curl_stderr("   
+	 ", "secret"), "");
     }
 }

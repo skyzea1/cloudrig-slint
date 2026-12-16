@@ -828,12 +828,12 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	fallbackRes := config.SanitizeResolution(env.Get("GAME_RES"), "1920x1080")
 	fallbackFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 60)
 	header := fmt.Sprintf(`#!/usr/bin/env bash
-export CLOUDRIG_TS_AUTH_KEY=%s
+CLOUDRIG_TS_AUTH_KEY=%s
 export CLOUDRIG_TS_HOSTNAME=%s
 export CLOUDRIG_IDLE_MIN=%s
 export CLOUDRIG_MAX_SESSION_HOURS=%s
 export CLOUDRIG_SUNSHINE_USER=%s
-export CLOUDRIG_SUNSHINE_PASS=%s
+CLOUDRIG_SUNSHINE_PASS=%s
 export CLOUDRIG_GAME_RES=%s
 export CLOUDRIG_GAME_FPS=%s
 `,
@@ -991,7 +991,10 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	ddURL := strings.TrimSpace(env.Get("WIN_DD_IMAGE_URL"))
 	isoURL := strings.TrimSpace(env.Get("WIN_ISO_URL"))
-	winPass := resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
+	var winPass string
+	if ddURL == "" {
+		winPass = resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
+	}
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -1021,21 +1024,46 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	b.WriteString("curl -fsSLO https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -O reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh\n")
 	b.WriteString("chmod +x /root/reinstall.sh\n")
 
+	b.WriteString(`redact_reinstall_output() {
+  local pass_file="${1:-}"
+  awk -v passfile="$pass_file" '
+    BEGIN {
+      pw = ""
+      if (passfile != "" && (getline pw < passfile) > 0) { close(passfile) }
+    }
+    {
+      if (pw != "") {
+        while ((idx = index($0, pw)) > 0) {
+          $0 = substr($0, 1, idx - 1) "[REDACTED]" substr($0, idx + length(pw))
+        }
+      }
+      gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/, "--password=[REDACTED]")
+      print
+      fflush()
+    }
+  '
+}
+`)
+
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
 		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
-		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --password=%s --allow-ping\n",
+		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --allow-ping 2>&1 | redact_reinstall_output ''\n",
 			shellSingleQuote(ddURL),
-			shellSingleQuote(winPass),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
 		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
+		b.WriteString("WIN_PASS_FILE=\"$(mktemp /tmp/cloudrig-win-pass.XXXXXX)\"\n")
+		b.WriteString("chmod 600 \"$WIN_PASS_FILE\"\n")
+		b.WriteString("trap 'rm -f \"${WIN_PASS_FILE:-}\"' EXIT INT TERM\n")
+		fmt.Fprintf(&b, "printf '%%s' %s > \"$WIN_PASS_FILE\"\n", shellSingleQuote(winPass))
+		b.WriteString("WIN_PASS_VAL=\"$(<\"$WIN_PASS_FILE\")\"\n")
 		args := []string{
 			"windows",
 			`--image-name='Windows 11 Pro'`,
 			"--lang=en-us",
-			"--password=" + shellSingleQuote(winPass),
+			`"--password=$WIN_PASS_VAL"`,
 			"--allow-ping",
 		}
 		if isoURL != "" {
@@ -1045,7 +1073,9 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 			// Avoids UEFI WinPE reboot loops on GCP with modern Windows 11 ISOs
 			args = append(args, "--force-boot-mode", "bios")
 		}
-		fmt.Fprintf(&b, "bash /root/reinstall.sh %s\n", strings.Join(args, " "))
+		fmt.Fprintf(&b, "bash /root/reinstall.sh %s 2>&1 | redact_reinstall_output \"$WIN_PASS_FILE\"\n", strings.Join(args, " "))
+		b.WriteString("unset WIN_PASS_VAL\n")
+		b.WriteString("rm -f \"$WIN_PASS_FILE\"\n")
 	}
 
 	b.WriteString(`stage_cloudrig_windows_handoff() {
