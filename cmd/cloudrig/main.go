@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/contract"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
@@ -996,7 +997,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					out.Fail(err)
 					return 1
 				}
-				if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(targetName)); diskErr != nil {
+				if _, diskErr := c.ResolveDiskZone(ctx, cloudutil.GamesStorageName(targetName)); diskErr != nil {
 					out.Fail(err)
 					return 1
 				}
@@ -1012,7 +1013,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if includeResources {
-			gamesDisk := gcp.GamesDiskName(targetName)
+			gamesDisk := cloudutil.GamesStorageName(targetName)
 			out.Step("gcp-destroy-disk", fmt.Sprintf("Deleting persistent games disk %s...", gamesDisk))
 			if err := c.DeleteDisk(ctx, gamesDisk); err != nil {
 				out.Warn("Could not delete games disk: " + err.Error())
@@ -1084,7 +1085,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", args[2]))
 				return 1
 			}
-			diskName := gcp.GamesDiskName(name)
+			diskName := cloudutil.GamesStorageName(name)
 			configKey := "GCP_GAMES_DISK_GB"
 			for i := 3; i < len(args); i++ {
 				switch args[i] {
@@ -1092,7 +1093,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					diskName = name
 					configKey = "GCP_DISK_GB"
 				case "--games":
-					diskName = gcp.GamesDiskName(name)
+					diskName = cloudutil.GamesStorageName(name)
 					configKey = "GCP_GAMES_DISK_GB"
 				case "--name":
 					if i+1 < len(args) {
@@ -1144,7 +1145,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					return 1
 				}
 			}
-			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", gcp.GamesDiskName(name), c.Zone, snapName))
+			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", cloudutil.GamesStorageName(name), c.Zone, snapName))
 			ref, err := c.RestoreGamesDiskFromSnapshot(ctx, name, snapName, sizeGB, diskType)
 			if err != nil {
 				out.Fail(err)
@@ -1181,13 +1182,13 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		case "create":
 			if c.Zone == "" {
 				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
-					if _, diskErr := c.ResolveDiskZone(ctx, gcp.GamesDiskName(name)); diskErr != nil {
+					if _, diskErr := c.ResolveDiskZone(ctx, cloudutil.GamesStorageName(name)); diskErr != nil {
 						out.Fail(err)
 						return 1
 					}
 				}
 			}
-			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", gcp.GamesDiskName(name), c.Zone))
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", cloudutil.GamesStorageName(name), c.Zone))
 			snapName, err := c.CreateGamesSnapshot(ctx, name)
 			if err != nil {
 				out.Fail(err)

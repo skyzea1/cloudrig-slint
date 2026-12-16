@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
@@ -632,11 +633,11 @@ func TestEstimateInstanceHourlyUSDFromSpotCache(t *testing.T) {
 }
 
 func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
-	if got := normalizeRFC3339("2026-12-12T10:15:30.123-08:00"); got != "2026-12-12T18:15:30Z" {
-		t.Fatalf("normalizeRFC3339 = %q, want 2026-12-12T18:15:30Z", got)
+	if got := cloudutil.NormalizeRFC3339("2026-12-12T10:15:30.123-08:00"); got != "2026-12-12T18:15:30Z" {
+		t.Fatalf("NormalizeRFC3339 = %q, want 2026-12-12T18:15:30Z", got)
 	}
-	if got := normalizeRFC3339("  "); got != "" {
-		t.Fatalf("normalizeRFC3339(blank) = %q, want empty", got)
+	if got := cloudutil.NormalizeRFC3339("  "); got != "" {
+		t.Fatalf("NormalizeRFC3339(blank) = %q, want empty", got)
 	}
 
 	st := InstanceStatus{
