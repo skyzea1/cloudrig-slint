@@ -876,7 +876,14 @@
           ],
           "summary": "List all .env configuration keys and values",
           "json": true,
-          "output_type": "map[string]string"
+          "output_type": "map[string]string",
+          "flags": [
+            {
+              "name": "--reveal-secrets",
+              "value_type": "bool",
+              "description": "Include unmasked secret values instead of masked placeholders"
+            }
+          ]
         },
         {
           "path": [
@@ -895,6 +902,13 @@
           "summary": "Print the value of a single .env configuration key",
           "json": false,
           "output_type": "string",
+          "flags": [
+            {
+              "name": "--reveal-secrets",
+              "value_type": "bool",
+              "description": "Print the unmasked secret value instead of a masked placeholder"
+            }
+          ],
           "args": [
             {
               "name": "key",

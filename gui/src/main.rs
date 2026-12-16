@@ -4,9 +4,11 @@ mod backend;
 #[cfg(test)]
 mod contract_tests;
 mod controller;
+mod redact;
 mod regions;
 mod settings;
 mod state;
+mod sysbin;
 mod updater;
 mod validation;
 

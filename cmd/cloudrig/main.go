@@ -1579,21 +1579,51 @@ func parseConfigSetStdin(r io.Reader) ([][2]string, error) {
 }
 
 func handleConfigWithInput(env *config.Env, args []string, stdin io.Reader, out *output.Out) int {
+	w := out.Stdout
+	if w == nil {
+		w = os.Stdout
+	}
 	sub := "list"
+	subArgs := []string{}
 	if len(args) > 0 {
-		sub = args[0]
+		if args[0] == "--reveal-secrets" {
+			sub = "list"
+			subArgs = args
+		} else {
+			sub = args[0]
+			subArgs = args[1:]
+		}
 	}
 	switch sub {
 	case "list":
+		revealSecrets := false
+		for _, a := range subArgs {
+			if a == "--reveal-secrets" {
+				revealSecrets = true
+				continue
+			}
+			out.Die("usage: cloudrig config list [--json] [--reveal-secrets]")
+			return 1
+		}
 		if out.JSON {
-			return printJSONOrFail(out, env.Values)
+			if revealSecrets {
+				return printJSONOrFail(out, env.Values)
+			}
+			masked := make(map[string]string, len(env.Values))
+			for k, v := range env.Values {
+				if config.IsSecretKey(k) && v != "" {
+					v = "********"
+				}
+				masked[k] = v
+			}
+			return printJSONOrFail(out, masked)
 		}
 		for _, s := range config.Registry {
 			val := env.Get(s.Key)
-			if s.Kind == "secret" && val != "" {
+			if !revealSecrets && s.Kind == "secret" && val != "" {
 				val = "********"
 			}
-			fmt.Printf("%-24s = %s\n", s.Key, val)
+			fmt.Fprintf(w, "%-24s = %s\n", s.Key, val)
 		}
 		return 0
 	case "path":
@@ -1601,14 +1631,32 @@ func handleConfigWithInput(env *config.Env, args []string, stdin io.Reader, out 
 		if err != nil {
 			absPath = env.Path
 		}
-		fmt.Println(absPath)
+		fmt.Fprintln(w, absPath)
 		return 0
 	case "get":
-		if len(args) < 2 {
-			out.Die("usage: cloudrig config get <KEY>")
+		revealSecrets := false
+		var pos []string
+		for _, a := range subArgs {
+			if a == "--reveal-secrets" {
+				revealSecrets = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				out.Die("usage: cloudrig config get [--reveal-secrets] <KEY>")
+				return 1
+			}
+			pos = append(pos, a)
+		}
+		if len(pos) != 1 {
+			out.Die("usage: cloudrig config get [--reveal-secrets] <KEY>")
 			return 1
 		}
-		fmt.Println(env.Get(strings.ToUpper(args[1])))
+		key := strings.ToUpper(strings.TrimSpace(pos[0]))
+		val := env.Get(key)
+		if !revealSecrets && config.IsSecretKey(key) && val != "" {
+			val = "********"
+		}
+		fmt.Fprintln(w, val)
 		return 0
 	case "set":
 		if len(args) < 2 {

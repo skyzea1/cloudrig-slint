@@ -68,7 +68,7 @@ fn golden_contract_manifest_covers_all_gui_commands_and_flags() {
         (&["latency"], &["--provider", "--regions"], true),
         (&["deps"], &[], true),
         (&["config", "path"], &[], false),
-        (&["config", "list"], &[], true),
+        (&["config", "list"], &["--reveal-secrets"], true),
         (&["config", "set"], &["--stdin"], true),
         // gui/src/controller.rs
         (&["gcp", "create"], &["--on-demand"], true),

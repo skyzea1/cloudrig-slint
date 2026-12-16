@@ -487,6 +487,13 @@ var Registry = []Command{
 				Summary:    "List all .env configuration keys and values",
 				JSON:       true,
 				OutputType: "map[string]string",
+				Flags: []Flag{
+					{
+						Name:        "--reveal-secrets",
+						ValueType:   "bool",
+						Description: "Include unmasked secret values instead of masked placeholders",
+					},
+				},
 			},
 			{
 				Path:       []string{"config", "path"},
@@ -499,6 +506,13 @@ var Registry = []Command{
 				Summary:    "Print the value of a single .env configuration key",
 				JSON:       false,
 				OutputType: "string",
+				Flags: []Flag{
+					{
+						Name:        "--reveal-secrets",
+						ValueType:   "bool",
+						Description: "Print the unmasked secret value instead of a masked placeholder",
+					},
+				},
 				Args: []Arg{
 					{Name: "key", Required: true, Description: "Configuration key name"},
 				},

@@ -621,6 +621,109 @@ func TestHandleConfig(t *testing.T) {
 	}
 }
 
+func TestHandleConfigListAndGetMaskSecretsByDefault(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := config.Load(envPath)
+	if err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "my-proj"},
+		{"SUNSHINE_PASS", "SunSecret!2026"},
+		{"GITHUB_TOKEN", "ghp_secret_tok_1234"},
+		{"TAILSCALE_AUTH_KEY", ""},
+		{"WIN_PASSWORD", "WinSecret!2026"},
+	}); err != nil {
+		t.Fatalf("SetBatch: %v", err)
+	}
+
+	// 1. config list --json masks non-empty secrets and preserves empty secrets as ""
+	var stdout, stderr bytes.Buffer
+	outJSON := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+	if rc := handleConfigWithInput(env, []string{"list"}, strings.NewReader(""), outJSON); rc != 0 {
+		t.Fatalf("config list --json failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	var masked map[string]string
+	if err := json.Unmarshal(stdout.Bytes(), &masked); err != nil {
+		t.Fatalf("unmarshal masked config list JSON: %v", err)
+	}
+	if masked["GCP_PROJECT"] != "my-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want my-proj", masked["GCP_PROJECT"])
+	}
+	if masked["SUNSHINE_PASS"] != "********" {
+		t.Fatalf("SUNSHINE_PASS = %q, want ********", masked["SUNSHINE_PASS"])
+	}
+	if masked["GITHUB_TOKEN"] != "********" {
+		t.Fatalf("GITHUB_TOKEN = %q, want ********", masked["GITHUB_TOKEN"])
+	}
+	if masked["WIN_PASSWORD"] != "********" {
+		t.Fatalf("WIN_PASSWORD = %q, want ********", masked["WIN_PASSWORD"])
+	}
+	if masked["TAILSCALE_AUTH_KEY"] != "" {
+		t.Fatalf("empty TAILSCALE_AUTH_KEY = %q, want empty string", masked["TAILSCALE_AUTH_KEY"])
+	}
+	for _, secret := range []string{"SunSecret!2026", "ghp_secret_tok_1234", "WinSecret!2026"} {
+		if strings.Contains(stdout.String(), secret) {
+			t.Fatalf("config list --json leaked secret %q: %s", secret, stdout.String())
+		}
+	}
+
+	// 2. config list --json --reveal-secrets returns real secret values
+	stdout.Reset()
+	stderr.Reset()
+	if rc := handleConfigWithInput(env, []string{"list", "--reveal-secrets"}, strings.NewReader(""), outJSON); rc != 0 {
+		t.Fatalf("config list --json --reveal-secrets failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	var revealed map[string]string
+	if err := json.Unmarshal(stdout.Bytes(), &revealed); err != nil {
+		t.Fatalf("unmarshal revealed config list JSON: %v", err)
+	}
+	if revealed["SUNSHINE_PASS"] != "SunSecret!2026" || revealed["GITHUB_TOKEN"] != "ghp_secret_tok_1234" || revealed["WIN_PASSWORD"] != "WinSecret!2026" {
+		t.Fatalf("revealed secrets mismatch: %+v", revealed)
+	}
+
+	// 3. config list text mode masks by default and reveals with --reveal-secrets
+	stdout.Reset()
+	stderr.Reset()
+	outText := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}
+	if rc := handleConfigWithInput(env, []string{"list"}, strings.NewReader(""), outText); rc != 0 {
+		t.Fatalf("config list text failed: rc=%d", rc)
+	}
+	if strings.Contains(stdout.String(), "SunSecret!2026") || !strings.Contains(stdout.String(), "SUNSHINE_PASS            = ********") {
+		t.Fatalf("config list text did not mask SUNSHINE_PASS: %s", stdout.String())
+	}
+	stdout.Reset()
+	if rc := handleConfigWithInput(env, []string{"list", "--reveal-secrets"}, strings.NewReader(""), outText); rc != 0 {
+		t.Fatalf("config list --reveal-secrets text failed: rc=%d", rc)
+	}
+	if !strings.Contains(stdout.String(), "SUNSHINE_PASS            = SunSecret!2026") {
+		t.Fatalf("config list --reveal-secrets text did not reveal SUNSHINE_PASS: %s", stdout.String())
+	}
+
+	// 4. config get masks non-empty secrets by default, keeps empty secret as "", and reveals with --reveal-secrets
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"non-secret", []string{"get", "GCP_PROJECT"}, "my-proj"},
+		{"secret-masked", []string{"get", "SUNSHINE_PASS"}, "********"},
+		{"secret-masked-lowercase", []string{"get", "github_token"}, "********"},
+		{"empty-secret-stays-empty", []string{"get", "TAILSCALE_AUTH_KEY"}, ""},
+		{"secret-revealed-after", []string{"get", "SUNSHINE_PASS", "--reveal-secrets"}, "SunSecret!2026"},
+		{"secret-revealed-before", []string{"get", "--reveal-secrets", "GITHUB_TOKEN"}, "ghp_secret_tok_1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			if rc := handleConfigWithInput(env, tc.args, strings.NewReader(""), outText); rc != 0 {
+				t.Fatalf("args %v failed: rc=%d stderr=%s", tc.args, rc, stderr.String())
+			}
+			got := strings.TrimRight(stdout.String(), "\r\n")
+			if got != tc.want {
+				t.Fatalf("args %v = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testing.T) {
 	raw := strings.Join([]string{
 		"GCEMetadataScripts: startup-script: [cloudrig] Starting Windows 11 Pro conversion...",
