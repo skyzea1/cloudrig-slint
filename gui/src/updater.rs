@@ -2,6 +2,7 @@ use crate::state::{BackendEvent, UpdateInfo};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -548,8 +549,12 @@ fn build_check_release_args(url: &str, has_auth: bool) -> Vec<String> {
     args
 }
 
-fn build_resolve_asset_args(asset_api_url: &str, dest_path: &Path, has_auth: bool) -> Vec<String> {
-    let mut args: Vec<String> = [
+fn build_resolve_asset_args(
+    asset_api_url: &str,
+    dest_path: &Path,
+    has_auth: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
         "-sS",
         "--proto",
         "=https",
@@ -565,23 +570,23 @@ fn build_resolve_asset_args(asset_api_url: &str, dest_path: &Path, has_auth: boo
         "User-Agent: CloudRig-Updater",
     ]
     .into_iter()
-    .map(String::from)
+    .map(OsString::from)
     .collect();
     if has_auth {
-        args.push("--config".to_string());
-        args.push("-".to_string());
+        args.push(OsString::from("--config"));
+        args.push(OsString::from("-"));
     }
-    args.push("-o".to_string());
-    args.push(dest_path.display().to_string());
-    args.push("-w".to_string());
-    args.push("\n%{http_code}\n%{redirect_url}".to_string());
-    args.push("--".to_string());
-    args.push(asset_api_url.to_string());
+    args.push(OsString::from("-o"));
+    args.push(dest_path.as_os_str().to_os_string());
+    args.push(OsString::from("-w"));
+    args.push(OsString::from("\n%{http_code}\n%{redirect_url}"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(asset_api_url));
     args
 }
 
 fn run_curl_output(
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     auth_config: Option<&str>,
 ) -> std::io::Result<std::process::Output> {
     let curl_path = curl_bin().map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
@@ -659,10 +664,10 @@ fn curl_bin() -> Result<PathBuf, String> {
     crate::sysbin::resolve_system_binary(name)
 }
 
-fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = OsString::from(path.as_os_str());
+    out.push(suffix);
+    PathBuf::from(out)
 }
 
 fn remove_file_with_retries(
@@ -691,13 +696,13 @@ fn cleanup_update_artifacts_for_exe(exe: &Path) {
         &format!(".{CHECKSUMS_ASSET_NAME}"),
         &format!(".{CHECKSUMS_SIG_ASSET_NAME}"),
     ] {
-        let artifact = path_with_suffix(exe, suffix);
+        let artifact = append_path_suffix(exe, suffix);
         if artifact.exists() {
             let _ = fs::remove_file(&artifact);
         }
     }
 
-    let old = path_with_suffix(exe, ".old");
+    let old = append_path_suffix(exe, ".old");
     if old.exists() && fs::remove_file(&old).is_err() {
         thread::spawn(move || {
             let _ = remove_file_with_retries(&old, 10, Duration::from_millis(250), |p| {
@@ -1520,7 +1525,11 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
         out.push('\n');
     }
     let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("create config directory {}: {e}", p.display()))?;
+            p
+        }
         _ => Path::new("."),
     };
     ensure_parent_dir(parent)?;
@@ -1961,10 +1970,9 @@ fn download_small_asset(
             "-H",
             "User-Agent: CloudRig-Updater",
             "-o",
-            &dest_path.display().to_string(),
-            "--",
-            &redirect_url,
-        ]);
+        ])
+        .arg(dest_path)
+        .args(["--", &redirect_url]);
         let out = cmd
             .output()
             .map_err(|e| format!("Failed to invoke curl: {e}"))?;
@@ -2175,10 +2183,10 @@ pub fn apply_update(
             }
         };
 
-        let new_path = PathBuf::from(format!("{}.new", exe_path.display()));
-        let sums_path = PathBuf::from(format!("{}.{CHECKSUMS_ASSET_NAME}", exe_path.display()));
-        let sig_path = PathBuf::from(format!("{}.{CHECKSUMS_SIG_ASSET_NAME}", exe_path.display()));
-        let old_path = PathBuf::from(format!("{}.old", exe_path.display()));
+        let new_path = append_path_suffix(&exe_path, ".new");
+        let sums_path = append_path_suffix(&exe_path, &format!(".{CHECKSUMS_ASSET_NAME}"));
+        let sig_path = append_path_suffix(&exe_path, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
+        let old_path = append_path_suffix(&exe_path, ".old");
 
         let _ = fs::remove_file(&new_path);
         let _ = fs::remove_file(&sums_path);
@@ -2289,10 +2297,9 @@ pub fn apply_update(
                 "-H",
                 "User-Agent: CloudRig-Updater",
                 "-o",
-                &new_path.display().to_string(),
-                "--",
-                &redirect_url,
-            ]);
+            ])
+            .arg(&new_path)
+            .args(["--", &redirect_url]);
             cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::null());
             cmd.stderr(Stdio::piped());
@@ -2397,7 +2404,7 @@ pub fn apply_update(
         let _ = tx.send(BackendEvent::UpdateApplied {
             ok: true,
             message: format!("Updated to CloudRig {new_version} — restarting..."),
-            restart_exe: Some(exe_path.display().to_string()),
+            restart_exe: Some(exe_path),
         });
     });
 }
@@ -2714,11 +2721,16 @@ mod tests {
 
         let asset_url = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/42";
         let resolve_args = build_resolve_asset_args(asset_url, Path::new("/tmp/test.new"), true);
-        assert!(resolve_args.windows(2).any(|w| w == ["--config", "-"]));
-        assert!(resolve_args.windows(2).any(|w| w == ["--", asset_url]));
-        assert!(!resolve_args
-            .iter()
-            .any(|a| a.contains(secret) || a.contains("Authorization")));
+        assert!(resolve_args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--config") && w[1] == OsStr::new("-")));
+        assert!(resolve_args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--") && w[1] == OsStr::new(asset_url)));
+        assert!(!resolve_args.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s.contains(secret) || s.contains("Authorization")
+        }));
 
         let no_auth_args = build_check_release_args(check_url, false);
         assert!(!no_auth_args.iter().any(|a| a == "--config"));
@@ -3663,10 +3675,10 @@ mod tests {
     fn cleanup_update_artifacts_removes_old_new_and_manifests_but_keeps_exe_and_env() {
         let dir = make_test_dir("cleanup-artifacts");
         let exe = dir.join("cloudrig-slint-gui.exe");
-        let old = path_with_suffix(&exe, ".old");
-        let new = path_with_suffix(&exe, ".new");
-        let sums = path_with_suffix(&exe, &format!(".{CHECKSUMS_ASSET_NAME}"));
-        let sig = path_with_suffix(&exe, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
+        let old = append_path_suffix(&exe, ".old");
+        let new = append_path_suffix(&exe, ".new");
+        let sums = append_path_suffix(&exe, &format!(".{CHECKSUMS_ASSET_NAME}"));
+        let sig = append_path_suffix(&exe, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
         let env_file = dir.join(".env");
 
         fs::write(&exe, b"active-exe").unwrap();
@@ -4351,5 +4363,65 @@ mod tests {
             "curl: (6) Could not resolve host: api.github.com — réseau indisponible"
         );
         assert_eq!(redact_curl_stderr("   \n\t ", "secret"), "");
+    }
+
+    #[test]
+    fn append_path_suffix_preserves_spaces_extensions_and_native_path() {
+        let base = Path::new("/Program Files/CloudRig/cloudrig-gui.exe");
+        assert_eq!(
+            append_path_suffix(base, ".old"),
+            PathBuf::from("/Program Files/CloudRig/cloudrig-gui.exe.old")
+        );
+        assert_eq!(
+            append_path_suffix(base, ".new"),
+            PathBuf::from("/Program Files/CloudRig/cloudrig-gui.exe.new")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let raw = OsString::from_vec(b"/tmp/cloudrig-\xff/app.exe".to_vec());
+            let suffixed = append_path_suffix(Path::new(&raw), ".old");
+            assert_eq!(
+                suffixed.as_os_str().as_bytes(),
+                b"/tmp/cloudrig-\xff/app.exe.old"
+            );
+        }
+    }
+
+    #[test]
+    fn build_resolve_asset_args_preserves_osstring_output_path() {
+        let asset_url = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/99";
+        let spaced = Path::new("/Program Files/CloudRig/cloudrig-gui.exe.new");
+        let args = build_resolve_asset_args(asset_url, spaced, false);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("-o") && w[1] == spaced.as_os_str()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw_path = PathBuf::from(OsString::from_vec(b"/tmp/dir-\xfe/app.new".to_vec()));
+            let raw_args = build_resolve_asset_args(asset_url, &raw_path, false);
+            assert!(raw_args
+                .windows(2)
+                .any(|w| w[0] == OsStr::new("-o") && w[1] == raw_path.as_os_str()));
+        }
+    }
+
+    #[test]
+    fn save_github_token_creates_missing_nested_parent_directories() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = make_test_dir("nested");
+        let env_path = dir.join("missing").join("nested").join(".env");
+        assert!(!env_path.parent().unwrap().exists());
+
+        let _guard = EnvGuard::set(&env_path);
+        save_github_token("ghp_nested_token_123").expect("save_github_token into missing dirs");
+
+        let content = fs::read_to_string(&env_path).expect("read nested .env");
+        assert_eq!(content, "GITHUB_TOKEN=ghp_nested_token_123\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

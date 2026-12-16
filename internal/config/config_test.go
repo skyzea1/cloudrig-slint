@@ -829,3 +829,79 @@ func TestValidateSafetySettings(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveCreatesMissingNestedParentDirectories(t *testing.T) {
+	nestedPath := filepath.Join(t.TempDir(), "nested", "cloudrig", "config", ".env")
+	env := Load(nestedPath)
+	if err := env.Set("GCP_PROJECT", "nested-proj"); err != nil {
+		t.Fatalf("env.Set with missing nested parent dirs failed: %v", err)
+	}
+
+	reloaded := Load(nestedPath)
+	if got := reloaded.Get("GCP_PROJECT"); got != "nested-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want nested-proj", got)
+	}
+}
+
+func TestEnvQuoteRoundTripAndLegacyQuotedLoad(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+
+	cases := [][2]string{
+		{"GITHUB_TOKEN", "github_pat_plain_123"},
+		{"GCP_PROJECT", "plain-project"},
+		{"GCP_CREDENTIALS_FILE", `C:\Users\Alice Smith\keys\sa.json`},
+		{"SUNSHINE_PASS", `  "quoted"#pass\with'chars  `},
+		{"WIN_PASSWORD", `'single-quoted-value'`},
+		{"AWS_INSTANCE_NAME", `"double-quoted-value"`},
+		{"WIN_DD_IMAGE_URL", `trailing-backslash\`},
+	}
+	if err := env.SetBatch(cases); err != nil {
+		t.Fatalf("SetBatch failed: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read saved .env: %v", err)
+	}
+	raw := string(rawBytes)
+	if !strings.Contains(raw, "GITHUB_TOKEN=github_pat_plain_123\n") {
+		t.Fatalf("expected plain GITHUB_TOKEN to stay unquoted, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, "GCP_PROJECT=plain-project\n") {
+		t.Fatalf("expected plain GCP_PROJECT to stay unquoted, got:\n%s", raw)
+	}
+
+	reloaded := Load(envPath)
+	for _, tc := range cases {
+		if got := reloaded.Get(tc[0]); got != tc[1] {
+			t.Errorf("round-trip %s = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// Verify legacy manually quoted .env files still parse cleanly.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.env")
+	legacyContent := strings.Join([]string{
+		`GITHUB_TOKEN=ghp_unquoted_token`,
+		`GCP_PROJECT="double-quoted-proj"`,
+		`AWS_REGION='ap-southeast-1'`,
+		`GCP_CREDENTIALS_FILE="C:\Program Files\CloudRig\key.json"`,
+		`SUNSHINE_PASS=legacy#unquoted`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyContent), 0o600); err != nil {
+		t.Fatalf("write legacy .env: %v", err)
+	}
+	legacy := Load(legacyPath)
+	wantLegacy := map[string]string{
+		"GITHUB_TOKEN":         "ghp_unquoted_token",
+		"GCP_PROJECT":          "double-quoted-proj",
+		"AWS_REGION":           "ap-southeast-1",
+		"GCP_CREDENTIALS_FILE": `C:\Program Files\CloudRig\key.json`,
+		"SUNSHINE_PASS":        "legacy#unquoted",
+	}
+	for k, want := range wantLegacy {
+		if got := legacy.Get(k); got != want {
+			t.Errorf("legacy Load %s = %q, want %q", k, got, want)
+		}
+	}
+}

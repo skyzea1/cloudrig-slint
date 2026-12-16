@@ -192,7 +192,7 @@ func Load(path string) *Env {
 				continue
 			}
 			k = strings.TrimSpace(k)
-			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			v = parseEnvValue(v)
 			vals[k] = v
 		}
 		_ = sc.Err()
@@ -289,12 +289,14 @@ func (e *Env) Save() error {
 		if hasControlChar(v) {
 			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
-		fmt.Fprintf(&b, "%s=%s\n", k, v)
+		fmt.Fprintf(&b, "%s=%s\n", k, formatEnvValue(v))
 	}
 
 	dir := filepath.Dir(e.Path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %q: %w", dir, err)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create config directory %q: %w", dir, err)
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
@@ -338,6 +340,70 @@ func (e *Env) Save() error {
 	}
 	cleanup = false
 	return nil
+}
+
+func needsEnvQuoting(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.TrimSpace(v) != v {
+		return true
+	}
+	return strings.ContainsAny(v, `"'\#`)
+}
+
+func formatEnvValue(v string) string {
+	if !needsEnvQuoting(v) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func parseEnvValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 {
+		return trimmed
+	}
+	quote := trimmed[0]
+	if quote == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		return trimmed[1 : len(trimmed)-1]
+	}
+	if quote == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+					i++
+					continue
+				case '"':
+					b.WriteByte('"')
+					i++
+					continue
+				}
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return trimmed
 }
 
 // ParseResolution parses and validates a strict <width>x<height> string
