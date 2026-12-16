@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -168,15 +167,20 @@ func classifySSHError(target, host, rawOut string, err error) *diag.DiagnosticEr
 
 // OpenSSH launches an interactive SSH session to the cloud VM.
 func OpenSSH(ctx context.Context, host string) error {
+	return defaultStreamRuntime().openSSH(ctx, host)
+}
+
+func (r streamRuntime) openSSH(ctx context.Context, host string) error {
 	if host == "" {
 		return fmt.Errorf("no host IP found")
 	}
-	cmd := exec.CommandContext(ctx, toolpath.Command("ssh"),
-		"-o", "StrictHostKeyChecking=accept-new",
-		"gamer@"+host,
+	rt := r.withDefaults()
+	return rt.runInteractive(
+		ctx,
+		rt.commandName("ssh"),
+		[]string{"-o", "StrictHostKeyChecking=accept-new", "gamer@" + host},
+		rt.stdin,
+		rt.stdout,
+		rt.stderr,
 	)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
 }

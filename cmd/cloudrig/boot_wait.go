@@ -36,12 +36,12 @@ type bootWaitConfig struct {
 	TailscaleAuthKey string
 	ResolveTailscale func(ctx context.Context, host string) string
 	RefreshIP        func(ctx context.Context) (string, error)
-	ProbeTCP         func(host, port string, timeout time.Duration) bool
 	ProbeTCPCtx      func(ctx context.Context, host, port string, timeout time.Duration) bool
 	Now              func() time.Time
 }
 
-func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
+func defaultBootWaitConfig(env *config.Env, deps cliDeps) bootWaitConfig {
+	deps = deps.withDefaults()
 	timeoutSec := env.GetInt("BOOT_WAIT_TIMEOUT_SEC", int(defaultBootWaitTimeout/time.Second))
 	if timeoutSec <= 0 {
 		timeoutSec = int(defaultBootWaitTimeout / time.Second)
@@ -53,9 +53,9 @@ func defaultBootWaitConfig(env *config.Env) bootWaitConfig {
 		ProgressInterval: defaultProgressInterval,
 		TailscaleHost:    strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
 		TailscaleAuthKey: strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
-		ResolveTailscale: stream.ResolveTailscaleIP,
-		ProbeTCPCtx:      probeTCPContext,
-		Now:              time.Now,
+		ResolveTailscale: deps.ResolveTailscaleIP,
+		ProbeTCPCtx:      deps.ProbeTCP,
+		Now:              deps.Now,
 	}
 }
 
@@ -142,14 +142,7 @@ func waitForStreamingReady(
 	}
 	probeFn := cfg.ProbeTCPCtx
 	if probeFn == nil {
-		if cfg.ProbeTCP != nil {
-			legacy := cfg.ProbeTCP
-			probeFn = func(_ context.Context, host, port string, timeout time.Duration) bool {
-				return legacy(host, port, timeout)
-			}
-		} else {
-			probeFn = probeTCPContext
-		}
+		probeFn = probeTCPContext
 	}
 
 	startTime := cfg.Now()
@@ -327,11 +320,12 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string) (tailscaleIP string, sunshineReady bool) {
+func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, deps cliDeps) (tailscaleIP string, sunshineReady bool) {
+	deps = deps.withDefaults()
 	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
 	if tsHost != "" {
 		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
-		tailscaleIP = strings.TrimSpace(stream.ResolveTailscaleIP(tsCtx, tsHost))
+		tailscaleIP = strings.TrimSpace(deps.ResolveTailscaleIP(tsCtx, tsHost))
 		cancel()
 	}
 	target := tailscaleIP
@@ -339,7 +333,7 @@ func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP
 		target = strings.TrimSpace(externalIP)
 	}
 	if target != "" {
-		sunshineReady = probeTCPContext(ctx, target, "47989", defaultStatusTCPProbeBudget)
+		sunshineReady = deps.ProbeTCP(ctx, target, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

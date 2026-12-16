@@ -179,3 +179,92 @@ func TestOutFailPlainErrorOmitsOptionalFields(t *testing.T) {
 		}
 	}
 }
+
+func TestOutRedactsAllSecretClassesInJSONAndHumanModes(t *testing.T) {
+	pemMsg := "pem:\n-----BEGIN PRIVATE KEY-----\nFAKE_OUTPUT_PEM_KEY_001\n-----END PRIVATE KEY-----\n" +
+		`{"private_key": "-----BEGIN PRIVATE KEY-----\nFAKE_JSON_PEM_002\n-----END PRIVATE KEY-----\n"}`
+	awsMsg := "aws AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=AwsSecretVal123 AWS_SESSION_TOKEN=AwsSessVal456 AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"
+	bearerMsg := "Authorization: Bearer eyJfakeBearerTok.abc.def ya29.a0FakeOAuthToken99"
+	ghMsg := "ghp_Out1 gho_Out2 ghu_Out3 ghs_Out4 ghr_Out5 github_pat_11Out6 tskey-auth-k111-secret222"
+	flagMsg := "reinstall --password='WinPassSecret1' --authkey tskey-api-k222-sec --user-data Base64UserDataSecret --creds 'cloudrig' 'SunPassSecret2' 2>$null"
+	envMsg := "CLOUDRIG_TS_AUTH_KEY=tskey-auth-env1 CLOUDRIG_SUNSHINE_PASS=SunEnv1 TAILSCALE_AUTH_KEY=tskey-auth-env2 SUNSHINE_PASS=SunEnv2 WIN_PASSWORD=WinEnv3 GITHUB_TOKEN=ghp_EnvTok9"
+
+	forbidden := []string{
+		"FAKE_OUTPUT_PEM_KEY_001",
+		"FAKE_JSON_PEM_002",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AwsSecretVal123",
+		"AwsSessVal456",
+		"eyJfakeBearerTok.abc.def",
+		"ya29.a0FakeOAuthToken99",
+		"ghp_Out1",
+		"gho_Out2",
+		"ghu_Out3",
+		"ghs_Out4",
+		"ghr_Out5",
+		"github_pat_11Out6",
+		"tskey-auth-k111-secret222",
+		"WinPassSecret1",
+		"tskey-api-k222-sec",
+		"Base64UserDataSecret",
+		"SunPassSecret2",
+		"tskey-auth-env1",
+		"SunEnv1",
+		"tskey-auth-env2",
+		"SunEnv2",
+		"WinEnv3",
+		"ghp_EnvTok9",
+	}
+
+	for _, jsonMode := range []bool{false, true} {
+		modeName := "human"
+		if jsonMode {
+			modeName = "json"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			var stderr bytes.Buffer
+			o := &Out{Stderr: &stderr, JSON: jsonMode}
+
+			o.Step("s-pem", pemMsg)
+			o.OK("s-aws", awsMsg)
+			o.Info(bearerMsg)
+			o.Warn(ghMsg)
+			o.Fail(errors.New(flagMsg))
+			o.Die(envMsg)
+
+			raw := stderr.String()
+			for _, secret := range forbidden {
+				if strings.Contains(raw, secret) {
+					t.Errorf("mode=%s leaked secret %q in output:\n%s", modeName, secret, raw)
+				}
+			}
+
+			if jsonMode {
+				lines := strings.Split(strings.TrimSpace(raw), "\n")
+				if len(lines) != 6 {
+					t.Fatalf("expected 6 NDJSON lines, got %d:\n%s", len(lines), raw)
+				}
+				for i, line := range lines {
+					var ev map[string]any
+					if err := json.Unmarshal([]byte(line), &ev); err != nil {
+						t.Fatalf("line %d invalid JSON: %v (%s)", i, err, line)
+					}
+					text, _ := ev["text"].(string)
+					if !strings.Contains(text, "[REDACTED]") {
+						t.Errorf("line %d text missing [REDACTED]: %q", i, text)
+					}
+				}
+			} else {
+				for _, prefix := range []string{"[step] ", "[info] ", "[warn] ", "[error] "} {
+					if !strings.Contains(raw, prefix) {
+						t.Errorf("human mode missing prefix %q in:\n%s", prefix, raw)
+					}
+				}
+				if !strings.Contains(raw, "[REDACTED]") {
+					t.Errorf("human mode missing [REDACTED] in:\n%s", raw)
+				}
+			}
+		})
+	}
+}

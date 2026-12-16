@@ -219,11 +219,22 @@ func TestTokenFromServiceAccountClassifiesInvalidGrant(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	origClient := tokenHTTPClient
+	tokenHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			cloned.URL.Scheme = "http"
+			cloned.URL.Host = strings.TrimPrefix(srv.URL, "http://")
+			return srv.Client().Transport.RoundTrip(cloned)
+		}),
+	}
+	t.Cleanup(func() { tokenHTTPClient = origClient })
+
 	keyFile := filepath.Join(t.TempDir(), "sa.json")
 	payload, _ := json.Marshal(serviceAccountKey{
 		ClientEmail: "test@example.iam.gserviceaccount.com",
 		PrivateKey:  string(pemBytes),
-		TokenURI:    srv.URL,
+		TokenURI:    defaultTokenURI,
 	})
 	if err := os.WriteFile(keyFile, payload, 0o600); err != nil {
 		t.Fatalf("write key file: %v", err)

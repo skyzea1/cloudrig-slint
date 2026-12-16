@@ -68,18 +68,21 @@ impl ActiveProcess {
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if let Ok(taskkill) = crate::sysbin::resolve_system_binary("taskkill.exe") {
+            let mut cmd = hidden_command(&taskkill);
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(kill_bin) = crate::sysbin::resolve_system_binary("kill") {
+            let _ = Command::new(&kill_bin)
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -208,18 +211,6 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
-#[allow(dead_code)]
-pub fn backend_is_available() -> bool {
-    let bin = find_backend();
-    hidden_command(&bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         let bin = find_backend();
@@ -240,8 +231,9 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("clip");
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let clip_path = crate::sysbin::resolve_system_binary("clip.exe")
+            .map_err(|e| format!("failed to locate trusted clip.exe: {e}"))?;
+        let mut cmd = hidden_command(&clip_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -273,7 +265,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             ("xclip", &["-selection", "clipboard"][..]),
             ("pbcopy", &[][..]),
         ] {
-            if let Ok(mut child) = Command::new(bin)
+            let Ok(bin_path) = crate::sysbin::resolve_system_binary(bin) else {
+                continue;
+            };
+            if let Ok(mut child) = Command::new(&bin_path)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -388,7 +383,9 @@ pub fn open_url(url: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(valid_url).spawn();
+        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
+            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        }
     }
 }
 
@@ -733,9 +730,25 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
             .map(|p| format!("\"{}\" configure", p.display()))
             .unwrap_or_else(|| "aws configure".to_string());
 
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", &aws_cmd])
-                .spawn();
+            let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Could not open terminal for `aws configure`: {e}"
+                    )));
+                    return;
+                }
+            };
+            let cmd_str = cmd_path.to_string_lossy().into_owned();
+            if let Err(e) = Command::new(&cmd_path)
+                .args(["/C", "start", "", &cmd_str, "/K", &aws_cmd])
+                .spawn()
+            {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[ERROR] Failed to launch terminal for `aws configure`: {e}"
+                )));
+                return;
+            }
         }
         let _ = tx.send(BackendEvent::LogLine(
             "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
@@ -849,7 +862,6 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     (None, None)
 }
 
-#[allow(dead_code)]
 pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
@@ -1464,6 +1476,71 @@ enum JsonFetchErrorPolicy {
     Silent,
 }
 
+enum JsonFetchFailure {
+    Parse(serde_json::Error),
+    Command(String),
+}
+
+impl JsonFetchFailure {
+    fn format_typed(&self, parse_prefix: &str) -> String {
+        match self {
+            Self::Parse(e) => format!("{parse_prefix}: {e}"),
+            Self::Command(e) => clean_log_message(e),
+        }
+    }
+}
+
+impl JsonFetchErrorPolicy {
+    fn into_event(self, failure: JsonFetchFailure) -> Option<BackendEvent> {
+        match self {
+            Self::Error {
+                parse_prefix,
+                cmd_prefix,
+            } => {
+                let line = match failure {
+                    JsonFetchFailure::Parse(e) => format!("[ERROR] [BACKEND] {parse_prefix}: {e}"),
+                    JsonFetchFailure::Command(e) => format!("[ERROR] [BACKEND] {cmd_prefix}: {e}"),
+                };
+                Some(BackendEvent::LogLine(line))
+            }
+            Self::Status {
+                provider,
+                generation,
+            } => Some(BackendEvent::StatusError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse status JSON"),
+            }),
+            Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse GCP discovery JSON"),
+            }),
+            Self::AwsDiscover { generation } => Some(BackendEvent::AwsDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse AWS discovery JSON"),
+            }),
+            Self::Quota {
+                provider,
+                generation,
+            } => Some(BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse quota JSON"),
+            }),
+            Self::AwsSpend => Some(BackendEvent::AwsSpendError(
+                failure.format_typed("Could not parse AWS spend JSON"),
+            )),
+            Self::Bootstrap => Some(BackendEvent::BootstrapError(
+                failure.format_typed("Could not parse bootstrap status"),
+            )),
+            Self::Latency => Some(BackendEvent::LatencyError(
+                failure.format_typed("Could not parse latency JSON"),
+            )),
+            Self::Silent => None,
+        }
+    }
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
     result: Result<String, String>,
@@ -1473,116 +1550,18 @@ fn dispatch_json_result<T, F>(
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent,
 {
-    match result {
+    let failure = match result {
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _ = tx.send(on_ok(parsed));
+                return;
             }
-            Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse status JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: format!("Could not parse GCP discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: format!("Could not parse AWS discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse quota JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(format!(
-                        "Could not parse latency JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            },
+            Err(e) => JsonFetchFailure::Parse(e),
         },
-        Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
-                )));
-            }
-            JsonFetchErrorPolicy::Status {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::StatusError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                let _ = tx.send(BackendEvent::GcpDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                let _ = tx.send(BackendEvent::AwsDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Bootstrap => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Latency => {
-                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Silent => {}
-        },
+        Err(e) => JsonFetchFailure::Command(e),
+    };
+    if let Some(event) = error_policy.into_event(failure) {
+        let _ = tx.send(event);
     }
 }
 
@@ -1734,6 +1713,10 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+fn config_list_args() -> &'static [&'static str] {
+    &["config", "list", "--json", "--reveal-secrets"]
+}
+
 pub fn fetch_config(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         if let Ok(path) = run_json_cmd(&["config", "path"]) {
@@ -1742,7 +1725,7 @@ pub fn fetch_config(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(&["config", "list", "--json"]);
+        let result = run_json_cmd(config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -3510,5 +3493,13 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn config_list_args_requests_revealed_secrets() {
+        assert_eq!(
+            config_list_args(),
+            &["config", "list", "--json", "--reveal-secrets"]
+        );
     }
 }

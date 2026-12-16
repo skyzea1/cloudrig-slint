@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +31,16 @@ const (
 	maxTokenResponseBytes = 1 << 20 // 1 MiB
 )
 
-var tokenHTTPClient = &http.Client{Timeout: 15 * time.Second}
+var (
+	errTokenRedirectNotAllowed = errors.New("GCP OAuth2 token endpoint redirect not allowed")
+
+	tokenHTTPClient = &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errTokenRedirectNotAllowed
+		},
+	}
+)
 
 type serviceAccountKey struct {
 	ClientEmail string `json:"client_email"`
@@ -149,6 +159,9 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Tim
 		return "", time.Time{}, fmt.Errorf("gcp service account JSON missing client_email or private_key")
 	}
 	tokenURI := cmp.Or(sa.TokenURI, defaultTokenURI)
+	if err := validateTokenURI(tokenURI); err != nil {
+		return "", time.Time{}, err
+	}
 
 	privKey, err := parsePrivateKey(sa.PrivateKey)
 	if err != nil {
@@ -191,7 +204,7 @@ func tokenFromServiceAccount(ctx context.Context, path string) (string, time.Tim
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		resp, err = tokenHTTPClient.Do(req)
-		if err == nil {
+		if err == nil || errors.Is(err, errTokenRedirectNotAllowed) {
 			break
 		}
 		if attempt < 2 && ctx.Err() == nil {
@@ -285,4 +298,48 @@ func parsePrivateKey(pemStr string) (*rsa.PrivateKey, error) {
 		return nil, fmt.Errorf("parse GCP private_key: %w", err)
 	}
 	return rk, nil
+}
+
+func validateTokenURI(rawURL string) error {
+	if strings.Contains(rawURL, "\\") {
+		return fmt.Errorf("invalid GCP token_uri: contains backslash")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid GCP token_uri: %w", err)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid GCP token_uri: userinfo not allowed")
+	}
+	if u.Fragment != "" || strings.Contains(rawURL, "#") {
+		return fmt.Errorf("invalid GCP token_uri: fragment not allowed")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("invalid GCP token_uri: query string not allowed")
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("invalid GCP token_uri scheme %q: must be https", u.Scheme)
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("invalid GCP token_uri %q", rawURL)
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("invalid GCP token_uri: path traversal segment %q", seg)
+		}
+	}
+	if u.RawPath != "" || strings.Contains(rawURL, "%") {
+		return fmt.Errorf("invalid GCP token_uri: percent-encoded path not allowed")
+	}
+	switch strings.ToLower(u.Host) {
+	case "oauth2.googleapis.com":
+		if u.Path == "/token" {
+			return nil
+		}
+	case "accounts.google.com":
+		if u.Path == "/o/oauth2/token" {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid GCP token_uri %q: must be https://oauth2.googleapis.com/token or https://accounts.google.com/o/oauth2/token", rawURL)
 }
