@@ -3689,3 +3689,142 @@ func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestBootstrapDownloadsPinnedAndVerified(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "secret-pass-123",
+			"WIN_PASSWORD":           "WinPass123!",
+			"GAME_RES":               "1920x1080",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+		},
+	}
+
+	linuxScript, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+	winBootstrap := BuildWindowsBootstrapScript(env)
+	winReinstall := BuildWindowsReinstallScript(env, true, winBootstrap)
+
+	// 1. Reinstall script: pinned 40-char commit SHA + SHA-256 verification before execution.
+	if strings.Contains(winReinstall, "raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh") {
+		t.Fatalf("BuildWindowsReinstallScript must not fetch reinstall.sh from floating main branch")
+	}
+	reinstallCommitRE := regexp.MustCompile(`https://raw\.githubusercontent\.com/bin456789/reinstall/[0-9a-f]{40}/reinstall\.sh`)
+	if !reinstallCommitRE.MatchString(winReinstall) {
+		t.Fatalf("BuildWindowsReinstallScript must pin reinstall.sh to a 40-char commit SHA URL")
+	}
+	shaIdx := strings.Index(winReinstall, "sha256sum -c -")
+	runIdx := strings.Index(winReinstall, "bash /root/reinstall.sh ")
+	if shaIdx == -1 || runIdx == -1 || shaIdx >= runIdx {
+		t.Fatalf("BuildWindowsReinstallScript must verify reinstall.sh with sha256sum -c - (idx %d) before running bash /root/reinstall.sh (idx %d)", shaIdx, runIdx)
+	}
+	if !strings.Contains(winReinstall, "rm -f /root/reinstall.sh") {
+		t.Fatalf("BuildWindowsReinstallScript must remove unverified /root/reinstall.sh on checksum failure")
+	}
+
+	// 2. Windows bootstrap script: no floating URLs, mandatory integrity checks in Invoke-CloudRigDownload.
+	for _, forbidden := range []string{
+		"releases/latest/download/",
+		"tailscale-setup-latest-amd64.msi",
+		"aka.ms/vs/17/release/vc_redist.x64.exe",
+	} {
+		if strings.Contains(winBootstrap, forbidden) {
+			t.Fatalf("BuildWindowsBootstrapScript must not contain floating URL %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		"[string]$ExpectedSha256 = ''",
+		"[switch]$RequireAuthenticode",
+		"[string]$ExpectedSignerSubject = ''",
+		"Get-FileHash -Algorithm SHA256 -Path $OutFile",
+		"Get-AuthenticodeSignature -FilePath $OutFile",
+		"$sig.Status -ne 'Valid'",
+		"Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue",
+	} {
+		if !strings.Contains(winBootstrap, required) {
+			t.Fatalf("BuildWindowsBootstrapScript missing integrity verification logic %q", required)
+		}
+	}
+
+	// Every Invoke-CloudRigDownload invocation must specify either a 64-hex -ExpectedSha256
+	// or -RequireAuthenticode with -ExpectedSignerSubject.
+	sha256ArgRE := regexp.MustCompile(`-ExpectedSha256 '[0-9a-f]{64}'`)
+	signerArgRE := regexp.MustCompile(`-RequireAuthenticode -ExpectedSignerSubject '[^']+'`)
+	downloadCalls := 0
+	for _, line := range strings.Split(winBootstrap, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "Invoke-CloudRigDownload ") {
+			continue
+		}
+		downloadCalls++
+		if !sha256ArgRE.MatchString(trimmed) && !signerArgRE.MatchString(trimmed) {
+			t.Errorf("unverified Invoke-CloudRigDownload call: %s", trimmed)
+		}
+	}
+	if downloadCalls < 8 {
+		t.Fatalf("expected at least 8 Invoke-CloudRigDownload calls in BuildWindowsBootstrapScript, found %d", downloadCalls)
+	}
+
+	// 3. Linux bootstrap script: signed Tailscale APT repo + pinned/verified Sunshine .deb.
+	pipeShRE := regexp.MustCompile(`curl\b[^|\n]*\|\s*(ba)?sh\b`)
+	if pipeShRE.MatchString(linuxScript) {
+		t.Fatalf("BuildStartupScript must not pipe curl directly into sh/bash")
+	}
+	if strings.Contains(linuxScript, "tailscale.com/install.sh") {
+		t.Fatalf("BuildStartupScript must not reference tailscale.com/install.sh")
+	}
+	if strings.Contains(linuxScript, "releases/latest/download/") {
+		t.Fatalf("BuildStartupScript must not use floating releases/latest/download/ URLs")
+	}
+	for _, required := range []string{
+		"https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg",
+		"signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg",
+		"apt-get install -y --no-install-recommends tailscale",
+		"https://github.com/LizardByte/Sunshine/releases/download/",
+	} {
+		if !strings.Contains(linuxScript, required) {
+			t.Fatalf("BuildStartupScript missing expected pinned/signed package snippet %q", required)
+		}
+	}
+	sunHashIdx := strings.Index(linuxScript, `printf '%s  %s\n' "$SUNSHINE_DEB_SHA256" "$SUNSHINE_DEB" | sha256sum -c -`)
+	sunInstallIdx := strings.Index(linuxScript, `apt-get install -y "$SUNSHINE_DEB"`)
+	if sunHashIdx == -1 || sunInstallIdx == -1 || sunHashIdx >= sunInstallIdx {
+		t.Fatalf("BuildStartupScript must verify Sunshine .deb SHA-256 (idx %d) before apt-get install (idx %d)", sunHashIdx, sunInstallIdx)
+	}
+
+	// 4. Behavioral bash test: tampered reinstall.sh fails closed and is deleted before execution.
+	if runtime.GOOS != "windows" {
+		if _, bashErr := exec.LookPath("bash"); bashErr == nil {
+			if _, shaErr := exec.LookPath("sha256sum"); shaErr == nil {
+				tmpDir := t.TempDir()
+				fakeScript := filepath.Join(tmpDir, "reinstall.sh")
+				if err := os.WriteFile(fakeScript, []byte("#!/usr/bin/env bash\necho PWNED\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				verifyStart := strings.Index(winReinstall, "printf '%s  /root/reinstall.sh\\n'")
+				verifyEnd := strings.Index(winReinstall, "chmod +x /root/reinstall.sh")
+				if verifyStart == -1 || verifyEnd == -1 || verifyStart >= verifyEnd {
+					t.Fatalf("could not extract reinstall.sh verification block")
+				}
+				snippet := strings.ReplaceAll(winReinstall[verifyStart:verifyEnd], "/root/reinstall.sh", fakeScript)
+				probe := "set -euo pipefail\n" + snippet + "\necho SHOULD_NOT_REACH\n"
+				out, runErr := exec.Command("bash", "-c", probe).CombinedOutput()
+				if runErr == nil {
+					t.Fatalf("expected checksum mismatch to exit non-zero, output:\n%s", out)
+				}
+				if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+					t.Fatalf("verification block did not abort before execution:\n%s", out)
+				}
+				if _, statErr := os.Stat(fakeScript); !os.IsNotExist(statErr) {
+					t.Fatalf("expected tampered reinstall.sh to be deleted on mismatch")
+				}
+			}
+		}
+	}
+}
