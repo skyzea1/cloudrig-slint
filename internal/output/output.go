@@ -8,7 +8,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/skyzea1/cloudrig-slint/internal/stream"
+	"github.com/skyzea1/cloudrig-slint/internal/redact"
 )
 
 // Out handles stdout data and stderr progress/NDJSON events.
@@ -32,10 +32,10 @@ type event struct {
 }
 
 func (o *Out) emitClassified(evType, rawText string) {
-	cleanText := stream.RedactSecrets(rawText)
+	cleanText := redact.Secrets(rawText)
 	meta := ClassifyError(cleanText)
 	if meta.Hint != "" {
-		meta.Hint = stream.RedactSecrets(meta.Hint)
+		meta.Hint = redact.Secrets(meta.Hint)
 	}
 	o.emit(event{
 		Type:     evType,
@@ -50,6 +50,12 @@ func (o *Out) emitClassified(evType, rawText string) {
 func (o *Out) emit(ev event) {
 	if o.Stderr == nil {
 		return
+	}
+	if ev.Text != "" {
+		ev.Text = redact.Secrets(ev.Text)
+	}
+	if ev.Hint != "" {
+		ev.Hint = redact.Secrets(ev.Hint)
 	}
 	if o.JSON {
 		ev.TS = time.Now().UTC().Format(time.RFC3339)
