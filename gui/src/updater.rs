@@ -2793,8 +2793,7 @@ mod tests {
             .join("日本語 café");
         fs::create_dir_all(&dir).expect("create nested unicode dir");
         let file_path = dir.join(".env");
-        fs::write(&file_path, "SUNSHINE_PASS=MARKER_SECRET
-").expect("seed .env");
+        fs::write(&file_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
 
         apply_owner_only_dacl(&file_path).expect("apply_owner_only_dacl failed");
         assert_protected_owner_only_dacl(&file_path);
@@ -2807,17 +2806,14 @@ mod tests {
     fn write_direct_restricted_applies_owner_only_dacl() {
         let dir = make_test_dir("direct-win");
         let env_path = dir.join(".env");
-        fs::write(&env_path, "OLD=1
-").expect("seed .env");
+        fs::write(&env_path, "OLD=1\n").expect("seed .env");
 
-        write_direct_restricted(&env_path, "GITHUB_TOKEN=DIRECT_TOK
-")
+        write_direct_restricted(&env_path, "GITHUB_TOKEN=DIRECT_TOK\n")
             .expect("write_direct_restricted failed");
 
         assert_eq!(
             fs::read_to_string(&env_path).expect("read .env"),
-            "GITHUB_TOKEN=DIRECT_TOK
-"
+            "GITHUB_TOKEN=DIRECT_TOK\n"
         );
         assert_protected_owner_only_dacl(&env_path);
 
@@ -2830,8 +2826,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let dir = make_test_dir("perms-win");
         let env_path = dir.join(".env");
-        fs::write(&env_path, "SUNSHINE_PASS=MARKER_SECRET
-").expect("seed .env");
+        fs::write(&env_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
 
         let _guard = EnvGuard::set(&env_path);
         save_github_token("MARKER_TOK").expect("save_github_token failed");
@@ -2842,8 +2837,9 @@ mod tests {
         assert_protected_owner_only_dacl(&env_path);
 
         let _ = fs::remove_dir_all(&dir);
+    }
 
-#[test]
+    #[test]
     fn extract_gui_asset_version_accepts_only_strict_versioned_gui_exe() {
         assert_eq!(
             extract_gui_asset_version("cloudrig-slint-gui-v0.7.0.exe"),
@@ -3077,21 +3073,17 @@ mod tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+    }
 
-#[test]
+    #[test]
     fn redact_curl_stderr_scrubs_tokens_headers_and_presigned_urls() {
         let active = "custom_active_secret_98765";
         let raw = concat!(
-            "  curl: (22) The requested URL returned error: 403
-",
-            "Authorization: Bearer custom_active_secret_98765
-",
-            "authorization: token ghp_AbCdEf1234567890
-",
-            "Authorization: Basic dXNlcjpwYXNz
-",
-            "leak github_pat_11AAAAAA_secretvalue and gho_OAuthToken999
-",
+            "  curl: (22) The requested URL returned error: 403\n",
+            "Authorization: Bearer custom_active_secret_98765\n",
+            "authorization: token ghp_AbCdEf1234567890\n",
+            "Authorization: Basic dXNlcjpwYXNz\n",
+            "leak github_pat_11AAAAAA_secretvalue and gho_OAuthToken999\n",
             "URL https://objects.githubusercontent.com/a/b?jwt=eyJhbGciOiJIUzI1NiJ9.payload.sig&sig=AzureSasSig%3D&X-Amz-Signature=deadbeef&X-Amz-Security-Token=sts_tok&ok=1  "
         );
 
@@ -3133,7 +3125,6 @@ mod tests {
             got,
             "curl: (6) Could not resolve host: api.github.com — réseau indisponible"
         );
-        assert_eq!(redact_curl_stderr("   
-	 ", "secret"), "");
+        assert_eq!(redact_curl_stderr("   \n\t ", "secret"), "");
     }
 }
