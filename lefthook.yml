@@ -25,7 +25,7 @@ pre-commit:
       run: go vet ./...
 
     go-test:
-      glob: "{*.go,**/*.go,go.mod,go.sum,lib/bootstrap.sh,lib/windows-bootstrap.ps1,testdata/**}"
+      glob: "{*.go,**/*.go,go.mod,go.sum,lib/bootstrap.sh,testdata/**}"
       run: go test ./...
 
     rust-fmt:

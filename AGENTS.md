@@ -116,7 +116,7 @@ On Windows, build `gui/assets/cloudrig.exe` first (using the **Build Windows CLI
 
 Pre-commit checks are defined in `lefthook.yml` and run in parallel, scoped by staged file globs:
 - `go-fmt`: fails on unformatted Go files and propagates non-zero `gofmt` exit codes (e.g., syntax errors).
-- `go-vet` and `go-test`: vet and test Go packages, including changes to embedded/tested assets (`lib/bootstrap.sh`, `lib/windows-bootstrap.ps1`, `testdata/**`).
+- `go-vet` and `go-test`: vet and test Go packages, including changes to embedded/tested assets (`lib/bootstrap.sh`, `testdata/**`).
 - `rust-fmt`: checks Rust formatting (including `gui/rustfmt.toml` updates).
 - `rust-clippy` and `rust-test`: run `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` against `gui/Cargo.toml`.
 - `shell-check`: runs `bash -n` and `shellcheck --severity=warning` on staged shell scripts.
