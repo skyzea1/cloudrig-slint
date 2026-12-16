@@ -1990,7 +1990,7 @@ func newTestWatchdogGCPClient(t *testing.T, handler http.HandlerFunc) *Client {
 		Region:       "asia-southeast1",
 		HTTP:         srv.Client(),
 		BaseURL:      srv.URL,
-		pollInterval: 5 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
 	}
 	c.setToken("test-token", time.Now().Add(time.Hour))
 	return c
@@ -2340,7 +2340,7 @@ func newMockGCPClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptes
 		Project:      "test-proj",
 		HTTP:         srv.Client(),
 		BaseURL:      srv.URL,
-		pollInterval: 5 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
 	}
 	c.setToken("test-token", time.Now().Add(time.Hour))
 	return c, srv
@@ -3327,6 +3327,101 @@ func TestWaitGlobalOpSuccessAndErrorPrefix(t *testing.T) {
 		const wantErr = "gcp global operation op-global-456 failed (INVALID_IMAGE): disk busy"
 		if err == nil || err.Error() != wantErr {
 			t.Fatalf("waitGlobalOp error = %v, want %q", err, wantErr)
+		}
+	})
+}
+
+func TestOpPollIntervalDefaultsAndOverrides(t *testing.T) {
+	tests := []struct {
+		name            string
+		pollInterval    time.Duration
+		defaultInterval time.Duration
+		want            time.Duration
+	}{
+		{
+			name:            "zero preserves 3s zonal/regional default",
+			pollInterval:    0,
+			defaultInterval: 3 * time.Second,
+			want:            3 * time.Second,
+		},
+		{
+			name:            "zero preserves 4s global default",
+			pollInterval:    0,
+			defaultInterval: 4 * time.Second,
+			want:            4 * time.Second,
+		},
+		{
+			name:            "negative falls back to 3s default",
+			pollInterval:    -10 * time.Millisecond,
+			defaultInterval: 3 * time.Second,
+			want:            3 * time.Second,
+		},
+		{
+			name:            "negative falls back to 4s default",
+			pollInterval:    -time.Second,
+			defaultInterval: 4 * time.Second,
+			want:            4 * time.Second,
+		},
+		{
+			name:            "positive overrides default",
+			pollInterval:    5 * time.Millisecond,
+			defaultInterval: 3 * time.Second,
+			want:            5 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{PollInterval: tc.pollInterval}
+			if got := c.opPollInterval(tc.defaultInterval); got != tc.want {
+				t.Fatalf("opPollInterval(%v) with PollInterval=%v = %v, want %v", tc.defaultInterval, tc.pollInterval, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitRegionalOpHonorsPollInterval(t *testing.T) {
+	const (
+		region = "us-central1"
+		opName = "op-regional-789"
+	)
+	wantURL := computeBaseURL + "/projects/test-project/regions/" + region + "/operations/" + opName + "?" + url.Values{"fields": {fieldsOperation}}.Encode()
+
+	t.Run("multi-poll honors PollInterval", func(t *testing.T) {
+		calls := 0
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.String() != wantURL {
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			calls++
+			if calls < 3 {
+				return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"RUNNING"}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE"}`), nil
+		})
+		c.PollInterval = time.Millisecond
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		if err := c.waitRegionalOp(ctx, region, opName); err != nil {
+			t.Fatalf("waitRegionalOp returned unexpected error: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected 3 poll calls, got %d", calls)
+		}
+	})
+
+	t.Run("operation error prefix", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"name":"`+opName+`","status":"DONE","error":{"errors":[{"code":"RESOURCE_IN_USE","message":"policy attached"}]}}`), nil
+		})
+		c.PollInterval = time.Millisecond
+
+		err := c.waitRegionalOp(context.Background(), region, opName)
+		const wantErr = "gcp regional operation op-regional-789 failed (RESOURCE_IN_USE): policy attached"
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("waitRegionalOp error = %v, want %q", err, wantErr)
 		}
 	})
 }

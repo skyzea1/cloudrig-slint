@@ -64,9 +64,6 @@ type Client struct {
 	BaseURL      string        // optional override for tests (defaults to computeBaseURL)
 	PollInterval time.Duration // optional override for tests (defaults to 3s)
 
-	// pollInterval is an optional override used by unit tests.
-	pollInterval time.Duration
-
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
@@ -104,7 +101,10 @@ func formatZoneList(zones []string) string {
 }
 
 func (c *Client) opPollInterval(defaultInterval time.Duration) time.Duration {
-	return cmp.Or(c.PollInterval, c.pollInterval, defaultInterval)
+	if c.PollInterval > 0 {
+		return c.PollInterval
+	}
+	return defaultInterval
 }
 
 // APIError represents an unsuccessful HTTP status response from the GCP API.
@@ -442,7 +442,7 @@ func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	ticker := time.NewTicker(cmp.Or(c.pollInterval, interval))
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -493,7 +493,7 @@ func (c *Client) waitRegionalOp(ctx context.Context, region, opName string) erro
 	if err != nil {
 		return err
 	}
-	return c.pollOp(ctx, reqURL, opName, cmp.Or(c.pollInterval, 3*time.Second), "gcp regional operation")
+	return c.pollOp(ctx, reqURL, opName, c.opPollInterval(3*time.Second), "gcp regional operation")
 }
 
 type gceInstanceResp struct {
