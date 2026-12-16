@@ -208,18 +208,6 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
-#[allow(dead_code)]
-pub fn backend_is_available() -> bool {
-    let bin = find_backend();
-    hidden_command(&bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         let bin = find_backend();
@@ -499,9 +487,40 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
     None
 }
 
+fn build_winget_install_args(winget_id: &str, force_reinstall: bool) -> Vec<&str> {
+    let mut args: Vec<&str> = vec![
+        "install",
+        "-e",
+        "--id",
+        winget_id,
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ];
+    if force_reinstall {
+        args.push("--force");
+    }
+    args
+}
+
 pub fn run_winget_install(
     tx: Sender<BackendEvent>,
     action_id: u64,
+    winget_id: String,
+    tool_name: String,
+    force_reinstall: bool,
+) {
+    let args = build_winget_install_args(&winget_id, force_reinstall);
+    let mut cmd = Command::new("winget");
+    cmd.args(&args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    run_winget_install_with_command(tx, action_id, cmd, winget_id, tool_name, force_reinstall);
+}
+
+fn run_winget_install_with_command(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
     winget_id: String,
     tool_name: String,
     force_reinstall: bool,
@@ -521,22 +540,6 @@ pub fn run_winget_install(
             stage: format!("{verb} {tool_name} via winget..."),
         });
 
-        let mut args: Vec<&str> = vec![
-            "install",
-            "-e",
-            "--id",
-            &winget_id,
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ];
-        if force_reinstall {
-            args.push("--force");
-        }
-
-        let mut cmd = Command::new("winget");
-        cmd.args(&args);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
@@ -834,7 +837,6 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     (None, None)
 }
 
-#[allow(dead_code)]
 pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
@@ -1067,7 +1069,7 @@ pub fn run_action(
     proc_handle
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_action_with_command(
     tx: Sender<BackendEvent>,
     action_id: u64,
@@ -1359,6 +1361,71 @@ enum JsonFetchErrorPolicy {
     Silent,
 }
 
+enum JsonFetchFailure {
+    Parse(serde_json::Error),
+    Command(String),
+}
+
+impl JsonFetchFailure {
+    fn format_typed(&self, parse_prefix: &str) -> String {
+        match self {
+            Self::Parse(e) => format!("{parse_prefix}: {e}"),
+            Self::Command(e) => clean_log_message(e),
+        }
+    }
+}
+
+impl JsonFetchErrorPolicy {
+    fn into_event(self, failure: JsonFetchFailure) -> Option<BackendEvent> {
+        match self {
+            Self::Error {
+                parse_prefix,
+                cmd_prefix,
+            } => {
+                let line = match failure {
+                    JsonFetchFailure::Parse(e) => format!("[ERROR] [BACKEND] {parse_prefix}: {e}"),
+                    JsonFetchFailure::Command(e) => format!("[ERROR] [BACKEND] {cmd_prefix}: {e}"),
+                };
+                Some(BackendEvent::LogLine(line))
+            }
+            Self::Status {
+                provider,
+                generation,
+            } => Some(BackendEvent::StatusError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse status JSON"),
+            }),
+            Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse GCP discovery JSON"),
+            }),
+            Self::AwsDiscover { generation } => Some(BackendEvent::AwsDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse AWS discovery JSON"),
+            }),
+            Self::Quota {
+                provider,
+                generation,
+            } => Some(BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse quota JSON"),
+            }),
+            Self::AwsSpend => Some(BackendEvent::AwsSpendError(
+                failure.format_typed("Could not parse AWS spend JSON"),
+            )),
+            Self::Bootstrap => Some(BackendEvent::BootstrapError(
+                failure.format_typed("Could not parse bootstrap status"),
+            )),
+            Self::Latency => Some(BackendEvent::LatencyError(
+                failure.format_typed("Could not parse latency JSON"),
+            )),
+            Self::Silent => None,
+        }
+    }
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
     result: Result<String, String>,
@@ -1368,116 +1435,18 @@ fn dispatch_json_result<T, F>(
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent,
 {
-    match result {
+    let failure = match result {
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _ = tx.send(on_ok(parsed));
+                return;
             }
-            Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse status JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: format!("Could not parse GCP discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: format!("Could not parse AWS discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse quota JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(format!(
-                        "Could not parse latency JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            },
+            Err(e) => JsonFetchFailure::Parse(e),
         },
-        Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
-                )));
-            }
-            JsonFetchErrorPolicy::Status {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::StatusError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                let _ = tx.send(BackendEvent::GcpDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                let _ = tx.send(BackendEvent::AwsDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Bootstrap => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Latency => {
-                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Silent => {}
-        },
+        Err(e) => JsonFetchFailure::Command(e),
+    };
+    if let Some(event) = error_policy.into_event(failure) {
+        let _ = tx.send(event);
     }
 }
 
@@ -2097,12 +2066,79 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[cfg(windows)]
+    fn encode_powershell_command(script: &str) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     #[cfg(unix)]
+    fn shell_command(unix_script: &str, _windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", unix_script]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn shell_command(_unix_script: &str, windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encode_powershell_command(windows_ps_script),
+        ]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("sleep");
+        cmd.arg(secs.to_string());
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Start-Sleep -Seconds {secs}"),
+        ]);
+        cmd
+    }
+
     #[test]
     fn run_action_drains_over_128kib_stdout_while_stderr_open() {
         let (tx, rx) = mpsc::channel();
         // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
-        let script = r#"
+        let unix_script = r#"
 i=0
 chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 while [ "$i" -lt 2600 ]; do
@@ -2111,12 +2147,17 @@ while [ "$i" -lt 2600 ]; do
 done
 printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 "#;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
+        let ps_script = r#"
+$chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+[Console]::Out.Write(($chunk + "`n") * 2600)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"ok","state":"ok","text":"done"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
         let _proc =
-            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(20));
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut finished = None;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -2133,17 +2174,15 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ok, "expected ok=true, got message: {message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_timeout_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
                     finished = Some((ok, message));
@@ -2162,12 +2201,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_cancel_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let proc_handle =
             run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
 
@@ -2176,7 +2213,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished {
                     ok,
@@ -2453,21 +2490,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(handle.is_cancelled());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
         // Emit >128 KiB to stdout AND NDJSON to stderr so sequential reading would deadlock.
-        cmd.args([
-            "-c",
-            "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
-        ]);
-        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+        let unix_script = "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2";
+        let ps_script = r#"
+$sb = [System.Text.StringBuilder]::new(200000)
+for ($i = 0; $i -lt 2048; $i++) {
+  [void]$sb.AppendFormat("stdout-line-{0:D4}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`n", $i)
+}
+[Console]::Out.Write($sb.ToString())
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"step","id":"vm-start","state":"ok","text":"VM ready"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
+        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(20));
 
         let mut saw_stage = false;
         let mut finished = None;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2498,12 +2540,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert_eq!(finished, Some((7, true, false)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_enforces_bounded_timeout() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
         let _handle =
             run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
 
@@ -2730,32 +2770,36 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ACTION_TIMEOUT > JSON_CMD_TIMEOUT);
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_without_deadlock() {
-        // Emit >256 KB to stdout (exceeding Linux 64 KB pipe buffer) before stderr closes,
+        // Emit >256 KB to stdout (exceeding OS pipe buffer) before stderr closes,
         // alongside NDJSON stderr lines. Sequential stderr-then-stdout draining would deadlock.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args([
-            "-c",
-            r#"
+        let unix_script = r#"
             printf '{"t":"info","state":"ok","text":"starting job"}\n' >&2
             yes "stdout-line-0123456789abcdef0123456789abcdef" | head -n 6000
             printf '{"t":"warn","state":"","text":"almost done"}\n' >&2
-            "#,
-        ]);
+            "#;
+        let ps_script = r#"
+[Console]::Error.WriteLine('{"t":"info","state":"ok","text":"starting job"}')
+[Console]::Error.Flush()
+[Console]::Out.Write(("stdout-line-0123456789abcdef0123456789abcdef`n") * 6000)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"warn","state":"","text":"almost done"}')
+[Console]::Error.Flush()
+"#;
+        let cmd = shell_command(unix_script, ps_script);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
         let _handle =
-            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(10));
+            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(20));
 
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
         let mut saw_warn_ndjson = false;
         let mut finished = None;
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2782,7 +2826,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(20),
             "should finish quickly without pipe deadlock"
         );
 
@@ -2795,11 +2839,9 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_terminates_stalled_subprocess_on_timeout() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
@@ -2832,24 +2874,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_some());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_command_with_timeout_drains_large_output_and_enforces_timeout() {
         // Large output succeeds without deadlock
-        let mut large_cmd = Command::new("/bin/sh");
-        large_cmd.args([
-            "-c",
-            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2",
-        ]);
-        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10))
+        let unix_script =
+            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2";
+        let ps_script = r#"
+[Console]::Out.Write(("0123456789abcdef0123456789abcdef`n") * 8000)
+[Console]::Out.Flush()
+[Console]::Error.Write(("err-line`n") * 4000)
+[Console]::Error.Flush()
+"#;
+        let large_cmd = shell_command(unix_script, ps_script);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(20))
             .expect("large output command should succeed");
         assert!(out.status.success());
         assert!(out.stdout.len() > 256 * 1024);
         assert!(out.stderr.len() > 32 * 1024);
 
         // Stalled command times out and is terminated
-        let mut slow_cmd = Command::new("sleep");
-        slow_cmd.arg("30");
+        let slow_cmd = sleep_command(30);
         let start = Instant::now();
         let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
             .expect_err("stalled command should time out");
@@ -3038,6 +3082,440 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
                 assert!(refresh_cloud);
             }
             other => panic!("expected SettingsSaved for job 3, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_ansi_codes_removes_csi_sequences_and_preserves_plain_text() {
+        assert_eq!(strip_ansi_codes(""), "");
+        assert_eq!(strip_ansi_codes("plain text 123"), "plain text 123");
+        assert_eq!(
+            strip_ansi_codes("\x1b[32mSuccessfully installed\x1b[0m"),
+            "Successfully installed"
+        );
+        assert_eq!(
+            strip_ansi_codes("\x1b[2K\x1b[1GDownloading \x1b[1;36mMoonlight\x1b[0m... 68%"),
+            "Downloading Moonlight... 68%"
+        );
+        // Bare ESC not followed by '[' is stripped while keeping following text.
+        assert_eq!(strip_ansi_codes("\x1babc"), "abc");
+    }
+
+    #[test]
+    fn parse_size_bytes_supports_units_and_rejects_invalid() {
+        assert_eq!(parse_size_bytes("512", "B"), Some(512.0));
+        assert_eq!(parse_size_bytes("2", "KB"), Some(2048.0));
+        assert_eq!(parse_size_bytes("2.5", "kib"), Some(2.5 * 1024.0));
+        assert_eq!(
+            parse_size_bytes(" 10 ", " MB "),
+            Some(10.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(parse_size_bytes("1", "MiB"), Some(1024.0 * 1024.0));
+        assert_eq!(
+            parse_size_bytes("1.5", "GB"),
+            Some(1.5 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(
+            parse_size_bytes("2", "GiB"),
+            Some(2.0 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(parse_size_bytes("abc", "MB"), None);
+        assert_eq!(parse_size_bytes("10", "TB"), None);
+        assert_eq!(parse_size_bytes("10", ""), None);
+    }
+
+    #[test]
+    fn parse_winget_progress_handles_percent_ratios_stages_and_monotonicity() {
+        // Explicit download percentage: 15 + (68 * 65 / 100) = 59
+        assert_eq!(
+            parse_winget_progress("  ██████░░ 68%", 5, "Moonlight"),
+            Some((59, "Downloading Moonlight... 68%".to_string()))
+        );
+        // 0% maps to 15, 100% maps to 80
+        assert_eq!(
+            parse_winget_progress("0%", 5, "AWS CLI"),
+            Some((15, "Downloading AWS CLI... 0%".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("100%", 5, "AWS CLI"),
+            Some((80, "Downloading AWS CLI... 100%".to_string()))
+        );
+        // Out-of-range percentage ignored
+        assert_eq!(parse_winget_progress("150%", 5, "AWS CLI"), None);
+
+        // Byte ratio progress: 12.4 / 31.2 = 39.74% -> 39 * 65 / 100 = 25 -> 15 + 25 = 40
+        assert_eq!(
+            parse_winget_progress("  ███░░░ 12.4 MB / 31.2 MB", 5, "Tailscale"),
+            Some((40, "Downloading Tailscale (12.4 MB / 31.2 MB)".to_string()))
+        );
+        // Mixed units: 512 KB / 1 MB = 50% -> 15 + 32 = 47
+        assert_eq!(
+            parse_winget_progress("512 KB / 1 MB", 5, "Tailscale"),
+            Some((47, "Downloading Tailscale (512 KB / 1 MB)".to_string()))
+        );
+        // Zero total denominator ignored
+        assert_eq!(parse_winget_progress("10 MB / 0 MB", 5, "Tailscale"), None);
+
+        // Stage transitions
+        assert_eq!(
+            parse_winget_progress("Found Moonlight [Moonlight.Moonlight]", 5, "Moonlight"),
+            Some((10, "Found Moonlight, preparing download...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Downloading https://example.com/setup.exe", 10, "Moonlight"),
+            Some((15, "Downloading Moonlight...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully verified installer hash", 80, "Moonlight"),
+            Some((82, "Verified Moonlight installer hash...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Starting package install...", 82, "Moonlight"),
+            Some((
+                88,
+                "Installing Moonlight... (approve UAC prompt if shown)".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully installed", 88, "Moonlight"),
+            Some((98, "Verifying Moonlight installation...".to_string()))
+        );
+
+        // Monotonic clamping: never regresses below current_pct
+        assert_eq!(
+            parse_winget_progress("Downloading https://example.com/setup.exe", 90, "Moonlight"),
+            Some((90, "Downloading Moonlight...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("10%", 75, "Moonlight"),
+            Some((75, "Downloading Moonlight... 10%".to_string()))
+        );
+
+        // Unrecognized line returns None
+        assert_eq!(
+            parse_winget_progress("No available upgrade found.", 10, "Moonlight"),
+            None
+        );
+    }
+
+    #[test]
+    fn build_winget_install_args_toggles_force_flag() {
+        let normal = build_winget_install_args("Amazon.AWSCLI", false);
+        assert_eq!(
+            normal,
+            vec![
+                "install",
+                "-e",
+                "--id",
+                "Amazon.AWSCLI",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ]
+        );
+        let forced = build_winget_install_args("Amazon.AWSCLI", true);
+        assert_eq!(forced.last(), Some(&"--force"));
+        assert_eq!(forced.len(), normal.len() + 1);
+    }
+
+    fn collect_winget_events(rx: &mpsc::Receiver<BackendEvent>) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+                let done = matches!(ev, BackendEvent::ActionFinished { .. });
+                events.push(ev);
+                if done {
+                    return events;
+                }
+            }
+        }
+        panic!("timed out waiting for ActionFinished from run_winget_install");
+    }
+
+    fn mock_winget_command(unix_script: &str, windows_ps: &str) -> Command {
+        #[cfg(unix)]
+        {
+            let _ = windows_ps;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", unix_script]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let _ = unix_script;
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", windows_ps]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        }
+    }
+
+    #[test]
+    fn run_winget_install_emits_progress_and_succeeds() {
+        let cmd = mock_winget_command(
+            r#"
+            printf '\033[36mFound Moonlight [MoonlightGameStreamingProject.Moonlight]\033[0m\n'
+            printf '-\r\\\r|\r/\r'
+            printf 'Downloading https://example.invalid/MoonlightSetup.exe\n'
+            printf '  ████░░ 50%%\r'
+            printf '  12.5 MB / 25.0 MB\r'
+            printf 'Successfully verified installer hash\n'
+            printf 'Starting package install...\n'
+            printf '\033[32mSuccessfully installed\033[0m\n'
+            "#,
+            r#"
+            $esc = [char]27
+            [Console]::Out.Write("${esc}[36mFound Moonlight [MoonlightGameStreamingProject.Moonlight]${esc}[0m`n")
+            [Console]::Out.Write("-`r\`r|`r/`r")
+            [Console]::Out.Write("Downloading https://example.invalid/MoonlightSetup.exe`n")
+            [Console]::Out.Write("  50%`r")
+            [Console]::Out.Write("  12.5 MB / 25.0 MB`r")
+            [Console]::Out.Write("Successfully verified installer hash`n")
+            [Console]::Out.Write("Starting package install...`n")
+            [Console]::Out.Write("${esc}[32mSuccessfully installed${esc}[0m`n")
+            exit 0
+            "#,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            201,
+            cmd,
+            "MoonlightGameStreamingProject.Moonlight".to_string(),
+            "Moonlight".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        let pcts: Vec<u8> = events
+            .iter()
+            .filter_map(|e| match e {
+                BackendEvent::DepInstallProgress { percent, .. } => Some(*percent),
+                _ => None,
+            })
+            .collect();
+        assert!(pcts.contains(&5), "expected initial 5% progress: {pcts:?}");
+        assert!(pcts.contains(&10), "expected Found 10% progress: {pcts:?}");
+        assert!(
+            pcts.contains(&15),
+            "expected Downloading 15% progress: {pcts:?}"
+        );
+        assert!(pcts.contains(&47), "expected 50% -> 47 progress: {pcts:?}");
+        assert!(
+            pcts.contains(&82),
+            "expected verified 82% progress: {pcts:?}"
+        );
+        assert!(
+            pcts.contains(&88),
+            "expected installing 88% progress: {pcts:?}"
+        );
+        assert!(
+            pcts.contains(&98),
+            "expected verifying 98% progress: {pcts:?}"
+        );
+        assert_eq!(
+            pcts.last(),
+            Some(&100),
+            "expected final 100% progress: {pcts:?}"
+        );
+
+        // Spinner characters should never be logged as raw log lines
+        for ev in &events {
+            if let BackendEvent::LogLine(line) = ev {
+                assert!(
+                    !matches!(line.as_str(), "-" | "\\" | "|" | "/"),
+                    "spinner artifact leaked into logs: {line:?}"
+                );
+            }
+        }
+
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 201);
+                assert!(*ok);
+                assert!(!*cancelled);
+                assert_eq!(message, "Installed Moonlight. Refreshing tool check...");
+                assert!(error_hint.is_none());
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_detects_already_installed() {
+        let cmd = mock_winget_command(
+            r#"
+            printf 'Found an existing package already installed. Trying to upgrade the installed package...\n'
+            printf 'No available upgrade found.\n'
+            printf 'No newer package versions are available from the configured sources.\n'
+            "#,
+            r#"
+            [Console]::Out.Write("Found an existing package already installed. Trying to upgrade the installed package...`n")
+            [Console]::Out.Write("No available upgrade found.`n")
+            [Console]::Out.Write("No newer package versions are available from the configured sources.`n")
+            exit 0
+            "#,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            202,
+            cmd,
+            "Tailscale.Tailscale".to_string(),
+            "Tailscale".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        let saw_100 = events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::DepInstallProgress { percent: 100, .. }));
+        assert!(
+            !saw_100,
+            "already-installed path should not emit 100% installed progress"
+        );
+
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                ..
+            }) => {
+                assert_eq!(*action_id, 202);
+                assert!(*ok);
+                assert_eq!(
+                    message,
+                    "Tailscale is already installed via winget. Refreshing tool check..."
+                );
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_reports_stderr_and_stdout_errors() {
+        // 1. ANSI stderr error with force_reinstall=true
+        let cmd_stderr = mock_winget_command(
+            r#"printf '\033[31mInstaller failed with exit code 1603\033[0m\n' >&2; exit 1"#,
+            r#"$esc = [char]27; [Console]::Error.WriteLine("${esc}[31mInstaller failed with exit code 1603${esc}[0m"); exit 1"#,
+        );
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            203,
+            cmd_stderr,
+            "Amazon.AWSCLI".to_string(),
+            "AWS CLI".to_string(),
+            true,
+        );
+        let events = collect_winget_events(&rx);
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 203);
+                assert!(!*ok);
+                assert!(
+                    message.contains("Installer failed with exit code 1603"),
+                    "expected stripped stderr in message: {message}"
+                );
+                assert!(
+                    !message.contains('\x1b'),
+                    "ANSI escape leaked into error message: {message:?}"
+                );
+                let hint = error_hint.as_deref().unwrap_or_default();
+                assert!(
+                    hint.contains("winget install -e --id Amazon.AWSCLI --force"),
+                    "expected --force hint, got: {hint}"
+                );
+            }
+            other => panic!("expected ActionFinished error, got {other:?}"),
+        }
+
+        // 2. Empty stderr falls back to last logged stdout line
+        let cmd_stdout = mock_winget_command(
+            r#"printf 'Installer hash does not match.\n'; exit 1"#,
+            r#"[Console]::Out.Write("Installer hash does not match.`n"); exit 1"#,
+        );
+        let (tx2, rx2) = mpsc::channel();
+        run_winget_install_with_command(
+            tx2,
+            204,
+            cmd_stdout,
+            "Unknown.Pkg".to_string(),
+            "Unknown".to_string(),
+            false,
+        );
+        let events2 = collect_winget_events(&rx2);
+        match events2.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 204);
+                assert!(!*ok);
+                assert!(
+                    message.contains("Installer hash does not match."),
+                    "expected stdout fallback detail, got: {message}"
+                );
+                let hint = error_hint.as_deref().unwrap_or_default();
+                assert!(
+                    !hint.contains("--force"),
+                    "hint should not include --force when force_reinstall=false: {hint}"
+                );
+            }
+            other => panic!("expected ActionFinished error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_reports_spawn_failure() {
+        let cmd = Command::new("/nonexistent-cloudrig-winget-binary-xyz");
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            205,
+            cmd,
+            "Amazon.AWSCLI".to_string(),
+            "AWS CLI".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 205);
+                assert!(!*ok);
+                assert!(
+                    message.starts_with("Could not run winget:"),
+                    "expected spawn error message, got: {message}"
+                );
+                assert!(error_hint.is_some());
+            }
+            other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
     }
 }
