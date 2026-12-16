@@ -2,6 +2,37 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
+
+### Wave 1B: Core Foundations, Toolchain Modernization & Dead-Code Cleanup (#129, #108, #110, #114, #154, #213, #133, #145, #160, #215)
+
+- **Toolchain & Cleanup:**
+  - Replaced unmaintained `winres` build dependency with `winresource` (`gui/Cargo.toml`, `gui/Cargo.lock`, `gui/build.rs`) (#129).
+  - Removed unused `lib/windows-bootstrap.ps1` and its test audit, plus legacy `ProbeTCP`/`pollInterval` shims, unused Go wrappers (`listAcceleratorTypes`, `extractSerialBootstrapLines`), dead Slint save callbacks / `recent-logs` pipeline, and stale Rust `#[allow(dead_code)]` suppressions (#108, #110, #133, #213).
+- **Shared Go & Rust Helpers + Testability:**
+  - Extracted shared cloud helpers (`NormalizeRFC3339`, `FormatList`, `GamesStorageName`) into `internal/cloudutil` and `(*Env).ValidateSafetySettings` into `internal/config` (#114).
+  - Introduced injectable `streamRuntime` (`internal/stream/runtime.go`) and `cliDeps` (`cmd/cloudrig/deps.go`) structs with parallel Go unit tests (#154).
+  - Consolidated duplicated Rust GUI helpers (`JsonFetchFailure`/`JsonFetchErrorPolicy::into_event`, `build_active_vm_rows`, `state::is_built_in_gpu_machine_type`) and extracted internal Slint `FieldLabelBlock`/`FormFieldLayout` form layout primitives with zero visual diff (#145, #215).
+  - Hardened `gcp_region_from_zone` edge-case guards, expanded `gui/src/regions.rs` and `gui/src/state.rs` unit tests, and made `TestDiscoverCriticalPathTwoStages` deterministic under Windows `-race` CI scheduling jitter (#160).
+
+## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-16
+
+### Wave 1A: CI Verification Gates, Release Hardening & Documentation Refactor (#102, #109, #112, #113, #123, #140, #141, #212, #201, #239)
+
+- **CI Supply-Chain & Execution Hardening (`.github/workflows/windows-build.yml`, `.github/dependabot.yml`):**
+  - Pinned all GitHub Actions references to immutable commit SHAs and added weekly Dependabot updates for `github-actions` (#102).
+  - Added job-level `timeout-minutes` limits (`verify: 30`, `build-windows: 45`, `publish-release: 15`) (#109).
+  - Enforced PowerShell 7.4+ strict native error handling (`$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true`) via job-level `defaults.run.shell` and materialized `git tag` arrays before pipeline truncation (#112).
+  - Gated manual `workflow_dispatch` runs to dry-run artifact builds by default (`publish_release: false`), split PR/dry-run vs. release concurrency groups, and enforced fail-closed `RELEASE_SIGNING_KEY` signing with explicit `SHA256SUMS.txt` / `SHA256SUMS.txt.sig` uploads and `fail_on_unmatched_files: true` (#113, #123).
+- **Expanded PR Verification, Bootstrap Linting & Installer Smoke Testing:**
+  - Added `bash -n lib/bootstrap.sh` and `shellcheck --severity=warning lib/bootstrap.sh` checks to `verify`, `lefthook.yml`, and `AGENTS.md` (#140).
+  - Hardened `lefthook.yml` (`gofmt` exit-code propagation, `--locked` on Clippy/Rust tests, expanded `go-test`/`rust-fmt` globs) and aligned `.github/pull_request_template.md` (#141).
+  - Built bundled `gui/assets/cloudrig.exe` (`> 1024` bytes) in PR `verify` so `has_bundled_backend` is compiled and tested on pull requests, and ported subprocess pipe-drain/timeout/cancel and Windows NTFS owner-only DACL tests to run natively on Windows (#212, #122).
+  - Added a silent Windows Inno Setup smoke test (install, upgrade preserving `.env`, uninstall) in `build-windows`, plus targeted unit tests for `DefaultEnvPath`, non-ASCII `.env` paths, `CheckDeps`/`probeCLI`, `winget` progress parsing, and Windows NTFS DACL verification (#201).
+- **User-Facing README & Modular `docs/` Refactor (#239):**
+  - Refactored `README.md` into a concise 99-line user landing page and moved deep-dive technical guides into `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `docs/DEVELOPMENT.md`.
+  - Updated `AGENTS.md` to codify keeping `README.md` concise and user-facing while routing implementation details to `CHANGELOG.md` and `docs/*.md`.
+
 ## [v0.9.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.7) — 2026-12-14
 - **WCAG 2.2 Accessibility Pass (`#59`, `#60`, `#55`, `#56` — Completes Wave 5 & Full Backlog 100%):**
   - **Accessible Progress Indicators, Live Regions & Adjustable Toast Timing (`#59`):** Added reusable `ProgressBar` (`accessible-role: progress-indicator`, `0..100` integer `accessible-value`, `accessible-label`, integer-debounced updates) replacing inline progress rectangles in the top status banner (`gui/ui/app.slint`), **Config → Tools & Updates** (`gui/ui/tabs/config_tab.slint`), and **Setup → Step 1** (`gui/ui/tabs/setup_tab.slint`). Added `AccessibleToast` (`polite`/`assertive` live region, hover/focus pause-and-resume via `ToastTimer`, persistent error toasts, `"Dismiss notification"` accessible label, sticky `ConfigSaveBar` Y-offset), live-region announcements on the top status banner, and the `UI_TOAST_TIMEOUT_SEC` (`4s` / `10s` / `20s` / `Off (Manual dismiss)`) setting in **Config → Notifications & Accessibility** (`internal/config/config.go`, `gui/src/controller.rs`, `gui/src/settings.rs`).

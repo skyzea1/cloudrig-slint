@@ -112,6 +112,8 @@ type Env struct {
 	LoadErrors map[string]string
 }
 
+var executablePathFunc = os.Executable
+
 // DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
 func DefaultEnvPath() string {
 	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
@@ -120,7 +122,7 @@ func DefaultEnvPath() string {
 	if _, err := os.Stat(".env"); err == nil {
 		return ".env"
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := executablePathFunc(); err == nil {
 		dir := filepath.Dir(exe)
 		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
 		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
@@ -714,6 +716,22 @@ func (e *Env) EnsureProvisioningCredentials(needWinPassword bool) error {
 	if changed && strings.TrimSpace(e.Path) != "" {
 		if err := e.Save(); err != nil {
 			return fmt.Errorf("save generated credentials to %s: %w", e.Path, err)
+		}
+	}
+	return nil
+}
+
+// ValidateSafetySettings validates GAME_IDLE_MIN and GAME_MAX_SESSION_HOURS
+// when set to non-blank values.
+func (e *Env) ValidateSafetySettings() error {
+	if e == nil {
+		return fmt.Errorf("config env is nil")
+	}
+	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
+		if val := strings.TrimSpace(e.Get(key)); val != "" {
+			if msg := Validate(key, val); msg != "" {
+				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
+			}
 		}
 	}
 	return nil
