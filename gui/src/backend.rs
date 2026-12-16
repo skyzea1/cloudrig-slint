@@ -208,18 +208,6 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
-#[allow(dead_code)]
-pub fn backend_is_available() -> bool {
-    let bin = find_backend();
-    hidden_command(&bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         let bin = find_backend();
@@ -954,6 +942,7 @@ pub fn classify_structured_error(raw: &str) -> StructuredError {
     StructuredError::from_message(raw)
 }
 
+#[cfg(test)]
 pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
     let err = classify_structured_error(raw);
     (err.hint, err.recovery)
@@ -998,7 +987,7 @@ pub fn resolve_structured_error(message: String, ev: Option<&NdjsonEvent>) -> St
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
@@ -1562,6 +1551,74 @@ fn normalize_structured_error(mut err: StructuredError) -> StructuredError {
     err
 }
 
+enum JsonFetchFailure {
+    Parse(serde_json::Error),
+    Command(StructuredError),
+}
+
+impl JsonFetchFailure {
+    fn into_structured(self, parse_prefix: &str) -> StructuredError {
+        match self {
+            Self::Parse(e) => StructuredError::from_message(format!("{parse_prefix}: {e}")),
+            Self::Command(err) => normalize_structured_error(err),
+        }
+    }
+}
+
+impl JsonFetchErrorPolicy {
+    fn into_event(self, failure: JsonFetchFailure) -> Option<BackendEvent> {
+        match self {
+            Self::Error {
+                parse_prefix,
+                cmd_prefix,
+            } => {
+                let line = match failure {
+                    JsonFetchFailure::Parse(e) => format!("[ERROR] [BACKEND] {parse_prefix}: {e}"),
+                    JsonFetchFailure::Command(err) => {
+                        let structured = normalize_structured_error(err);
+                        format!("[ERROR] [BACKEND] {cmd_prefix}: {}", structured.message)
+                    }
+                };
+                Some(BackendEvent::LogLine(line))
+            }
+            Self::Status {
+                provider,
+                generation,
+            } => Some(BackendEvent::StatusError {
+                provider,
+                generation,
+                error: failure.into_structured("Could not parse status JSON"),
+            }),
+            Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
+                generation,
+                error: failure.into_structured("Could not parse GCP discovery JSON"),
+            }),
+            Self::AwsDiscover { generation } => Some(BackendEvent::AwsDiscoverError {
+                generation,
+                error: failure.into_structured("Could not parse AWS discovery JSON"),
+            }),
+            Self::Quota {
+                provider,
+                generation,
+            } => Some(BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: failure.into_structured("Could not parse quota JSON"),
+            }),
+            Self::AwsSpend => Some(BackendEvent::AwsSpendError(
+                failure.into_structured("Could not parse AWS spend JSON"),
+            )),
+            Self::Bootstrap => Some(BackendEvent::BootstrapError(
+                failure.into_structured("Could not parse bootstrap status"),
+            )),
+            Self::Latency => Some(BackendEvent::LatencyError(
+                failure.into_structured("Could not parse latency JSON"),
+            )),
+            Self::Silent => None,
+        }
+    }
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
     result: Result<String, StructuredError>,
@@ -1571,128 +1628,18 @@ fn dispatch_json_result<T, F>(
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent,
 {
-    match result {
+    let failure = match result {
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _ = tx.send(on_ok(parsed));
+                return;
             }
-            Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: StructuredError::from_message(format!(
-                            "Could not parse status JSON: {e}"
-                        )),
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: StructuredError::from_message(format!(
-                            "Could not parse GCP discovery JSON: {e}"
-                        )),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: StructuredError::from_message(format!(
-                            "Could not parse AWS discovery JSON: {e}"
-                        )),
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: StructuredError::from_message(format!(
-                            "Could not parse quota JSON: {e}"
-                        )),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(StructuredError::from_message(
-                        format!("Could not parse AWS spend JSON: {e}"),
-                    )));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(StructuredError::from_message(
-                        format!("Could not parse bootstrap status: {e}"),
-                    )));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(StructuredError::from_message(
-                        format!("Could not parse latency JSON: {e}"),
-                    )));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            },
+            Err(e) => JsonFetchFailure::Parse(e),
         },
-        Err(err) => {
-            let structured = normalize_structured_error(err);
-            match error_policy {
-                JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {cmd_prefix}: {}",
-                        structured.message
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: structured,
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: structured,
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: structured,
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: structured,
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(structured));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(structured));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(structured));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            }
-        }
+        Err(e) => JsonFetchFailure::Command(e),
+    };
+    if let Some(event) = error_policy.into_event(failure) {
+        let _ = tx.send(event);
     }
 }
 

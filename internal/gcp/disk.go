@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 )
 
 // SnapshotInfo describes a GCP Compute Engine disk snapshot.
@@ -18,11 +20,6 @@ type SnapshotInfo struct {
 	StorageMB  int64  `json:"storage_mb"`
 	CreatedAt  string `json:"created_at"`
 	SourceDisk string `json:"source_disk"`
-}
-
-// GamesDiskName returns the persistent games disk name for an instance.
-func GamesDiskName(instanceName string) string {
-	return instanceName + "-games"
 }
 
 type gceDiskResp struct {
@@ -43,7 +40,7 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 }
 
 func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, bool, error) {
-	diskName := GamesDiskName(instanceName)
+	diskName := cloudutil.GamesStorageName(instanceName)
 	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return "", false, err
@@ -130,7 +127,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 // current zone from a global GCP snapshot (enabling cross-zone / cross-region VM
 // transitions and optional size upgrades during restore).
 func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, error) {
-	diskName := GamesDiskName(instanceName)
+	diskName := cloudutil.GamesStorageName(instanceName)
 	if err := validateGCPName("disk", diskName); err != nil {
 		return "", err
 	}
@@ -204,7 +201,7 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 // CreateGamesSnapshot creates a compressed GCP snapshot of the persistent games
 // disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
-	diskName := GamesDiskName(instanceName)
+	diskName := cloudutil.GamesStorageName(instanceName)
 	if err := validateGCPName("disk", diskName); err != nil {
 		return "", err
 	}
