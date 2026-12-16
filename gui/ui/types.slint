@@ -180,7 +180,6 @@ export global AppState {
     in-out property <bool> checking-bootstrap: false;
     in-out property <bool> bootstrap-ready: false;
     in-out property <[string]> bootstrap-lines: [];
-    in-out property <[LogRow]> recent-logs: [];
     in-out property <[LogRow]> all-logs: [];
     in-out property <int> log-filter-index: 0; // 0=All, 1=Warn/Error, 2=UI, 3=Backend
     in-out property <bool> log-newest-first: true;
@@ -363,11 +362,6 @@ export global AppLogic {
     callback toggle-spot(bool);
     callback save-all-settings();
     callback save-and-create-box();
-    callback save-gcp-settings();
-    callback save-aws-settings();
-    callback save-windows-settings();
-    callback save-own-pc-settings();
-    callback save-streaming-settings();
 
     // Safety actions
     callback toggle-auto-stop(bool);
