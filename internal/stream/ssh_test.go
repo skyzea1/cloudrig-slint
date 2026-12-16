@@ -1,12 +1,15 @@
 package stream
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -235,4 +238,109 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
 	}
+}
+
+func TestOpenSSH(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects empty host without executing ssh", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		rt := streamRuntime{
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				called = true
+				return nil
+			},
+		}
+		if err := rt.openSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+			t.Fatalf("expected empty host error, got %v", err)
+		}
+		if called {
+			t.Fatal("expected runInteractive not to be called for empty host")
+		}
+		if err := OpenSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+			t.Fatalf("expected exported OpenSSH empty host error, got %v", err)
+		}
+	})
+
+	t.Run("constructs ssh arguments and attaches configured stdio streams", func(t *testing.T) {
+		t.Parallel()
+		inBuf := strings.NewReader("ls\n")
+		var outBuf, errBuf bytes.Buffer
+
+		var gotBin string
+		var gotArgs []string
+		var gotIn io.Reader
+		var gotOut, gotErr io.Writer
+
+		rt := streamRuntime{
+			commandName: func(name string) string {
+				if name != "ssh" {
+					t.Errorf("commandName(%q), want ssh", name)
+				}
+				return "/mock/ssh"
+			},
+			stdin:  inBuf,
+			stdout: &outBuf,
+			stderr: &errBuf,
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				gotBin = bin
+				gotArgs = slices.Clone(args)
+				gotIn = stdin
+				gotOut = stdout
+				gotErr = stderr
+				return nil
+			},
+		}
+
+		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+			t.Fatalf("openSSH returned unexpected error: %v", err)
+		}
+		if gotBin != "/mock/ssh" {
+			t.Fatalf("bin = %q, want /mock/ssh", gotBin)
+		}
+		wantArgs := []string{"-o", "StrictHostKeyChecking=accept-new", "gamer@100.64.0.10"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+		}
+		if gotIn != inBuf || gotOut != &outBuf || gotErr != &errBuf {
+			t.Fatal("expected configured stdin/stdout/stderr to be passed to runInteractive")
+		}
+	})
+
+	t.Run("defaults standard streams to os stdio when unset", func(t *testing.T) {
+		t.Parallel()
+		var gotIn io.Reader
+		var gotOut, gotErr io.Writer
+		rt := streamRuntime{
+			commandName: func(name string) string { return "ssh" },
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				gotIn = stdin
+				gotOut = stdout
+				gotErr = stderr
+				return nil
+			},
+		}
+		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+			t.Fatalf("openSSH returned unexpected error: %v", err)
+		}
+		if gotIn != os.Stdin || gotOut != os.Stdout || gotErr != os.Stderr {
+			t.Fatal("expected default stdio streams to attach os.Stdin, os.Stdout, os.Stderr")
+		}
+	})
+
+	t.Run("propagates interactive command error", func(t *testing.T) {
+		t.Parallel()
+		wantErr := errors.New("exit status 255")
+		rt := streamRuntime{
+			commandName: func(name string) string { return "ssh" },
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				return wantErr
+			},
+		}
+		err := rt.openSSH(context.Background(), "100.64.0.10")
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+	})
 }

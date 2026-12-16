@@ -114,8 +114,6 @@ func (c *openSessionConfig) withDefaults() openSessionConfig {
 	return cfg
 }
 
-var launchMoonlightForEnvFunc = launchMoonlightForEnv
-
 func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
@@ -124,8 +122,10 @@ func openWithMoonlight(
 	startedVM bool,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
+	deps cliDeps,
 ) int {
-	bootCfg := defaultBootWaitConfig(env)
+	deps = deps.withDefaults()
+	bootCfg := defaultBootWaitConfig(env, deps)
 	if tsHost := strings.TrimSpace(tailscaleHost); tsHost != "" {
 		bootCfg.TailscaleHost = tsHost
 	}
@@ -141,9 +141,10 @@ func openWithMoonlight(
 		ReadinessTimeout:   bootCfg.Timeout,
 		PollInterval:       bootCfg.PollInterval,
 		ProbeTimeout:       bootCfg.ProbeTimeout,
+		Now:                bootCfg.Now,
 		RefreshIP:          refreshIP,
 		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
-			return launchMoonlightForEnvFunc(launchCtx, env, target, waitForExit)
+			return launchMoonlightForEnv(launchCtx, env, target, waitForExit, deps)
 		},
 		StopVM: stopFn,
 	})

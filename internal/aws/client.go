@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
@@ -42,19 +43,6 @@ func IsCapacityError(err error) bool {
 		strings.Contains(lower, "insufficient instance capacity") ||
 		strings.Contains(lower, "insufficientcapacity") ||
 		strings.Contains(lower, "spotmaxpricetoolow")
-}
-
-func formatAZList(zones []string) string {
-	switch len(zones) {
-	case 0:
-		return ""
-	case 1:
-		return zones[0]
-	case 2:
-		return zones[0] + " and " + zones[1]
-	default:
-		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
-	}
 }
 
 var (
@@ -291,11 +279,6 @@ func runAWSExec(ctx context.Context, region string, args ...string) ([]byte, err
 	return out, nil
 }
 
-// GamesVolumeName returns the canonical Name tag for an instance's persistent games EBS volume.
-func GamesVolumeName(instanceName string) string {
-	return instanceName + "-games"
-}
-
 func wrapEC2PowerShellUserData(script string) (string, error) {
 	if strings.Contains(strings.ToLower(script), "</powershell>") {
 		return "", fmt.Errorf("windows boot script must not contain closing </powershell> tag")
@@ -430,7 +413,7 @@ func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName,
 				ExternalIP:            inst.PublicIpAddress,
 				TailscaleHostname:     tsHostname,
 				EstHourlyUSD:          estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot),
-				LastStartTime:         normalizeRFC3339(inst.LaunchTime),
+				LastStartTime:         cloudutil.NormalizeRFC3339(inst.LaunchTime),
 			}, nil
 		}
 	}
@@ -476,17 +459,6 @@ func listEligibleAvailabilityZones(ctx context.Context, region, instType string)
 	}
 	slices.Sort(out)
 	return out, nil
-}
-
-func normalizeRFC3339(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t.UTC().Format(time.RFC3339)
-	}
-	return s
 }
 
 // GetConsoleOutput fetches the latest EC2 console output for an instance
@@ -598,12 +570,8 @@ func CreateInstance(ctx context.Context, env *config.Env) error {
 //     with BuildWindowsBootstrapScript staged for Windows first boot
 //   - Windows mode (AWS_CUSTOM_AMI set): pre-baked custom Windows AMI
 func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
-	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
-		if val := strings.TrimSpace(env.Get(key)); val != "" {
-			if msg := config.Validate(key, val); msg != "" {
-				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
-			}
-		}
+	if err := env.ValidateSafetySettings(); err != nil {
+		return err
 	}
 	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
 		if _, err := ToAWSSchedulerCron(cron); err != nil {
@@ -751,7 +719,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	}
 
 	var existingGamesVol *existingEBSVolume
-	gamesVolName := GamesVolumeName(name)
+	gamesVolName := cloudutil.GamesStorageName(name)
 	if gamesDiskGB > 0 {
 		existingGamesVol, err = findAvailableGamesVolume(ctx, region, gamesVolName)
 		if err != nil {
@@ -869,7 +837,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 					mode = "On-Demand"
 				}
 				return fmt.Errorf("%s capacity exhausted across %s for %s (InsufficientInstanceCapacity): %w",
-					mode, formatAZList(exhaustedAZs), instType, lastCapErr)
+					mode, cloudutil.FormatList(exhaustedAZs), instType, lastCapErr)
 			}
 		}
 	}
