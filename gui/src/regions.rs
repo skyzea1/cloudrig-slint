@@ -1,8 +1,13 @@
 /// Extract the GCP region name from a zone (e.g. "asia-southeast1-b" -> "asia-southeast1").
 pub fn gcp_region_from_zone(zone: &str) -> String {
-    zone.rsplit_once('-')
-        .map(|(r, _)| r.to_string())
-        .unwrap_or_else(|| zone.to_string())
+    match zone.rsplit_once('-') {
+        Some((region, suffix))
+            if !region.is_empty() && !suffix.is_empty() && region.contains('-') =>
+        {
+            region.to_string()
+        }
+        _ => zone.to_string(),
+    }
 }
 
 /// Human-friendly place name for a GCP region.
@@ -235,5 +240,95 @@ mod tests {
                 "me-central1",
             ]
         );
+    }
+
+    #[test]
+    fn test_gcp_region_from_zone_standard_zones() {
+        assert_eq!(gcp_region_from_zone("asia-southeast1-b"), "asia-southeast1");
+        assert_eq!(gcp_region_from_zone("us-central1-a"), "us-central1");
+        assert_eq!(
+            gcp_region_from_zone("northamerica-northeast2-c"),
+            "northamerica-northeast2"
+        );
+        assert_eq!(gcp_region_from_zone("me-west1-a"), "me-west1");
+    }
+
+    #[test]
+    fn test_gcp_region_from_zone_preserves_bare_regions_and_edge_cases() {
+        // Bare regions (only one hyphen) must stay intact
+        assert_eq!(gcp_region_from_zone("asia-southeast1"), "asia-southeast1");
+        assert_eq!(gcp_region_from_zone("us-west1"), "us-west1");
+        // Leading hyphens must return unchanged (matching Go RegionFromZone)
+        assert_eq!(gcp_region_from_zone("-b"), "-b");
+        assert_eq!(gcp_region_from_zone("-"), "-");
+        // Trailing hyphens must return unchanged
+        assert_eq!(gcp_region_from_zone("asia-southeast1-"), "asia-southeast1-");
+        assert_eq!(gcp_region_from_zone("us-"), "us-");
+        // Single-token and empty inputs must return unchanged
+        assert_eq!(gcp_region_from_zone("singapore"), "singapore");
+        assert_eq!(gcp_region_from_zone(""), "");
+    }
+
+    #[test]
+    fn test_gcp_region_label() {
+        assert_eq!(
+            gcp_region_label("asia-southeast1"),
+            "asia-southeast1 (Singapore)"
+        );
+        assert_eq!(gcp_region_label("us-east4"), "us-east4 (Northern Virginia)");
+        assert_eq!(gcp_region_label("europe-west1"), "europe-west1 (Belgium)");
+        assert_eq!(
+            gcp_region_label("africa-south1"),
+            "africa-south1 (Johannesburg)"
+        );
+        // Unknown and empty inputs return unchanged
+        assert_eq!(gcp_region_label("mars-west1"), "mars-west1");
+        assert_eq!(gcp_region_label(""), "");
+    }
+
+    #[test]
+    fn test_gcp_zone_label() {
+        assert_eq!(
+            gcp_zone_label("asia-southeast1-b"),
+            "asia-southeast1-b — Singapore"
+        );
+        assert_eq!(gcp_zone_label("us-west1-a"), "us-west1-a — Oregon");
+        assert_eq!(
+            gcp_zone_label("europe-west3-c"),
+            "europe-west3-c — Frankfurt"
+        );
+        // Bare known region should still resolve its place name
+        assert_eq!(
+            gcp_zone_label("asia-southeast1"),
+            "asia-southeast1 — Singapore"
+        );
+        // Unknown, leading/trailing hyphen, and empty inputs return unchanged
+        assert_eq!(gcp_zone_label("mars-west1-a"), "mars-west1-a");
+        assert_eq!(gcp_zone_label("-b"), "-b");
+        assert_eq!(gcp_zone_label("asia-southeast1-"), "asia-southeast1-");
+        assert_eq!(gcp_zone_label(""), "");
+    }
+
+    #[test]
+    fn test_aws_region_label() {
+        assert_eq!(
+            aws_region_label("ap-southeast-1"),
+            "ap-southeast-1 — Singapore"
+        );
+        assert_eq!(
+            aws_region_label("us-east-1"),
+            "us-east-1 — N. Virginia, USA"
+        );
+        assert_eq!(
+            aws_region_label("eu-central-1"),
+            "eu-central-1 — Frankfurt, Germany"
+        );
+        assert_eq!(
+            aws_region_label("af-south-1"),
+            "af-south-1 — Cape Town, South Africa"
+        );
+        // Unknown and empty inputs return unchanged
+        assert_eq!(aws_region_label("ap-mars-1"), "ap-mars-1");
+        assert_eq!(aws_region_label(""), "");
     }
 }
