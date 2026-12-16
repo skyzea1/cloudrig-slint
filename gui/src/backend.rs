@@ -208,18 +208,6 @@ pub fn find_backend() -> PathBuf {
     BACKEND_PATH.get_or_init(resolve_backend_path).clone()
 }
 
-#[allow(dead_code)]
-pub fn backend_is_available() -> bool {
-    let bin = find_backend();
-    hidden_command(&bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         let bin = find_backend();
@@ -849,7 +837,6 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     (None, None)
 }
 
-#[allow(dead_code)]
 pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }

@@ -419,11 +419,6 @@ func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []st
 	return ready, failed, chosen
 }
 
-func extractSerialBootstrapLines(raw string) (bool, []string) {
-	ready, failed, lines := parseSerialBootstrapStatus(raw)
-	return ready && !failed, lines
-}
-
 type targetFlags struct {
 	Name       string
 	Zone       string
