@@ -95,8 +95,8 @@ cloudrig ssh
 ## Configuration, Secret `--stdin` Rules & Local Tools
 
 ```powershell
-cloudrig config list [--json]
-cloudrig config get <KEY>
+cloudrig config list [--json] [--reveal-secrets]
+cloudrig config get <KEY> [--reveal-secrets]
 cloudrig config set <KEY> <VALUE>
 "SUNSHINE_PASS=..." | cloudrig config set --stdin
 cloudrig deps [--json]
@@ -113,7 +113,7 @@ To prevent credentials from leaking into Windows/Unix process lists (`argv`), **
 "TAILSCALE_AUTH_KEY=tskey-auth-..." | cloudrig config set --stdin
 ```
 
-All `.env` writes are persisted atomically with owner-only permissions (`0600` on Unix, protected Windows DACL) and validated on load and save. See [Security](SECURITY.md) for full details on secret handling, redaction, and `.env` permissions.
+By default, `cloudrig config list` and `cloudrig config get` mask non-empty secret values (`***`) unless `--reveal-secrets` is passed explicitly. All `.env` writes are persisted atomically with owner-only permissions (`0600` on Unix, protected Windows DACL) and validated on load and save. See [Security](SECURITY.md) for full details on secret handling, redaction, and `.env` permissions.
 
 ---
 
