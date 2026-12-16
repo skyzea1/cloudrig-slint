@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -434,4 +435,121 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	if probeTCPContext(cancelledCtx, host, port, time.Second) {
 		t.Fatal("expected probeTCPContext to return false for cancelled context")
 	}
+}
+
+func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto-stop enabled maps env options and stops VM after session", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-123",
+			"GAME_AUTO_STOP_ON_EXIT": "1",
+			"GAME_RES":               "2560x1440",
+			"GAME_FPS":               "120",
+			"GAME_BITRATE_KBPS":      "30000",
+			"GAME_DISPLAY_MODE":      "fullscreen",
+			"GAME_VIDEO_CODEC":       "HEVC",
+			"GAME_PERF_OVERLAY":      "1",
+			"BOOT_WAIT_TIMEOUT_SEC":  "45",
+		}}
+
+		fakeNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		var gotOpts stream.LaunchOptions
+		stopCalled := false
+
+		deps := cliDeps{
+			Now: func() time.Time { return fakeNow },
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				if hostname != "cloudrig-box" {
+					t.Errorf("hostname = %q, want cloudrig-box", hostname)
+				}
+				return "100.64.0.55"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.64.0.55" && port == "47989"
+			},
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				fakeNow = fakeNow.Add(15 * time.Second)
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(
+			context.Background(),
+			env,
+			out,
+			"GCP VM cloudrig",
+			"34.1.2.3",
+			true,
+			0,
+			nil,
+			func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+			nil,
+			deps,
+		)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if gotOpts.Host != "100.64.0.55" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 120 ||
+			gotOpts.BitrateKbps != 30000 || gotOpts.DisplayMode != "fullscreen" ||
+			gotOpts.VideoCodec != "HEVC" || !gotOpts.PerfOverlay || !gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+		if !stopCalled {
+			t.Fatal("expected StopVM to be called when GAME_AUTO_STOP_ON_EXIT=1")
+		}
+	})
+
+	t.Run("auto-stop disabled launches detached and skips StopVM", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		env := &config.Env{Values: map[string]string{
+			"GAME_AUTO_STOP_ON_EXIT": "0",
+			"GAME_RES":               "1920x1080",
+		}}
+
+		var gotWait bool
+		stopCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return host == "54.1.2.3" },
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotWait = opts.WaitForExit
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(
+			context.Background(),
+			env,
+			out,
+			"AWS EC2 VM",
+			"54.1.2.3",
+			false,
+			0,
+			nil,
+			func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+			nil,
+			deps,
+		)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if gotWait {
+			t.Fatal("expected WaitForExit=false when GAME_AUTO_STOP_ON_EXIT=0")
+		}
+		if stopCalled {
+			t.Fatal("expected StopVM not to be called when GAME_AUTO_STOP_ON_EXIT=0")
+		}
+	})
 }
