@@ -662,28 +662,111 @@ pub fn cleanup_old_binary() {
     }
 }
 
-fn env_file_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CLOUDRIG_ENV") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p.trim());
+fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(appdata));
         }
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
     }
-    let cwd = PathBuf::from(".env");
-    if cwd.exists() {
-        return cwd;
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+fn is_extracted_backend_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    let normalized = lower.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == "cloudrig" && w[1] == "bin")
+}
+
+fn to_absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.join(path);
+    }
+    path
+}
+
+fn parse_env_override(override_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = override_env?;
+    if let Some(s) = raw.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(to_absolute_path(PathBuf::from(trimmed)));
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    Some(to_absolute_path(PathBuf::from(raw)))
+}
+
+fn resolve_env_file_path(
+    override_env: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    cfg_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = parse_env_override(override_env) {
+        return path;
+    }
+    if let Some(dir) = exe_path.and_then(|p| p.parent()) {
+        if !dir.as_os_str().is_empty() && !is_extracted_backend_dir(dir) {
             let candidate = dir.join(".env");
-            if candidate.exists() {
-                return candidate;
+            let portable_marker = dir.join(".portable");
+            if candidate.is_file() || portable_marker.is_file() {
+                return to_absolute_path(candidate);
             }
         }
     }
-    cwd
+    if let Some(dir) = cfg_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return to_absolute_path(dir.join("CloudRig").join(".env"));
+    }
+    to_absolute_path(PathBuf::from("CloudRig").join(".env"))
 }
 
-/// Reads optional `GITHUB_TOKEN` from environment or local `.env` (for private repo updates).
+/// Resolves the absolute `.env` path using the shared CloudRig precedence:
+/// 1. `CLOUDRIG_ENV` when set and non-empty after trimming whitespace.
+/// 2. `<exe_dir>/.env` when `<exe_dir>/.env` or `<exe_dir>/.portable` exists
+///    and `<exe_dir>` is not inside `cloudrig/bin`.
+/// 3. Per-user OS config path (`%APPDATA%\CloudRig\.env` on Windows).
+pub fn env_file_path() -> PathBuf {
+    let override_env = std::env::var_os("CLOUDRIG_ENV");
+    let exe_path = std::env::current_exe().ok();
+    let cfg_dir = user_config_dir();
+    resolve_env_file_path(
+        override_env.as_deref(),
+        exe_path.as_deref(),
+        cfg_dir.as_deref(),
+    )
+}
+
+/// Reads optional `GITHUB_TOKEN` from the process environment or the resolved `.env` file.
 pub fn read_github_token() -> String {
     if let Ok(v) = std::env::var("GITHUB_TOKEN") {
         let clean = sanitize_token(&v);
@@ -691,27 +774,112 @@ pub fn read_github_token() -> String {
             return clean;
         }
     }
-    for path in [
-        env_file_path(),
-        PathBuf::from(".env"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(".env")))
-            .unwrap_or_else(|| PathBuf::from(".env")),
-    ] {
-        if let Ok(content) = fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
-                    let val = sanitize_token(rest);
-                    if !val.is_empty() {
-                        return val;
-                    }
+    let path = env_file_path();
+    if let Ok(content) = fs::read_to_string(&path) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
+                let val = sanitize_token(rest);
+                if !val.is_empty() {
+                    return val;
                 }
             }
         }
     }
     String::new()
+}
+
+fn ensure_parent_dir(parent: &Path) -> Result<(), String> {
+    if parent.as_os_str().is_empty() || parent == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|e| format!("create config directory {}: {e}", parent.display()))
+}
+
+fn migrate_legacy_env(
+    override_env: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    cfg_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if parse_env_override(override_env).is_some() {
+        return Ok(None);
+    }
+    let Some(exe_dir) = exe_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+    else {
+        return Ok(None);
+    };
+    if is_extracted_backend_dir(exe_dir) {
+        return Ok(None);
+    }
+    if exe_dir.join(".portable").is_file() {
+        return Ok(None);
+    }
+    let legacy_env = exe_dir.join(".env");
+    if !legacy_env.is_file() {
+        return Ok(None);
+    }
+    let Some(cfg_root) = cfg_dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let target_env = to_absolute_path(cfg_root.join("CloudRig").join(".env"));
+    if target_env == to_absolute_path(legacy_env.clone()) || target_env.exists() {
+        return Ok(None);
+    }
+
+    let bytes = fs::read(&legacy_env)
+        .map_err(|e| format!("read legacy .env {}: {e}", legacy_env.display()))?;
+    let parent = match target_env.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    ensure_parent_dir(parent)?;
+    let (tmp, mut file) = create_unique_temp_file(parent)?;
+    let write_res = (|| -> Result<(), String> {
+        restrict_env_permissions(&tmp, Some(&file))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("write migrated .env temp file: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("flush migrated .env temp file: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file_atomic(&tmp, &target_env) {
+        let _ = fs::remove_file(&tmp);
+        if target_env.exists() {
+            return Ok(None);
+        }
+        write_direct_restricted_bytes(&target_env, &bytes)
+            .map_err(|direct_err| format!("{err}; direct fallback: {direct_err}"))?;
+    }
+    Ok(Some(target_env))
+}
+
+/// Performs one-time legacy `.env` migration on startup when the per-user config
+/// `.env` is absent and `<gui_exe_dir>/.env` exists without a `.portable` marker.
+pub fn migrate_legacy_env_if_needed() -> Result<Option<PathBuf>, String> {
+    let override_env = std::env::var_os("CLOUDRIG_ENV");
+    let exe_path = std::env::current_exe().ok();
+    let cfg_dir = user_config_dir();
+    migrate_legacy_env(
+        override_env.as_deref(),
+        exe_path.as_deref(),
+        cfg_dir.as_deref(),
+    )
 }
 
 static ENV_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -942,7 +1110,7 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
     }
 }
 
-fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
+fn write_direct_restricted_bytes(path: &Path, contents: &[u8]) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -952,10 +1120,14 @@ fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
     }
     let mut file = opts.open(path).map_err(|e| format!("write .env: {e}"))?;
     restrict_env_permissions(path, Some(&file))?;
-    file.write_all(contents.as_bytes())
+    file.write_all(contents)
         .map_err(|e| format!("write .env: {e}"))?;
     file.flush().map_err(|e| format!("flush .env: {e}"))?;
     Ok(())
+}
+
+fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
+    write_direct_restricted_bytes(path, contents.as_bytes())
 }
 
 /// Saves or updates `GITHUB_TOKEN` in `.env` atomically without disturbing other settings.
@@ -986,6 +1158,7 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    ensure_parent_dir(parent)?;
     let (tmp, mut file) = create_unique_temp_file(parent)?;
     let write_res = (|| -> Result<(), String> {
         restrict_env_permissions(&tmp, Some(&file))?;
@@ -2572,6 +2745,174 @@ mod tests {
         std::env::set_current_dir(&orig_cwd).expect("restore cwd");
         let _ = fs::remove_dir_all(&dir);
         res.expect("relative path test failed");
+    }
+
+    #[test]
+    fn resolve_env_file_path_precedence_portable_and_unicode() {
+        let base = make_test_dir("resolve-precedence");
+        let cfg_dir = base.join("AppData Roaming").join("José Müller テスト");
+        let exe_dir = base.join("Portable App").join("CloudRig アプリ");
+        fs::create_dir_all(&exe_dir).expect("create exe_dir");
+        let exe_path = exe_dir.join("cloudrig-slint-gui.exe");
+
+        // 1. Default resolves to per-user config dir (CloudRig/.env), never relative ".env".
+        let expected_default = cfg_dir.join("CloudRig").join(".env");
+        let got_default = resolve_env_file_path(
+            Some(std::ffi::OsStr::new("   ")),
+            Some(&exe_path),
+            Some(&cfg_dir),
+        );
+        assert_eq!(got_default, expected_default);
+        assert!(got_default.is_absolute());
+
+        // 2. Portable mode via .portable marker.
+        let portable_marker = exe_dir.join(".portable");
+        fs::write(&portable_marker, "").expect("write .portable");
+        let expected_portable = exe_dir.join(".env");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&exe_path), Some(&cfg_dir)),
+            expected_portable
+        );
+
+        // 3. CLOUDRIG_ENV override wins over portable mode and trims whitespace.
+        let override_path = base.join("Custom Env").join("Ümlaut 空間").join("my.env");
+        let padded = format!("  {}  ", override_path.display());
+        assert_eq!(
+            resolve_env_file_path(
+                Some(std::ffi::OsStr::new(&padded)),
+                Some(&exe_path),
+                Some(&cfg_dir),
+            ),
+            override_path
+        );
+
+        // 4. Portable mode via .env beside exe (without .portable marker).
+        fs::remove_file(&portable_marker).expect("remove .portable");
+        fs::write(&expected_portable, "GCP_PROJECT=portable\n").expect("write .env");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&exe_path), Some(&cfg_dir)),
+            expected_portable
+        );
+
+        // 5. Extracted backend cache inside CloudRig/bin is excluded from portable mode.
+        let extracted_dir = base.join("LocalAppData").join("CloudRig").join("bin");
+        fs::create_dir_all(&extracted_dir).expect("create extracted_dir");
+        fs::write(extracted_dir.join(".portable"), "").expect("write extracted .portable");
+        fs::write(extracted_dir.join(".env"), "GCP_PROJECT=bad\n").expect("write extracted .env");
+        let extracted_exe = extracted_dir.join("cloudrig-v1.0.0.exe");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&extracted_exe), Some(&cfg_dir)),
+            expected_default
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_github_token_creates_missing_parent_dirs_and_reads_single_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = make_test_dir("first-run");
+        let target = base
+            .join("User Config")
+            .join("José テスト")
+            .join("CloudRig")
+            .join(".env");
+        assert!(!target.parent().unwrap().exists());
+
+        let prev_gh = std::env::var("GITHUB_TOKEN").ok();
+        std::env::remove_var("GITHUB_TOKEN");
+
+        let _guard = EnvGuard::set(&target);
+        save_github_token("ghp_first_run_token_123").expect("save_github_token first run");
+        assert!(target.is_file());
+        assert_eq!(read_github_token(), "ghp_first_run_token_123");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("stat .env")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        if let Some(v) = prev_gh {
+            std::env::set_var("GITHUB_TOKEN", v);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_env_copies_atomically_and_respects_portable_marker() {
+        let base = make_test_dir("migrate");
+        let cfg_dir = base.join("AppData Roaming").join("José テスト");
+        let exe_dir = base.join("Programs").join("CloudRig");
+        fs::create_dir_all(&exe_dir).expect("create exe_dir");
+        let exe_path = exe_dir.join("cloudrig-slint-gui.exe");
+        let legacy_env = exe_dir.join(".env");
+        fs::write(
+            &legacy_env,
+            "GCP_PROJECT=legacy-proj\nGITHUB_TOKEN=tok123\n",
+        )
+        .expect("write legacy .env");
+
+        // Skipped when .portable marker is present.
+        let portable_marker = exe_dir.join(".portable");
+        fs::write(&portable_marker, "").expect("write .portable");
+        assert_eq!(
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate portable"),
+            None
+        );
+        let expected_target = cfg_dir.join("CloudRig").join(".env");
+        assert!(!expected_target.exists());
+
+        // Skipped when CLOUDRIG_ENV override is set.
+        fs::remove_file(&portable_marker).expect("remove .portable");
+        assert_eq!(
+            migrate_legacy_env(
+                Some(std::ffi::OsStr::new("/tmp/custom.env")),
+                Some(&exe_path),
+                Some(&cfg_dir),
+            )
+            .expect("migrate override"),
+            None
+        );
+        assert!(!expected_target.exists());
+
+        // Migrates when target is absent and no .portable marker exists.
+        let migrated =
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate legacy .env");
+        assert_eq!(migrated, Some(expected_target.clone()));
+        assert_eq!(
+            fs::read_to_string(&expected_target).expect("read migrated .env"),
+            "GCP_PROJECT=legacy-proj\nGITHUB_TOKEN=tok123\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected_target)
+                .expect("stat migrated .env")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Idempotent: does not overwrite existing target on subsequent startups.
+        fs::write(&expected_target, "GCP_PROJECT=updated-proj\n").expect("update target");
+        assert_eq!(
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate idempotent"),
+            None
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_target).expect("read target"),
+            "GCP_PROJECT=updated-proj\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]

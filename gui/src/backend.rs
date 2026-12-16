@@ -92,8 +92,8 @@ static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
 fn hidden_command(program: &Path) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    cmd.env("CLOUDRIG_ENV", crate::updater::env_file_path());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
@@ -2868,6 +2868,18 @@ for ($i = 0; $i -lt 2048; $i++) {
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn hidden_command_forwards_resolved_cloudrig_env() {
+        let cmd = hidden_command(Path::new("cloudrig"));
+        let expected = crate::updater::env_file_path();
+        assert!(expected.is_absolute());
+        let forwarded = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("CLOUDRIG_ENV"))
+            .and_then(|(_, v)| v.map(PathBuf::from));
+        assert_eq!(forwarded, Some(expected));
     }
 
     #[test]

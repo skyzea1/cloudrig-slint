@@ -49,8 +49,8 @@ Source: "..\dist\.env.example"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\CloudRig"; Filename: "{app}\cloudrig-slint-gui.exe"
-Name: "{autodesktop}\CloudRig"; Filename: "{app}\cloudrig-slint-gui.exe"; Tasks: desktopicon
+Name: "{autoprograms}\CloudRig"; Filename: "{app}\cloudrig-slint-gui.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\CloudRig"; Filename: "{app}\cloudrig-slint-gui.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\cloudrig-slint-gui.exe"; Description: "{cm:LaunchProgram,CloudRig}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\cloudrig-slint-gui.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,CloudRig}"; Flags: nowait postinstall skipifsilent
