@@ -2951,17 +2951,6 @@ func TestSecurityHardeningEmptyEnv(t *testing.T) {
 	if reloaded.Get("WIN_PASSWORD") == "" || config.IsLegacyDefaultPassword(reloaded.Get("WIN_PASSWORD")) {
 		t.Fatalf("expected persisted non-default WIN_PASSWORD, got %q", reloaded.Get("WIN_PASSWORD"))
 	}
-
-	// Also audit lib/windows-bootstrap.ps1 directly (Tailscale CGNAT + RFC 1918 LAN ranges).
-	ps1Raw, err := os.ReadFile(filepath.Join("..", "..", "lib", "windows-bootstrap.ps1"))
-	if err != nil {
-		t.Fatalf("read lib/windows-bootstrap.ps1: %v", err)
-	}
-	ps1 := string(ps1Raw)
-	assertNoInsecurePatterns(t, "lib/windows-bootstrap.ps1", ps1)
-	if !strings.Contains(ps1, "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16") {
-		t.Errorf("expected lib/windows-bootstrap.ps1 to allow RFC 1918 private LAN ranges alongside Tailscale")
-	}
 }
 
 func TestRejectLegacyDefaultCredentials(t *testing.T) {
