@@ -217,6 +217,7 @@ echo "[cloudrig] [5/8] Verifying Tailscale VPN connection..."
 if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
   run_tailscale_up || echo "[cloudrig] [WARN] Tailscale still offline"
 fi
+unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
@@ -293,6 +294,7 @@ SUNCONF_EOF
   else
     echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
   fi
+  unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
   GAMER_UID=$(id -u gamer)
   cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
@@ -318,6 +320,7 @@ SUN_EOF
   systemctl daemon-reload
   systemctl enable cloudrig-sunshine.service
 fi
+unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
 
 # 7. Install Steam
 echo "[cloudrig] [7/8] Installing Steam..."

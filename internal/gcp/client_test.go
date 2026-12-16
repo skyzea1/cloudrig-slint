@@ -79,19 +79,28 @@ func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
 		t.Fatalf("BuildStartupScript returned error: %v", err)
 	}
 
-	// Verify all 7 exports use single quotes, not double quotes, and strip newlines.
+	// Verify secret vars are NOT exported, while non-secret vars remain exported,
+	// and all values use single quotes with newlines stripped.
 	wantLines := []string{
-		`export CLOUDRIG_TS_AUTH_KEY='tskey-auth-$(id)` + "`whoami`" + `$HOME'\''quote'\''injected'`,
+		`CLOUDRIG_TS_AUTH_KEY='tskey-auth-$(id)` + "`whoami`" + `$HOME'\''quote'\''injected'`,
 		`export CLOUDRIG_TS_HOSTNAME='rig-$USER'\''01'`,
 		`export CLOUDRIG_IDLE_MIN='15$(touch /tmp/pwn)'`,
 		`export CLOUDRIG_MAX_SESSION_HOURS='6` + "`id`" + `'`,
 		`export CLOUDRIG_SUNSHINE_USER='admin'\''$(whoami)'`,
-		`export CLOUDRIG_SUNSHINE_PASS='p@ss'\''word"$HOME$(id)` + "`uname`" + `'`,
+		`CLOUDRIG_SUNSHINE_PASS='p@ss'\''word"$HOME$(id)` + "`uname`" + `'`,
 		`export CLOUDRIG_GAME_RES='2560x1440'`,
 	}
 	for _, want := range wantLines {
 		if !strings.Contains(script, want) {
 			t.Errorf("expected script to contain %q\nheader:\n%s", want, script[:min(len(script), 500)])
+		}
+	}
+	for _, forbidden := range []string{
+		"export CLOUDRIG_TS_AUTH_KEY=",
+		"export CLOUDRIG_SUNSHINE_PASS=",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("expected secret variable not to be exported: found %q", forbidden)
 		}
 	}
 	if strings.Contains(script, "\ninjected") {
@@ -104,6 +113,8 @@ func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
 		`if [ -f "$READY_FILE" ]; then`,
 		`if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then`,
 		`runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"`,
+		`unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY`,
+		`unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS`,
 		`IDLE_LIMIT='${IDLE_MIN}'`,
 		`MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'`,
 		`Virtual     ${VIRTUAL_W} ${VIRTUAL_H}`,
@@ -828,12 +839,19 @@ func TestBuildWindowsReinstallScriptFirstBootHandoff(t *testing.T) {
 		t.Fatalf("expected strict bash error handling (set -euo pipefail)")
 	}
 
-	// Verify WIN_PASSWORD shell escaping strips newlines and escapes single quotes
+	// Verify WIN_PASSWORD shell escaping strips newlines, escapes single quotes into the 0600 temp file,
+	// and avoids embedding a literal password directly in reinstall.sh argv.
 	if strings.Contains(script, "\nrm -rf /") {
 		t.Fatalf("newline injection in WIN_PASSWORD was not stripped")
 	}
-	if !strings.Contains(script, `--password='WinPass'\''123rm -rf /'`) {
-		t.Fatalf("expected shellSingleQuote escaping for WIN_PASSWORD, got:\n%s", script)
+	if !strings.Contains(script, `printf '%s' 'WinPass'\''123rm -rf /' > "$WIN_PASS_FILE"`) {
+		t.Fatalf("expected shellSingleQuote escaping for WIN_PASSWORD temp file write, got:\n%s", script)
+	}
+	if strings.Contains(script, `--password='WinPass`) {
+		t.Fatalf("expected reinstall.sh command to avoid inline literal --password=..., got:\n%s", script)
+	}
+	if !strings.Contains(script, `"--password=$WIN_PASS_VAL"`) {
+		t.Fatalf("expected reinstall.sh to read password from WIN_PASS_VAL, got:\n%s", script)
 	}
 
 	// Verify GCP BIOS boot mode flag
@@ -2208,27 +2226,66 @@ func TestBuildWindowsReinstallScriptHardening(t *testing.T) {
 		t.Fatalf("expected umask 077 before creating /var/log/cloudrig-reinstall.log:\n%s", script)
 	}
 
+	for _, want := range []string{
+		`chmod 600 "$WIN_PASS_FILE"`,
+		`trap 'rm -f "${WIN_PASS_FILE:-}"' EXIT INT TERM`,
+		`redact_reinstall_output`,
+		`unset WIN_PASS_VAL`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected ISO reinstall script to contain %q:\n%s", want, script)
+		}
+	}
+
+	// Verify DD mode omits WIN_PASSWORD completely from reinstall.sh argv and script body.
+	ddEnv := &config.Env{
+		Values: map[string]string{
+			"WIN_DD_IMAGE_URL": "https://example.com/win11.raw.gz",
+			"WIN_PASSWORD":     "MARKER_DD_SECRET_99999",
+		},
+	}
+	ddScript := BuildWindowsReinstallScript(ddEnv, true, "")
+	if strings.Contains(ddScript, "MARKER_DD_SECRET_99999") {
+		t.Fatalf("DD mode reinstall script must not embed WIN_PASSWORD:\n%s", ddScript)
+	}
+	var ddCmdLine string
+	for _, line := range strings.Split(ddScript, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "bash /root/reinstall.sh dd ") {
+			ddCmdLine = line
+			break
+		}
+	}
+	if ddCmdLine == "" {
+		t.Fatalf("expected DD mode reinstall.sh command line in script:\n%s", ddScript)
+	}
+	if strings.Contains(ddCmdLine, "--password") {
+		t.Fatalf("DD mode reinstall.sh argv must omit --password, got: %s", ddCmdLine)
+	}
+
 	if runtime.GOOS != "windows" {
-		var setLine, reinstallLine string
-		for _, line := range strings.Split(script, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "set -") {
-				setLine = trimmed
-			}
-			if strings.HasPrefix(trimmed, "bash /root/reinstall.sh ") {
-				reinstallLine = strings.Replace(trimmed, "bash /root/reinstall.sh", "stub_reinstall", 1)
-			}
+		// Extract redact_reinstall_output and the ISO password + reinstall block, stubbing reinstall.sh
+		// to echo the password and verifying that output is redacted and the temp file is removed.
+		startIdx := strings.Index(script, "redact_reinstall_output() {")
+		endIdx := strings.Index(script, "stage_cloudrig_windows_handoff() {")
+		if startIdx == -1 || endIdx == -1 || endIdx <= startIdx {
+			t.Fatalf("failed to extract reinstall block from script:\n%s", script)
 		}
-		if setLine == "" || reinstallLine == "" {
-			t.Fatalf("failed to extract set or reinstall line from script:\n%s", script)
-		}
-		testCmd := setLine + "\nstub_reinstall() { echo 'stub ran'; }\n" + reinstallLine
+		block := strings.Replace(
+			script[startIdx:endIdx],
+			"bash /root/reinstall.sh",
+			"stub_reinstall",
+			1,
+		)
+		testCmd := "set -euo pipefail\numask 077\nstub_reinstall() { echo \"echoing $* and MARKER_WIN_PASS_12345\"; }\n" + block + "\nif [ -e \"${WIN_PASS_FILE:-}\" ]; then echo 'TEMP_FILE_LEAKED'; exit 1; fi\n"
 		out, err := exec.Command("bash", "-c", testCmd).CombinedOutput()
 		if err != nil {
 			t.Fatalf("bash execution failed: %v\noutput: %s", err, string(out))
 		}
 		if strings.Contains(string(out), "MARKER_WIN_PASS_12345") {
 			t.Fatalf("reinstall script leaked password to stdout/stderr:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "[REDACTED]") {
+			t.Fatalf("expected redacted marker in stub_reinstall output:\n%s", string(out))
 		}
 	}
 }
