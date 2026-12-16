@@ -2,12 +2,30 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-15
+## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
 - **Local Spend Ledger, Client Budget Caps, Storage Burn & FX Fallback Visibility:**
   - **Budget Guard Configuration & Enforcement (`internal/config/config.go`, `cmd/cloudrig/open.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/safety_tab.slint`, `gui/ui/app.slint`, `gui/src/controller.rs`, `gui/src/settings.rs`, `gui/src/validation.rs`):** Added `MONTHLY_BUDGET_USD`, `SESSION_BUDGET_USD` (default `0` to disable), and `BUDGET_ALERT_PCT` (default `80`, `0–100`) with strict validation in both Go and Rust, an editable **Budget Guard** card in the **Safety** tab, pre-launch monthly cap checks with an explicit override modal (GUI) / `--override-budget` flag (CLI), alert threshold notifications, and automated session VM stop with logged reason when session spend reaches `SESSION_BUDGET_USD`.
   - **Atomic Local Spend Ledger & Unified GCP/AWS Spend Card (`internal/ledger/ledger.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/spending_tab.slint`, `gui/src/backend.rs`, `gui/src/state.rs`):** Added an atomic temp-file JSON spend ledger (`spend-ledger.json` under the CloudRig app data directory) recording VM start/stop sessions, hourly rates, and discovered storage burn, plus `cloudrig gcp spend [--json]`. Removed the AWS-only gate in **Spending** so GCP displays local ledger spend (explicitly labeled **Estimated**) alongside an **Open GCP Billing** button, AWS displays live Cost Explorer spend, and both providers render a monthly budget `ProgressBar`.
   - **Per-Resource Storage Cost & Ongoing Monthly Storage Burn (`gui/src/state.rs`, `gui/src/settings.rs`, `gui/src/controller.rs`, `gui/ui/tabs/spending_tab.slint`):** Deserialized `SnapshotInfo.storage_mb`, computed per-disk and per-snapshot monthly costs (`$0.026/GB/mo` for GCP snapshots and configured disk rates from `gui/src/settings.rs`), and added an ongoing monthly storage burn total banner in **Spending**.
   - **FX Fallback Status Propagation (`internal/fx/fx.go`, `internal/gcp/discover.go`, `internal/aws/discover.go`, `internal/aws/spend.go`, `gui/src/controller.rs`):** Returned an explicit `fallback` boolean from `fx.FetchUSDToMYRWithStatus`, propagated `fx_fallback` across discovery and spend payloads, and surfaced a visible fallback-rate indicator in `AppState.fx-rate-sub` when offline/fallback FX rates are active while preserving clean single `$X.XX` USD formatting.
+
+## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-16
+
+### Wave 1A: CI Verification Gates, Release Hardening & Documentation Refactor (#102, #109, #112, #113, #123, #140, #141, #212, #201, #239)
+
+- **CI Supply-Chain & Execution Hardening (`.github/workflows/windows-build.yml`, `.github/dependabot.yml`):**
+  - Pinned all GitHub Actions references to immutable commit SHAs and added weekly Dependabot updates for `github-actions` (#102).
+  - Added job-level `timeout-minutes` limits (`verify: 30`, `build-windows: 45`, `publish-release: 15`) (#109).
+  - Enforced PowerShell 7.4+ strict native error handling (`$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true`) via job-level `defaults.run.shell` and materialized `git tag` arrays before pipeline truncation (#112).
+  - Gated manual `workflow_dispatch` runs to dry-run artifact builds by default (`publish_release: false`), split PR/dry-run vs. release concurrency groups, and enforced fail-closed `RELEASE_SIGNING_KEY` signing with explicit `SHA256SUMS.txt` / `SHA256SUMS.txt.sig` uploads and `fail_on_unmatched_files: true` (#113, #123).
+- **Expanded PR Verification, Bootstrap Linting & Installer Smoke Testing:**
+  - Added `bash -n lib/bootstrap.sh` and `shellcheck --severity=warning lib/bootstrap.sh` checks to `verify`, `lefthook.yml`, and `AGENTS.md` (#140).
+  - Hardened `lefthook.yml` (`gofmt` exit-code propagation, `--locked` on Clippy/Rust tests, expanded `go-test`/`rust-fmt` globs) and aligned `.github/pull_request_template.md` (#141).
+  - Built bundled `gui/assets/cloudrig.exe` (`> 1024` bytes) in PR `verify` so `has_bundled_backend` is compiled and tested on pull requests, and ported subprocess pipe-drain/timeout/cancel and Windows NTFS owner-only DACL tests to run natively on Windows (#212, #122).
+  - Added a silent Windows Inno Setup smoke test (install, upgrade preserving `.env`, uninstall) in `build-windows`, plus targeted unit tests for `DefaultEnvPath`, non-ASCII `.env` paths, `CheckDeps`/`probeCLI`, `winget` progress parsing, and Windows NTFS DACL verification (#201).
+- **User-Facing README & Modular `docs/` Refactor (#239):**
+  - Refactored `README.md` into a concise 99-line user landing page and moved deep-dive technical guides into `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `docs/DEVELOPMENT.md`.
+  - Updated `AGENTS.md` to codify keeping `README.md` concise and user-facing while routing implementation details to `CHANGELOG.md` and `docs/*.md`.
 
 ## [v0.9.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.7) — 2026-12-14
 - **WCAG 2.2 Accessibility Pass (`#59`, `#60`, `#55`, `#56` — Completes Wave 5 & Full Backlog 100%):**

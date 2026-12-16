@@ -3,6 +3,8 @@ package stream
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -133,6 +135,31 @@ func TestMain(m *testing.M) {
 		}
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+	case "dep-awscli-broken":
+		fmt.Fprintln(os.Stderr, "Traceback (most recent call last):")
+		fmt.Fprintln(os.Stderr, "  File \"aws\", line 5, in <module>")
+		fmt.Fprintln(os.Stderr, "ModuleNotFoundError: No module named 'awscli'")
+		os.Exit(1)
+	case "dep-stderr":
+		fmt.Fprintln(os.Stdout, "initializing cli...")
+		fmt.Fprintln(os.Stderr, "fatal: corrupted binary shim")
+		fmt.Fprintln(os.Stderr, "")
+		os.Exit(2)
+	case "dep-matrix":
+		tool := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
+		switch tool {
+		case "tailscale":
+			fmt.Fprintln(os.Stdout, "1.82.0")
+			os.Exit(0)
+		case "gcloud":
+			fmt.Fprintln(os.Stderr, "ERROR: Python runtime missing")
+			os.Exit(1)
+		case "aws":
+			fmt.Fprintln(os.Stderr, "ModuleNotFoundError: No module named 'awscli'")
+			os.Exit(1)
+		default:
+			os.Exit(0)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -380,4 +407,231 @@ printf '\n' >> "$MOCK_ML_LOG"
 	if !strings.Contains(string(rawLog), "[stream] [100.64.0.42] [Desktop]") {
 		t.Fatalf("unexpected moonlight argv log:\n%s", string(rawLog))
 	}
+}
+
+func copySelfExecutable(t *testing.T, dst string) string {
+	t.Helper()
+	src, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatalf("open test executable: %v", err)
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatalf("create helper binary %s: %v", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatalf("copy helper binary %s: %v", dst, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("close helper binary %s: %v", dst, err)
+	}
+	return dst
+}
+
+func TestSummarizeDepFailure(t *testing.T) {
+	fallbackErr := errors.New("exit status 1")
+
+	cases := []struct {
+		name string
+		tool string
+		raw  string
+		err  error
+		want string
+	}{
+		{
+			name: "broken python awscli shim",
+			tool: "aws",
+			raw:  "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'\n",
+			err:  fallbackErr,
+			want: "Broken Python awscli shim — reinstall AWS CLI v2",
+		},
+		{
+			name: "last non-empty line chosen",
+			tool: "gcloud",
+			raw:  "warning: old config\n  ERROR: Python not found  \n\n   \n",
+			err:  fallbackErr,
+			want: "gcloud failed health check: ERROR: Python not found",
+		},
+		{
+			name: "whitespace output falls back to error",
+			tool: "ssh",
+			raw:  "  \n\t\r\n ",
+			err:  fallbackErr,
+			want: "ssh failed health check: exit status 1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := summarizeDepFailure(tc.tool, tc.raw, tc.err); got != tc.want {
+				t.Fatalf("summarizeDepFailure(%q) = %q, want %q", tc.tool, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeCLI(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+
+	origResolve := resolveToolFunc
+	t.Cleanup(func() { resolveToolFunc = origResolve })
+
+	t.Run("missing binary", func(t *testing.T) {
+		resolveToolFunc = func(string) string { return "" }
+		got := probeCLI(context.Background(), "aws", []string{"--version"}, "AWS EC2")
+		if got.Installed || got.Broken || got.Path != "" || got.Error != "" {
+			t.Fatalf("unexpected missing DepStatus: %+v", got)
+		}
+		if got.Name != "aws" || got.Required != "AWS EC2" {
+			t.Fatalf("unexpected metadata: %+v", got)
+		}
+	})
+
+	t.Run("no version args skips execution", func(t *testing.T) {
+		resolveToolFunc = func(string) string { return "/nonexistent/tool" }
+		got := probeCLI(context.Background(), "custom", nil, "Custom tool")
+		if !got.Installed || got.Broken || got.Path != "/nonexistent/tool" {
+			t.Fatalf("unexpected DepStatus when versionArgs empty: %+v", got)
+		}
+	})
+
+	t.Run("healthy binary", func(t *testing.T) {
+		t.Setenv(moonlightHelperModeEnv, "exit0")
+		resolveToolFunc = func(string) string { return exe }
+		got := probeCLI(context.Background(), "tailscale", []string{"--version"}, "Tunnel")
+		if !got.Installed || got.Broken || got.Error != "" || got.Path != exe {
+			t.Fatalf("expected healthy DepStatus, got %+v", got)
+		}
+	})
+
+	t.Run("broken python awscli shim", func(t *testing.T) {
+		t.Setenv(moonlightHelperModeEnv, "dep-awscli-broken")
+		resolveToolFunc = func(string) string { return exe }
+		got := probeCLI(context.Background(), "aws", []string{"--version"}, "AWS EC2")
+		if !got.Installed || !got.Broken || got.Path != exe {
+			t.Fatalf("expected broken DepStatus, got %+v", got)
+		}
+		if got.Error != "Broken Python awscli shim — reinstall AWS CLI v2" {
+			t.Fatalf("unexpected awscli shim error: %q", got.Error)
+		}
+	})
+
+	t.Run("non-zero exit with stderr output", func(t *testing.T) {
+		t.Setenv(moonlightHelperModeEnv, "dep-stderr")
+		resolveToolFunc = func(string) string { return exe }
+		got := probeCLI(context.Background(), "gcloud", []string{"--version"}, "GCP")
+		if !got.Installed || !got.Broken {
+			t.Fatalf("expected broken DepStatus, got %+v", got)
+		}
+		wantErr := "gcloud failed health check: fatal: corrupted binary shim"
+		if got.Error != wantErr {
+			t.Fatalf("got Error=%q, want %q", got.Error, wantErr)
+		}
+	})
+
+	t.Run("non-zero exit with empty output", func(t *testing.T) {
+		t.Setenv(moonlightHelperModeEnv, "exit1")
+		resolveToolFunc = func(string) string { return exe }
+		got := probeCLI(context.Background(), "ssh", []string{"-V"}, "SSH")
+		if !got.Installed || !got.Broken {
+			t.Fatalf("expected broken DepStatus, got %+v", got)
+		}
+		if !strings.HasPrefix(got.Error, "ssh failed health check:") {
+			t.Fatalf("unexpected empty-output Error: %q", got.Error)
+		}
+	})
+}
+
+func TestCheckDeps(t *testing.T) {
+	origFindMoonlight := findMoonlightFunc
+	origResolve := resolveToolFunc
+	t.Cleanup(func() {
+		findMoonlightFunc = origFindMoonlight
+		resolveToolFunc = origResolve
+	})
+
+	t.Run("all missing with nil context", func(t *testing.T) {
+		findMoonlightFunc = func() string { return "" }
+		resolveToolFunc = func(string) string { return "" }
+
+		//nolint:staticcheck // intentionally verifying CheckDeps handles nil context safely
+		deps := CheckDeps(nil)
+		if len(deps) != 5 {
+			t.Fatalf("expected 5 deps, got %d", len(deps))
+		}
+		wantNames := []string{"moonlight", "tailscale", "gcloud", "aws", "ssh"}
+		for i, name := range wantNames {
+			if deps[i].Name != name {
+				t.Errorf("deps[%d].Name = %q, want %q", i, deps[i].Name, name)
+			}
+			if deps[i].Installed || deps[i].Broken {
+				t.Errorf("expected %s missing and not broken, got %+v", name, deps[i])
+			}
+		}
+	})
+
+	t.Run("mixed healthy broken and missing tools", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		ext := ""
+		if runtime.GOOS == "windows" {
+			ext = ".exe"
+		}
+		tailscaleBin := copySelfExecutable(t, filepath.Join(tmpDir, "tailscale"+ext))
+		gcloudBin := copySelfExecutable(t, filepath.Join(tmpDir, "gcloud"+ext))
+		awsBin := copySelfExecutable(t, filepath.Join(tmpDir, "aws"+ext))
+		moonlightPath := filepath.Join(tmpDir, "Moonlight"+ext)
+
+		t.Setenv(moonlightHelperModeEnv, "dep-matrix")
+		findMoonlightFunc = func() string { return moonlightPath }
+		resolveToolFunc = func(name string) string {
+			switch name {
+			case "tailscale":
+				return tailscaleBin
+			case "gcloud":
+				return gcloudBin
+			case "aws":
+				return awsBin
+			case "ssh":
+				return ""
+			default:
+				return ""
+			}
+		}
+
+		deps := CheckDeps(context.Background())
+		if len(deps) != 5 {
+			t.Fatalf("expected 5 deps, got %d", len(deps))
+		}
+
+		// 0: moonlight found
+		if !deps[0].Installed || deps[0].Broken || deps[0].Path != moonlightPath {
+			t.Errorf("unexpected moonlight status: %+v", deps[0])
+		}
+		// 1: tailscale healthy
+		if !deps[1].Installed || deps[1].Broken || deps[1].Error != "" || deps[1].Path != tailscaleBin {
+			t.Errorf("unexpected tailscale status: %+v", deps[1])
+		}
+		// 2: gcloud non-zero exit
+		if !deps[2].Installed || !deps[2].Broken || deps[2].Error != "gcloud failed health check: ERROR: Python runtime missing" {
+			t.Errorf("unexpected gcloud status: %+v", deps[2])
+		}
+		// 3: aws broken python shim
+		if !deps[3].Installed || !deps[3].Broken || deps[3].Error != "Broken Python awscli shim — reinstall AWS CLI v2" {
+			t.Errorf("unexpected aws status: %+v", deps[3])
+		}
+		// 4: ssh missing
+		if deps[4].Installed || deps[4].Broken || deps[4].Path != "" {
+			t.Errorf("unexpected ssh status: %+v", deps[4])
+		}
+	})
 }
