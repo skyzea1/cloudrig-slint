@@ -2,6 +2,24 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.0) — 2026-12-16
+
+### Wave 2A: Defense-in-Depth Security & Supply-Chain Hardening (#103, #104, #105, #106, #132, #139, #185, #176, #115)
+
+- **Network, OAuth2 & DNS Rebinding Protections:**
+  - Validated GCP service-account `token_uri` against trusted Google HTTPS endpoints and disabled HTTP redirects during OAuth2 JWT token exchange (#103).
+  - Enforced `isAllowedIP` (with IPv4-mapped IPv6 unmapping) on every resolved IP inside a custom `http.Transport.DialContext` in `pairSunshine` before opening TCP/TLS connections, preventing DNS rebinding and spoofing (#104).
+- **Local Storage, Execution & Updater Security:**
+  - Moved AWS Spot price cache to a private `0700` per-user cache directory (`os.UserCacheDir`) with atomic temp-file writes (#105).
+  - Added trusted OS-directory system binary resolution (`gui/src/sysbin.rs`) so GUI invocations of `curl`, `winget`, `powershell`, and `cmd` cannot be hijacked via current-directory or untrusted `PATH` binaries (#139).
+  - Bound signed release asset versions strictly to the release tag in `gui/src/updater.rs` and enforced monotonic SemVer checks to block downgrade and spoofed-tag attacks (#132).
+- **Unified Secret Redaction & CLI Masking:**
+  - Unified Go (`internal/redact`) and Rust (`gui/src/redact.rs`) secret redaction with 15 shared cross-language parity fixtures (`testdata/fixtures/secret_redaction_cases.json`), covering GCP private keys, AWS keys/session tokens, `Authorization` headers (`Bearer`/`Basic`/`token`), Google `ya29.` tokens, GitHub tokens, Tailscale keys, CLI credential flags, and NDJSON/log streams (#185).
+  - Masked secret values (`***`) by default in `cloudrig config list` and `cloudrig config get` unless `--reveal-secrets` is passed (updated GUI `fetch_config` accordingly), scrubbed updater `curl` stderr and presigned URL query tokens, and cleared sensitive env vars in VM scripts (#176).
+- **VM Bootstrap ACLs & Cryptographic Pinning:**
+  - Hardened Windows bootstrap staging ACLs (`C:\ProgramData\CloudRig` and `bootstrap.ps1` restricted to `SYSTEM` and `Administrators`) and deleted `bootstrap.ps1` from both staged paths after setup completion (#106).
+  - Pinned third-party Linux and Windows VM bootstrap download URLs (`reinstall.sh`, Tailscale keyring/MSI, Sunshine `.deb`/MSI, NVIDIA GRID driver, Virtual Display Driver, VC++ Redist, DirectX, VB-Audio) with fail-closed SHA-256 verification (#115).
+
 ## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
 
 ### Wave 1B: Core Foundations, Toolchain Modernization & Dead-Code Cleanup (#129, #108, #110, #114, #154, #213, #133, #145, #160, #215)

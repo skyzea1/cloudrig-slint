@@ -29,11 +29,70 @@ var (
 )
 
 func isAllowedIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
 	return addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsLinkLocalUnicast() ||
 		tailscaleCGNAT.Contains(addr) ||
 		tailscaleIPv6.Contains(addr)
+}
+
+func dialAllowedSunshine(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Sunshine dial address %q: %w", addr, err)
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if !isAllowedIP(ip) {
+			return nil, fmt.Errorf("refusing to connect to Sunshine host %q: disallowed IP %s", host, ip)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+
+	ipNetwork := "ip"
+	switch network {
+	case "tcp4":
+		ipNetwork = "ip4"
+	case "tcp6":
+		ipNetwork = "ip6"
+	}
+
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, ipNetwork, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve Sunshine host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("resolve Sunshine host %q: no IP addresses returned", host)
+	}
+
+	allowed := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !isAllowedIP(ip) {
+			return nil, fmt.Errorf("refusing to connect to Sunshine host %q: resolved disallowed IP %s", host, ip)
+		}
+		allowed = append(allowed, ip)
+	}
+
+	var lastErr error
+	for _, ip := range allowed {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 func isValidDNSLabel(label string) bool {
@@ -204,7 +263,11 @@ func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error
 			return errRedirectNotAllowed
 		},
 		Transport: &http.Transport{
-			// Sunshine uses a self-signed cert; host is restricted to private/Tailscale above.
+			// Validate every resolved IP before dialing and connect to the validated IP
+			// literal directly so DNS rebinding cannot bypass isAllowedIP.
+			DialContext: dialAllowedSunshine,
+			// Sunshine uses a self-signed cert; host and resolved IPs are restricted to
+			// loopback, private LAN, or Tailscale addresses above.
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
