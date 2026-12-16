@@ -111,6 +111,8 @@ type Env struct {
 	LoadErrors map[string]string
 }
 
+var executablePathFunc = os.Executable
+
 // DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
 func DefaultEnvPath() string {
 	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
@@ -119,7 +121,7 @@ func DefaultEnvPath() string {
 	if _, err := os.Stat(".env"); err == nil {
 		return ".env"
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := executablePathFunc(); err == nil {
 		dir := filepath.Dir(exe)
 		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
 		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
