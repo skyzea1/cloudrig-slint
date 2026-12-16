@@ -6228,198 +6228,11 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn consume_value_token(bytes: &[u8], start: usize) -> usize {
-        let mut i = start;
-        let len = bytes.len();
-        while i < len {
-            match bytes[i] {
-                b'\'' => {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'\'') {
-                        i += rel_end + 2;
-                    } else {
-                        break;
-                    }
-                }
-                b'"' => {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
-                        i += rel_end + 2;
-                    } else {
-                        break;
-                    }
-                }
-                b'\\' if i + 1 < len => {
-                    i += 2;
-                }
-                b if b.is_ascii_whitespace() => break,
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-        i
-    }
-
-    fn is_ident_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'_'
-    }
-
-    fn is_secret_config_key(key: &str) -> bool {
-        let up = key.to_ascii_uppercase();
-        matches!(
-            up.as_str(),
-            "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
-        ) || up.contains("TOKEN")
-            || up.contains("PASS")
-            || up.contains("SECRET")
-            || up.contains("AUTH_KEY")
-            || up.contains("API_KEY")
-    }
-
-    fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
-        // 0. Scrub active secret values from configuration (longest-first).
-        let mut scrubbed = input.to_string();
-        let mut secret_vals: Vec<&str> = config
-            .iter()
-            .filter(|(k, v)| Self::is_secret_config_key(k) && !v.trim().is_empty())
-            .map(|(_, v)| v.as_str())
-            .collect();
-        secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        secret_vals.dedup();
-        for secret in secret_vals {
-            if scrubbed.contains(secret) {
-                scrubbed = scrubbed.replace(secret, "[REDACTED]");
-            }
-        }
-
-        let input = scrubbed.as_str();
-        let bytes = input.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        let mut i = 0;
-
-        const ENV_KEYS: &[&str] = &[
-            "CLOUDRIG_TS_AUTH_KEY=",
-            "CLOUDRIG_SUNSHINE_PASS=",
-            "TAILSCALE_AUTH_KEY=",
-            "SUNSHINE_PASS=",
-            "WIN_PASSWORD=",
-            "GITHUB_TOKEN=",
-        ];
-
-        const TOKEN_PREFIXES: &[&str] = &["tskey-", "ghp_", "github_pat_"];
-
-        while i < len {
-            // 1. --password / --authkey / --creds / --user-data flags (case-insensitive)
-            let mut matched = false;
-            if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-                for &(flag, max_args) in &[
-                    ("--password", 1usize),
-                    ("--authkey", 1usize),
-                    ("--user-data", 1usize),
-                    ("--creds", 2usize),
-                ] {
-                    let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
-                        let sep_start = i + flen;
-                        let mut sep_end = sep_start;
-                        if bytes[sep_start] == b'=' {
-                            sep_end += 1;
-                        } else if bytes[sep_start].is_ascii_whitespace() {
-                            while sep_end < len && bytes[sep_end].is_ascii_whitespace() {
-                                sep_end += 1;
-                            }
-                        } else {
-                            continue;
-                        }
-                        let val_end = Self::consume_value_token(bytes, sep_end);
-                        if val_end > sep_end {
-                            let mut end = val_end;
-                            if max_args == 2 {
-                                let mut ws = val_end;
-                                while ws < len && bytes[ws].is_ascii_whitespace() {
-                                    ws += 1;
-                                }
-                                if ws > val_end && ws < len {
-                                    let second_end = Self::consume_value_token(bytes, ws);
-                                    if second_end > ws {
-                                        end = second_end;
-                                    }
-                                }
-                            }
-                            out.push_str(&input[i..sep_end]);
-                            out.push_str("[REDACTED]");
-                            i = end;
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // 2. Secret environment variable assignments (case-insensitive, word boundary)
-            let at_word_boundary = i == 0 || !Self::is_ident_byte(bytes[i - 1]);
-            if at_word_boundary {
-                for &key in ENV_KEYS {
-                    let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
-                        let val_start = i + klen;
-                        let val_end = Self::consume_value_token(bytes, val_start);
-                        if val_end > val_start {
-                            out.push_str(&input[i..val_start]);
-                            out.push_str("[REDACTED]");
-                            i = val_end;
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // 3. Raw token prefixes: tskey-..., ghp_..., github_pat_...
-            for &prefix in TOKEN_PREFIXES {
-                if i + prefix.len() < len && bytes[i..].starts_with(prefix.as_bytes()) {
-                    let mut end = i + prefix.len();
-                    while end < len
-                        && (bytes[end].is_ascii_alphanumeric()
-                            || bytes[end] == b'-'
-                            || bytes[end] == b'_')
-                    {
-                        end += 1;
-                    }
-                    if end > i + prefix.len() {
-                        out.push_str("[REDACTED]");
-                        i = end;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // Copy next UTF-8 character verbatim
-            if let Some(ch) = input[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        out
-    }
-
     fn copy_log_line(&mut self, ui: &AppWindow, line: &str) {
         if line.is_empty() {
             return;
         }
-        let clean = Self::redact_secrets(&Self::ascii_safe(line), &self.config);
+        let clean = crate::redact::redact_secrets(&Self::ascii_safe(line), &self.config);
         let state = ui.global::<AppState>();
         match backend::copy_text_to_clipboard(&clean) {
             Ok(()) => {
@@ -6468,10 +6281,13 @@ impl AppController {
         out.push_str(&format!("Log Entries : {}\n", logs.len()));
         out.push_str("================================\n\n");
         for line in logs {
-            out.push_str(&Self::redact_secrets(&Self::ascii_safe(line), config));
+            out.push_str(&crate::redact::redact_secrets(
+                &Self::ascii_safe(line),
+                config,
+            ));
             out.push('\n');
         }
-        Self::redact_secrets(&out, config)
+        crate::redact::redact_secrets(&out, config)
     }
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
@@ -6545,7 +6361,7 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        let redacted = Self::redact_secrets(&line, &self.config);
+        let redacted = crate::redact::redact_secrets(&line, &self.config);
         self.logs.append(redacted)
     }
 
@@ -8413,7 +8229,7 @@ exit /b 0\r\n",
             "active creds ActiveSunPassExtended! and ActiveSunPass and github_pat_11ACTIVESECRET_XYZ in my-safe-project\n",
             "[cloudrig] Bootstrap complete"
         );
-        let redacted = AppController::redact_secrets(input, &config);
+        let redacted = crate::redact::redact_secrets(input, &config);
 
         for secret in [
             "MARKER_WIN_PASS_12345",
@@ -8487,6 +8303,75 @@ exit /b 0\r\n",
         assert!(bundle.contains("sunshine --creds [REDACTED]\""));
         assert!(bundle.contains("active values [REDACTED] and [REDACTED]"));
         assert!(bundle.contains("[cloudrig] Bootstrap complete"));
+    }
+
+    #[test]
+    fn append_log_and_diagnostics_bundle_redact_full_secret_catalog() {
+        let mut ctrl = AppController::new();
+        ctrl.config
+            .insert("SUNSHINE_PASS".into(), "ActiveCatalogPass42!".into());
+
+        let lines = vec![
+            "[12:00:00] pem:\n-----BEGIN PRIVATE KEY-----\nFAKE_CTRL_PEM_BODY\n-----END PRIVATE KEY-----".to_string(),
+            "[12:00:01] {\"private_key\": \"-----BEGIN PRIVATE KEY-----\\nFAKE_CTRL_JSON_PEM\\n-----END PRIVATE KEY-----\\n\"}".to_string(),
+            "[12:00:02] aws AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=CtrlAwsSecret AWS_SESSION_TOKEN=CtrlAwsSession".to_string(),
+            "[12:00:03] Authorization: Bearer eyJctrlBearer.part.sig ya29.a0CtrlOAuthToken_123".to_string(),
+            "[12:00:04] ghp_Ctrl1 gho_Ctrl2 ghu_Ctrl3 ghs_Ctrl4 ghr_Ctrl5 github_pat_11Ctrl6 tskey-api-k123-abc".to_string(),
+            "[12:00:05] active ActiveCatalogPass42! C:\\cloudrig-ready".to_string(),
+        ];
+
+        for line in &lines {
+            assert!(ctrl.append_log(line.clone()));
+        }
+
+        let stored: Vec<String> = ctrl.logs.iter_texts().map(str::to_string).collect();
+        let bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "asia-southeast1-b",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &lines,
+            &ctrl.config,
+        );
+
+        let forbidden = [
+            "FAKE_CTRL_PEM_BODY",
+            "FAKE_CTRL_JSON_PEM",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "CtrlAwsSecret",
+            "CtrlAwsSession",
+            "eyJctrlBearer.part.sig",
+            "ya29.a0CtrlOAuthToken_123",
+            "ghp_Ctrl1",
+            "gho_Ctrl2",
+            "ghu_Ctrl3",
+            "ghs_Ctrl4",
+            "ghr_Ctrl5",
+            "github_pat_11Ctrl6",
+            "tskey-api-k123-abc",
+            "ActiveCatalogPass42!",
+        ];
+
+        let joined_stored = stored.join("\n");
+        for secret in forbidden {
+            assert!(
+                !joined_stored.contains(secret),
+                "append_log leaked secret {secret} in:\n{joined_stored}"
+            );
+            assert!(
+                !bundle.contains(secret),
+                "format_diagnostics_bundle_from_fields leaked secret {secret} in:\n{bundle}"
+            );
+        }
+        assert!(joined_stored.contains("C:\\cloudrig-ready"));
+        assert!(bundle.contains("C:\\cloudrig-ready"));
     }
 
     #[test]
