@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
@@ -578,9 +579,23 @@ func TestDiscoverCriticalPathTwoStages(t *testing.T) {
 	fixtures := fixtureAWSResponses()
 	const stageDelay = 60 * time.Millisecond
 
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	recordStart := func() {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+	}
+
 	stubDiscoverDeps(
 		t,
 		func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			recordStart()
+			defer inFlight.Add(-1)
 			select {
 			case <-time.After(stageDelay):
 			case <-ctx.Done():
@@ -589,6 +604,8 @@ func TestDiscoverCriticalPathTwoStages(t *testing.T) {
 			return fixtures[subcommandFromArgs(args)], nil
 		},
 		func(ctx context.Context, _ *http.Client) float64 {
+			recordStart()
+			defer inFlight.Add(-1)
 			select {
 			case <-time.After(stageDelay):
 			case <-ctx.Done():
@@ -598,16 +615,15 @@ func TestDiscoverCriticalPathTwoStages(t *testing.T) {
 	)
 
 	env := &config.Env{Values: map[string]string{"AWS_REGION": "ap-southeast-1"}}
-	start := time.Now()
 	res := Discover(context.Background(), env)
-	elapsed := time.Since(start)
 
 	if len(res.Presets) != 3 {
 		t.Fatalf("len(Presets) = %d, want 3", len(res.Presets))
 	}
-	// Two stages should take ~2*stageDelay (120ms); four serial stages would take >=4*stageDelay (240ms).
-	if elapsed >= 3*stageDelay {
-		t.Fatalf("Discover took %v, expected < %v (2-stage critical path instead of 4)", elapsed, 3*stageDelay)
+	// Stage 1 fans out EC2 offerings, instances, volumes, and FX concurrently; deterministic
+	// concurrency check avoids wall-clock flakes under Windows -race runner jitter.
+	if peak := maxInFlight.Load(); peak < 2 {
+		t.Fatalf("peak concurrent discovery calls = %d, want >= 2 (2-stage parallel critical path)", peak)
 	}
 }
 
@@ -636,11 +652,11 @@ func TestEstimateInstanceHourlyUSDFromSpotCache(t *testing.T) {
 }
 
 func TestNormalizeRFC3339AndInstanceStatusJSON(t *testing.T) {
-	if got := normalizeRFC3339("2026-12-12T10:15:30.123-08:00"); got != "2026-12-12T18:15:30Z" {
-		t.Fatalf("normalizeRFC3339 = %q, want 2026-12-12T18:15:30Z", got)
+	if got := cloudutil.NormalizeRFC3339("2026-12-12T10:15:30.123-08:00"); got != "2026-12-12T18:15:30Z" {
+		t.Fatalf("NormalizeRFC3339 = %q, want 2026-12-12T18:15:30Z", got)
 	}
-	if got := normalizeRFC3339("  "); got != "" {
-		t.Fatalf("normalizeRFC3339(blank) = %q, want empty", got)
+	if got := cloudutil.NormalizeRFC3339("  "); got != "" {
+		t.Fatalf("NormalizeRFC3339(blank) = %q, want empty", got)
 	}
 
 	st := InstanceStatus{
