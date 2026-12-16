@@ -231,7 +231,7 @@ func summarizeDepFailure(name, raw string, err error) string {
 
 	switch {
 	case strings.Contains(raw, "ModuleNotFoundError: No module named 'awscli'"):
-		return "Broken Python awscli shim — install AWS CLI v2 from Config -> Tools & Updates"
+		return "Broken Python awscli shim — reinstall AWS CLI v2"
 	case errors.Is(err, context.DeadlineExceeded) ||
 		strings.Contains(errLower, "deadline exceeded") ||
 		strings.Contains(lower, "timed out"):
@@ -264,8 +264,10 @@ func summarizeDepFailure(name, raw string, err error) string {
 	return fmt.Sprintf("%s failed health check", name)
 }
 
+var resolveToolFunc = toolpath.Resolve
+
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
-	p := toolpath.Resolve(name)
+	p := resolveToolFunc(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
@@ -293,7 +295,7 @@ func CheckDeps(ctx context.Context) []DepStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	moonPath := FindMoonlight()
+	moonPath := findMoonlightFunc()
 	results := make([]DepStatus, 5)
 	results[0] = DepStatus{
 		Name:      "moonlight",

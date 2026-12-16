@@ -157,7 +157,7 @@ func TestSummarizeDepFailureClassifiesShimTimeoutPermission(t *testing.T) {
 			tool:    "aws",
 			raw:     "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'",
 			err:     errors.New("exit status 1"),
-			wantSub: "Tools & Updates",
+			wantSub: "reinstall AWS CLI v2",
 		},
 		{
 			name:    "generic broken shim",
