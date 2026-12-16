@@ -622,7 +622,7 @@ func TestWatchdogProjections(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestServerClient(srv, "us-central1-a", "us-central1")
-	c.pollInterval = time.Millisecond
+	c.PollInterval = time.Millisecond
 	ctx := context.Background()
 
 	ref, err := c.EnsureDailyStopSchedule(ctx, "rig-existing", "0 4 * * *", "UTC")
@@ -880,7 +880,7 @@ func TestResizeDiskEmptyZoneSingleFilteredRequest(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestServerClient(srv, "", "us-central1")
-	c.pollInterval = time.Millisecond
+	c.PollInterval = time.Millisecond
 	ctx := context.Background()
 
 	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil {
@@ -972,7 +972,7 @@ func TestZoneOnlyCallersFilteredMinimalProjections(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestServerClient(srv, "", "us-central1")
-	c.pollInterval = time.Millisecond
+	c.PollInterval = time.Millisecond
 	ctx := context.Background()
 
 	assertLastAgg := func(caller, wantPath, wantFilter, wantFields string) {
@@ -1405,7 +1405,7 @@ func BenchmarkResizeDiskEmptyZone(b *testing.B) {
 			defer srv.Close()
 
 			c := newTestServerClient(srv, "", "us-central1")
-			c.pollInterval = time.Microsecond
+			c.PollInterval = time.Microsecond
 			ctx := context.Background()
 
 			b.ReportAllocs()
