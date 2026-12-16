@@ -13,7 +13,7 @@ pre-commit:
     go-fmt:
       glob: "{*.go,**/*.go}"
       run: |
-        unformatted=$(gofmt -l {staged_files})
+        unformatted=$(gofmt -l {staged_files}) || exit $?
         if [ -n "$unformatted" ]; then
           echo "Unformatted Go files detected. Run 'gofmt -w .' to fix:"
           printf '%s\n' "$unformatted"
@@ -25,16 +25,34 @@ pre-commit:
       run: go vet ./...
 
     go-test:
-      glob: "{*.go,**/*.go,go.mod,go.sum}"
+      glob: "{*.go,**/*.go,go.mod,go.sum,lib/bootstrap.sh,lib/windows-bootstrap.ps1,testdata/**}"
       run: go test ./...
 
     rust-fmt:
-      glob: "{gui/*.rs,gui/**/*.rs}"
+      glob: "{gui/*.rs,gui/**/*.rs,gui/rustfmt.toml}"
       run: cargo fmt --manifest-path gui/Cargo.toml --check
 
     rust-clippy:
       glob: "{gui/*.rs,gui/**/*.rs,gui/Cargo.toml,gui/Cargo.lock,gui/ui/*.slint,gui/ui/**/*.slint}"
-      run: cargo clippy --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+      run: cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
+
+    rust-test:
+      glob: "{gui/*.rs,gui/**/*.rs,gui/Cargo.toml,gui/Cargo.lock,gui/ui/*.slint,gui/ui/**/*.slint}"
+      run: cargo test --manifest-path gui/Cargo.toml --locked
+
+    shell-check:
+      glob: "{*.sh,**/*.sh}"
+      run: |
+        set -e
+        for f in {staged_files}; do
+          bash -n "$f"
+        done
+        if ! command -v shellcheck >/dev/null 2>&1; then
+          echo "shellcheck is not installed. Install it on Windows with:"
+          echo "  winget install --id koalaman.shellcheck"
+          exit 1
+        fi
+        shellcheck --severity=warning {staged_files}
 
     slint-ui-guardrails:
       glob: "{gui/ui/*.slint,gui/ui/**/*.slint}"
