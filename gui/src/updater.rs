@@ -4460,13 +4460,28 @@ mod tests {
         // 401, 403, 404 with token produce actionable errors
         let tok_401 = parse_stdout_check_response("\n401", "", true, "v0.9.7", "ghp_testtoken");
         assert!(tok_401.private_hint.is_none());
-        assert!(tok_401.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 401"));
+        assert!(tok_401
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 401"));
 
         let tok_403 = parse_stdout_check_response("\n403", "", true, "v0.9.7", "ghp_testtoken");
-        assert!(tok_403.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 403"));
+        assert!(tok_403
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 403"));
 
         let tok_404 = parse_stdout_check_response("\n404", "", true, "v0.9.7", "ghp_testtoken");
-        assert!(tok_404.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 404"));
+        assert!(tok_404
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 404"));
 
         // Network failure (000 / empty / failed command) redacts active token in stderr
         let net_err = parse_stdout_check_response(
@@ -4476,7 +4491,11 @@ mod tests {
             "v0.9.7",
             "secret_active_tok_123",
         );
-        let net_err_msg = net_err.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
+        let net_err_msg = net_err
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("");
         assert!(net_err_msg.contains("Could not resolve host"));
         assert!(!net_err_msg.contains("secret_active_tok_123"));
         assert!(net_err_msg.contains("[REDACTED]"));
