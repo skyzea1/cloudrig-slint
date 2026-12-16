@@ -575,10 +575,6 @@ func (c *Client) listZonesWithAcceleratorType(ctx context.Context, gpuType strin
 	return out
 }
 
-func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
-	return c.listAcceleratorTypesInZone(ctx, c.Zone)
-}
-
 func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) map[string]accelInfo {
 	if zone == "" {
 		return nil
