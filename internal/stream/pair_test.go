@@ -2,11 +2,13 @@ package stream
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -350,4 +352,250 @@ func TestPairSunshineContextCancelAndTimeout(t *testing.T) {
 			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 		}
 	})
+}
+
+// startFakeDNSServer launches a local UDP DNS server on 127.0.0.1:0 that
+// answers A (IPv4) and AAAA (IPv6) queries with the provided addresses, and
+// temporarily points net.DefaultResolver at it for the duration of the test.
+func startFakeDNSServer(t *testing.T, addrs ...netip.Addr) {
+	t.Helper()
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake DNS UDP socket: %v", err)
+	}
+
+	var v4Addrs, v6Addrs []netip.Addr
+	for _, a := range addrs {
+		if a.Is4() {
+			v4Addrs = append(v4Addrs, a)
+		} else if a.Is6() {
+			v6Addrs = append(v6Addrs, a)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 1500)
+		for {
+			n, peer, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := buildFakeDNSResponse(buf[:n], v4Addrs, v6Addrs)
+			if len(resp) > 0 {
+				_, _ = pc.WriteTo(resp, peer)
+			}
+		}
+	}()
+
+	dnsAddr := pc.LocalAddr().String()
+	origResolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", dnsAddr)
+		},
+	}
+
+	t.Cleanup(func() {
+		net.DefaultResolver = origResolver
+		_ = pc.Close()
+		<-done
+	})
+}
+
+func buildFakeDNSResponse(req []byte, v4Addrs, v6Addrs []netip.Addr) []byte {
+	if len(req) < 12 {
+		return nil
+	}
+	// Parse end of QNAME starting at byte 12.
+	idx := 12
+	for idx < len(req) {
+		l := int(req[idx])
+		idx++
+		if l == 0 {
+			break
+		}
+		idx += l
+	}
+	if idx+4 > len(req) {
+		return nil
+	}
+	qtype := binary.BigEndian.Uint16(req[idx : idx+2])
+	qEnd := idx + 4
+
+	var matching []netip.Addr
+	switch qtype {
+	case 1: // A
+		matching = v4Addrs
+	case 28: // AAAA
+		matching = v6Addrs
+	}
+
+	resp := make([]byte, 0, qEnd+len(matching)*28)
+	// Header: copy ID, set QR=1, AA=1, preserve RD, RA=1, RCODE=0.
+	resp = append(resp, req[0], req[1], (req[2]&0x01)|0x84, 0x80)
+	resp = binary.BigEndian.AppendUint16(resp, 1)                     // QDCOUNT
+	resp = binary.BigEndian.AppendUint16(resp, uint16(len(matching))) // ANCOUNT
+	resp = binary.BigEndian.AppendUint16(resp, 0)                     // NSCOUNT
+	resp = binary.BigEndian.AppendUint16(resp, 0)                     // ARCOUNT
+	// Echo Question section verbatim.
+	resp = append(resp, req[12:qEnd]...)
+
+	for _, addr := range matching {
+		// Pointer to QNAME at offset 12.
+		resp = append(resp, 0xc0, 0x0c)
+		if qtype == 1 {
+			resp = binary.BigEndian.AppendUint16(resp, 1)  // TYPE A
+			resp = binary.BigEndian.AppendUint16(resp, 1)  // CLASS IN
+			resp = binary.BigEndian.AppendUint32(resp, 60) // TTL
+			resp = binary.BigEndian.AppendUint16(resp, 4)  // RDLENGTH
+			b := addr.As4()
+			resp = append(resp, b[:]...)
+		} else {
+			resp = binary.BigEndian.AppendUint16(resp, 28) // TYPE AAAA
+			resp = binary.BigEndian.AppendUint16(resp, 1)  // CLASS IN
+			resp = binary.BigEndian.AppendUint32(resp, 60) // TTL
+			resp = binary.BigEndian.AppendUint16(resp, 16) // RDLENGTH
+			b := addr.As16()
+			resp = append(resp, b[:]...)
+		}
+	}
+	return resp
+}
+
+func TestIsAllowedIPUnmapsIPv4MappedIPv6(t *testing.T) {
+	tests := []struct {
+		addr string
+		want bool
+	}{
+		{"::ffff:127.0.0.1", true},
+		{"::ffff:100.64.0.5", true},
+		{"::ffff:192.168.1.10", true},
+		{"::ffff:0.0.0.0", false},
+		{"::ffff:8.8.8.8", false},
+		{"0.0.0.0", false},
+		{"::", false},
+	}
+	for _, tc := range tests {
+		ip := netip.MustParseAddr(tc.addr)
+		if got := isAllowedIP(ip); got != tc.want {
+			t.Errorf("isAllowedIP(%q) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestPairSunshineRejectsDisallowedResolvedIP(t *testing.T) {
+	ln, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen TLS test server on 0.0.0.0:0: %v", err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":true}`))
+	}))
+	srv.Listener = ln
+	srv.StartTLS()
+	defer srv.Close()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener host:port: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		resolved  []netip.Addr
+		wantInErr string
+	}{
+		{
+			name:      "unspecified 0.0.0.0",
+			resolved:  []netip.Addr{netip.MustParseAddr("0.0.0.0")},
+			wantInErr: "0.0.0.0",
+		},
+		{
+			name:      "public IPv4",
+			resolved:  []netip.Addr{netip.MustParseAddr("8.8.8.8")},
+			wantInErr: "8.8.8.8",
+		},
+		{
+			name:      "mixed allowed and disallowed records",
+			resolved:  []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("8.8.8.8")},
+			wantInErr: "8.8.8.8",
+		},
+		{
+			name:      "IPv4-mapped IPv6 public address",
+			resolved:  []netip.Addr{netip.MustParseAddr("::ffff:8.8.8.8")},
+			wantInErr: "8.8.8.8",
+		},
+		{
+			name:      "zero resolved records",
+			resolved:  nil,
+			wantInErr: "resolve Sunshine host",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits.Store(0)
+			startFakeDNSServer(t, tc.resolved...)
+
+			for _, host := range []string{"evil.ts.net", "untrusted-single-label", "spoofed.local"} {
+				err := pairSunshine(context.Background(), host, portStr, "marker-user", "marker-pass", "1234")
+				if err == nil {
+					t.Fatalf("host %q: expected error for resolved %v, got nil", host, tc.resolved)
+				}
+				if !strings.Contains(err.Error(), tc.wantInErr) {
+					t.Fatalf("host %q: expected error containing %q, got %v", host, tc.wantInErr, err)
+				}
+			}
+			if hits.Load() != 0 {
+				t.Fatalf("expected 0 requests to TLS server, got %d", hits.Load())
+			}
+		})
+	}
+}
+
+func TestPairSunshineAllowsResolvedLoopbackHost(t *testing.T) {
+	var gotPath, gotUser, gotPass, gotSNI string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotUser, gotPass, _ = r.BasicAuth()
+		if r.TLS != nil {
+			gotSNI = r.TLS.ServerName
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":true}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	_, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split test server host:port: %v", err)
+	}
+
+	startFakeDNSServer(t, netip.MustParseAddr("127.0.0.1"))
+
+	const host = "cloudrig-box.tailnet.ts.net"
+	if err := pairSunshine(context.Background(), host, portStr, "cloudrig", "secret", "1234"); err != nil {
+		t.Fatalf("expected pairing with loopback-resolved hostname to succeed, got %v", err)
+	}
+	if gotPath != "/api/pin" {
+		t.Fatalf("expected path /api/pin, got %q", gotPath)
+	}
+	if gotUser != "cloudrig" || gotPass != "secret" {
+		t.Fatalf("unexpected basic auth credentials: user=%q pass=%q", gotUser, gotPass)
+	}
+	if gotSNI != host {
+		t.Fatalf("expected TLS ServerName %q to be preserved, got %q", host, gotSNI)
+	}
 }
