@@ -258,11 +258,16 @@ fn extract_backend_to_dir_with_digest(
     }
 
     // Best-effort pruning of older versioned binaries; ignore locked-file errors on Windows.
+    let target_name_lower = target_name.to_ascii_lowercase();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             if let Some(name) = file_name.to_str() {
-                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("cloudrig-")
+                    && lower.ends_with(".exe")
+                    && lower != target_name_lower
+                {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -3125,6 +3130,34 @@ for ($i = 0; $i -lt 2048; $i++) {
         assert_eq!(sibling_res.source, BackendSource::Sibling);
         assert!(sibling_res.extract_error.is_none());
         assert_eq!(sibling_res.path, sibling);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_skips_unremovable_stale_entries_and_keeps_cleaning() {
+        let dir = make_temp_dir("extract-locked");
+        // A directory named like a stale binary cannot be removed by fs::remove_file on any OS,
+        // simulating a locked/in-use older binary during pruning.
+        let locked_stale = dir.join("cloudrig-v0.3.0.exe");
+        std::fs::create_dir_all(&locked_stale).unwrap();
+        let removable_stale = dir.join("cloudrig-v0.4.0.exe");
+        std::fs::write(&removable_stale, b"old-binary").unwrap();
+
+        let payload = b"fake-cloudrig-binary-v0.5.0-payload";
+        let extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
+            .expect("extraction should succeed even when one stale entry cannot be removed");
+
+        assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
+        assert!(extracted.exists(), "active binary should exist");
+        assert!(
+            !removable_stale.exists(),
+            "other removable stale binaries should still be pruned"
+        );
+        assert!(
+            locked_stale.exists(),
+            "unremovable entry should be skipped without failing extraction"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

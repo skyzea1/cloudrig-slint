@@ -15,6 +15,10 @@ pub const GITHUB_REPO: &str = "skyzea1/cloudrig-slint";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/releases";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+#[cfg(any(windows, test))]
+pub const APP_MUTEX_NAME: &str = "CloudRigAppMutex";
+#[cfg(any(windows, test))]
+pub const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B6F5C4A-8D2E-4C1B-9F3A-2E7D6C8B1A90}_is1";
 
 /// Fallback hex-encoded 32-byte Ed25519 public key used when `CLOUDRIG_RELEASE_PUBKEY`
 /// is not injected at compile time by the release workflow.
@@ -644,21 +648,367 @@ fn curl_bin() -> Result<PathBuf, String> {
     crate::sysbin::resolve_system_binary(name)
 }
 
-/// Removes any leftover `*.exe.old` left behind after an in-app self-update.
-/// Retries briefly in the background if the previous process is still releasing its file handle.
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_file_with_retries(
+    path: &Path,
+    attempts: usize,
+    delay: Duration,
+    mut remove_fn: impl FnMut(&Path) -> std::io::Result<()>,
+) -> bool {
+    for _ in 0..attempts {
+        if !path.exists() {
+            return true;
+        }
+        if remove_fn(path).is_ok() {
+            return true;
+        }
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    !path.exists()
+}
+
+fn cleanup_update_artifacts_for_exe(exe: &Path) {
+    for suffix in [
+        ".new",
+        &format!(".{CHECKSUMS_ASSET_NAME}"),
+        &format!(".{CHECKSUMS_SIG_ASSET_NAME}"),
+    ] {
+        let artifact = path_with_suffix(exe, suffix);
+        if artifact.exists() {
+            let _ = fs::remove_file(&artifact);
+        }
+    }
+
+    let old = path_with_suffix(exe, ".old");
+    if old.exists() && fs::remove_file(&old).is_err() {
+        thread::spawn(move || {
+            let _ = remove_file_with_retries(&old, 10, Duration::from_millis(250), |p| {
+                fs::remove_file(p)
+            });
+        });
+    }
+}
+
+/// Removes any leftover `*.exe.old`, `*.exe.new`, and updater manifest files left behind after
+/// an in-app self-update or interrupted download.
+/// Retries briefly in the background if the previous process is still releasing `.old`.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.exists() && fs::remove_file(&old).is_err() {
-            thread::spawn(move || {
-                for _ in 0..10 {
-                    thread::sleep(Duration::from_millis(250));
-                    if !old.exists() || fs::remove_file(&old).is_ok() {
-                        break;
-                    }
-                }
-            });
+        cleanup_update_artifacts_for_exe(&exe);
+    }
+}
+
+#[cfg(windows)]
+mod win_mutex {
+    use super::APP_MUTEX_NAME;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    static APP_MUTEX_HANDLE: Mutex<Option<usize>> = Mutex::new(None);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn acquire() {
+        let Ok(mut slot) = APP_MUTEX_HANDLE.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
         }
+        let name: Vec<u16> = APP_MUTEX_NAME.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `name` is a valid NUL-terminated UTF-16 string that outlives `CreateMutexW`.
+        let handle = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+        if !handle.is_null() {
+            *slot = Some(handle as usize);
+        }
+    }
+
+    pub fn release() {
+        let Ok(mut slot) = APP_MUTEX_HANDLE.lock() else {
+            return;
+        };
+        if let Some(raw) = slot.take() {
+            // SAFETY: `raw` is a valid Win32 handle returned by `CreateMutexW` and owned exclusively by `slot`.
+            unsafe {
+                let _ = CloseHandle(raw as *mut c_void);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_mutex {
+    use std::sync::Mutex;
+
+    static APP_MUTEX_HELD: Mutex<bool> = Mutex::new(false);
+
+    pub fn acquire() {
+        if let Ok(mut held) = APP_MUTEX_HELD.lock() {
+            *held = true;
+        }
+    }
+
+    pub fn release() {
+        if let Ok(mut held) = APP_MUTEX_HELD.lock() {
+            *held = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_held() -> bool {
+        APP_MUTEX_HELD.lock().map(|g| *g).unwrap_or(false)
+    }
+}
+
+/// RAII guard holding the per-user named Windows mutex (`CloudRigAppMutex`) so Inno Setup
+/// detects running GUI instances during upgrades and uninstalls.
+pub struct AppMutexGuard;
+
+impl Drop for AppMutexGuard {
+    fn drop(&mut self) {
+        release_app_mutex();
+    }
+}
+
+/// Creates and holds the per-user session-local `CloudRigAppMutex` until the returned guard
+/// drops or [`release_app_mutex`] is called.
+pub fn acquire_app_mutex() -> AppMutexGuard {
+    win_mutex::acquire();
+    AppMutexGuard
+}
+
+/// Re-acquires `CloudRigAppMutex` without creating a new guard (used if an update restart fails
+/// and the current process remains open).
+pub fn reacquire_app_mutex() {
+    win_mutex::acquire();
+}
+
+/// Releases `CloudRigAppMutex` immediately (called right before spawning the updated binary).
+pub fn release_app_mutex() {
+    win_mutex::release();
+}
+
+/// Normalizes a release tag or semantic version string into the `DisplayVersion` format
+/// written by Inno Setup (without a leading `v`).
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_display_version(version: &str) -> Option<String> {
+    let trimmed = version.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped.contains('\0') {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_dir_for_compare(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', "\\");
+    let without_extended = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let trimmed = without_extended.trim_end_matches('\\');
+    trimmed.to_lowercase()
+}
+
+/// Returns `true` only when `exe_path` resides directly inside the Inno Setup `InstallLocation`.
+/// Ensures portable executions never mutate Windows Uninstall registry metadata.
+#[cfg(any(windows, test))]
+pub(crate) fn install_location_matches_exe(install_location: &str, exe_path: &Path) -> bool {
+    let exe_raw = exe_path.to_string_lossy().replace('/', "\\");
+    let Some((exe_dir, _)) = exe_raw.rsplit_once('\\') else {
+        return false;
+    };
+    let norm_install = normalize_windows_dir_for_compare(install_location);
+    let norm_exe_dir = normalize_windows_dir_for_compare(exe_dir);
+    !norm_install.is_empty() && norm_install == norm_exe_dir
+}
+
+#[cfg(windows)]
+mod win_registry {
+    use super::{install_location_matches_exe, normalize_display_version, INNO_UNINSTALL_SUBKEY};
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::ptr;
+
+    type Hkey = *mut c_void;
+    // Matches winreg.h: ((HKEY)(ULONG_PTR)((LONG)0x80000001)) with proper sign extension on x64.
+    const HKEY_CURRENT_USER: Hkey = (-2_147_483_647i32) as isize as Hkey;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: Hkey) -> i32;
+    }
+
+    struct RegKeyGuard(Hkey);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed once on drop.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn open_hkcu_subkey(subkey: &str, access: u32) -> Option<RegKeyGuard> {
+        let subkey_w = to_wide_null(subkey);
+        let mut handle: Hkey = ptr::null_mut();
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `handle` is a valid out-pointer.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, access, &mut handle) };
+        if status == ERROR_SUCCESS && !handle.is_null() {
+            Some(RegKeyGuard(handle))
+        } else {
+            None
+        }
+    }
+
+    fn read_reg_sz(key: &RegKeyGuard, value_name: &str) -> Option<String> {
+        let name_w = to_wide_null(value_name);
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: Querying required buffer size with null data pointer.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 || byte_len > 65_536 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        // SAFETY: `buf` has capacity for at least `byte_len` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || reg_type != REG_SZ {
+            return None;
+        }
+        let u16_len = ((byte_len as usize) / 2).min(buf.len());
+        buf.truncate(u16_len);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Some(String::from_utf16_lossy(&buf))
+    }
+
+    pub fn sync_uninstall_display_version(exe_path: &Path, version: &str) {
+        let Some(target_version) = normalize_display_version(version) else {
+            return;
+        };
+        let Some(read_key) = open_hkcu_subkey(INNO_UNINSTALL_SUBKEY, KEY_QUERY_VALUE) else {
+            return;
+        };
+        let Some(install_location) = read_reg_sz(&read_key, "InstallLocation") else {
+            return;
+        };
+        if !install_location_matches_exe(&install_location, exe_path) {
+            return;
+        }
+        if read_reg_sz(&read_key, "DisplayVersion").as_deref() == Some(target_version.as_str()) {
+            return;
+        }
+        drop(read_key);
+
+        let Some(write_key) = open_hkcu_subkey(INNO_UNINSTALL_SUBKEY, KEY_SET_VALUE) else {
+            return;
+        };
+        let name_w = to_wide_null("DisplayVersion");
+        let val_w = to_wide_null(&target_version);
+        let cb_data = (val_w.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: `name_w` and `val_w` are NUL-terminated UTF-16 buffers valid for the call.
+        unsafe {
+            let _ = RegSetValueExW(
+                write_key.0,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                val_w.as_ptr().cast::<u8>(),
+                cb_data,
+            );
+        }
+    }
+}
+
+/// Updates `DisplayVersion` in the per-user Inno Setup Uninstall registry key when `exe_path`
+/// matches the installed `{app}` `InstallLocation`. Portable runs are never modified.
+pub fn sync_uninstall_registry_version(exe_path: &Path, version: &str) {
+    #[cfg(windows)]
+    win_registry::sync_uninstall_display_version(exe_path, version);
+
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, version);
+    }
+}
+
+/// Convenience wrapper for startup synchronization of `DisplayVersion` using `current_exe()`.
+pub fn sync_uninstall_registry_version_for_current_exe(version: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        sync_uninstall_registry_version(&exe, version);
     }
 }
 
@@ -1914,6 +2264,7 @@ pub fn apply_update(
             return;
         }
         temp_guard.keep(&new_path);
+        sync_uninstall_registry_version(&exe_path, &new_version);
 
         let _ = tx.send(BackendEvent::UpdateApplied {
             ok: true,
@@ -3178,6 +3529,135 @@ mod tests {
         assert_protected_owner_only_dacl(&env_path);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_update_artifacts_removes_old_new_and_manifests_but_keeps_exe_and_env() {
+        let dir = make_test_dir("cleanup-artifacts");
+        let exe = dir.join("cloudrig-slint-gui.exe");
+        let old = path_with_suffix(&exe, ".old");
+        let new = path_with_suffix(&exe, ".new");
+        let sums = path_with_suffix(&exe, &format!(".{CHECKSUMS_ASSET_NAME}"));
+        let sig = path_with_suffix(&exe, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
+        let env_file = dir.join(".env");
+
+        fs::write(&exe, b"active-exe").unwrap();
+        fs::write(&old, b"old-exe").unwrap();
+        fs::write(&new, b"partial-new-exe").unwrap();
+        fs::write(&sums, b"checksums").unwrap();
+        fs::write(&sig, b"signature").unwrap();
+        fs::write(&env_file, b"GCP_PROJECT=demo\n").unwrap();
+
+        cleanup_update_artifacts_for_exe(&exe);
+
+        assert!(exe.exists(), "active executable must be preserved");
+        assert!(env_file.exists(), "user .env must be preserved");
+        assert!(!old.exists(), ".old artifact should be removed");
+        assert!(!new.exists(), ".new artifact should be removed");
+        assert!(!sums.exists(), "SHA256SUMS.txt artifact should be removed");
+        assert!(
+            !sig.exists(),
+            "SHA256SUMS.txt.sig artifact should be removed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_file_with_retries_bounds_attempts_and_succeeds_after_unlock() {
+        let dir = make_test_dir("retry-remove");
+        let locked = dir.join("cloudrig-slint-gui.exe.old");
+        fs::write(&locked, b"old-exe").unwrap();
+
+        let mut calls = 0usize;
+        let removed = remove_file_with_retries(&locked, 5, Duration::ZERO, |p| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "simulated file lock",
+                ))
+            } else {
+                fs::remove_file(p)
+            }
+        });
+        assert!(removed, "should succeed once file lock releases");
+        assert_eq!(calls, 3, "should stop immediately once removal succeeds");
+        assert!(!locked.exists());
+
+        // Persistently locked file must stop after bounded attempts.
+        fs::write(&locked, b"still-locked").unwrap();
+        let mut bounded_calls = 0usize;
+        let still_locked = remove_file_with_retries(&locked, 4, Duration::ZERO, |_| {
+            bounded_calls += 1;
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "persistent lock",
+            ))
+        });
+        assert!(!still_locked);
+        assert_eq!(bounded_calls, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_display_version_strips_v_prefix_and_rejects_empty() {
+        assert_eq!(APP_MUTEX_NAME, "CloudRigAppMutex");
+        assert!(INNO_UNINSTALL_SUBKEY.ends_with("{7B6F5C4A-8D2E-4C1B-9F3A-2E7D6C8B1A90}_is1"));
+        assert_eq!(
+            normalize_display_version("v0.8.1").as_deref(),
+            Some("0.8.1")
+        );
+        assert_eq!(
+            normalize_display_version("V1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            normalize_display_version(" 0.9.0 ").as_deref(),
+            Some("0.9.0")
+        );
+        assert_eq!(normalize_display_version(""), None);
+        assert_eq!(normalize_display_version("v"), None);
+        assert_eq!(normalize_display_version("0.8.1\0"), None);
+    }
+
+    #[test]
+    fn install_location_matching_accepts_installed_dir_and_rejects_portable_dir() {
+        let installed_exe =
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\CloudRig\cloudrig-slint-gui.exe");
+        assert!(install_location_matches_exe(
+            r"C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            installed_exe
+        ));
+        assert!(install_location_matches_exe(
+            r"c:\users\alice\appdata\local\programs\cloudrig",
+            installed_exe
+        ));
+        assert!(install_location_matches_exe(
+            r"\\?\C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            installed_exe
+        ));
+
+        let portable_exe = Path::new(r"D:\Portable\CloudRig\cloudrig-slint-gui.exe");
+        assert!(!install_location_matches_exe(
+            r"C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            portable_exe
+        ));
+        assert!(!install_location_matches_exe("", installed_exe));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn app_mutex_acquire_release_and_reacquire_lifecycle() {
+        let guard = acquire_app_mutex();
+        assert!(win_mutex::is_held());
+        release_app_mutex();
+        assert!(!win_mutex::is_held());
+        reacquire_app_mutex();
+        assert!(win_mutex::is_held());
+        drop(guard);
+        assert!(!win_mutex::is_held());
     }
 
     #[test]
