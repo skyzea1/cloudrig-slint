@@ -1,4 +1,4 @@
-use crate::state::{BackendEvent, UpdateInfo};
+use crate::state::{BackendEvent, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -522,6 +522,7 @@ pub(crate) fn format_curl_auth_config(raw_token: &str) -> Option<String> {
 fn build_check_release_args(url: &str, has_auth: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "-sS",
+        "-i",
         "--proto",
         "=https",
         "--connect-timeout",
@@ -1849,61 +1850,6 @@ fn redact_curl_stderr(stderr: &str, active_token: &str) -> String {
     s
 }
 
-fn parse_release_check_response(
-    stdout: &str,
-    stderr: &str,
-    cmd_success: bool,
-    current_version: &str,
-    active_token: &str,
-) -> UpdateInfo {
-    let mut info = UpdateInfo {
-        release_url: RELEASES_PAGE_URL.to_string(),
-        ..Default::default()
-    };
-
-    let has_token = !active_token.is_empty();
-    let mut lines: Vec<&str> = stdout.lines().collect();
-    let code = lines.pop().unwrap_or("").trim().to_string();
-    let body = lines.join("\n");
-
-    if code == "200" {
-        match serde_json::from_str::<GhRelease>(&body) {
-            Ok(rel) => return evaluate_release(current_version, rel),
-            Err(e) => {
-                info.error = Some(format!("Failed to parse release metadata: {e}"));
-            }
-        }
-    } else if (code == "404" || code == "401") && !has_token {
-        info.private_hint = Some(
-            "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
-                .to_string(),
-        );
-    } else if code == "401" {
-        info.error = Some(
-            "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read."
-                .to_string(),
-        );
-    } else if code == "403" {
-        info.error = Some(format!(
-            "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
-        ));
-    } else if code == "404" {
-        info.error = Some(format!(
-            "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
-        ));
-    } else if code.is_empty() || code == "000" || !cmd_success {
-        let detail = redact_curl_stderr(stderr, active_token);
-        info.error = Some(if detail.is_empty() {
-            "Could not reach GitHub API (check internet connection).".to_string()
-        } else {
-            format!("Update check failed: {detail}")
-        });
-    } else {
-        info.error = Some(format!("GitHub API returned HTTP {code}"));
-    }
-
-    info
-}
 
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
 /// is strictly scoped to `api.github.com`. Returns `Ok(None)` if the response was HTTP 200
@@ -1996,7 +1942,101 @@ fn download_small_asset(
     fs::read(dest_path).map_err(|e| format!("Failed to read downloaded asset: {e}"))
 }
 
-fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
+/// Splits `curl -i` output (after removing the trailing `\n%{http_code}` line)
+/// into the final HTTP response header block and the response body.
+pub(crate) fn split_curl_headers_and_body(raw: &str) -> (&str, &str) {
+    let mut rest = raw;
+    let mut last_headers = "";
+    while rest.starts_with("HTTP/") {
+        let sep = rest
+            .find("\r\n\r\n")
+            .map(|idx| (idx, 4))
+            .or_else(|| rest.find("\n\n").map(|idx| (idx, 2)));
+        let Some((idx, sep_len)) = sep else {
+            return (rest, "");
+        };
+        last_headers = &rest[..idx];
+        rest = &rest[idx + sep_len..];
+    }
+    (last_headers, rest)
+}
+
+/// Returns `true` when an HTTP 403 from the GitHub API is due to rate limiting
+/// rather than a token lacking repository permissions.
+pub(crate) fn is_rate_limit_403(token_empty: bool, headers: &str, body: &str) -> bool {
+    if token_empty {
+        return true;
+    }
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim();
+            if key == "x-ratelimit-remaining" && val == "0" {
+                return true;
+            }
+            if key == "retry-after" && !val.is_empty() {
+                return true;
+            }
+        }
+    }
+    let body_low = body.to_ascii_lowercase();
+    body_low.contains("rate limit") || body_low.contains("abuse detection")
+}
+
+/// Computes the typed update capability based on version freshness, embedded
+/// Ed25519 public key presence, and validated release/signature assets.
+pub(crate) fn classify_update_capability(
+    update_available: bool,
+    has_valid_pubkey: bool,
+    asset_api_url: &str,
+    checksums_api_url: &str,
+    signature_api_url: &str,
+) -> UpdateCapability {
+    if !update_available {
+        return UpdateCapability::UpToDate;
+    }
+    if !has_valid_pubkey {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: "This build has no embedded release signing key — download manually from GitHub Releases."
+                .to_string(),
+        };
+    }
+    if asset_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: "Release is missing the Windows GUI executable — download manually from GitHub Releases."
+                .to_string(),
+        };
+    }
+    if checksums_api_url.is_empty() && signature_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_ASSET_NAME} and {CHECKSUMS_SIG_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    if checksums_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    if signature_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_SIG_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    UpdateCapability::VerifiedOneClickReady
+}
+
+fn evaluate_release_with_pubkey(
+    current_version: &str,
+    rel: GhRelease,
+    has_valid_pubkey: bool,
+) -> UpdateInfo {
     let mut info = UpdateInfo {
         release_url: RELEASES_PAGE_URL.to_string(),
         latest_version: rel.tag_name.clone(),
@@ -2012,8 +2052,9 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
         match validate_asset_api_url(&sums.url) {
             Ok(()) => info.checksums_api_url = sums.url.clone(),
             Err(e) => {
-                info.error = Some(format!(
-                    "Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"),
                 ));
             }
         }
@@ -2028,8 +2069,9 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
             Ok(()) => info.signature_api_url = sig.url.clone(),
             Err(e) => {
                 if info.error.is_none() {
-                    info.error = Some(format!(
-                        "Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
+                    info.error = Some(UpdateError::new(
+                        UpdateErrorKind::ReleaseInvalid,
+                        format!("Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"),
                     ));
                 }
             }
@@ -2037,9 +2079,12 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
     }
 
     if parse_strict_semver(&rel.tag_name).is_none() {
-        info.error = Some(format!(
-            "Rejected release with invalid version tag '{}' (expected vMAJOR.MINOR.PATCH).",
-            rel.tag_name
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::ReleaseInvalid,
+            format!(
+                "Rejected release with invalid version tag '{}' (expected vMAJOR.MINOR.PATCH).",
+                rel.tag_name
+            ),
         ));
         return info;
     }
@@ -2061,14 +2106,123 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
                 info.asset_size = asset.size;
             }
             Err(e) => {
-                info.error = Some(format!("Rejected untrusted release asset URL: {e}"));
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Rejected untrusted release asset URL: {e}"),
+                ));
             }
         }
     } else {
-        info.error = Some(format!(
-            "Rejected release {}: no matching versioned GUI executable asset (expected cloudrig-slint-gui-{}.exe).",
-            rel.tag_name,
-            rel.tag_name.to_ascii_lowercase()
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::ReleaseInvalid,
+            format!(
+                "Rejected release {}: no matching versioned GUI executable asset (expected cloudrig-slint-gui-{}.exe).",
+                rel.tag_name,
+                rel.tag_name.to_ascii_lowercase()
+            ),
+        ));
+    }
+
+    info.capability = classify_update_capability(
+        info.update_available,
+        has_valid_pubkey,
+        &info.asset_api_url,
+        &info.checksums_api_url,
+        &info.signature_api_url,
+    );
+
+    info
+}
+
+#[cfg(test)]
+fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
+    evaluate_release_with_pubkey(current_version, rel, release_public_key_bytes().is_ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_release_check_response(
+    current_version: &str,
+    token: &str,
+    http_code: &str,
+    headers: &str,
+    body: &str,
+    curl_ok: bool,
+    stderr: &str,
+    has_valid_pubkey: bool,
+) -> UpdateInfo {
+    let mut info = UpdateInfo {
+        release_url: RELEASES_PAGE_URL.to_string(),
+        ..Default::default()
+    };
+
+    if http_code == "200" {
+        match serde_json::from_str::<GhRelease>(body) {
+            Ok(rel) => {
+                info = evaluate_release_with_pubkey(current_version, rel, has_valid_pubkey);
+            }
+            Err(e) => {
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Failed to parse release metadata: {e}"),
+                ));
+            }
+        }
+    } else if (http_code == "404" || http_code == "401") && token.is_empty() {
+        info.private_hint = Some(
+            "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
+                .to_string(),
+        );
+    } else if http_code == "401" {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::AuthInvalid,
+            "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read.",
+        ));
+    } else if http_code == "403" {
+        if is_rate_limit_403(token.is_empty(), headers, body) {
+            let msg = if token.is_empty() {
+                "Unauthenticated GitHub API rate limit reached. Wait a few minutes or add a GitHub PAT in Cloud & Streaming."
+                    .to_string()
+            } else {
+                "GitHub API rate limit reached (HTTP 403). Wait a few minutes before retrying."
+                    .to_string()
+            };
+            info.error = Some(UpdateError::new(UpdateErrorKind::RateLimited, msg));
+        } else {
+            info.error = Some(UpdateError::new(
+                UpdateErrorKind::AuthForbidden,
+                format!(
+                    "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
+                ),
+            ));
+        }
+    } else if http_code == "429" {
+        let msg = if token.is_empty() {
+            "Unauthenticated GitHub API rate limit reached. Wait a few minutes or add a GitHub PAT in Cloud & Streaming."
+                .to_string()
+        } else {
+            "GitHub API rate limit reached (HTTP 429). Wait a few minutes before retrying."
+                .to_string()
+        };
+        info.error = Some(UpdateError::new(UpdateErrorKind::RateLimited, msg));
+    } else if http_code == "404" {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::AuthForbidden,
+            format!(
+                "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
+            ),
+        ));
+    } else if http_code.is_empty() || http_code == "000" || !curl_ok {
+        let detail = redact_curl_stderr(stderr, token);
+        let msg = if detail.is_empty() {
+            "Could not reach GitHub API (check internet connection).".to_string()
+        } else {
+            format!("Update check failed: {detail}")
+        };
+        info.error = Some(UpdateError::new(UpdateErrorKind::Network, msg));
+    } else {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::Network,
+            format!("GitHub API returned HTTP {http_code}"),
         ));
     }
 
@@ -2090,22 +2244,34 @@ pub fn check_for_updates(
         let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
         let auth_cfg = format_curl_auth_config(&token);
         let args = build_check_release_args(&url, auth_cfg.is_some());
+        let has_valid_pubkey = release_public_key_bytes().is_ok();
 
         let info = match run_curl_output(&args, auth_cfg.as_deref()) {
             Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
+                let text = String::from_utf8_lossy(&out.stdout);
+                let (raw_response, code) = match text.rsplit_once('\n') {
+                    Some((prefix, last)) => (prefix, last.trim()),
+                    None => ("", text.trim()),
+                };
+                let (headers, body) = split_curl_headers_and_body(raw_response);
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 parse_release_check_response(
-                    &stdout,
-                    &stderr,
-                    out.status.success(),
                     &current_version,
                     &token,
+                    code,
+                    headers,
+                    body,
+                    out.status.success(),
+                    &stderr,
+                    has_valid_pubkey,
                 )
             }
             Err(e) => UpdateInfo {
                 release_url: RELEASES_PAGE_URL.to_string(),
-                error: Some(format!("Update check failed (curl): {e}")),
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::Network,
+                    format!("Update check failed (curl): {e}"),
+                )),
                 ..Default::default()
             },
         };
@@ -2126,51 +2292,69 @@ pub fn apply_update(
     token_override: String,
 ) {
     thread::spawn(move || {
-        let send_error = |msg: String| {
+        let send_error = |kind: UpdateErrorKind, msg: String| {
             let _ = tx.send(BackendEvent::UpdateApplied {
                 ok: false,
                 message: msg,
+                error_kind: Some(kind),
                 restart_exe: None,
             });
         };
 
         if let Err(e) = validate_asset_api_url(&asset_api_url) {
-            send_error(format!("Update rejected: invalid asset URL: {e}"));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid asset URL: {e}"),
+            );
             return;
         }
         if asset_name.trim().is_empty() {
-            send_error("Update rejected: missing release asset filename.".to_string());
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                "Update rejected: missing release asset filename.".to_string(),
+            );
             return;
         }
         if let Err(e) =
             validate_signed_update_version(crate::APP_VERSION, &new_version, &asset_name)
         {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
         if checksums_api_url.is_empty() || signature_api_url.is_empty() {
-            send_error(format!(
-                "Update rejected: release {new_version} is missing {CHECKSUMS_ASSET_NAME} or {CHECKSUMS_SIG_ASSET_NAME}."
-            ));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!(
+                    "Update rejected: release {new_version} is missing {CHECKSUMS_ASSET_NAME} or {CHECKSUMS_SIG_ASSET_NAME}."
+                ),
+            );
             return;
         }
         if let Err(e) = validate_asset_api_url(&checksums_api_url) {
-            send_error(format!(
-                "Update rejected: invalid {CHECKSUMS_ASSET_NAME} URL: {e}"
-            ));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid {CHECKSUMS_ASSET_NAME} URL: {e}"),
+            );
             return;
         }
         if let Err(e) = validate_asset_api_url(&signature_api_url) {
-            send_error(format!(
-                "Update rejected: invalid {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
-            ));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"),
+            );
             return;
         }
 
         let pubkey_bytes = match release_public_key_bytes() {
             Ok(k) => k,
             Err(e) => {
-                send_error(format!("Update rejected: {e}"));
+                send_error(
+                    UpdateErrorKind::VerifyFailed,
+                    format!("Update rejected: {e}"),
+                );
                 return;
             }
         };
@@ -2178,7 +2362,10 @@ pub fn apply_update(
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
-                send_error(format!("Cannot locate current executable: {e}"));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Cannot locate current executable: {e}"),
+                );
                 return;
             }
         };
@@ -2219,7 +2406,10 @@ pub fn apply_update(
         ) {
             Ok(b) => b,
             Err(e) => {
-                send_error(format!("Failed to download {CHECKSUMS_ASSET_NAME}: {e}"));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Failed to download {CHECKSUMS_ASSET_NAME}: {e}"),
+                );
                 return;
             }
         };
@@ -2232,28 +2422,36 @@ pub fn apply_update(
         ) {
             Ok(b) => b,
             Err(e) => {
-                send_error(format!(
-                    "Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"
-                ));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"),
+                );
                 return;
             }
         };
 
         if let Err(e) = verify_manifest_signature(&manifest_bytes, &sig_bytes, &pubkey_bytes) {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
         let manifest_text = match std::str::from_utf8(&manifest_bytes) {
             Ok(s) => s,
             Err(_) => {
-                send_error(format!(
-                    "Update rejected: {CHECKSUMS_ASSET_NAME} is not valid UTF-8."
-                ));
+                send_error(
+                    UpdateErrorKind::VerifyFailed,
+                    format!("Update rejected: {CHECKSUMS_ASSET_NAME} is not valid UTF-8."),
+                );
                 return;
             }
         };
         if let Err(e) = find_expected_sha256(manifest_text, &asset_name) {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
 
@@ -2270,7 +2468,7 @@ pub fn apply_update(
         let redirect_opt = match resolve_asset_download(&asset_api_url, &token, &new_path) {
             Ok(r) => r,
             Err(e) => {
-                send_error(format!("Download failed: {e}"));
+                send_error(UpdateErrorKind::Network, format!("Download failed: {e}"));
                 return;
             }
         };
@@ -2279,7 +2477,10 @@ pub fn apply_update(
             let curl_path = match curl_bin() {
                 Ok(p) => p,
                 Err(e) => {
-                    send_error(format!("Failed to locate curl: {e}"));
+                    send_error(
+                        UpdateErrorKind::Network,
+                        format!("Failed to locate curl: {e}"),
+                    );
                     return;
                 }
             };
@@ -2307,7 +2508,10 @@ pub fn apply_update(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    send_error(format!("Failed to invoke curl: {e}"));
+                    send_error(
+                        UpdateErrorKind::Network,
+                        format!("Failed to invoke curl: {e}"),
+                    );
                     return;
                 }
             };
@@ -2348,7 +2552,10 @@ pub fn apply_update(
                         if let Some(h) = stderr_handle {
                             let _ = h.join();
                         }
-                        send_error(format!("Download wait error: {e}"));
+                        send_error(
+                            UpdateErrorKind::Network,
+                            format!("Download wait error: {e}"),
+                        );
                         return;
                     }
                 }
@@ -2360,7 +2567,10 @@ pub fn apply_update(
 
             if !status.success() {
                 let detail = redact_curl_stderr(&err_buf, &token);
-                send_error(format!("Download failed: {detail}"));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Download failed: {detail}"),
+                );
                 return;
             }
         }
@@ -2377,6 +2587,7 @@ pub fn apply_update(
 
         if !is_valid_pe_file(&new_path) {
             send_error(
+                UpdateErrorKind::VerifyFailed,
                 "Downloaded file was not a valid Windows executable (check token/network)."
                     .to_string(),
             );
@@ -2390,12 +2601,15 @@ pub fn apply_update(
             &asset_name,
             &new_path,
         ) {
-            send_error(format!("Update verification failed: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update verification failed: {e}"),
+            );
             return;
         }
 
         if let Err(e) = swap_binary_with_rollback(&exe_path, &new_path, &old_path) {
-            send_error(e);
+            send_error(UpdateErrorKind::Network, e);
             return;
         }
         temp_guard.keep(&new_path);
@@ -2404,6 +2618,7 @@ pub fn apply_update(
         let _ = tx.send(BackendEvent::UpdateApplied {
             ok: true,
             message: format!("Updated to CloudRig {new_version} — restarting..."),
+            error_kind: None,
             restart_exe: Some(exe_path),
         });
     });
@@ -3239,6 +3454,265 @@ mod tests {
     }
 
     #[test]
+    fn classify_update_capability_covers_all_states() {
+        let asset = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/1";
+        let sums = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/2";
+        let sig = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/3";
+
+        assert_eq!(
+            classify_update_capability(false, true, asset, sums, sig),
+            UpdateCapability::UpToDate
+        );
+        assert_eq!(
+            classify_update_capability(true, true, asset, sums, sig),
+            UpdateCapability::VerifiedOneClickReady
+        );
+        assert!(matches!(
+            classify_update_capability(true, false, asset, sums, sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains("signing key")
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, "", sums, sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains("executable")
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, "", sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_ASSET_NAME)
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, sums, ""),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, "", ""),
+            UpdateCapability::ManualDownloadOnly { ref reason }
+                if reason.contains(CHECKSUMS_ASSET_NAME) && reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+    }
+
+    #[test]
+    fn split_curl_headers_and_body_handles_multi_block_headers() {
+        let raw = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nx-ratelimit-remaining: 0\r\ncontent-type: application/json\r\n\r\n{\"message\":\"API rate limit exceeded\"}";
+        let (headers, body) = split_curl_headers_and_body(raw);
+        assert!(headers.contains("x-ratelimit-remaining: 0"));
+        assert_eq!(body, "{\"message\":\"API rate limit exceeded\"}");
+
+        let (no_headers, plain) = split_curl_headers_and_body("not-http");
+        assert_eq!(no_headers, "");
+        assert_eq!(plain, "not-http");
+    }
+
+    #[test]
+    fn parse_release_check_response_classifies_http_403_rate_limit_vs_permission() {
+        // Unauthenticated HTTP 403 -> RateLimited
+        let unauth_403 = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "403",
+            "HTTP/2 403\r\ncontent-type: application/json",
+            "{\"message\":\"API rate limit exceeded\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            unauth_403.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+        assert!(unauth_403
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Unauthenticated GitHub API rate limit"));
+
+        // Authenticated HTTP 403 with X-RateLimit-Remaining: 0 -> RateLimited
+        let auth_header_rl = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_header_rl.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 with Retry-After header -> RateLimited
+        let auth_retry_after = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nRetry-After: 60",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_retry_after.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 with secondary rate limit body -> RateLimited
+        let auth_body_rl = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 4999",
+            "{\"message\":\"You have exceeded a secondary rate limit.\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_body_rl.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 permission denied -> AuthForbidden
+        let auth_forbidden = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 4999",
+            "{\"message\":\"Resource not accessible by personal access token\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_forbidden.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::AuthForbidden)
+        );
+    }
+
+    #[test]
+    fn parse_release_check_response_handles_signed_vs_unsigned_releases_and_errors() {
+        let signed_body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "- Improved updater",
+            "assets": [
+                {"name": "cloudrig-slint-gui-v0.9.8.exe", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101", "size": 10485760},
+                {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102", "size": 256},
+                {"name": "SHA256SUMS.txt.sig", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103", "size": 128}
+            ]
+        }"#;
+
+        // Signed release + valid embedded pubkey -> VerifiedOneClickReady
+        let ready = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            signed_body,
+            true,
+            "",
+            true,
+        );
+        assert!(ready.error.is_none());
+        assert!(ready.update_available);
+        assert_eq!(ready.capability, UpdateCapability::VerifiedOneClickReady);
+
+        // Signed release + missing embedded pubkey -> ManualDownloadOnly
+        let no_pubkey = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            signed_body,
+            true,
+            "",
+            false,
+        );
+        assert!(no_pubkey.error.is_none());
+        assert!(no_pubkey.update_available);
+        assert!(matches!(
+            no_pubkey.capability,
+            UpdateCapability::ManualDownloadOnly { .. }
+        ));
+
+        // Release missing SHA256SUMS.txt.sig -> ManualDownloadOnly even with valid pubkey
+        let unsigned_body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "",
+            "assets": [
+                {"name": "cloudrig-slint-gui-v0.9.8.exe", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101", "size": 10485760},
+                {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102", "size": 256}
+            ]
+        }"#;
+        let unsigned = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            unsigned_body,
+            true,
+            "",
+            true,
+        );
+        assert!(unsigned.error.is_none());
+        assert!(matches!(
+            unsigned.capability,
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+
+        // Authenticated HTTP 401 -> AuthInvalid
+        let auth_401 = parse_release_check_response(
+            "v0.9.7",
+            "ghp_bad",
+            "401",
+            "HTTP/2 401",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_401.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::AuthInvalid)
+        );
+
+        // Network failure -> Network
+        let net_err = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "000",
+            "",
+            "",
+            false,
+            "Could not resolve host",
+            true,
+        );
+        assert_eq!(
+            net_err.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::Network)
+        );
+
+        // Malformed JSON -> ReleaseInvalid
+        let bad_json = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            "not json",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            bad_json.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::ReleaseInvalid)
+        );
+    }
+
+    #[test]
     fn resolve_env_file_path_precedence_portable_and_unicode() {
         let base = make_test_dir("resolve-precedence");
         let cfg_dir = base.join("AppData Roaming").join("José Müller テスト");
@@ -3860,6 +4334,29 @@ mod tests {
         assert_eq!(sanitize_token("token_not_a_prefix"), "token_not_a_prefix");
     }
 
+    fn parse_stdout_check_response(
+        stdout: &str,
+        stderr: &str,
+        cmd_success: bool,
+        current_version: &str,
+        active_token: &str,
+    ) -> UpdateInfo {
+        let (body, code) = match stdout.rsplit_once('\n') {
+            Some((prefix, last)) => (prefix, last.trim()),
+            None => ("", stdout.trim()),
+        };
+        parse_release_check_response(
+            current_version,
+            active_token,
+            code,
+            "",
+            body,
+            cmd_success,
+            stderr,
+            true,
+        )
+    }
+
     #[test]
     fn parse_release_check_response_handles_200_and_assets() {
         let body = r#"{
@@ -3885,7 +4382,7 @@ mod tests {
             ]
         }"#;
         let stdout = format!("{body}\n200");
-        let info = parse_release_check_response(&stdout, "", true, "v0.9.7", "");
+        let info = parse_stdout_check_response(&stdout, "", true, "v0.9.7", "");
 
         assert!(info.error.is_none());
         assert!(info.private_hint.is_none());
@@ -3912,7 +4409,7 @@ mod tests {
         );
 
         // Already up to date
-        let up_to_date = parse_release_check_response(&stdout, "", true, "v0.9.8", "");
+        let up_to_date = parse_stdout_check_response(&stdout, "", true, "v0.9.8", "");
         assert!(!up_to_date.update_available);
     }
 
@@ -3930,19 +4427,21 @@ mod tests {
             ]
         }"#;
         let info =
-            parse_release_check_response(&format!("{untrusted}\n200"), "", true, "v0.9.7", "");
+            parse_stdout_check_response(&format!("{untrusted}\n200"), "", true, "v0.9.7", "");
         assert_eq!(info.release_url, RELEASES_PAGE_URL);
         assert!(info.asset_api_url.is_empty());
         assert!(info
             .error
-            .as_deref()
+            .as_ref()
+            .map(|e| e.message.as_str())
             .unwrap_or("")
             .contains("Rejected untrusted release asset URL"));
 
-        let bad_json = parse_release_check_response("{not-json\n200", "", true, "v0.9.7", "");
+        let bad_json = parse_stdout_check_response("{not-json\n200", "", true, "v0.9.7", "");
         assert!(bad_json
             .error
-            .as_deref()
+            .as_ref()
+            .map(|e| e.message.as_str())
             .unwrap_or("")
             .contains("Failed to parse release metadata"));
     }
@@ -3950,49 +4449,50 @@ mod tests {
     #[test]
     fn parse_release_check_response_dispatches_http_status_codes() {
         // 401 and 404 without token produce private_hint
-        let no_tok_401 = parse_release_check_response("\n401", "", true, "v0.9.7", "");
+        let no_tok_401 = parse_stdout_check_response("\n401", "", true, "v0.9.7", "");
         assert!(no_tok_401.private_hint.is_some());
         assert!(no_tok_401.error.is_none());
 
-        let no_tok_404 = parse_release_check_response("\n404", "", true, "v0.9.7", "");
+        let no_tok_404 = parse_stdout_check_response("\n404", "", true, "v0.9.7", "");
         assert!(no_tok_404.private_hint.is_some());
         assert!(no_tok_404.error.is_none());
 
         // 401, 403, 404 with token produce actionable errors
-        let tok_401 = parse_release_check_response("\n401", "", true, "v0.9.7", "ghp_testtoken");
+        let tok_401 = parse_stdout_check_response("\n401", "", true, "v0.9.7", "ghp_testtoken");
         assert!(tok_401.private_hint.is_none());
-        assert!(tok_401.error.as_deref().unwrap_or("").contains("HTTP 401"));
+        assert!(tok_401.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 401"));
 
-        let tok_403 = parse_release_check_response("\n403", "", true, "v0.9.7", "ghp_testtoken");
-        assert!(tok_403.error.as_deref().unwrap_or("").contains("HTTP 403"));
+        let tok_403 = parse_stdout_check_response("\n403", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_403.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 403"));
 
-        let tok_404 = parse_release_check_response("\n404", "", true, "v0.9.7", "ghp_testtoken");
-        assert!(tok_404.error.as_deref().unwrap_or("").contains("HTTP 404"));
+        let tok_404 = parse_stdout_check_response("\n404", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_404.error.as_ref().map(|e| e.message.as_str()).unwrap_or("").contains("HTTP 404"));
 
         // Network failure (000 / empty / failed command) redacts active token in stderr
-        let net_err = parse_release_check_response(
+        let net_err = parse_stdout_check_response(
             "000",
             "curl: (6) Could not resolve host with secret_active_tok_123",
             false,
             "v0.9.7",
             "secret_active_tok_123",
         );
-        let net_err_msg = net_err.error.as_deref().unwrap_or("");
+        let net_err_msg = net_err.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
         assert!(net_err_msg.contains("Could not resolve host"));
         assert!(!net_err_msg.contains("secret_active_tok_123"));
         assert!(net_err_msg.contains("[REDACTED]"));
 
-        let net_empty = parse_release_check_response("", "", false, "v0.9.7", "");
+        let net_empty = parse_stdout_check_response("", "", false, "v0.9.7", "");
         assert!(net_empty
             .error
-            .as_deref()
+            .as_ref()
+            .map(|e| e.message.as_str())
             .unwrap_or("")
             .contains("Could not reach GitHub API"));
 
         // Unexpected HTTP status
-        let err_500 = parse_release_check_response("\n500", "", true, "v0.9.7", "");
+        let err_500 = parse_stdout_check_response("\n500", "", true, "v0.9.7", "");
         assert_eq!(
-            err_500.error.as_deref(),
+            err_500.error.as_ref().map(|e| e.message.as_str()),
             Some("GitHub API returned HTTP 500")
         );
     }
@@ -4160,7 +4660,8 @@ mod tests {
         assert!(info.asset_name.is_empty());
         assert!(
             info.error
-                .as_deref()
+                .as_ref()
+                .map(|e| e.message.as_str())
                 .unwrap_or("")
                 .contains("no matching versioned GUI executable asset"),
             "unexpected error: {:?}",
@@ -4183,7 +4684,8 @@ mod tests {
         assert!(info.asset_api_url.is_empty());
         assert!(
             info.error
-                .as_deref()
+                .as_ref()
+                .map(|e| e.message.as_str())
                 .unwrap_or("")
                 .contains("invalid version tag"),
             "unexpected error: {:?}",
@@ -4295,6 +4797,7 @@ mod tests {
                 BackendEvent::UpdateApplied {
                     ok,
                     message,
+                    error_kind: _,
                     restart_exe,
                 } => {
                     assert!(

@@ -388,10 +388,46 @@ pub struct LatencyReport {
     pub regions: Vec<RegionLatency>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateCapability {
+    #[default]
+    UpToDate,
+    VerifiedOneClickReady,
+    ManualDownloadOnly {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    AuthInvalid,
+    AuthForbidden,
+    RateLimited,
+    Network,
+    ReleaseInvalid,
+    VerifyFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateError {
+    pub kind: UpdateErrorKind,
+    pub message: String,
+}
+
+impl UpdateError {
+    pub fn new(kind: UpdateErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
+    pub capability: UpdateCapability,
     pub release_url: String,
     pub release_notes: String,
     pub asset_name: String,
@@ -400,7 +436,7 @@ pub struct UpdateInfo {
     pub checksums_api_url: String,
     pub signature_api_url: String,
     pub private_hint: Option<String>,
-    pub error: Option<String>,
+    pub error: Option<UpdateError>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -520,6 +556,7 @@ pub enum BackendEvent {
     UpdateApplied {
         ok: bool,
         message: String,
+        error_kind: Option<UpdateErrorKind>,
         restart_exe: Option<PathBuf>,
     },
     DepInstallProgress {

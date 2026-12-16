@@ -7,7 +7,7 @@ use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
     Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
-    SnapshotInfo, UpdateInfo,
+    SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -934,8 +934,12 @@ impl AppController {
                     c.update_check_manual = true;
                     let state = ui.global::<AppState>();
                     let token = updater::sanitize_token(&state.get_github_token());
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
                     state.set_update_status_level("info".into());
                     state.set_update_status_text("Checking GitHub releases...".into());
+                    state.set_github_auth_status("checking".into());
+                    state.set_github_auth_text("Checking GitHub connection...".into());
                     state.set_banner_ok(true);
                     state.set_banner_text("Checking GitHub releases...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
@@ -1774,8 +1778,14 @@ impl AppController {
                     } else {
                         state.set_github_dirty(false);
                     }
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
                     state.set_update_status_level("info".into());
                     state.set_update_status_text(
+                        "Verifying GitHub token & checking releases...".into(),
+                    );
+                    state.set_github_auth_status("checking".into());
+                    state.set_github_auth_text(
                         "Verifying GitHub token & checking releases...".into(),
                     );
                     state.set_banner_ok(true);
@@ -2671,21 +2681,28 @@ impl AppController {
             BackendEvent::UpdateApplied {
                 ok,
                 message,
+                error_kind,
                 restart_exe,
             } => {
                 self.updating = false;
                 let state = ui.global::<AppState>();
                 state.set_updating(false);
-                state.set_update_progress(if ok { 1.0 } else { 0.0 });
-                state.set_update_progress_percent(if ok { 100 } else { 0 });
-                if !ok {
-                    state.set_update_progress_text(SharedString::default());
-                }
-                state.set_banner_ok(ok);
-                state.set_banner_text(message.clone().into());
                 logs_dirty |=
                     self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
-                if ok {
+                if !ok {
+                    if let (Some(kind), Some(info)) = (error_kind, self.update_info.as_mut()) {
+                        info.error = Some(UpdateError::new(kind, message.clone()));
+                    }
+                    self.apply_update_failure_ui(ui, &message);
+                } else {
+                    state.set_update_progress(1.0);
+                    state.set_update_progress_percent(100);
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
+                    state.set_update_status_level("ok".into());
+                    state.set_update_status_text(message.clone().into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text(message.clone().into());
                     if let Some(exe_path) = restart_exe {
                         updater::release_app_mutex();
                         match restart_or_rollback(&exe_path, |p| {
@@ -2700,11 +2717,7 @@ impl AppController {
                                     &exe_path,
                                     crate::APP_VERSION,
                                 );
-                                state.set_update_progress(0.0);
-                                state.set_update_progress_percent(0);
-                                state.set_update_progress_text(SharedString::default());
-                                state.set_banner_ok(false);
-                                state.set_banner_text(err_msg.clone().into());
+                                self.apply_update_failure_ui(ui, &err_msg);
                                 logs_dirty |= self.append_log(format!("[ERROR] {err_msg}"));
                             }
                         }
@@ -3530,6 +3543,7 @@ impl AppController {
             return;
         }
         let Some((
+            capability,
             asset_url,
             asset_name,
             checksums_url,
@@ -3539,6 +3553,7 @@ impl AppController {
             asset_size,
         )) = self.update_info.as_ref().map(|info| {
             (
+                info.capability.clone(),
                 info.asset_api_url.clone(),
                 info.asset_name.clone(),
                 info.checksums_api_url.clone(),
@@ -3551,7 +3566,11 @@ impl AppController {
         else {
             return;
         };
-        if asset_url.is_empty() {
+        if !matches!(capability, UpdateCapability::VerifiedOneClickReady)
+            || asset_url.is_empty()
+            || checksums_url.is_empty()
+            || signature_url.is_empty()
+        {
             let safe_url = if updater::validate_release_url(&release_url).is_ok() {
                 release_url.as_str()
             } else {
@@ -3563,6 +3582,8 @@ impl AppController {
         self.updating = true;
         let state = ui.global::<AppState>();
         state.set_updating(true);
+        state.set_update_failed(false);
+        state.set_update_failure_text(SharedString::default());
         state.set_update_progress(0.0);
         state.set_update_progress_percent(0);
         let init_msg = format!("Downloading CloudRig {latest_ver}...");
@@ -3585,6 +3606,20 @@ impl AppController {
             asset_size,
             token,
         );
+    }
+
+    fn apply_update_failure_ui(&mut self, ui: &AppWindow, err_msg: &str) {
+        let state = ui.global::<AppState>();
+        state.set_update_progress(0.0);
+        state.set_update_progress_percent(0);
+        state.set_update_progress_text(SharedString::default());
+        state.set_update_status_level("error".into());
+        state.set_update_status_text(err_msg.into());
+        state.set_update_failed(true);
+        state.set_update_failure_text(err_msg.into());
+        state.set_banner_ok(false);
+        state.set_banner_text(err_msg.into());
+        self.show_toast(ui, false, err_msg.to_string());
     }
 
     fn res_preset_from_index(idx: i32) -> Option<&'static str> {
@@ -6185,31 +6220,90 @@ impl AppController {
         let Some(info) = &self.update_info else {
             return;
         };
-        state.set_update_available(info.update_available);
+        state.set_update_failed(false);
+        state.set_update_failure_text(SharedString::default());
         state.set_latest_version(info.latest_version.clone().into());
         state.set_release_notes(Self::format_release_notes(&info.release_notes).into());
 
-        let (msg, level, ok) = if let Some(err) = &info.error {
-            (err.clone(), "error", false)
+        let (action_mode, manual_reason) = if info.error.is_some() || info.private_hint.is_some() {
+            ("none", String::new())
+        } else {
+            match &info.capability {
+                UpdateCapability::VerifiedOneClickReady => ("one-click", String::new()),
+                UpdateCapability::ManualDownloadOnly { reason } => ("manual", reason.clone()),
+                UpdateCapability::UpToDate => ("none", String::new()),
+            }
+        };
+        state.set_update_action_mode(action_mode.into());
+        state.set_update_manual_reason(manual_reason.into());
+        state.set_update_available(action_mode != "none");
+
+        let (github_auth_status, github_auth_text) = if let Some(err) = &info.error {
+            match err.kind {
+                UpdateErrorKind::AuthInvalid | UpdateErrorKind::AuthForbidden => {
+                    ("auth-error", err.message.clone())
+                }
+                UpdateErrorKind::RateLimited => ("rate-limited", err.message.clone()),
+                UpdateErrorKind::Network => ("offline", err.message.clone()),
+                UpdateErrorKind::ReleaseInvalid | UpdateErrorKind::VerifyFailed => (
+                    "connected",
+                    format!("Connected to GitHub — {}", err.message),
+                ),
+            }
         } else if let Some(hint) = &info.private_hint {
-            (hint.clone(), "warn", true)
-        } else if info.update_available {
-            let mb = info.asset_size as f64 / (1024.0 * 1024.0);
-            let m = if info.asset_size > 0 {
-                format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
-            } else {
-                format!("Update available: {}", info.latest_version)
-            };
-            (m, "ok", true)
+            ("token-needed", hint.clone())
         } else {
             (
+                "connected",
                 format!(
-                    "Connected to GitHub — up to date ({}).",
+                    "Connected to GitHub — latest release {}.",
                     info.latest_version
                 ),
-                "ok",
-                true,
             )
+        };
+        state.set_github_auth_status(github_auth_status.into());
+        state.set_github_auth_text(github_auth_text.into());
+
+        let (msg, level, ok) = if let Some(err) = &info.error {
+            let lvl = match err.kind {
+                UpdateErrorKind::RateLimited => "warn",
+                UpdateErrorKind::AuthInvalid
+                | UpdateErrorKind::AuthForbidden
+                | UpdateErrorKind::Network
+                | UpdateErrorKind::ReleaseInvalid
+                | UpdateErrorKind::VerifyFailed => "error",
+            };
+            (err.message.clone(), lvl, false)
+        } else if let Some(hint) = &info.private_hint {
+            (hint.clone(), "warn", true)
+        } else {
+            match &info.capability {
+                UpdateCapability::VerifiedOneClickReady => {
+                    let mb = info.asset_size as f64 / (1024.0 * 1024.0);
+                    let m = if info.asset_size > 0 {
+                        format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
+                    } else {
+                        format!("Update available: {}", info.latest_version)
+                    };
+                    (m, "ok", true)
+                }
+                UpdateCapability::ManualDownloadOnly { .. } => (
+                    format!(
+                        "Update available: {} (manual download required)",
+                        info.latest_version
+                    ),
+                    "warn",
+                    true,
+                ),
+                UpdateCapability::UpToDate => (
+                    format!(
+                        "Connected to GitHub — up to date ({}).",
+                        info.latest_version
+                    ),
+                    "ok",
+                    true,
+                ),
+            }
         };
 
         state.set_update_status_text(msg.clone().into());
@@ -9923,6 +10017,177 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Syncing cloud status & configuration..."
             );
+        });
+    }
+
+    #[test]
+    fn sync_update_ui_maps_capability_and_github_auth_independently() {
+        use crate::state::{UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo};
+
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // 1. ManualDownloadOnly (missing signing key or sig asset)
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::ManualDownloadOnly {
+                    reason: "This build has no embedded release signing key.".into(),
+                },
+                release_url: "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8".into(),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "manual");
+            assert_eq!(
+                state.get_update_manual_reason().as_str(),
+                "This build has no embedded release signing key."
+            );
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+            assert!(!state.get_update_failed());
+
+            // 2. VerifiedOneClickReady
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::VerifiedOneClickReady,
+                asset_size: 10 * 1024 * 1024,
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "one-click");
+            assert_eq!(state.get_update_manual_reason().as_str(), "");
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "ok");
+
+            // 3. RateLimited (unauthenticated HTTP 403) -> amber rate-limited, NOT auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::RateLimited,
+                    "Unauthenticated GitHub API rate limit reached.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "none");
+            assert_eq!(state.get_github_auth_status().as_str(), "rate-limited");
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+
+            // 4. AuthInvalid -> auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::AuthInvalid,
+                    "GitHub token invalid or expired (HTTP 401).",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "auth-error");
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+
+            // 5. AuthForbidden -> auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::AuthForbidden,
+                    "GitHub token lacks permission (HTTP 403).",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "auth-error");
+
+            // 6. Network -> offline
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::Network,
+                    "Could not reach GitHub API.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "offline");
+
+            // 7. Private repo hint -> token-needed
+            ctrl.update_info = Some(UpdateInfo {
+                private_hint: Some("Private repo — add a GitHub PAT.".into()),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "token-needed");
+
+            // 8. VerifyFailed -> update error without overwriting github-auth-status to auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::VerifyFailed,
+                    "Signature verification failed.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+        });
+    }
+
+    #[test]
+    fn update_applied_failure_emits_persistent_toast_and_preserves_github_auth_status() {
+        use crate::state::{UpdateCapability, UpdateInfo};
+
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            // Seed connected verified 1-click state
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::VerifiedOneClickReady,
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_action_mode().as_str(), "one-click");
+
+            // Simulate UpdateApplied failure
+            let err_msg =
+                "Update rejected: release v0.9.8 is missing SHA256SUMS.txt.sig.".to_string();
+            tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: err_msg.clone(),
+                error_kind: Some(crate::state::UpdateErrorKind::VerifyFailed),
+                restart_exe: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_updating());
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(state.get_toast_text().as_str(), err_msg);
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+            assert_eq!(state.get_update_status_text().as_str(), err_msg);
+            assert!(state.get_update_failed());
+            assert_eq!(state.get_update_failure_text().as_str(), err_msg);
+            assert!(!state.get_banner_ok());
+            // GitHub Token pill must remain untouched ("connected", never overwritten to "auth-error")
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+
+            // Also verify restart_or_rollback failure path via apply_update_failure_ui
+            state.set_github_auth_status("rate-limited".into());
+            let restart_err = "Failed to restart updated executable (rolled back).";
+            ctrl.apply_update_failure_ui(&ui, restart_err);
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(state.get_toast_text().as_str(), restart_err);
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+            assert_eq!(state.get_update_status_text().as_str(), restart_err);
+            assert!(state.get_update_failed());
+            assert_eq!(state.get_update_failure_text().as_str(), restart_err);
+            assert_eq!(state.get_github_auth_status().as_str(), "rate-limited");
         });
     }
 
