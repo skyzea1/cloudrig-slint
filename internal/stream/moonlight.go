@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,16 +77,20 @@ func FindMoonlight() string {
 
 // ResolveTailscaleIP asks the local Tailscale client for a peer's IPv4 address.
 func ResolveTailscaleIP(ctx context.Context, hostname string) string {
+	return defaultStreamRuntime().resolveTailscaleIP(ctx, hostname)
+}
+
+func (r streamRuntime) resolveTailscaleIP(ctx context.Context, hostname string) string {
 	hostname = strings.TrimSpace(hostname)
 	if err := ValidateHost(hostname); err != nil {
 		return ""
 	}
-	bin := toolpath.Resolve("tailscale")
+	rt := r.withDefaults()
+	bin := rt.resolveTool("tailscale")
 	if bin == "" {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, bin, "ip", "-4", "--", hostname)
-	out, err := cmd.Output()
+	out, err := rt.commandOutput(ctx, bin, "ip", "-4", "--", hostname)
 	if err != nil {
 		return ""
 	}
@@ -114,19 +117,9 @@ func (e *MoonlightExitError) Unwrap() error {
 
 var findMoonlightFunc = FindMoonlight
 
-// LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
-// when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
-// process start) return a plain error; post-launch abnormal exits return
-// *MoonlightExitError so callers can distinguish them for auto-stop decisions.
-func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
-	host := strings.TrimSpace(opts.Host)
-	if err := ValidateHost(host); err != nil {
-		return fmt.Errorf("invalid Moonlight target host: %w", err)
-	}
-	bin := findMoonlightFunc()
-	if bin == "" {
-		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
-	}
+var resolveToolFunc = toolpath.Resolve
+
+func buildMoonlightArgs(host string, opts LaunchOptions) []string {
 	args := []string{"stream", host, "Desktop"}
 	// Forward Alt+Tab and Windows key directly to the cloud gaming PC
 	args = append(args, "--capture-system-keys", "always")
@@ -156,12 +149,34 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 	if opts.PerfOverlay {
 		args = append(args, "--performance-overlay")
 	}
+	return args
+}
+
+// LaunchMoonlightWithContext starts Moonlight Qt and respects ctx cancellation
+// when opts.WaitForExit is true. Pre-launch failures (missing binary or failed
+// process start) return a plain error; post-launch abnormal exits return
+// *MoonlightExitError so callers can distinguish them for auto-stop decisions.
+func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
+	return defaultStreamRuntime().launchMoonlightWithContext(ctx, opts)
+}
+
+func (r streamRuntime) launchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
+	host := strings.TrimSpace(opts.Host)
+	if err := ValidateHost(host); err != nil {
+		return fmt.Errorf("invalid Moonlight target host: %w", err)
+	}
+	rt := r.withDefaults()
+	bin := rt.findMoonlight()
+	if bin == "" {
+		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
+	}
+	args := buildMoonlightArgs(host, opts)
 	if opts.WaitForExit {
-		cmd := exec.CommandContext(ctx, bin, args...)
-		if err := cmd.Start(); err != nil {
+		waitFn, err := rt.startAndWait(ctx, bin, args...)
+		if err != nil {
 			return fmt.Errorf("start moonlight: %w", err)
 		}
-		if err := cmd.Wait(); err != nil {
+		if err := waitFn(); err != nil {
 			return &MoonlightExitError{
 				Err:       err,
 				Cancelled: ctx.Err() != nil,
@@ -169,8 +184,7 @@ func LaunchMoonlightWithContext(ctx context.Context, opts LaunchOptions) error {
 		}
 		return nil
 	}
-	cmd := exec.Command(bin, args...)
-	return cmd.Start()
+	return rt.startDetached(bin, args...)
 }
 
 func summarizeDepFailure(name, raw string, err error) string {
@@ -187,17 +201,20 @@ func summarizeDepFailure(name, raw string, err error) string {
 	return fmt.Sprintf("%s failed health check: %v", name, err)
 }
 
-var resolveToolFunc = toolpath.Resolve
-
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
-	p := resolveToolFunc(name)
+	return defaultStreamRuntime().probeCLI(parent, name, versionArgs, req)
+}
+
+func (r streamRuntime) probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
+	rt := r.withDefaults()
+	p := rt.resolveTool(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
 	if len(versionArgs) > 0 {
 		tctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
-		out, runErr := exec.CommandContext(tctx, p, versionArgs...).CombinedOutput()
+		out, runErr := rt.combinedOutput(tctx, p, versionArgs...)
 		if runErr != nil {
 			return DepStatus{
 				Name:      name,
@@ -215,10 +232,15 @@ func probeCLI(parent context.Context, name string, versionArgs []string, req str
 // CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming,
 // running a lightweight --version health check on CLI binaries to detect broken shims.
 func CheckDeps(ctx context.Context) []DepStatus {
+	return defaultStreamRuntime().checkDeps(ctx)
+}
+
+func (r streamRuntime) checkDeps(ctx context.Context) []DepStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	moonPath := findMoonlightFunc()
+	rt := r.withDefaults()
+	moonPath := rt.findMoonlight()
 	results := make([]DepStatus, 5)
 	results[0] = DepStatus{
 		Name:      "moonlight",
@@ -245,7 +267,7 @@ func CheckDeps(ctx context.Context) []DepStatus {
 		wg.Add(1)
 		go func(sp spec) {
 			defer wg.Done()
-			results[sp.idx] = probeCLI(ctx, sp.name, sp.args, sp.req)
+			results[sp.idx] = rt.probeCLI(ctx, sp.name, sp.args, sp.req)
 		}(s)
 	}
 	wg.Wait()

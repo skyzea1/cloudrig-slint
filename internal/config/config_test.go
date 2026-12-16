@@ -762,3 +762,70 @@ func TestEnvSaveCreatesMissingParentDirectoriesWithSpacesAndUnicode(t *testing.T
 	}
 	assertOwnerOnlyPermissions(t, target)
 }
+
+func TestValidateSafetySettings(t *testing.T) {
+	var nilEnv *Env
+	if err := nilEnv.ValidateSafetySettings(); err == nil {
+		t.Fatal("expected error for nil Env")
+	}
+
+	tests := []struct {
+		name    string
+		values  map[string]string
+		wantErr string
+	}{
+		{
+			name:   "empty map passes",
+			values: map[string]string{},
+		},
+		{
+			name: "blank and whitespace values skipped",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "   ",
+				"GAME_MAX_SESSION_HOURS": "\t\n",
+			},
+		},
+		{
+			name: "valid values pass",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "6",
+			},
+		},
+		{
+			name: "invalid GAME_IDLE_MIN returns expected format",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "abc",
+				"GAME_MAX_SESSION_HOURS": "6",
+			},
+			wantErr: "invalid safety setting GAME_IDLE_MIN: ",
+		},
+		{
+			name: "invalid GAME_MAX_SESSION_HOURS returns expected format",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "-1",
+			},
+			wantErr: "invalid safety setting GAME_MAX_SESSION_HOURS: ",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &Env{Values: tc.values}
+			err := env.ValidateSafetySettings()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateSafetySettings() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidateSafetySettings() = nil, want error prefix %q", tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateSafetySettings() error = %q, want prefix %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
