@@ -16,7 +16,7 @@ ed25519-dalek = "2"
 slint-build = "1.19"
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1"
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"
