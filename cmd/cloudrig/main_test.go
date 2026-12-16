@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
@@ -170,9 +172,9 @@ func TestExtractSerialBootstrapLinesAWSConsole(t *testing.T) {
 		"[cloudrig] Bootstrap complete",
 	}, "\r\n")
 
-	ready, lines := extractSerialBootstrapLines(raw)
-	if !ready {
-		t.Fatalf("expected ready=true for AWS console output")
+	ready, failed, lines := parseSerialBootstrapStatus(raw)
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false for AWS console output, got ready=%v failed=%v", ready, failed)
 	}
 	if len(lines) != 4 {
 		t.Fatalf("expected 4 relevant lines, got %d: %#v", len(lines), lines)
@@ -551,6 +553,109 @@ func TestHandleConfig(t *testing.T) {
 	}
 }
 
+func TestHandleConfigListAndGetMaskSecretsByDefault(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := config.Load(envPath)
+	if err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "my-proj"},
+		{"SUNSHINE_PASS", "SunSecret!2026"},
+		{"GITHUB_TOKEN", "ghp_secret_tok_1234"},
+		{"TAILSCALE_AUTH_KEY", ""},
+		{"WIN_PASSWORD", "WinSecret!2026"},
+	}); err != nil {
+		t.Fatalf("SetBatch: %v", err)
+	}
+
+	// 1. config list --json masks non-empty secrets and preserves empty secrets as ""
+	var stdout, stderr bytes.Buffer
+	outJSON := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+	if rc := handleConfigWithInput(env, []string{"list"}, strings.NewReader(""), outJSON); rc != 0 {
+		t.Fatalf("config list --json failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	var masked map[string]string
+	if err := json.Unmarshal(stdout.Bytes(), &masked); err != nil {
+		t.Fatalf("unmarshal masked config list JSON: %v", err)
+	}
+	if masked["GCP_PROJECT"] != "my-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want my-proj", masked["GCP_PROJECT"])
+	}
+	if masked["SUNSHINE_PASS"] != "********" {
+		t.Fatalf("SUNSHINE_PASS = %q, want ********", masked["SUNSHINE_PASS"])
+	}
+	if masked["GITHUB_TOKEN"] != "********" {
+		t.Fatalf("GITHUB_TOKEN = %q, want ********", masked["GITHUB_TOKEN"])
+	}
+	if masked["WIN_PASSWORD"] != "********" {
+		t.Fatalf("WIN_PASSWORD = %q, want ********", masked["WIN_PASSWORD"])
+	}
+	if masked["TAILSCALE_AUTH_KEY"] != "" {
+		t.Fatalf("empty TAILSCALE_AUTH_KEY = %q, want empty string", masked["TAILSCALE_AUTH_KEY"])
+	}
+	for _, secret := range []string{"SunSecret!2026", "ghp_secret_tok_1234", "WinSecret!2026"} {
+		if strings.Contains(stdout.String(), secret) {
+			t.Fatalf("config list --json leaked secret %q: %s", secret, stdout.String())
+		}
+	}
+
+	// 2. config list --json --reveal-secrets returns real secret values
+	stdout.Reset()
+	stderr.Reset()
+	if rc := handleConfigWithInput(env, []string{"list", "--reveal-secrets"}, strings.NewReader(""), outJSON); rc != 0 {
+		t.Fatalf("config list --json --reveal-secrets failed: rc=%d stderr=%s", rc, stderr.String())
+	}
+	var revealed map[string]string
+	if err := json.Unmarshal(stdout.Bytes(), &revealed); err != nil {
+		t.Fatalf("unmarshal revealed config list JSON: %v", err)
+	}
+	if revealed["SUNSHINE_PASS"] != "SunSecret!2026" || revealed["GITHUB_TOKEN"] != "ghp_secret_tok_1234" || revealed["WIN_PASSWORD"] != "WinSecret!2026" {
+		t.Fatalf("revealed secrets mismatch: %+v", revealed)
+	}
+
+	// 3. config list text mode masks by default and reveals with --reveal-secrets
+	stdout.Reset()
+	stderr.Reset()
+	outText := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}
+	if rc := handleConfigWithInput(env, []string{"list"}, strings.NewReader(""), outText); rc != 0 {
+		t.Fatalf("config list text failed: rc=%d", rc)
+	}
+	if strings.Contains(stdout.String(), "SunSecret!2026") || !strings.Contains(stdout.String(), "SUNSHINE_PASS            = ********") {
+		t.Fatalf("config list text did not mask SUNSHINE_PASS: %s", stdout.String())
+	}
+	stdout.Reset()
+	if rc := handleConfigWithInput(env, []string{"list", "--reveal-secrets"}, strings.NewReader(""), outText); rc != 0 {
+		t.Fatalf("config list --reveal-secrets text failed: rc=%d", rc)
+	}
+	if !strings.Contains(stdout.String(), "SUNSHINE_PASS            = SunSecret!2026") {
+		t.Fatalf("config list --reveal-secrets text did not reveal SUNSHINE_PASS: %s", stdout.String())
+	}
+
+	// 4. config get masks non-empty secrets by default, keeps empty secret as "", and reveals with --reveal-secrets
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"non-secret", []string{"get", "GCP_PROJECT"}, "my-proj"},
+		{"secret-masked", []string{"get", "SUNSHINE_PASS"}, "********"},
+		{"secret-masked-lowercase", []string{"get", "github_token"}, "********"},
+		{"empty-secret-stays-empty", []string{"get", "TAILSCALE_AUTH_KEY"}, ""},
+		{"secret-revealed-after", []string{"get", "SUNSHINE_PASS", "--reveal-secrets"}, "SunSecret!2026"},
+		{"secret-revealed-before", []string{"get", "--reveal-secrets", "GITHUB_TOKEN"}, "ghp_secret_tok_1234"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			if rc := handleConfigWithInput(env, tc.args, strings.NewReader(""), outText); rc != 0 {
+				t.Fatalf("args %v failed: rc=%d stderr=%s", tc.args, rc, stderr.String())
+			}
+			got := strings.TrimRight(stdout.String(), "\r\n")
+			if got != tc.want {
+				t.Fatalf("args %v = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testing.T) {
 	raw := strings.Join([]string{
 		"GCEMetadataScripts: startup-script: [cloudrig] Starting Windows 11 Pro conversion...",
@@ -563,9 +668,9 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 		"GCEMetadataScripts: startup-script: [cloudrig] Bootstrap complete",
 	}, "\n")
 
-	ready, extracted := extractSerialBootstrapLines(raw)
-	if !ready {
-		t.Fatalf("expected ready=true when [cloudrig] Bootstrap complete is present")
+	ready, failed, extracted := parseSerialBootstrapStatus(raw)
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false when [cloudrig] Bootstrap complete is present, got ready=%v failed=%v", ready, failed)
 	}
 
 	joined := strings.Join(extracted, "\n")
@@ -578,7 +683,7 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 		"tskey-auth-k222-zyxwvu888",
 	} {
 		if strings.Contains(joined, secret) {
-			t.Errorf("extractSerialBootstrapLines leaked secret %q:\n%s", secret, joined)
+			t.Errorf("parseSerialBootstrapStatus leaked secret %q:\n%s", secret, joined)
 		}
 	}
 
@@ -597,9 +702,9 @@ func TestExtractSerialBootstrapLinesRedactsSecretsAndPreservesReadiness(t *testi
 }
 
 func TestExtractSerialBootstrapLinesCloudrigReadyMarker(t *testing.T) {
-	ready, lines := extractSerialBootstrapLines("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
-	if !ready {
-		t.Fatalf("expected ready=true for cloudrig-ready marker")
+	ready, failed, lines := parseSerialBootstrapStatus("Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o)\n")
+	if !ready || failed {
+		t.Fatalf("expected ready=true failed=false for cloudrig-ready marker, got ready=%v failed=%v", ready, failed)
 	}
 	if len(lines) == 0 {
 		t.Fatalf("expected non-empty extracted lines")
@@ -670,9 +775,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 
 	t.Run("installing", func(t *testing.T) {
 		raw := "[cloudrig] Downloading nvidia-driver...\n[cloudrig] Installing nvidia-driver...\n"
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("expected ready=false while installing")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("expected ready=false failed=false while installing, got ready=%v failed=%v", ready, failed)
 		}
 		if len(lines) != 2 {
 			t.Fatalf("expected 2 relevant lines, got %d: %v", len(lines), lines)
@@ -703,10 +808,6 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		if !failed {
 			t.Fatalf("expected failed=true on bootstrap failure")
 		}
-		gotReady, _ := extractSerialBootstrapLines(raw)
-		if gotReady {
-			t.Fatalf("extractSerialBootstrapLines must return ready=false when bootstrap failed")
-		}
 		foundFailure := false
 		for _, l := range lines {
 			if strings.Contains(l, "Bootstrap failed") {
@@ -736,9 +837,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 
 	t.Run("empty and whitespace-only inputs", func(t *testing.T) {
 		for _, raw := range []string{"", "   ", "\n\n\r\n  \t \r\n", "\r\r\r"} {
-			ready, lines := extractSerialBootstrapLines(raw)
-			if ready {
-				t.Errorf("raw=%q: got ready=true, want false", raw)
+			ready, failed, lines := parseSerialBootstrapStatus(raw)
+			if ready || failed {
+				t.Errorf("raw=%q: got ready=%v failed=%v, want false/false", raw, ready, failed)
 			}
 			want := []string{waitingMsg}
 			if !slices.Equal(lines, want) {
@@ -759,9 +860,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			{"not ready", "[cloudrig] Installing drivers...\n", false},
 		}
 		for _, tc := range cases {
-			ready, _ := extractSerialBootstrapLines(tc.raw)
-			if ready != tc.want {
-				t.Errorf("%s: got ready=%v, want %v", tc.name, ready, tc.want)
+			ready, failed, _ := parseSerialBootstrapStatus(tc.raw)
+			if ready != tc.want || failed {
+				t.Errorf("%s: got ready=%v failed=%v, want ready=%v failed=false", tc.name, ready, failed, tc.want)
 			}
 		}
 	})
@@ -772,9 +873,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		for i := 1; i <= 50; i++ {
 			fmt.Fprintf(&b, "[cloudrig] step %d\n", i)
 		}
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if !ready {
-			t.Fatalf("got ready=false, want true when marker precedes last 40 relevant lines")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if !ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want true/false when marker precedes last 40 relevant lines", ready, failed)
 		}
 		if len(lines) != 40 {
 			t.Fatalf("got %d lines, want 40", len(lines))
@@ -798,9 +899,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			"more noise",
 		}, "\n")
 
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{
 			"[CloudRig] init",
@@ -821,9 +922,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 			"progress\r\rupdate\r\n" +
 			"  NVIDIA\r driver\r installed\r\n\r\n"
 
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{
 			"[cloudrig] downloading 10%50%100%",
@@ -841,9 +942,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		}
 		b.WriteString("\n  \r\n")
 
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		if len(lines) != 40 {
 			t.Fatalf("got %d lines, want 40", len(lines))
@@ -859,9 +960,9 @@ func TestExtractSerialBootstrapLines(t *testing.T) {
 		for i := 1; i <= 60; i++ {
 			fmt.Fprintf(&b, "generic kernel line %d\n", i)
 		}
-		ready, lines := extractSerialBootstrapLines(b.String())
-		if ready {
-			t.Fatalf("got ready=true, want false")
+		ready, failed, lines := parseSerialBootstrapStatus(b.String())
+		if ready || failed {
+			t.Fatalf("got ready=%v failed=%v, want false/false", ready, failed)
 		}
 		want := []string{"GCEMetadataScripts: starting"}
 		if !slices.Equal(lines, want) {
@@ -942,9 +1043,538 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ready, lines := extractSerialBootstrapLines(raw)
-		if ready || len(lines) != 40 {
-			b.Fatalf("unexpected result: ready=%v len=%d", ready, len(lines))
+		ready, failed, lines := parseSerialBootstrapStatus(raw)
+		if ready || failed || len(lines) != 40 {
+			b.Fatalf("unexpected result: ready=%v failed=%v len=%d", ready, failed, len(lines))
 		}
 	}
+}
+
+func TestLaunchMoonlightForEnv(t *testing.T) {
+	t.Parallel()
+
+	t.Run("maps env settings and auto display detection", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES":          "auto",
+			"GAME_FPS":          "60",
+			"GAME_BITRATE_KBPS": "45000",
+			"GAME_DISPLAY_MODE": "borderless",
+			"GAME_VIDEO_CODEC":  "AV1",
+			"GAME_PERF_OVERLAY": "true",
+		}}
+		var gotOpts stream.LaunchOptions
+		deps := cliDeps{
+			DetectPrimaryDisplay: func() (stream.DisplayMode, bool) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, true
+			},
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		}
+
+		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", true, deps); err != nil {
+			t.Fatalf("launchMoonlightForEnv() error: %v", err)
+		}
+		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 ||
+			gotOpts.BitrateKbps != 45000 || gotOpts.DisplayMode != "borderless" ||
+			gotOpts.VideoCodec != "AV1" || !gotOpts.PerfOverlay || !gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+	})
+
+	t.Run("propagates launch error and parses overlay truthy/falsy values", func(t *testing.T) {
+		t.Parallel()
+		wantErr := errors.New("moonlight missing")
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES":          "1920x1080",
+			"GAME_FPS":          "120",
+			"GAME_PERF_OVERLAY": "0",
+		}}
+		var gotOpts stream.LaunchOptions
+		deps := cliDeps{
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				return wantErr
+			},
+		}
+
+		err := launchMoonlightForEnv(context.Background(), env, "192.168.1.50", false, deps)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+		if gotOpts.BitrateKbps != 20000 || gotOpts.PerfOverlay || gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+	})
+}
+
+func TestResolveActiveHost(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefers tailscale IP over cloud provider lookups", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"CLOUD_PROVIDER":     "aws",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				if hostname != "cloudrig-box" {
+					t.Errorf("hostname = %q, want cloudrig-box", hostname)
+				}
+				return "100.64.0.9"
+			},
+			GetAWSStatus: func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatal("GetAWSStatus should not be called when Tailscale IP resolves")
+				return nil, nil
+			},
+		}
+		if got := resolveActiveHost(context.Background(), env, deps); got != "100.64.0.9" {
+			t.Fatalf("got %q, want 100.64.0.9", got)
+		}
+	})
+
+	t.Run("falls back to AWS external IP when provider is aws", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"CLOUD_PROVIDER":     "aws",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			GetAWSStatus: func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error) {
+				return &aws.InstanceStatus{Exists: true, ExternalIP: "54.10.20.30"}, nil
+			},
+			GetGCPStatus: func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				t.Fatal("GetGCPStatus should not be called for aws provider")
+				return nil, nil
+			},
+		}
+		if got := resolveActiveHost(context.Background(), env, deps); got != "54.10.20.30" {
+			t.Fatalf("got %q, want 54.10.20.30", got)
+		}
+	})
+
+	t.Run("returns empty when AWS status fails", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "aws"}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			GetAWSStatus: func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error) {
+				return nil, errors.New("aws error")
+			},
+		}
+		if got := resolveActiveHost(context.Background(), env, deps); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("falls back to GCP external IP when provider is gcp or unset", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "gcp",
+			"GCP_INSTANCE_NAME": "my-rig",
+		}}
+		var gotName string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			GetGCPStatus: func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				gotName = name
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.12.34.56"}, nil
+			},
+		}
+		if got := resolveActiveHost(context.Background(), env, deps); got != "34.12.34.56" {
+			t.Fatalf("got %q, want 34.12.34.56", got)
+		}
+		if gotName != "my-rig" {
+			t.Fatalf("GCP instance name = %q, want my-rig", gotName)
+		}
+	})
+}
+
+func TestHandleOwn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing OWN_HOST returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handleOwn(context.Background(), &config.Env{Values: map[string]string{}}, nil, out, cliDeps{})
+		if rc != 1 || !strings.Contains(stderr.String(), "OWN_HOST is not set") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+
+	t.Run("invalid OWN_HOST returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{"OWN_HOST": "--bad-host"}}
+		rc := handleOwn(context.Background(), env, nil, out, cliDeps{})
+		if rc != 1 || !strings.Contains(stderr.String(), "invalid OWN_HOST") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+
+	t.Run("status JSON via tailscale", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{
+			"OWN_HOST": "home-pc",
+			"OWN_MAC":  "AA:BB:CC:DD:EE:FF",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+		}
+		rc := handleOwn(context.Background(), env, []string{"status"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal stdout JSON: %v", err)
+		}
+		if payload["provider"] != "own" || payload["resolved_ip"] != "100.64.1.2" || payload["via"] != "tailscale" || payload["mac"] != "AA:BB:CC:DD:EE:FF" {
+			t.Fatalf("unexpected status JSON: %#v", payload)
+		}
+	})
+
+	t.Run("status text direct when tailscale returns empty", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}
+		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+		}
+		rc := handleOwn(context.Background(), env, nil, out, deps)
+		if rc != 0 || !strings.Contains(stdout.String(), "Own PC 192.168.1.42 -> 192.168.1.42 (direct)") {
+			t.Fatalf("rc=%d stdout=%q", rc, stdout.String())
+		}
+	})
+
+	t.Run("open launches moonlight detached and emits NDJSON steps", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{"OWN_HOST": "home-pc", "GAME_RES": "1920x1080"}}
+		var gotOpts stream.LaunchOptions
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		}
+		rc := handleOwn(context.Background(), env, []string{"open"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotOpts.Host != "100.64.1.2" || gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+		if !strings.Contains(stderr.String(), `"id":"own-moonlight"`) || !strings.Contains(stderr.String(), `"state":"ok"`) {
+			t.Fatalf("unexpected NDJSON events: %s", stderr.String())
+		}
+	})
+
+	t.Run("open launch failure returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				return errors.New("moonlight not found")
+			},
+		}
+		rc := handleOwn(context.Background(), env, []string{"start"}, out, deps)
+		if rc != 1 || !strings.Contains(stderr.String(), "moonlight not found") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+
+	t.Run("unknown subcommand returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+		}
+		rc := handleOwn(context.Background(), env, []string{"invalid"}, out, deps)
+		if rc != 1 || !strings.Contains(stderr.String(), "usage: cloudrig own") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
+func TestHandlePair(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing PIN returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), &config.Env{Values: map[string]string{}}, nil, out, cliDeps{})
+		if rc != 1 || !strings.Contains(stderr.String(), "usage: cloudrig pair") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+
+	t.Run("submits PIN to resolved host", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "secret",
+		}}
+		var gotHost, gotUser, gotPass, gotPIN string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				gotHost, gotUser, gotPass, gotPIN = host, user, pass, pin
+				return nil
+			},
+		}
+		rc := handlePair(context.Background(), env, []string{"4821"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.77" || gotUser != "cloudrig" || gotPass != "secret" || gotPIN != "4821" {
+			t.Fatalf("unexpected pair args: host=%q user=%q pass=%q pin=%q", gotHost, gotUser, gotPass, gotPIN)
+		}
+		if !strings.Contains(stderr.String(), `"id":"pair"`) || !strings.Contains(stderr.String(), `"state":"ok"`) {
+			t.Fatalf("unexpected NDJSON events: %s", stderr.String())
+		}
+	})
+
+	t.Run("pair error returns 1", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				return errors.New("sunshine rejected PIN (401)")
+			},
+		}
+		rc := handlePair(context.Background(), env, []string{"1234"}, out, deps)
+		if rc != 1 || !strings.Contains(stderr.String(), "sunshine rejected PIN") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
+func TestHandleLogs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tailscale SSH success JSON and text", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"VM_OS_MODE":         "linux",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.5" },
+			FetchBootstrapLog: func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error) {
+				if host != "100.64.0.5" || osMode != "linux" {
+					t.Errorf("unexpected FetchBootstrapLog args: host=%q osMode=%q", host, osMode)
+				}
+				return &stream.BootstrapStatus{Host: host, Ready: true, Lines: []string{"[cloudrig] Bootstrap complete"}}, nil
+			},
+		}
+
+		var jsonOut, jsonErr bytes.Buffer
+		rc := handleLogs(context.Background(), env, nil, &output.Out{Stdout: &jsonOut, Stderr: &jsonErr, JSON: true}, deps)
+		if rc != 0 {
+			t.Fatalf("JSON rc=%d stderr=%s", rc, jsonErr.String())
+		}
+		var bs stream.BootstrapStatus
+		if err := json.Unmarshal(jsonOut.Bytes(), &bs); err != nil {
+			t.Fatalf("unmarshal JSON: %v", err)
+		}
+		if !bs.Ready || bs.Host != "100.64.0.5" {
+			t.Fatalf("unexpected JSON status: %+v", bs)
+		}
+
+		var textOut, textErr bytes.Buffer
+		rc = handleLogs(context.Background(), env, nil, &output.Out{Stdout: &textOut, Stderr: &textErr, JSON: false}, deps)
+		if rc != 0 || !strings.Contains(textOut.String(), "Bootstrap status (100.64.0.5): READY") {
+			t.Fatalf("text rc=%d stdout=%q", rc, textOut.String())
+		}
+	})
+
+	t.Run("explicit AWS console output and SSH fallback", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"AWS_REGION": "us-east-1", "VM_OS_MODE": "windows"}}
+
+		// Console succeeds
+		var stdout, stderr bytes.Buffer
+		deps := cliDeps{
+			GetAWSStatusByID: func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error) {
+				return &aws.InstanceStatus{Exists: true, Region: region, InstanceID: instanceID, ExternalIP: "54.1.2.3"}, nil
+			},
+			GetAWSConsoleOutput: func(ctx context.Context, region, instanceID string) (string, error) {
+				return "[cloudrig] Bootstrap complete\n", nil
+			},
+		}
+		rc := handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		if rc != 0 || !strings.Contains(stdout.String(), `"ready": true`) {
+			t.Fatalf("explicit AWS console rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+		}
+
+		// Console fails -> falls back to SSH via ExternalIP
+		stdout.Reset()
+		stderr.Reset()
+		deps.GetAWSConsoleOutput = func(ctx context.Context, region, instanceID string) (string, error) {
+			return "", errors.New("console unavailable")
+		}
+		deps.FetchBootstrapLog = func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error) {
+			return &stream.BootstrapStatus{Host: host, Failed: true, Lines: []string{"[cloudrig] Bootstrap failed"}}, nil
+		}
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
+		if rc != 0 || !strings.Contains(stdout.String(), "Bootstrap status (54.1.2.3): FAILED") {
+			t.Fatalf("explicit AWS SSH fallback rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+		}
+
+		// Non-existent instance -> rc=1
+		stderr.Reset()
+		deps.GetAWSStatusByID = func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error) {
+			return &aws.InstanceStatus{Exists: false}, nil
+		}
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-missing"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		if rc != 1 || !strings.Contains(stderr.String(), "does not exist") {
+			t.Fatalf("missing AWS instance rc=%d stderr=%q", rc, stderr.String())
+		}
+	})
+
+	t.Run("GCP serial console fallback and explicit zone/name override", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "gcp",
+			"GCP_INSTANCE_NAME": "default-vm",
+		}}
+		var gotName, gotZone string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			GetGCPStatus: func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				gotName, gotZone = name, zone
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.10.20.30"}, nil
+			},
+			GetGCPSerialPortOutput: func(ctx context.Context, env *config.Env, name, zone string) (string, error) {
+				return "[cloudrig] Installing drivers...\n", nil
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		rc := handleLogs(context.Background(), env, []string{"--name", "custom-vm", "--zone", "us-central1-a"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
+		if rc != 0 {
+			t.Fatalf("GCP serial rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotName != "custom-vm" || gotZone != "us-central1-a" {
+			t.Fatalf("got name=%q zone=%q, want custom-vm / us-central1-a", gotName, gotZone)
+		}
+		if !strings.Contains(stdout.String(), "INSTALLING (GCP Serial Console)") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+
+		// Missing GCP VM -> rc=1
+		stderr.Reset()
+		deps.GetGCPStatus = func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+			return &gcp.InstanceStatus{Exists: false}, nil
+		}
+		rc = handleLogs(context.Background(), env, nil, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		if rc != 1 || !strings.Contains(stderr.String(), "does not exist yet") {
+			t.Fatalf("missing GCP VM rc=%d stderr=%q", rc, stderr.String())
+		}
+	})
+
+	t.Run("default AWS console and SSH fallback", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":    "aws",
+			"AWS_INSTANCE_NAME": "aws-rig",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			GetAWSStatus: func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error) {
+				return &aws.InstanceStatus{Exists: true, Region: "us-west-2", InstanceID: "i-abc", ExternalIP: "52.1.2.3"}, nil
+			},
+			GetAWSConsoleOutput: func(ctx context.Context, region, instanceID string) (string, error) {
+				return "", errors.New("no console yet")
+			},
+			FetchBootstrapLog: func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error) {
+				return &stream.BootstrapStatus{Host: host, Ready: true, Lines: []string{"ok"}}, nil
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		rc := handleLogs(context.Background(), env, nil, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
+		if rc != 0 || !strings.Contains(stdout.String(), "Bootstrap status (52.1.2.3): READY") {
+			t.Fatalf("default AWS SSH fallback rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+		}
+	})
+}
+
+func TestHandleSSHAndHandleDeps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("handleSSH passes resolved host and propagates error", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
+		var gotHost string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.22" },
+			OpenSSH: func(ctx context.Context, host string) error {
+				gotHost = host
+				return nil
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		if rc := handleSSH(context.Background(), env, out, deps); rc != 0 || gotHost != "100.64.0.22" {
+			t.Fatalf("rc=%d host=%q stderr=%s", rc, gotHost, stderr.String())
+		}
+
+		deps.OpenSSH = func(ctx context.Context, host string) error { return errors.New("ssh failed") }
+		if rc := handleSSH(context.Background(), env, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+
+	t.Run("handleDeps formats JSON and text statuses", func(t *testing.T) {
+		t.Parallel()
+		deps := cliDeps{
+			CheckDeps: func(ctx context.Context) []stream.DepStatus {
+				return []stream.DepStatus{
+					{Name: "moonlight", Installed: true, Required: "Streaming"},
+					{Name: "aws", Installed: true, Broken: true, Error: "Broken Python awscli shim", Required: "AWS"},
+					{Name: "gcloud", Installed: false, Required: "GCP"},
+				}
+			},
+		}
+
+		var jsonOut, jsonErr bytes.Buffer
+		if rc := handleDeps(context.Background(), &output.Out{Stdout: &jsonOut, Stderr: &jsonErr, JSON: true}, deps); rc != 0 {
+			t.Fatalf("JSON rc=%d stderr=%s", rc, jsonErr.String())
+		}
+		if !strings.Contains(jsonOut.String(), `"moonlight"`) || !strings.Contains(jsonOut.String(), `"Broken Python awscli shim"`) {
+			t.Fatalf("unexpected JSON output: %s", jsonOut.String())
+		}
+
+		var textOut, textErr bytes.Buffer
+		if rc := handleDeps(context.Background(), &output.Out{Stdout: &textOut, Stderr: &textErr, JSON: false}, deps); rc != 0 {
+			t.Fatalf("text rc=%d stderr=%s", rc, textErr.String())
+		}
+		txt := textOut.String()
+		if !strings.Contains(txt, "OK") || !strings.Contains(txt, "BROKEN") || !strings.Contains(txt, "MISSING") {
+			t.Fatalf("unexpected text output:\n%s", txt)
+		}
+	})
 }
