@@ -302,6 +302,13 @@ func (c *Client) setToken(tok string, exp time.Time) {
 	c.tokenMu.Unlock()
 }
 
+// SetTokenForTest seeds the cached OAuth2 access token so external-package
+// tests can exercise Compute REST endpoints against an httptest.Server without
+// bypassing token_uri HTTPS validation.
+func (c *Client) SetTokenForTest(tok string, exp time.Time) {
+	c.setToken(tok, exp)
+}
+
 func (c *Client) getToken(ctx context.Context) (string, error) {
 	c.tokenMu.Lock()
 	if c.cachedToken != "" && time.Now().Add(2*time.Minute).Before(c.tokenExpiry) {

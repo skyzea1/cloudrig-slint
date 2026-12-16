@@ -3,11 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1005,35 +1001,16 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 
 func newFakeGCPClient(t *testing.T, srv *httptest.Server, project, region, zone string) *gcp.Client {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate rsa key: %v", err)
-	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	})
-	credPath := filepath.Join(t.TempDir(), "sa.json")
-	raw, err := json.Marshal(map[string]string{
-		"client_email": "test@example.iam.gserviceaccount.com",
-		"private_key":  string(pemBytes),
-		"token_uri":    srv.URL + "/oauth/token",
-	})
-	if err != nil {
-		t.Fatalf("marshal sa json: %v", err)
-	}
-	if err := os.WriteFile(credPath, raw, 0o600); err != nil {
-		t.Fatalf("write sa json: %v", err)
-	}
-	return &gcp.Client{
+	c := &gcp.Client{
 		Project:      project,
 		Region:       region,
 		Zone:         zone,
-		CredFile:     credPath,
 		HTTP:         srv.Client(),
 		BaseURL:      srv.URL + "/compute/v1",
 		PollInterval: time.Millisecond,
 	}
+	c.SetTokenForTest("test-token", time.Now().Add(time.Hour))
+	return c
 }
 
 func TestHandlePairTargetsExplicitGCPVM(t *testing.T) {
