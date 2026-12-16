@@ -187,8 +187,10 @@ func summarizeDepFailure(name, raw string, err error) string {
 	return fmt.Sprintf("%s failed health check: %v", name, err)
 }
 
+var resolveToolFunc = toolpath.Resolve
+
 func probeCLI(parent context.Context, name string, versionArgs []string, req string) DepStatus {
-	p := toolpath.Resolve(name)
+	p := resolveToolFunc(name)
 	if p == "" {
 		return DepStatus{Name: name, Installed: false, Required: req}
 	}
@@ -216,7 +218,7 @@ func CheckDeps(ctx context.Context) []DepStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	moonPath := FindMoonlight()
+	moonPath := findMoonlightFunc()
 	results := make([]DepStatus, 5)
 	results[0] = DepStatus{
 		Name:      "moonlight",
