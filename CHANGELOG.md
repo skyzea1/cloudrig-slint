@@ -2,6 +2,19 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
+
+### Wave 1B: Core Foundations, Toolchain Modernization & Dead-Code Cleanup (#129, #108, #110, #114, #154, #213, #133, #145, #160, #215)
+
+- **Toolchain & Cleanup:**
+  - Replaced unmaintained `winres` build dependency with `winresource` (`gui/Cargo.toml`, `gui/Cargo.lock`, `gui/build.rs`) (#129).
+  - Removed unused `lib/windows-bootstrap.ps1` and its test audit, plus legacy `ProbeTCP`/`pollInterval` shims, unused Go wrappers (`listAcceleratorTypes`, `extractSerialBootstrapLines`), dead Slint save callbacks / `recent-logs` pipeline, and stale Rust `#[allow(dead_code)]` suppressions (#108, #110, #133, #213).
+- **Shared Go & Rust Helpers + Testability:**
+  - Extracted shared cloud helpers (`NormalizeRFC3339`, `FormatList`, `GamesStorageName`) into `internal/cloudutil` and `(*Env).ValidateSafetySettings` into `internal/config` (#114).
+  - Introduced injectable `streamRuntime` (`internal/stream/runtime.go`) and `cliDeps` (`cmd/cloudrig/deps.go`) structs with parallel Go unit tests (#154).
+  - Consolidated duplicated Rust GUI helpers (`JsonFetchFailure`/`JsonFetchErrorPolicy::into_event`, `build_active_vm_rows`, `state::is_built_in_gpu_machine_type`) and extracted internal Slint `FieldLabelBlock`/`FormFieldLayout` form layout primitives with zero visual diff (#145, #215).
+  - Hardened `gcp_region_from_zone` edge-case guards, expanded `gui/src/regions.rs` and `gui/src/state.rs` unit tests, and made `TestDiscoverCriticalPathTwoStages` deterministic under Windows `-race` CI scheduling jitter (#160).
+
 ## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-16
 
 ### Wave 1A: CI Verification Gates, Release Hardening & Documentation Refactor (#102, #109, #112, #113, #123, #140, #141, #212, #201, #239)
