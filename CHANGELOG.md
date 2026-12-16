@@ -2,13 +2,44 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-15
+## [v0.10.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.10.0) — 2026-12-16
 - **Structured CLI/GUI Contract Metadata, Golden Round-Trip Tests & Startup Handshake:**
   - Expanded `internal/contract/contract.go` with structured metadata (`Flag`, `Arg`, `EventField`, `EventSchema`, `Payload`, `GlobalFlags`, `EventSchemas`) covering all 14 top-level commands plus every GUI-invoked subcommand, alias, flag, positional argument, JSON output type, and NDJSON stderr event schema (`bootstrap-log`, `gcp image create`, `gcp/aws open`, `gcp/aws create`, `config path`, `config set --stdin` / batch `KEY=VALUE`, `--include-disks`, `--on-demand`, `--name`, `--zone`, `--instance-id`, `--image-name`), keeping `go.mod` dependency-free and preserving `printHelp()` and `--version` output.
   - Updated top-level `status` and `open` shortcut dispatch in `cmd/cloudrig/main.go` to forward trailing arguments (`rest`) alongside `stop` and `destroy`, with unit tests in `cmd/cloudrig/main_test.go`.
   - Generated 14 deterministic golden JSON/NDJSON fixtures under `testdata/contract/` from real Go structs and `internal/output.Out` and added comprehensive Go verification tests in `internal/contract/contract_test.go`.
   - Extended `NdjsonEvent` in `gui/src/state.rs` with `rc` and `ts`, added `ContractPayload` / `EXPECTED_EVENTS_VERSION`, and added `gui/src/contract_tests.rs` to round-trip decode every golden fixture with strict non-default assertions and validate every GUI CLI invocation against `testdata/contract/contract.json`.
   - Replaced the silent `cloudrig --version` startup check in `gui/src/backend.rs` with a `--contract` handshake (`check_backend_contract`) that verifies `events_version` and surfaces an actionable mismatch banner in `gui/src/controller.rs` when `backend_ok` is false.
+
+## [v0.9.9](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.9) — 2026-12-16
+
+### Wave 1B: Core Foundations, Toolchain Modernization & Dead-Code Cleanup (#129, #108, #110, #114, #154, #213, #133, #145, #160, #215)
+
+- **Toolchain & Cleanup:**
+  - Replaced unmaintained `winres` build dependency with `winresource` (`gui/Cargo.toml`, `gui/Cargo.lock`, `gui/build.rs`) (#129).
+  - Removed unused `lib/windows-bootstrap.ps1` and its test audit, plus legacy `ProbeTCP`/`pollInterval` shims, unused Go wrappers (`listAcceleratorTypes`, `extractSerialBootstrapLines`), dead Slint save callbacks / `recent-logs` pipeline, and stale Rust `#[allow(dead_code)]` suppressions (#108, #110, #133, #213).
+- **Shared Go & Rust Helpers + Testability:**
+  - Extracted shared cloud helpers (`NormalizeRFC3339`, `FormatList`, `GamesStorageName`) into `internal/cloudutil` and `(*Env).ValidateSafetySettings` into `internal/config` (#114).
+  - Introduced injectable `streamRuntime` (`internal/stream/runtime.go`) and `cliDeps` (`cmd/cloudrig/deps.go`) structs with parallel Go unit tests (#154).
+  - Consolidated duplicated Rust GUI helpers (`JsonFetchFailure`/`JsonFetchErrorPolicy::into_event`, `build_active_vm_rows`, `state::is_built_in_gpu_machine_type`) and extracted internal Slint `FieldLabelBlock`/`FormFieldLayout` form layout primitives with zero visual diff (#145, #215).
+  - Hardened `gcp_region_from_zone` edge-case guards, expanded `gui/src/regions.rs` and `gui/src/state.rs` unit tests, and made `TestDiscoverCriticalPathTwoStages` deterministic under Windows `-race` CI scheduling jitter (#160).
+
+## [v0.9.8](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8) — 2026-12-16
+
+### Wave 1A: CI Verification Gates, Release Hardening & Documentation Refactor (#102, #109, #112, #113, #123, #140, #141, #212, #201, #239)
+
+- **CI Supply-Chain & Execution Hardening (`.github/workflows/windows-build.yml`, `.github/dependabot.yml`):**
+  - Pinned all GitHub Actions references to immutable commit SHAs and added weekly Dependabot updates for `github-actions` (#102).
+  - Added job-level `timeout-minutes` limits (`verify: 30`, `build-windows: 45`, `publish-release: 15`) (#109).
+  - Enforced PowerShell 7.4+ strict native error handling (`$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true`) via job-level `defaults.run.shell` and materialized `git tag` arrays before pipeline truncation (#112).
+  - Gated manual `workflow_dispatch` runs to dry-run artifact builds by default (`publish_release: false`), split PR/dry-run vs. release concurrency groups, and enforced fail-closed `RELEASE_SIGNING_KEY` signing with explicit `SHA256SUMS.txt` / `SHA256SUMS.txt.sig` uploads and `fail_on_unmatched_files: true` (#113, #123).
+- **Expanded PR Verification, Bootstrap Linting & Installer Smoke Testing:**
+  - Added `bash -n lib/bootstrap.sh` and `shellcheck --severity=warning lib/bootstrap.sh` checks to `verify`, `lefthook.yml`, and `AGENTS.md` (#140).
+  - Hardened `lefthook.yml` (`gofmt` exit-code propagation, `--locked` on Clippy/Rust tests, expanded `go-test`/`rust-fmt` globs) and aligned `.github/pull_request_template.md` (#141).
+  - Built bundled `gui/assets/cloudrig.exe` (`> 1024` bytes) in PR `verify` so `has_bundled_backend` is compiled and tested on pull requests, and ported subprocess pipe-drain/timeout/cancel and Windows NTFS owner-only DACL tests to run natively on Windows (#212, #122).
+  - Added a silent Windows Inno Setup smoke test (install, upgrade preserving `.env`, uninstall) in `build-windows`, plus targeted unit tests for `DefaultEnvPath`, non-ASCII `.env` paths, `CheckDeps`/`probeCLI`, `winget` progress parsing, and Windows NTFS DACL verification (#201).
+- **User-Facing README & Modular `docs/` Refactor (#239):**
+  - Refactored `README.md` into a concise 99-line user landing page and moved deep-dive technical guides into `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, and `docs/DEVELOPMENT.md`.
+  - Updated `AGENTS.md` to codify keeping `README.md` concise and user-facing while routing implementation details to `CHANGELOG.md` and `docs/*.md`.
 
 ## [v0.9.7](https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.7) — 2026-12-14
 - **WCAG 2.2 Accessibility Pass (`#59`, `#60`, `#55`, `#56` — Completes Wave 5 & Full Backlog 100%):**

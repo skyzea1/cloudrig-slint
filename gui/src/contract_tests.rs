@@ -243,10 +243,12 @@ fn golden_quota_spend_latency_deps_bootstrap_config_and_snapshots_round_trip() {
     assert_eq!(lat.recommended_ms, 18);
     assert_eq!(lat.duration_ms, 420);
     assert_eq!(lat.regions.len(), 2);
+    assert_eq!(lat.regions[0].region, "asia-southeast1");
     assert!(lat.regions[0].reachable);
     assert_eq!(lat.regions[0].median_ms, 18);
+    assert_eq!(lat.regions[1].region, "asia-east1");
     assert!(!lat.regions[1].reachable);
-    assert_eq!(lat.regions[1].error, "i/o timeout");
+    assert_eq!(lat.regions[1].median_ms, 0);
 
     let deps: Vec<DepStatus> =
         serde_json::from_str(include_str!("../../testdata/contract/deps.json"))
