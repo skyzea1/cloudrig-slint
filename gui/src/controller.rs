@@ -2650,6 +2650,7 @@ impl AppController {
                 if ok {
                     if let Some(exe) = restart_exe {
                         let exe_path = std::path::PathBuf::from(&exe);
+                        updater::release_app_mutex();
                         match restart_or_rollback(&exe_path, |p| {
                             build_restart_command(p).spawn().map(|_| ())
                         }) {
@@ -2657,6 +2658,11 @@ impl AppController {
                                 let _ = ui.hide();
                             }
                             Err(err_msg) => {
+                                updater::reacquire_app_mutex();
+                                updater::sync_uninstall_registry_version(
+                                    &exe_path,
+                                    crate::APP_VERSION,
+                                );
                                 state.set_update_progress(0.0);
                                 state.set_update_progress_percent(0);
                                 state.set_update_progress_text(SharedString::default());
