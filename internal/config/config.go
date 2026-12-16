@@ -109,13 +109,15 @@ type Env struct {
 	LoadErrors map[string]string
 }
 
+var executablePathFunc = os.Executable
+
 // DefaultEnvPath returns the absolute .env path using the shared CloudRig precedence:
 //  1. CLOUDRIG_ENV when set and non-empty after trimming whitespace.
 //  2. <exe_dir>/.env when <exe_dir>/.env or <exe_dir>/.portable exists and
 //     <exe_dir> is not inside cloudrig/bin (extracted backend cache).
 //  3. Per-user OS config directory (e.g. %APPDATA%\CloudRig\.env on Windows).
 func DefaultEnvPath() string {
-	exePath, _ := os.Executable()
+	exePath, _ := executablePathFunc()
 	cfgDir, _ := os.UserConfigDir()
 	return resolveEnvPath(os.Getenv("CLOUDRIG_ENV"), exePath, cfgDir)
 }

@@ -1994,68 +1994,431 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn set_owner_only_permissions(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+
+    #[cfg(unix)]
+    fn set_loose_permissions(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    }
+
+    #[cfg(unix)]
+    fn assert_owner_only_permissions(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).expect("stat .env").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected .env mode 0600, got {:o}", mode);
+    }
+
+    #[cfg(unix)]
+    fn create_predictable_tmp_target(env_path: &Path, decoy: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let predictable_tmp = PathBuf::from(format!("{}.tmp", env_path.display()));
+        symlink(decoy, &predictable_tmp).expect("create .env.tmp symlink");
+        decoy.to_path_buf()
+    }
+
+    #[cfg(windows)]
+    fn set_owner_only_permissions(path: &Path) {
+        apply_owner_only_dacl(path).expect("apply owner-only DACL");
+    }
+
+    #[cfg(windows)]
+    fn set_loose_permissions(path: &Path) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_security_descriptor: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                p_security_descriptor: *mut c_void,
+                lpb_dacl_present: *mut i32,
+                p_dacl: *mut *mut c_void,
+                lpb_dacl_defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                p_object_name: *mut u16,
+                object_type: u32,
+                security_info: u32,
+                psid_owner: *mut c_void,
+                psid_group: *mut c_void,
+                p_dacl: *mut c_void,
+                p_sacl: *mut c_void,
+            ) -> u32;
+        }
+
+        unsafe {
+            let sddl: Vec<u16> = "D:(A;;FA;;;WD)"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: *mut c_void = null_mut();
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                ),
+                0,
+                "convert loose SDDL: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!sd.is_null());
+
+            let mut dacl_present: i32 = 0;
+            let mut dacl: *mut c_void = null_mut();
+            let mut dacl_defaulted: i32 = 0;
+            let ok =
+                GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted);
+            assert!(
+                ok != 0 && dacl_present != 0,
+                "extract loose DACL: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let mut path_w: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let status = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            );
+            LocalFree(sd);
+            assert_eq!(
+                status,
+                0,
+                "set loose DACL on {}: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(status as i32)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_owner_only_permissions(path: &Path) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER_CLASS: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const SE_DACL_PRESENT: u16 = 0x0004;
+        const SE_DACL_PROTECTED: u16 = 0x1000;
+        const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        const INHERITED_ACE: u8 = 0x10;
+        const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut c_void,
+            attributes: u32,
+        }
+
+        #[repr(C)]
+        struct TokenUser {
+            user: SidAndAttributes,
+        }
+
+        #[repr(C)]
+        struct AclSizeInformation {
+            ace_count: u32,
+            acl_bytes_in_use: u32,
+            acl_bytes_free: u32,
+        }
+
+        #[repr(C)]
+        struct AceHeader {
+            ace_type: u8,
+            ace_flags: u8,
+            ace_size: u16,
+        }
+
+        #[repr(C)]
+        struct AccessAllowedAce {
+            header: AceHeader,
+            mask: u32,
+            sid_start: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(
+                process_handle: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: *mut c_void,
+                token_information_class: u32,
+                token_information: *mut c_void,
+                token_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+            fn GetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                ppsid_owner: *mut *mut c_void,
+                ppsid_group: *mut *mut c_void,
+                pp_dacl: *mut *mut c_void,
+                pp_sacl: *mut *mut c_void,
+                pp_security_descriptor: *mut *mut c_void,
+            ) -> u32;
+            fn GetSecurityDescriptorControl(
+                p_security_descriptor: *mut c_void,
+                p_control: *mut u16,
+                lpdw_revision: *mut u32,
+            ) -> i32;
+            fn GetAclInformation(
+                p_acl: *mut c_void,
+                p_acl_information: *mut c_void,
+                n_acl_information_length: u32,
+                dw_acl_information_class: u32,
+            ) -> i32;
+            fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+            fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> i32;
+        }
+
+        unsafe {
+            let mut token: *mut c_void = null_mut();
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                0,
+                "open process token: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let mut buf_len: u32 = 0;
+            GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut buf_len);
+            assert!(buf_len > 0, "query token user size failed");
+            let mut buf = vec![0u8; buf_len as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_len,
+                &mut buf_len,
+            );
+            CloseHandle(token);
+            assert_ne!(ok, 0, "get token user: {}", std::io::Error::last_os_error());
+            let token_user = &*(buf.as_ptr() as *const TokenUser);
+
+            let path_w: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut dacl: *mut c_void = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            let status = GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            );
+            assert_eq!(
+                status,
+                0,
+                "GetNamedSecurityInfoW({}): {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(status as i32)
+            );
+            assert!(!sd.is_null(), "security descriptor should not be null");
+
+            let check = || {
+                let mut control: u16 = 0;
+                let mut revision: u32 = 0;
+                assert_ne!(
+                    GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+                    0,
+                    "GetSecurityDescriptorControl failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                assert_ne!(
+                    control & SE_DACL_PRESENT,
+                    0,
+                    "expected SE_DACL_PRESENT on {}, control=0x{:04x}",
+                    path.display(),
+                    control
+                );
+                assert_ne!(
+                    control & SE_DACL_PROTECTED,
+                    0,
+                    "expected SE_DACL_PROTECTED on {} to block inherited ACEs, control=0x{:04x}",
+                    path.display(),
+                    control
+                );
+                assert!(
+                    !dacl.is_null(),
+                    "expected non-null DACL on {}",
+                    path.display()
+                );
+
+                let mut size_info = AclSizeInformation {
+                    ace_count: 0,
+                    acl_bytes_in_use: 0,
+                    acl_bytes_free: 0,
+                };
+                assert_ne!(
+                    GetAclInformation(
+                        dacl,
+                        &mut size_info as *mut AclSizeInformation as *mut c_void,
+                        std::mem::size_of::<AclSizeInformation>() as u32,
+                        ACL_SIZE_INFORMATION_CLASS,
+                    ),
+                    0,
+                    "GetAclInformation failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                assert_eq!(
+                    size_info.ace_count,
+                    1,
+                    "expected exactly 1 ACE on {}, got {}",
+                    path.display(),
+                    size_info.ace_count
+                );
+
+                let mut ace_ptr: *mut c_void = null_mut();
+                assert_ne!(
+                    GetAce(dacl, 0, &mut ace_ptr),
+                    0,
+                    "GetAce failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                assert!(!ace_ptr.is_null());
+                let ace = &*(ace_ptr as *const AccessAllowedAce);
+                assert_eq!(
+                    ace.header.ace_type,
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    "expected ACCESS_ALLOWED_ACE_TYPE on {}",
+                    path.display()
+                );
+                assert_eq!(
+                    ace.header.ace_flags & INHERITED_ACE,
+                    0,
+                    "expected non-inherited ACE on {}, flags=0x{:02x}",
+                    path.display(),
+                    ace.header.ace_flags
+                );
+                assert_eq!(
+                    ace.mask,
+                    FILE_ALL_ACCESS,
+                    "expected FILE_ALL_ACCESS on {}, got 0x{:08x}",
+                    path.display(),
+                    ace.mask
+                );
+                let ace_sid = std::ptr::addr_of!(ace.sid_start) as *mut c_void;
+                assert_ne!(
+                    EqualSid(ace_sid, token_user.user.sid),
+                    0,
+                    "expected ACE trustee SID on {} to match current user SID",
+                    path.display()
+                );
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+            LocalFree(sd);
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_predictable_tmp_target(env_path: &Path, decoy: &Path) -> PathBuf {
+        let predictable_tmp = PathBuf::from(format!("{}.tmp", env_path.display()));
+        if std::os::windows::fs::symlink_file(decoy, &predictable_tmp).is_ok() {
+            return decoy.to_path_buf();
+        }
+        // On non-elevated Windows hosts without Developer Mode, symlink creation
+        // requires SeCreateSymbolicLinkPrivilege; fall back to a pre-created
+        // regular file at the predictable .env.tmp path and verify it stays untouched.
+        fs::write(&predictable_tmp, "untouched").expect("create predictable .env.tmp");
+        predictable_tmp
+    }
+
     #[test]
     fn save_github_token_preserves_0600_and_ignores_predictable_tmp() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
         let _lock = ENV_LOCK.lock().unwrap();
         let dir = make_test_dir("perms");
         let env_path = dir.join(".env");
         fs::write(&env_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
-        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        set_owner_only_permissions(&env_path);
 
-        // Pre-create a predictable {path}.tmp symlink pointing to a decoy file.
+        // Pre-create a predictable {path}.tmp target pointing to (or containing) a decoy file.
         let decoy = dir.join("decoy.txt");
         fs::write(&decoy, "untouched").expect("write decoy");
-        let predictable_tmp = PathBuf::from(format!("{}.tmp", env_path.display()));
-        symlink(&decoy, &predictable_tmp).expect("create .env.tmp symlink");
+        let check_path = create_predictable_tmp_target(&env_path, &decoy);
 
         let _guard = EnvGuard::set(&env_path);
         save_github_token("MARKER_TOK").expect("save_github_token failed");
 
-        let mode = fs::metadata(&env_path)
-            .expect("stat .env")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "expected .env mode 0600, got {:o}", mode);
+        assert_owner_only_permissions(&env_path);
 
         let content = fs::read_to_string(&env_path).expect("read .env");
         assert!(content.contains("SUNSHINE_PASS=MARKER_SECRET"));
         assert!(content.contains("GITHUB_TOKEN=MARKER_TOK"));
 
-        let decoy_content = fs::read_to_string(&decoy).expect("read decoy");
+        let decoy_content = fs::read_to_string(&check_path).expect("read decoy");
         assert_eq!(
             decoy_content, "untouched",
-            "predictable .tmp symlink was followed"
+            "predictable .tmp target was modified"
         );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_direct_restricted_tightens_loose_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = make_test_dir("direct");
         let env_path = dir.join(".env");
         fs::write(&env_path, "OLD=1\n").expect("seed loose .env");
-        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        set_loose_permissions(&env_path);
 
         write_direct_restricted(&env_path, "GITHUB_TOKEN=DIRECT_TOK\n")
             .expect("write_direct_restricted failed");
 
-        let mode = fs::metadata(&env_path)
-            .expect("stat .env")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "expected mode 0600 after direct write, got {:o}",
-            mode
-        );
+        assert_owner_only_permissions(&env_path);
         assert_eq!(
             fs::read_to_string(&env_path).expect("read .env"),
             "GITHUB_TOKEN=DIRECT_TOK\n"
@@ -2262,5 +2625,270 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    fn current_user_sid_string() -> String {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER_CLASS: u32 = 1;
+
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut c_void,
+            attributes: u32,
+        }
+
+        #[repr(C)]
+        struct TokenUser {
+            user: SidAndAttributes,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(
+                process_handle: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: *mut c_void,
+                token_information_class: u32,
+                token_information: *mut c_void,
+                token_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+            fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        }
+
+        unsafe {
+            let mut token: *mut c_void = null_mut();
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                0,
+                "OpenProcessToken failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let mut buf_len: u32 = 0;
+            GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut buf_len);
+            assert!(buf_len > 0, "GetTokenInformation returned 0 length");
+
+            let mut buf = vec![0u8; buf_len as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_len,
+                &mut buf_len,
+            );
+            CloseHandle(token);
+            assert_ne!(
+                ok,
+                0,
+                "GetTokenInformation failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let token_user = &*(buf.as_ptr() as *const TokenUser);
+            let mut sid_ptr: *mut u16 = null_mut();
+            assert_ne!(
+                ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr),
+                0,
+                "ConvertSidToStringSidW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!sid_ptr.is_null());
+
+            let mut len = 0usize;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+            LocalFree(sid_ptr as *mut c_void);
+            sid
+        }
+    }
+
+    #[cfg(windows)]
+    fn read_file_dacl_sddl(path: &Path) -> String {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const SDDL_REVISION_1: u32 = 1;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                ppsid_owner: *mut *mut c_void,
+                ppsid_group: *mut *mut c_void,
+                pp_dacl: *mut *mut c_void,
+                pp_sacl: *mut *mut c_void,
+                pp_security_descriptor: *mut *mut c_void,
+            ) -> u32;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                security_descriptor: *mut c_void,
+                requested_string_sd_revision: u32,
+                security_information: u32,
+                string_security_descriptor: *mut *mut u16,
+                string_security_descriptor_len: *mut u32,
+            ) -> i32;
+        }
+
+        let path_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut sd: *mut c_void = null_mut();
+            let status = GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            );
+            assert_eq!(
+                status,
+                0,
+                "GetNamedSecurityInfoW failed for {}: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(status as i32)
+            );
+            assert!(!sd.is_null());
+
+            let mut sddl_ptr: *mut u16 = null_mut();
+            let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl_ptr,
+                null_mut(),
+            );
+            LocalFree(sd);
+            assert_ne!(
+                ok,
+                0,
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW failed: {}",
+                std::io::Error::last_os_error()
+            );
+            assert!(!sddl_ptr.is_null());
+
+            let mut len = 0usize;
+            while *sddl_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, len));
+            LocalFree(sddl_ptr as *mut c_void);
+            sddl
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_protected_owner_only_dacl(path: &Path) {
+        let sid = current_user_sid_string();
+        let sddl = read_file_dacl_sddl(path);
+        let idx = sddl
+            .find('(')
+            .unwrap_or_else(|| panic!("expected ACE in DACL SDDL for {}: {sddl}", path.display()));
+        let (header, aces) = sddl.split_at(idx);
+        assert!(
+            header.starts_with("D:") && header.contains('P'),
+            "expected protected DACL (D:P...) for {}, got {sddl}",
+            path.display()
+        );
+        let mut principals = vec![sid.as_str()];
+        if sid.ends_with("-500") {
+            principals.push("LA");
+        }
+        let matched = principals.iter().any(|principal| {
+            let want_fa = format!("(A;;FA;;;{principal})");
+            let want_hex = format!("(A;;0x1f01ff;;;{principal})");
+            aces == want_fa || aces.eq_ignore_ascii_case(&want_hex)
+        });
+        assert!(
+            matched,
+            "expected single owner-only full-access ACE for {} (SID {sid}), got {aces} (full SDDL: {sddl})",
+            path.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_owner_only_dacl_sets_protected_owner_dacl() {
+        let dir = make_test_dir("dacl")
+            .join("CloudRig Config")
+            .join("日本語 café");
+        fs::create_dir_all(&dir).expect("create nested unicode dir");
+        let file_path = dir.join(".env");
+        fs::write(&file_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
+
+        apply_owner_only_dacl(&file_path).expect("apply_owner_only_dacl failed");
+        assert_protected_owner_only_dacl(&file_path);
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_direct_restricted_applies_owner_only_dacl() {
+        let dir = make_test_dir("direct-win");
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "OLD=1\n").expect("seed .env");
+
+        write_direct_restricted(&env_path, "GITHUB_TOKEN=DIRECT_TOK\n")
+            .expect("write_direct_restricted failed");
+
+        assert_eq!(
+            fs::read_to_string(&env_path).expect("read .env"),
+            "GITHUB_TOKEN=DIRECT_TOK\n"
+        );
+        assert_protected_owner_only_dacl(&env_path);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_github_token_applies_owner_only_dacl() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = make_test_dir("perms-win");
+        let env_path = dir.join(".env");
+        fs::write(&env_path, "SUNSHINE_PASS=MARKER_SECRET\n").expect("seed .env");
+
+        let _guard = EnvGuard::set(&env_path);
+        save_github_token("MARKER_TOK").expect("save_github_token failed");
+
+        let content = fs::read_to_string(&env_path).expect("read .env");
+        assert!(content.contains("SUNSHINE_PASS=MARKER_SECRET"));
+        assert!(content.contains("GITHUB_TOKEN=MARKER_TOK"));
+        assert_protected_owner_only_dacl(&env_path);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
