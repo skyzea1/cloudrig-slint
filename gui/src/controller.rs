@@ -5,9 +5,9 @@ use crate::regions::{
 };
 use crate::settings;
 use crate::state::{
-    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo, Currency,
-    DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo,
-    UpdateInfo,
+    self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
+    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
+    SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -26,7 +26,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
-const RECENT_LOG_COUNT: usize = 6;
 const LOGS_TAB_INDEX: i32 = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -441,20 +440,6 @@ struct AppendDelta {
     evicted: Option<StoredLog>,
 }
 
-fn apply_recent_log_delta(
-    recent_logs_model: &VecModel<LogRow>,
-    delta: &AppendDelta,
-    recent_limit: usize,
-) {
-    if recent_limit == 0 {
-        return;
-    }
-    while recent_logs_model.row_count() >= recent_limit {
-        recent_logs_model.remove(0);
-    }
-    recent_logs_model.push(delta.appended.to_log_row());
-}
-
 fn apply_all_logs_delta(
     all_logs_model: &VecModel<LogRow>,
     delta: &AppendDelta,
@@ -590,43 +575,12 @@ impl LogBuffer {
         self.entries.iter().map(|entry| entry.text.as_str())
     }
 
-    fn collect_filtered_rows(&self, filter_index: i32, newest_first: bool) -> Vec<LogRow> {
-        let mut filtered: Vec<LogRow> = self
-            .entries
-            .iter()
-            .filter(|entry| entry.matches_filter(filter_index))
-            .map(StoredLog::to_log_row)
-            .collect();
-        if newest_first {
-            filtered.reverse();
-        }
-        filtered
-    }
+    fn collect_rows(&self, filter_index: i32, newest_first: bool) -> Vec<LogRow> {
+        let mut filtered = Vec::with_capacity(self.entries.len());
 
-    fn collect_rows(
-        &self,
-        filter_index: i32,
-        newest_first: bool,
-        recent_limit: usize,
-    ) -> (Vec<LogRow>, Vec<LogRow>) {
-        let total = self.entries.len();
-        let recent_start = total.saturating_sub(recent_limit);
-        let mut filtered = Vec::with_capacity(total);
-        let mut recent = Vec::with_capacity(total - recent_start);
-
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let matches_filter = entry.matches_filter(filter_index);
-            let in_recent = idx >= recent_start;
-            if matches_filter || in_recent {
-                let row = entry.to_log_row();
-                if matches_filter && in_recent {
-                    recent.push(row.clone());
-                    filtered.push(row);
-                } else if matches_filter {
-                    filtered.push(row);
-                } else {
-                    recent.push(row);
-                }
+        for entry in &self.entries {
+            if entry.matches_filter(filter_index) {
+                filtered.push(entry.to_log_row());
             }
         }
 
@@ -634,7 +588,7 @@ impl LogBuffer {
             filtered.reverse();
         }
 
-        (filtered, recent)
+        filtered
     }
 }
 
@@ -705,7 +659,6 @@ pub struct AppController {
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
     all_logs_model_dirty: bool,
-    recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
@@ -782,7 +735,6 @@ impl AppController {
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
             all_logs_model_dirty: false,
-            recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
             self_weak: None,
             tx,
@@ -804,7 +756,6 @@ impl AppController {
             ctrl.ui_weak = Some(ui.as_weak());
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
-            state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
             state.set_app_version(APP_VERSION.into());
             state.set_backend_ok(ctrl.backend_ok);
             state.set_cloud_synced(ctrl.cloud_synced);
@@ -1519,56 +1470,6 @@ impl AppController {
             logic.on_save_and_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_and_create_box(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_gcp_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_gcp_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_aws_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_aws_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_windows_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_windows_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_own_pc_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_own_pc_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_streaming_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_streaming_settings(&ui);
                 }
             });
         }
@@ -2315,10 +2216,6 @@ impl AppController {
                 }
                 if ok {
                     match section.as_str() {
-                        "gcp" => state.set_gcp_dirty(false),
-                        "aws" => state.set_aws_dirty(false),
-                        "windows" => state.set_windows_dirty(false),
-                        "own" => state.set_own_dirty(false),
                         "streaming" => {
                             state.set_streaming_dirty(false);
                             let saved_ts = self
@@ -3565,7 +3462,7 @@ impl AppController {
                     .unwrap_or("");
                 if mt.is_empty() {
                     "selected GPU machine".to_string()
-                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                } else if state::is_built_in_gpu_machine_type(mt) || gpu.is_empty() {
                     mt.to_string()
                 } else {
                     let short_gpu = gpu
@@ -3780,15 +3677,6 @@ impl AppController {
 
     fn gpu_count_eq(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.001
-    }
-
-    fn is_built_in_gpu_machine(machine_type: &str) -> bool {
-        let mt = machine_type.trim().to_ascii_lowercase();
-        mt.starts_with("g2-")
-            || mt.starts_with("g4-")
-            || mt.starts_with("a2-")
-            || mt.starts_with("a3-")
-            || mt.starts_with("a4-")
     }
 
     fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
@@ -4247,64 +4135,6 @@ impl AppController {
             aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
             aws_timezone: state.get_aws_timezone().to_string(),
         }
-    }
-
-    fn save_gcp_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.update_setup_incomplete(ui);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "gcp",
-            "GCP settings",
-            entries,
-            self.provider == Provider::Gcp,
-        );
-    }
-
-    fn save_aws_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(
-            ui,
-            "aws",
-            "AWS settings",
-            entries,
-            self.provider == Provider::Aws,
-        );
-    }
-
-    fn save_windows_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
-    }
-
-    fn save_own_pc_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.save_entries(ui, "own", "Own PC settings", entries, false);
-    }
-
-    fn save_streaming_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
-        self.apply_config_entries(&entries);
-        self.sync_vm_specs(ui);
-        self.sync_cost_estimator(ui);
-        self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
     fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
@@ -4914,7 +4744,7 @@ impl AppController {
                     .get("GCP_GPU_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("");
-                if Self::is_built_in_gpu_machine(mt) {
+                if state::is_built_in_gpu_machine_type(mt) {
                     self.estimate_vm_hourly_usd(mt, gpu, spot)
                 } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
                     d.presets
@@ -5796,10 +5626,78 @@ impl AppController {
         state.set_spec_stream_text(stream_text.into());
     }
 
+    fn build_active_vm_rows(
+        &self,
+        instances: &[CloudVmInfo],
+        configured_shape: &str,
+    ) -> (i32, i32, Vec<SharedString>, Vec<ActiveVmRow>) {
+        let mut running_count: i32 = 0;
+        let mut selected_est_idx: i32 = 0;
+        let mut est_options: Vec<SharedString> = Vec::with_capacity(instances.len() + 1);
+        est_options.push(format!("Configured VM ({configured_shape})").into());
+        let mut vm_rows: Vec<ActiveVmRow> = Vec::with_capacity(instances.len());
+        let aws_region = self
+            .config
+            .get("AWS_REGION")
+            .map(String::as_str)
+            .unwrap_or("ap-southeast-1");
+
+        for (idx, v) in instances.iter().enumerate() {
+            let running = v.status.eq_ignore_ascii_case("RUNNING");
+            if running {
+                running_count += 1;
+            }
+            let is_selected = self.selected_vm_name.as_deref() == Some(v.name.as_str());
+            if is_selected {
+                selected_est_idx = (idx + 1) as i32;
+            }
+            let (gpu_arg, location, instance_id, machine_type) = match self.provider {
+                Provider::Gcp => {
+                    let shape = if !v.gpu_type.is_empty() {
+                        format!("{} · {}", v.machine_type, v.gpu_type)
+                    } else {
+                        v.machine_type.clone()
+                    };
+                    (
+                        v.gpu_type.as_str(),
+                        v.zone.as_str(),
+                        SharedString::default(),
+                        shape,
+                    )
+                }
+                Provider::Aws => (
+                    "",
+                    aws_region,
+                    SharedString::from(v.instance_id.as_str()),
+                    v.machine_type.clone(),
+                ),
+            };
+            let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, gpu_arg, v.spot);
+            let rate_lbl = format!(
+                "{} {}",
+                self.format_rate(hr_usd),
+                if v.spot { "Spot" } else { "On-Demand" }
+            );
+            let status_upper = v.status.to_ascii_uppercase();
+            est_options.push(format!("{} ({} · {})", v.name, v.machine_type, status_upper).into());
+            vm_rows.push(ActiveVmRow {
+                name: v.name.as_str().into(),
+                location: location.into(),
+                instance_id,
+                machine_type: machine_type.into(),
+                status: status_upper.into(),
+                running,
+                ip: v.external_ip.as_str().into(),
+                hourly_rate: rate_lbl.into(),
+                selected: is_selected,
+            });
+        }
+
+        (running_count, selected_est_idx, est_options, vm_rows)
+    }
+
     fn sync_multi_vm_and_inventory(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let mut vm_rows: Vec<ActiveVmRow> = Vec::new();
-        let mut running_count: i32 = 0;
         let mut res_rows: Vec<ResourceRow> = Vec::new();
 
         let configured_shape = match self.provider {
@@ -5814,81 +5712,26 @@ impl AppController {
                 .cloned()
                 .unwrap_or_else(|| "g4dn.xlarge".into()),
         };
-        let mut est_options: Vec<SharedString> =
-            vec![format!("Configured VM ({configured_shape})").into()];
 
-        // Collect discovered VMs for the active provider
-        let discovered_names: Vec<String> = match self.provider {
-            Provider::Gcp => self
-                .gcp_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-            Provider::Aws => self
-                .aws_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-        };
+        let instances = match self.provider {
+            Provider::Gcp => self.gcp_disc.as_ref().map(|d| d.instances.as_slice()),
+            Provider::Aws => self.aws_disc.as_ref().map(|d| d.instances.as_slice()),
+        }
+        .unwrap_or(&[]);
 
         // Clear stale selection if the VM no longer exists
-        if let Some(sel) = &self.selected_vm_name {
-            if !discovered_names.iter().any(|n| n == sel) {
+        if let Some(sel) = self.selected_vm_name.as_deref() {
+            if !instances.iter().any(|v| v.name == sel) {
                 self.selected_vm_name = None;
             }
         }
 
-        let mut selected_est_idx: i32 = 0;
+        let (running_count, selected_est_idx, est_options, vm_rows) =
+            self.build_active_vm_rows(instances, &configured_shape);
 
         match self.provider {
             Provider::Gcp => {
                 if let Some(disc) = &self.gcp_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let shape = if !v.gpu_type.is_empty() {
-                            format!("{} · {}", v.machine_type, v.gpu_type)
-                        } else {
-                            v.machine_type.clone()
-                        };
-                        let hr_usd =
-                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: v.zone.clone().into(),
-                            instance_id: SharedString::default(),
-                            machine_type: shape.into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let status_lbl = if d.in_use {
                             "Attached"
@@ -5935,51 +5778,6 @@ impl AppController {
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, "", v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: self
-                                .config
-                                .get("AWS_REGION")
-                                .cloned()
-                                .unwrap_or_else(|| "ap-southeast-1".into())
-                                .into(),
-                            instance_id: v.instance_id.clone().into(),
-                            machine_type: v.machine_type.clone().into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let unattached = d.status.eq_ignore_ascii_case("available");
                         res_rows.push(ResourceRow {
@@ -6829,9 +6627,6 @@ impl AppController {
         delta: &AppendDelta,
         defer_dirty_rebuild: bool,
     ) {
-        let recent_limit = RECENT_LOG_COUNT.min(self.logs.max_lines);
-        apply_recent_log_delta(&self.recent_logs_model, delta, recent_limit);
-
         let state = ui.global::<AppState>();
         state.set_log_total_count(self.logs.len() as i32);
         state.set_log_error_count(self.logs.error_count() as i32);
@@ -6861,7 +6656,7 @@ impl AppController {
     fn rebuild_all_logs_model(&mut self, ui: &AppWindow) {
         let filtered = self
             .logs
-            .collect_filtered_rows(self.log_filter_index, self.log_newest_first);
+            .collect_rows(self.log_filter_index, self.log_newest_first);
         let shown_count = filtered.len() as i32;
         self.all_logs_model.set_vec(filtered);
         self.all_logs_model_dirty = false;
@@ -6873,23 +6668,7 @@ impl AppController {
     }
 
     fn sync_log_models(&mut self, ui: &AppWindow) {
-        let (filtered, recent) = self.logs.collect_rows(
-            self.log_filter_index,
-            self.log_newest_first,
-            RECENT_LOG_COUNT,
-        );
-        let shown_count = filtered.len() as i32;
-        let total_count = self.logs.len() as i32;
-        let error_count = self.logs.error_count() as i32;
-
-        self.all_logs_model.set_vec(filtered);
-        self.all_logs_model_dirty = false;
-        self.recent_logs_model.set_vec(recent);
-
-        let state = ui.global::<AppState>();
-        state.set_log_total_count(total_count);
-        state.set_log_shown_count(shown_count);
-        state.set_log_error_count(error_count);
+        self.rebuild_all_logs_model(ui);
     }
 }
 
@@ -8998,7 +8777,7 @@ exit /b 0\r\n",
         assert_eq!(buf.error_count(), 2);
 
         // Mode 0: All, oldest-first
-        let (all_oldest, recent) = buf.collect_rows(0, false, RECENT_LOG_COUNT);
+        let all_oldest = buf.collect_rows(0, false);
         assert_eq!(all_oldest.len(), 7);
         assert_eq!(all_oldest[0].text.as_str(), lines[0]);
         assert_eq!(all_oldest[0].level.as_str(), "ui");
@@ -9009,28 +8788,23 @@ exit /b 0\r\n",
         assert_eq!(all_oldest[5].level.as_str(), "info");
         assert_eq!(all_oldest[6].level.as_str(), "ok");
 
-        // Recent is always last RECENT_LOG_COUNT in chronological order
-        assert_eq!(recent.len(), RECENT_LOG_COUNT);
-        assert_eq!(recent[0].text.as_str(), lines[1]);
-        assert_eq!(recent[5].text.as_str(), lines[6]);
-
         // Mode 0: All, newest-first
-        let (all_newest, _) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+        let all_newest = buf.collect_rows(0, true);
         assert_eq!(all_newest[0].text.as_str(), lines[6]);
         assert_eq!(all_newest[6].text.as_str(), lines[0]);
 
         // Mode 1: Warn / Error
-        let (warn_err, _) = buf.collect_rows(1, false, RECENT_LOG_COUNT);
+        let warn_err = buf.collect_rows(1, false);
         let warn_err_texts: Vec<&str> = warn_err.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(warn_err_texts, vec![lines[1], lines[2], lines[4]]);
 
         // Mode 2: UI & Config
-        let (ui_cfg, _) = buf.collect_rows(2, false, RECENT_LOG_COUNT);
+        let ui_cfg = buf.collect_rows(2, false);
         let ui_cfg_texts: Vec<&str> = ui_cfg.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(ui_cfg_texts, vec![lines[0], lines[2], lines[6]]);
 
         // Mode 3: Backend CLI
-        let (backend_only, _) = buf.collect_rows(3, false, RECENT_LOG_COUNT);
+        let backend_only = buf.collect_rows(3, false);
         let backend_texts: Vec<&str> = backend_only.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(backend_texts, vec![lines[1], lines[3], lines[4], lines[5]]);
     }
@@ -9039,7 +8813,6 @@ exit /b 0\r\n",
     fn burst_drain_performs_single_sync_and_linear_work() {
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let all_model = Rc::new(VecModel::<LogRow>::default());
-        let recent_model = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
 
         // Simulate one poll_events drain pass of 600 distinct lines
@@ -9054,9 +8827,8 @@ exit /b 0\r\n",
             logs_dirty |= buf.append_at(line, t0, fixed_ts).is_some();
         }
         if logs_dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             all_model.set_vec(filtered);
-            recent_model.set_vec(recent);
             sync_calls += 1;
         }
 
@@ -9064,14 +8836,8 @@ exit /b 0\r\n",
         assert_eq!(buf.len(), MAX_LOG_LINES);
         assert_eq!(buf.error_count(), MAX_LOG_LINES / 10);
         assert_eq!(all_model.row_count(), MAX_LOG_LINES);
-        assert_eq!(recent_model.row_count(), RECENT_LOG_COUNT);
         assert!(all_model
             .row_data(0)
-            .unwrap()
-            .text
-            .contains("burst line 599"));
-        assert!(recent_model
-            .row_data(RECENT_LOG_COUNT - 1)
             .unwrap()
             .text
             .contains("burst line 599"));
@@ -9109,7 +8875,6 @@ exit /b 0\r\n",
         let before_start = Instant::now();
         let mut naive_logs: Vec<String> = Vec::new();
         let mut naive_all = ModelRc::new(VecModel::<LogRow>::default());
-        let mut naive_recent = ModelRc::new(VecModel::<LogRow>::default());
         let mut naive_errors = 0i32;
         for line in &lines {
             naive_logs.push(format!("[12:00:00] {line}"));
@@ -9137,10 +8902,7 @@ exit /b 0\r\n",
                 .count() as i32;
             let mut filtered: Vec<LogRow> = naive_logs.iter().map(to_row).collect();
             filtered.reverse();
-            let start = naive_logs.len().saturating_sub(RECENT_LOG_COUNT);
-            let recent: Vec<LogRow> = naive_logs[start..].iter().map(to_row).collect();
             naive_all = ModelRc::new(VecModel::from(filtered));
-            naive_recent = ModelRc::new(VecModel::from(recent));
         }
         let before_elapsed = before_start.elapsed();
 
@@ -9148,23 +8910,20 @@ exit /b 0\r\n",
         let after_start = Instant::now();
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let opt_all = Rc::new(VecModel::<LogRow>::default());
-        let opt_recent = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
         let mut dirty = false;
         for line in &lines {
             dirty |= buf.append_at(line.clone(), t0, fixed_ts).is_some();
         }
         if dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             opt_all.set_vec(filtered);
-            opt_recent.set_vec(recent);
         }
         let opt_errors = buf.error_count() as i32;
         let after_elapsed = after_start.elapsed();
 
         assert_eq!(opt_errors, naive_errors);
         assert_eq!(opt_all.row_count(), naive_all.row_count());
-        assert_eq!(opt_recent.row_count(), naive_recent.row_count());
         assert!(
             after_elapsed < before_elapsed,
             "expected batched ring buffer ({after_elapsed:?}) to be faster than naive per-line sync ({before_elapsed:?})"
@@ -9202,19 +8961,16 @@ exit /b 0\r\n",
             _ => format!("plain info {i}"),
         };
 
-        // Test all 4 filter modes x both sort orders x (max_lines < RECENT_LOG_COUNT and > RECENT_LOG_COUNT)
+        // Test all 4 filter modes x both sort orders x small and medium capacities
         for max_lines in [4usize, 12usize] {
-            let recent_limit = RECENT_LOG_COUNT.min(max_lines);
             for filter_index in 0..=3 {
                 for newest_first in [false, true] {
                     let mut buf = LogBuffer::new(max_lines);
                     let all_model = Rc::new(VecModel::<LogRow>::default());
-                    let recent_model = Rc::new(VecModel::<LogRow>::default());
 
                     for i in 0..(max_lines * 3 + 5) {
                         let line = make_line(i);
                         if let Some(delta) = buf.append_at(line.clone(), t0, fixed_ts) {
-                            apply_recent_log_delta(&recent_model, &delta, recent_limit);
                             apply_all_logs_delta(&all_model, &delta, filter_index, newest_first);
                         }
                         // Duplicate within 5s should produce None and leave models untouched
@@ -9222,17 +8978,11 @@ exit /b 0\r\n",
                             .append_at(line, t0 + Duration::from_secs(1), fixed_ts)
                             .is_none());
 
-                        let (expected_all, expected_recent) =
-                            buf.collect_rows(filter_index, newest_first, RECENT_LOG_COUNT);
+                        let expected_all = buf.collect_rows(filter_index, newest_first);
                         assert_eq!(
                             model_rows(&all_model),
                             vec_rows(&expected_all),
                             "all_logs parity mismatch (max_lines={max_lines}, filter={filter_index}, newest_first={newest_first}, step={i})"
-                        );
-                        assert_eq!(
-                            model_rows(&recent_model),
-                            vec_rows(&expected_recent),
-                            "recent_logs parity mismatch (max_lines={max_lines}, filter={filter_index}, newest_first={newest_first}, step={i})"
                         );
                     }
                 }
@@ -9242,17 +8992,14 @@ exit /b 0\r\n",
         // Verify MAX_LOG_LINES eviction parity at full capacity
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let all_model = Rc::new(VecModel::<LogRow>::default());
-        let recent_model = Rc::new(VecModel::<LogRow>::default());
         for i in 0..(MAX_LOG_LINES + 40) {
             let delta = buf
                 .append_at(make_line(i), t0, fixed_ts)
                 .expect("distinct line should append");
-            apply_recent_log_delta(&recent_model, &delta, RECENT_LOG_COUNT.min(MAX_LOG_LINES));
             apply_all_logs_delta(&all_model, &delta, 1, true);
         }
-        let (expected_all, expected_recent) = buf.collect_rows(1, true, RECENT_LOG_COUNT);
+        let expected_all = buf.collect_rows(1, true);
         assert_eq!(model_rows(&all_model), vec_rows(&expected_all));
-        assert_eq!(model_rows(&recent_model), vec_rows(&expected_recent));
     }
 
     #[test]
@@ -9274,7 +9021,6 @@ exit /b 0\r\n",
                 c.sync_log_models(&ui);
                 assert!(!c.all_logs_model_dirty);
                 assert_eq!(c.all_logs_model.row_count(), 0);
-                assert_eq!(c.recent_logs_model.row_count(), 0);
 
                 // Push 8 lines while LogsTab is hidden (mixing push_log, push_ui_log, and poll_events)
                 for i in 0..4 {
@@ -9288,10 +9034,9 @@ exit /b 0\r\n",
                 }
                 c.poll_events(&ui);
 
-                // all_logs_model MUST remain untouched while hidden, but dirty flag, recent_logs_model, and counts update
+                // all_logs_model MUST remain untouched while hidden, but dirty flag and counts update
                 assert!(c.all_logs_model_dirty);
                 assert_eq!(c.all_logs_model.row_count(), 0);
-                assert_eq!(c.recent_logs_model.row_count(), RECENT_LOG_COUNT);
                 assert_eq!(state.get_log_total_count(), 8);
                 assert_eq!(state.get_log_error_count(), 1);
             }
@@ -9302,11 +9047,8 @@ exit /b 0\r\n",
             {
                 let c = ctrl.borrow();
                 assert!(!c.all_logs_model_dirty);
-                let (expected_all, expected_recent) =
-                    c.logs
-                        .collect_rows(c.log_filter_index, c.log_newest_first, RECENT_LOG_COUNT);
+                let expected_all = c.logs.collect_rows(c.log_filter_index, c.log_newest_first);
                 assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
-                assert_eq!(model_rows(&c.recent_logs_model), vec_rows(&expected_recent));
                 assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
             }
 
@@ -9330,13 +9072,11 @@ exit /b 0\r\n",
                     .contains("active stream err"));
             }
 
-            // Filter change rebuilds all_logs_model without resetting recent_logs_model
-            let recent_before_filter = model_rows(&ctrl.borrow().recent_logs_model);
+            // Filter change rebuilds all_logs_model
             logic.invoke_select_log_filter(1); // Warn / Error only
             {
                 let c = ctrl.borrow();
-                assert_eq!(model_rows(&c.recent_logs_model), recent_before_filter);
-                let expected_filtered = c.logs.collect_filtered_rows(1, c.log_newest_first);
+                let expected_filtered = c.logs.collect_rows(1, c.log_newest_first);
                 assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_filtered));
                 assert_eq!(state.get_log_shown_count(), expected_filtered.len() as i32);
             }
@@ -9351,14 +9091,12 @@ exit /b 0\r\n",
                 assert_eq!(state.get_log_total_count(), 10);
             }
 
-            // Order toggle reverses all_logs_model without touching recent_logs_model
-            let recent_before_toggle = model_rows(&ctrl.borrow().recent_logs_model);
+            // Order toggle reverses all_logs_model
             logic.invoke_toggle_log_order();
             {
                 let c = ctrl.borrow();
                 assert!(!c.log_newest_first);
-                assert_eq!(model_rows(&c.recent_logs_model), recent_before_toggle);
-                let expected_filtered = c.logs.collect_filtered_rows(1, false);
+                let expected_filtered = c.logs.collect_rows(1, false);
                 assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_filtered));
             }
 
@@ -9383,9 +9121,7 @@ exit /b 0\r\n",
             {
                 let c = ctrl.borrow();
                 assert!(!c.all_logs_model_dirty);
-                let expected_all = c
-                    .logs
-                    .collect_filtered_rows(c.log_filter_index, c.log_newest_first);
+                let expected_all = c.logs.collect_rows(c.log_filter_index, c.log_newest_first);
                 assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
                 assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
             }
@@ -9411,9 +9147,7 @@ exit /b 0\r\n",
                 }
                 c.poll_events(&ui);
                 assert!(!c.all_logs_model_dirty);
-                let expected_all = c
-                    .logs
-                    .collect_filtered_rows(c.log_filter_index, c.log_newest_first);
+                let expected_all = c.logs.collect_rows(c.log_filter_index, c.log_newest_first);
                 assert_eq!(model_rows(&c.all_logs_model), vec_rows(&expected_all));
                 assert_eq!(state.get_log_shown_count(), expected_all.len() as i32);
             }
@@ -9439,51 +9173,42 @@ exit /b 0\r\n",
         let before_start = Instant::now();
         let mut before_buf = LogBuffer::new(MAX_LOG_LINES);
         let before_all = Rc::new(VecModel::<LogRow>::default());
-        let before_recent = Rc::new(VecModel::<LogRow>::default());
         for line in &lines {
             if before_buf.append_at(line.clone(), t0, fixed_ts).is_some() {
-                let (filtered, recent) = before_buf.collect_rows(0, true, RECENT_LOG_COUNT);
+                let filtered = before_buf.collect_rows(0, true);
                 before_all.set_vec(filtered);
-                before_recent.set_vec(recent);
             }
         }
         let before_elapsed = before_start.elapsed();
 
-        // After (hidden LogsTab): incremental recent_logs_model + dirty flag, then single lazy sync on tab open
+        // After (hidden LogsTab): dirty flag only while hidden, then single lazy sync on tab open
         let hidden_start = Instant::now();
         let mut hidden_buf = LogBuffer::new(MAX_LOG_LINES);
         let hidden_all = Rc::new(VecModel::<LogRow>::default());
-        let hidden_recent = Rc::new(VecModel::<LogRow>::default());
         let mut hidden_dirty = false;
-        let recent_limit = RECENT_LOG_COUNT.min(MAX_LOG_LINES);
         for line in &lines {
-            if let Some(delta) = hidden_buf.append_at(line.clone(), t0, fixed_ts) {
-                apply_recent_log_delta(&hidden_recent, &delta, recent_limit);
+            if hidden_buf.append_at(line.clone(), t0, fixed_ts).is_some() {
                 hidden_dirty = true;
             }
         }
         if hidden_dirty {
-            hidden_all.set_vec(hidden_buf.collect_filtered_rows(0, true));
+            hidden_all.set_vec(hidden_buf.collect_rows(0, true));
         }
         let hidden_elapsed = hidden_start.elapsed();
 
-        // After (active LogsTab): incremental recent_logs_model + incremental all_logs_model on every wakeup
+        // After (active LogsTab): incremental all_logs_model update on every wakeup
         let active_start = Instant::now();
         let mut active_buf = LogBuffer::new(MAX_LOG_LINES);
         let active_all = Rc::new(VecModel::<LogRow>::default());
-        let active_recent = Rc::new(VecModel::<LogRow>::default());
         for line in &lines {
             if let Some(delta) = active_buf.append_at(line.clone(), t0, fixed_ts) {
-                apply_recent_log_delta(&active_recent, &delta, recent_limit);
                 apply_all_logs_delta(&active_all, &delta, 0, true);
             }
         }
         let active_elapsed = active_start.elapsed();
 
         assert_eq!(model_rows(&hidden_all), model_rows(&before_all));
-        assert_eq!(model_rows(&hidden_recent), model_rows(&before_recent));
         assert_eq!(model_rows(&active_all), model_rows(&before_all));
-        assert_eq!(model_rows(&active_recent), model_rows(&before_recent));
         assert!(
             hidden_elapsed < before_elapsed,
             "expected hidden LogsTab lazy sync ({hidden_elapsed:?}) to be faster than full set_vec rebuilds ({before_elapsed:?})"
@@ -10286,7 +10011,7 @@ exit /b 0\r\n",
             state.set_gcp_disk_gb("90".into());
             state.set_gcp_games_disk_gb("250".into());
             state.set_gcp_disk_type_index(1); // pd-ssd
-            ctrl.save_gcp_settings(&ui);
+            ctrl.save_all_settings_with_refresh(&ui, false);
             assert_eq!(
                 ctrl.config.get("GCP_DISK_GB").map(String::as_str),
                 Some("90")
@@ -10303,7 +10028,7 @@ exit /b 0\r\n",
             ctrl.saving_config_count = 0;
             state.set_aws_disk_gb("150".into());
             state.set_aws_disk_type_index(2); // io2
-            ctrl.save_aws_settings(&ui);
+            ctrl.save_all_settings_with_refresh(&ui, false);
             assert_eq!(
                 ctrl.config.get("AWS_DISK_GB").map(String::as_str),
                 Some("150")
@@ -10558,5 +10283,77 @@ exit /b 0\r\n",
                 "Running Arm GCP Daily Stop..."
             );
         });
+    }
+
+    #[test]
+    fn build_active_vm_rows_maps_gcp_and_aws_providers() {
+        let mut ctrl = new_test_controller();
+        ctrl.provider = Provider::Gcp;
+        ctrl.selected_vm_name = Some("rig-2".into());
+        let gcp_vms = vec![
+            CloudVmInfo {
+                name: "rig-1".into(),
+                zone: "asia-southeast1-a".into(),
+                status: "running".into(),
+                machine_type: "n1-standard-4".into(),
+                gpu_type: "nvidia-tesla-t4".into(),
+                external_ip: "34.1.2.3".into(),
+                spot: true,
+                ..Default::default()
+            },
+            CloudVmInfo {
+                name: "rig-2".into(),
+                zone: "asia-southeast1-b".into(),
+                status: "TERMINATED".into(),
+                machine_type: "g2-standard-4".into(),
+                spot: false,
+                ..Default::default()
+            },
+        ];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&gcp_vms, "n1-standard-4");
+        assert_eq!((running, sel_idx), (1, 2));
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0].as_str(), "Configured VM (n1-standard-4)");
+        assert_eq!(opts[1].as_str(), "rig-1 (n1-standard-4 · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "asia-southeast1-a");
+        assert_eq!(rows[0].instance_id.as_str(), "");
+        assert_eq!(
+            rows[0].machine_type.as_str(),
+            "n1-standard-4 · nvidia-tesla-t4"
+        );
+        assert!(
+            rows[0].running && !rows[0].selected && rows[0].hourly_rate.as_str().ends_with(" Spot")
+        );
+        assert_eq!(rows[1].machine_type.as_str(), "g2-standard-4");
+        assert!(
+            !rows[1].running
+                && rows[1].selected
+                && rows[1].hourly_rate.as_str().ends_with(" On-Demand")
+        );
+
+        ctrl.provider = Provider::Aws;
+        ctrl.selected_vm_name = Some("aws-rig".into());
+        ctrl.config.insert("AWS_REGION".into(), "us-west-2".into());
+        let aws_vms = vec![CloudVmInfo {
+            name: "aws-rig".into(),
+            instance_id: "i-0abc123".into(),
+            status: "running".into(),
+            machine_type: "g4dn.xlarge".into(),
+            gpu_type: "ignored-on-aws".into(),
+            external_ip: "54.1.2.3".into(),
+            spot: true,
+            ..Default::default()
+        }];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!((running, sel_idx), (1, 1));
+        assert_eq!(opts[1].as_str(), "aws-rig (g4dn.xlarge · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "us-west-2");
+        assert_eq!(rows[0].instance_id.as_str(), "i-0abc123");
+        assert_eq!(rows[0].machine_type.as_str(), "g4dn.xlarge");
+        assert!(rows[0].running && rows[0].selected);
+
+        ctrl.config.remove("AWS_REGION");
+        let (_, _, _, fallback_rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!(fallback_rows[0].location.as_str(), "ap-southeast-1");
     }
 }

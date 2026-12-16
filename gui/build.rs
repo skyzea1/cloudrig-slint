@@ -267,7 +267,7 @@ fn main() {
         if let Ok(out_dir) = std::env::var("OUT_DIR") {
             let ico_path = PathBuf::from(out_dir).join("cloudrig.ico");
             win_icon::write_ico(&ico_path);
-            let mut res = winres::WindowsResource::new();
+            let mut res = winresource::WindowsResource::new();
             if let Some(p) = ico_path.to_str() {
                 res.set_icon(p);
             }
@@ -277,7 +277,7 @@ fn main() {
                 "CloudRig — Native Windows GCP & AWS Spot Cloud Gaming (Slint)",
             );
             if let Err(e) = res.compile() {
-                println!("cargo:warning=winres icon embed skipped: {e}");
+                println!("cargo:warning=winresource icon embed skipped: {e}");
             }
         }
     }
