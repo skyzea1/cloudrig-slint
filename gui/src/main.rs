@@ -5,6 +5,7 @@ mod controller;
 mod regions;
 mod settings;
 mod state;
+mod sysbin;
 mod updater;
 mod validation;
 
