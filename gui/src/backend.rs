@@ -1361,6 +1361,71 @@ enum JsonFetchErrorPolicy {
     Silent,
 }
 
+enum JsonFetchFailure {
+    Parse(serde_json::Error),
+    Command(String),
+}
+
+impl JsonFetchFailure {
+    fn format_typed(&self, parse_prefix: &str) -> String {
+        match self {
+            Self::Parse(e) => format!("{parse_prefix}: {e}"),
+            Self::Command(e) => clean_log_message(e),
+        }
+    }
+}
+
+impl JsonFetchErrorPolicy {
+    fn into_event(self, failure: JsonFetchFailure) -> Option<BackendEvent> {
+        match self {
+            Self::Error {
+                parse_prefix,
+                cmd_prefix,
+            } => {
+                let line = match failure {
+                    JsonFetchFailure::Parse(e) => format!("[ERROR] [BACKEND] {parse_prefix}: {e}"),
+                    JsonFetchFailure::Command(e) => format!("[ERROR] [BACKEND] {cmd_prefix}: {e}"),
+                };
+                Some(BackendEvent::LogLine(line))
+            }
+            Self::Status {
+                provider,
+                generation,
+            } => Some(BackendEvent::StatusError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse status JSON"),
+            }),
+            Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse GCP discovery JSON"),
+            }),
+            Self::AwsDiscover { generation } => Some(BackendEvent::AwsDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse AWS discovery JSON"),
+            }),
+            Self::Quota {
+                provider,
+                generation,
+            } => Some(BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse quota JSON"),
+            }),
+            Self::AwsSpend => Some(BackendEvent::AwsSpendError(
+                failure.format_typed("Could not parse AWS spend JSON"),
+            )),
+            Self::Bootstrap => Some(BackendEvent::BootstrapError(
+                failure.format_typed("Could not parse bootstrap status"),
+            )),
+            Self::Latency => Some(BackendEvent::LatencyError(
+                failure.format_typed("Could not parse latency JSON"),
+            )),
+            Self::Silent => None,
+        }
+    }
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
     result: Result<String, String>,
@@ -1370,116 +1435,18 @@ fn dispatch_json_result<T, F>(
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent,
 {
-    match result {
+    let failure = match result {
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _ = tx.send(on_ok(parsed));
+                return;
             }
-            Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse status JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: format!("Could not parse GCP discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: format!("Could not parse AWS discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse quota JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(format!(
-                        "Could not parse latency JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            },
+            Err(e) => JsonFetchFailure::Parse(e),
         },
-        Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
-                )));
-            }
-            JsonFetchErrorPolicy::Status {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::StatusError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                let _ = tx.send(BackendEvent::GcpDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                let _ = tx.send(BackendEvent::AwsDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Bootstrap => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Latency => {
-                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Silent => {}
-        },
+        Err(e) => JsonFetchFailure::Command(e),
+    };
+    if let Some(event) = error_policy.into_event(failure) {
+        let _ = tx.send(event);
     }
 }
 

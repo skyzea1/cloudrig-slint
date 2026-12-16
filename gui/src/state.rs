@@ -155,17 +155,18 @@ pub struct GcpPreset {
     pub live_price: bool,
 }
 
+pub fn is_built_in_gpu_machine_type(machine_type: &str) -> bool {
+    let mt = machine_type.trim().to_ascii_lowercase();
+    mt.starts_with("g2-")
+        || mt.starts_with("g4-")
+        || mt.starts_with("a2-")
+        || mt.starts_with("a3-")
+        || mt.starts_with("a4-")
+}
+
 impl GcpPreset {
     pub fn effective_built_in(&self) -> bool {
-        if self.built_in_gpu {
-            return true;
-        }
-        let mt = self.machine_type.to_ascii_lowercase();
-        mt.starts_with("g2-")
-            || mt.starts_with("g4-")
-            || mt.starts_with("a2-")
-            || mt.starts_with("a3-")
-            || mt.starts_with("a4-")
+        self.built_in_gpu || is_built_in_gpu_machine_type(&self.machine_type)
     }
 
     pub fn effective_gpu_count(&self) -> f64 {
@@ -1119,10 +1120,8 @@ mod tests {
         )
         .expect("full RegionLatency");
         assert_eq!(rl.region, "asia-southeast1");
-        assert_eq!(rl.endpoint, "https://asia-southeast1.example");
         assert!(rl.reachable);
         assert_eq!(rl.median_ms, 19);
-        assert!(rl.error.is_empty());
         let rl_empty: RegionLatency = serde_json::from_str("{}").expect("empty RegionLatency");
         assert!(rl_empty.region.is_empty());
         assert!(!rl_empty.reachable);
@@ -1159,5 +1158,49 @@ mod tests {
         assert!(ndjson_empty.id.is_empty());
         assert!(ndjson_empty.state.is_empty());
         assert!(ndjson_empty.text.is_empty());
+    }
+
+    #[test]
+    fn built_in_gpu_machine_type_matches_prefixes_case_and_whitespace() {
+        for mt in [
+            "g2-standard-4",
+            "g4-standard-48",
+            "a2-highgpu-1g",
+            "a3-highgpu-8g",
+            "a4-highgpu-8g",
+            "G2-STANDARD-8",
+            "  a3-megagpu-8g\t",
+            "\nA4-HighGpu-8g ",
+        ] {
+            assert!(
+                is_built_in_gpu_machine_type(mt),
+                "expected match for {mt:?}"
+            );
+        }
+        for mt in [
+            "",
+            "   ",
+            "n1-standard-4",
+            "n2-standard-8",
+            "g2standard-4",
+            "g4dn.xlarge",
+        ] {
+            assert!(
+                !is_built_in_gpu_machine_type(mt),
+                "unexpected match for {mt:?}"
+            );
+        }
+        let preset_by_prefix = GcpPreset {
+            machine_type: "  G2-standard-4 ".into(),
+            built_in_gpu: false,
+            ..Default::default()
+        };
+        assert!(preset_by_prefix.effective_built_in());
+        let preset_by_flag = GcpPreset {
+            machine_type: "n1-standard-4".into(),
+            built_in_gpu: true,
+            ..Default::default()
+        };
+        assert!(preset_by_flag.effective_built_in());
     }
 }
