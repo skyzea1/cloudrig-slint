@@ -635,3 +635,539 @@ func TestCheckDeps(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildMoonlightArgs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("resolutions emit --resolution WxH and never legacy flags", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			res         string
+			wantResFlag bool
+			wantResVal  string
+		}{
+			{name: "720p", res: "1280x720", wantResFlag: true, wantResVal: "1280x720"},
+			{name: "1080p", res: "1920x1080", wantResFlag: true, wantResVal: "1920x1080"},
+			{name: "1440p", res: "2560x1440", wantResFlag: true, wantResVal: "2560x1440"},
+			{name: "4k", res: "3840x2160", wantResFlag: true, wantResVal: "3840x2160"},
+			{name: "ultrawide", res: "3440x1440", wantResFlag: true, wantResVal: "3440x1440"},
+			{name: "uppercase X", res: " 2560X1600 ", wantResFlag: true, wantResVal: "2560x1600"},
+			{name: "auto ignored", res: "auto", wantResFlag: false},
+			{name: "malformed ignored", res: "1920x1080;id", wantResFlag: false},
+			{name: "empty ignored", res: "", wantResFlag: false},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				args := buildMoonlightArgs("100.64.0.10", LaunchOptions{Resolution: tc.res})
+				for _, legacy := range []string{"--720", "--1080", "--1440", "--4k"} {
+					if slices.Contains(args, legacy) {
+						t.Errorf("unexpected legacy flag %s in %v", legacy, args)
+					}
+				}
+				idx := slices.Index(args, "--resolution")
+				if tc.wantResFlag {
+					if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.wantResVal {
+						t.Fatalf("got args %v, want --resolution %s", args, tc.wantResVal)
+					}
+				} else if idx != -1 {
+					t.Fatalf("expected no --resolution flag, got %v", args)
+				}
+			})
+		}
+	})
+
+	t.Run("display modes", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			input string
+			want  string
+		}{
+			{"fullscreen", "fullscreen"},
+			{"borderless", "borderless"},
+			{"windowed", "windowed"},
+			{"Borderless", "borderless"},
+			{"invalid", ""},
+			{"", ""},
+		}
+		for _, tc := range cases {
+			args := buildMoonlightArgs("100.64.0.10", LaunchOptions{DisplayMode: tc.input})
+			idx := slices.Index(args, "--display-mode")
+			if tc.want == "" {
+				if idx != -1 {
+					t.Errorf("DisplayMode=%q: unexpected --display-mode in %v", tc.input, args)
+				}
+			} else if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
+				t.Errorf("DisplayMode=%q: got %v, want --display-mode %s", tc.input, args, tc.want)
+			}
+		}
+	})
+
+	t.Run("video codecs", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			input string
+			want  string
+		}{
+			{"auto", "auto"},
+			{"AUTO", "auto"},
+			{"H.264", "H.264"},
+			{"h264", "H.264"},
+			{"HEVC", "HEVC"},
+			{"H.265", "HEVC"},
+			{"h265", "HEVC"},
+			{"AV1", "AV1"},
+			{"av1", "AV1"},
+			{"vp9", ""},
+			{"", ""},
+		}
+		for _, tc := range cases {
+			args := buildMoonlightArgs("100.64.0.10", LaunchOptions{VideoCodec: tc.input})
+			idx := slices.Index(args, "--video-codec")
+			if tc.want == "" {
+				if idx != -1 {
+					t.Errorf("VideoCodec=%q: unexpected --video-codec in %v", tc.input, args)
+				}
+			} else if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
+				t.Errorf("VideoCodec=%q: got %v, want --video-codec %s", tc.input, args, tc.want)
+			}
+		}
+	})
+
+	t.Run("fps bitrate and performance overlay", func(t *testing.T) {
+		t.Parallel()
+		full := buildMoonlightArgs("100.64.0.10", LaunchOptions{
+			Resolution:  "2560x1440",
+			FPS:         120,
+			BitrateKbps: 35000,
+			DisplayMode: "fullscreen",
+			VideoCodec:  "AV1",
+			PerfOverlay: true,
+		})
+		want := []string{
+			"stream", "100.64.0.10", "Desktop",
+			"--capture-system-keys", "always",
+			"--fps", "120",
+			"--bitrate", "35000",
+			"--resolution", "2560x1440",
+			"--display-mode", "fullscreen",
+			"--video-codec", "AV1",
+			"--performance-overlay",
+		}
+		if !slices.Equal(full, want) {
+			t.Fatalf("got %v, want %v", full, want)
+		}
+
+		minimal := buildMoonlightArgs("100.64.0.10", LaunchOptions{FPS: 0, BitrateKbps: -1, PerfOverlay: false})
+		wantMinimal := []string{"stream", "100.64.0.10", "Desktop", "--capture-system-keys", "always"}
+		if !slices.Equal(minimal, wantMinimal) {
+			t.Fatalf("got %v, want %v", minimal, wantMinimal)
+		}
+	})
+}
+
+func TestMoonlightExitErrorMethods(t *testing.T) {
+	t.Parallel()
+
+	baseErr := errors.New("exit status 2")
+	normal := &MoonlightExitError{Err: baseErr, Cancelled: false}
+	if !strings.Contains(normal.Error(), "moonlight exited with error") || !strings.Contains(normal.Error(), "exit status 2") {
+		t.Fatalf("unexpected Error() for non-cancelled exit: %q", normal.Error())
+	}
+	if !errors.Is(normal, baseErr) {
+		t.Fatalf("expected Unwrap() to match baseErr")
+	}
+
+	cancelled := &MoonlightExitError{Err: context.Canceled, Cancelled: true}
+	if !strings.Contains(cancelled.Error(), "moonlight cancelled") {
+		t.Fatalf("unexpected Error() for cancelled exit: %q", cancelled.Error())
+	}
+	if !errors.Is(cancelled, context.Canceled) {
+		t.Fatalf("expected Unwrap() to match context.Canceled")
+	}
+}
+
+func TestStreamRuntimeResolveTailscaleIP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects invalid host without invoking binary", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		rt := streamRuntime{
+			resolveTool: func(name string) string {
+				called = true
+				return "/mock/tailscale"
+			},
+			commandOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				called = true
+				return []byte("100.64.0.1\n"), nil
+			},
+		}
+		if got := rt.resolveTailscaleIP(context.Background(), "--help"); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+		if called {
+			t.Fatal("expected invalid host to be rejected before tool lookup")
+		}
+	})
+
+	t.Run("returns empty when tailscale binary missing", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return "" },
+			commandOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				t.Fatal("commandOutput should not be called when binary is missing")
+				return nil, nil
+			},
+		}
+		if got := rt.resolveTailscaleIP(context.Background(), "cloudrig-box"); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("returns empty on command error", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return "/mock/tailscale" },
+			commandOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				return nil, errors.New("peer not found")
+			},
+		}
+		if got := rt.resolveTailscaleIP(context.Background(), "cloudrig-box"); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("passes option delimiter and trims IP", func(t *testing.T) {
+		t.Parallel()
+		var gotBin string
+		var gotArgs []string
+		rt := streamRuntime{
+			resolveTool: func(name string) string {
+				if name != "tailscale" {
+					t.Errorf("resolveTool(%q), want tailscale", name)
+				}
+				return "/mock/tailscale"
+			},
+			commandOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				gotBin = bin
+				gotArgs = slices.Clone(args)
+				return []byte("  100.64.0.42\r\n"), nil
+			},
+		}
+		got := rt.resolveTailscaleIP(context.Background(), "  cloudrig-box  ")
+		if got != "100.64.0.42" {
+			t.Fatalf("got %q, want 100.64.0.42", got)
+		}
+		if gotBin != "/mock/tailscale" {
+			t.Fatalf("bin = %q, want /mock/tailscale", gotBin)
+		}
+		wantArgs := []string{"ip", "-4", "--", "cloudrig-box"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+		}
+	})
+}
+
+func TestStreamRuntimeLaunchMoonlightWithContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects invalid host", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			findMoonlight: func() string {
+				t.Fatal("findMoonlight should not be called for invalid host")
+				return ""
+			},
+		}
+		err := rt.launchMoonlightWithContext(context.Background(), LaunchOptions{Host: "--help"})
+		if err == nil || !strings.Contains(err.Error(), "invalid Moonlight target host") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("WaitForExit false starts detached process", func(t *testing.T) {
+		t.Parallel()
+		var gotBin string
+		var gotArgs []string
+		rt := streamRuntime{
+			findMoonlight: func() string { return "/mock/moonlight" },
+			startDetached: func(bin string, args ...string) error {
+				gotBin = bin
+				gotArgs = slices.Clone(args)
+				return nil
+			},
+			startAndWait: func(ctx context.Context, bin string, args ...string) (func() error, error) {
+				t.Fatal("startAndWait should not be called when WaitForExit is false")
+				return nil, nil
+			},
+		}
+		err := rt.launchMoonlightWithContext(context.Background(), LaunchOptions{
+			Host:        "100.64.0.42",
+			Resolution:  "1920x1080",
+			FPS:         60,
+			PerfOverlay: true,
+			WaitForExit: false,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if gotBin != "/mock/moonlight" {
+			t.Fatalf("bin = %q, want /mock/moonlight", gotBin)
+		}
+		if !slices.Contains(gotArgs, "--performance-overlay") || !slices.Contains(gotArgs, "1920x1080") {
+			t.Fatalf("unexpected args: %v", gotArgs)
+		}
+	})
+
+	t.Run("WaitForExit false propagates start error", func(t *testing.T) {
+		t.Parallel()
+		startErr := errors.New("permission denied")
+		rt := streamRuntime{
+			findMoonlight: func() string { return "/mock/moonlight" },
+			startDetached: func(bin string, args ...string) error { return startErr },
+		}
+		err := rt.launchMoonlightWithContext(context.Background(), LaunchOptions{
+			Host:        "100.64.0.42",
+			WaitForExit: false,
+		})
+		if !errors.Is(err, startErr) {
+			t.Fatalf("got %v, want %v", err, startErr)
+		}
+	})
+
+	t.Run("WaitForExit true start failure returns plain error", func(t *testing.T) {
+		t.Parallel()
+		startErr := errors.New("exec format error")
+		rt := streamRuntime{
+			findMoonlight: func() string { return "/mock/moonlight" },
+			startAndWait: func(ctx context.Context, bin string, args ...string) (func() error, error) {
+				return nil, startErr
+			},
+		}
+		err := rt.launchMoonlightWithContext(context.Background(), LaunchOptions{
+			Host:        "100.64.0.42",
+			WaitForExit: true,
+		})
+		if !errors.Is(err, startErr) || !strings.Contains(err.Error(), "start moonlight:") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var exitErr *MoonlightExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("start failure must not be wrapped as *MoonlightExitError: %v", err)
+		}
+	})
+
+	t.Run("WaitForExit true wait failure sets Cancelled from ctx", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		waitErr := errors.New("signal: killed")
+		rt := streamRuntime{
+			findMoonlight: func() string { return "/mock/moonlight" },
+			startAndWait: func(ctx context.Context, bin string, args ...string) (func() error, error) {
+				return func() error {
+					cancel()
+					return waitErr
+				}, nil
+			},
+		}
+		err := rt.launchMoonlightWithContext(ctx, LaunchOptions{
+			Host:        "100.64.0.42",
+			WaitForExit: true,
+		})
+		var exitErr *MoonlightExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("expected *MoonlightExitError, got %T: %v", err, err)
+		}
+		if !exitErr.Cancelled {
+			t.Fatal("expected Cancelled=true when context is cancelled")
+		}
+		if !errors.Is(err, waitErr) {
+			t.Fatalf("expected wrapped waitErr, got %v", err)
+		}
+	})
+}
+
+func TestSummarizeDepFailureStreamRuntime(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		tool string
+		raw  string
+		err  error
+		want string
+	}{
+		{
+			name: "broken python awscli shim",
+			tool: "aws",
+			raw:  "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'\n",
+			err:  errors.New("exit status 1"),
+			want: "Broken Python awscli shim — reinstall AWS CLI v2",
+		},
+		{
+			name: "picks last non-empty line",
+			tool: "gcloud",
+			raw:  "line one\n  fatal: corrupted SDK installation  \n\n",
+			err:  errors.New("exit status 1"),
+			want: "gcloud failed health check: fatal: corrupted SDK installation",
+		},
+		{
+			name: "falls back to error when output empty",
+			tool: "ssh",
+			raw:  "   \n\t\n",
+			err:  errors.New("context deadline exceeded"),
+			want: "ssh failed health check: context deadline exceeded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := summarizeDepFailure(tc.tool, tc.raw, tc.err)
+			if got != tc.want {
+				t.Fatalf("summarizeDepFailure(%q) = %q, want %q", tc.tool, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStreamRuntimeProbeCLI(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing binary", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return "" },
+			combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				t.Fatal("combinedOutput should not be called for missing binary")
+				return nil, nil
+			},
+		}
+		got := rt.probeCLI(context.Background(), "aws", []string{"--version"}, "AWS EC2")
+		if got.Installed || got.Broken || got.Path != "" || got.Name != "aws" || got.Required != "AWS EC2" {
+			t.Fatalf("unexpected DepStatus: %+v", got)
+		}
+	})
+
+	t.Run("installed without version args skips probe", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return "/usr/bin/custom" },
+			combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				t.Fatal("combinedOutput should not be called when versionArgs is empty")
+				return nil, nil
+			},
+		}
+		got := rt.probeCLI(context.Background(), "custom", nil, "Custom tool")
+		if !got.Installed || got.Broken || got.Path != "/usr/bin/custom" {
+			t.Fatalf("unexpected DepStatus: %+v", got)
+		}
+	})
+
+	t.Run("healthy binary passes version check", func(t *testing.T) {
+		t.Parallel()
+		var gotArgs []string
+		var hasDeadline bool
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return "/usr/bin/tailscale" },
+			combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				_, hasDeadline = ctx.Deadline()
+				gotArgs = slices.Clone(args)
+				return []byte("1.80.0\n"), nil
+			},
+		}
+		got := rt.probeCLI(context.Background(), "tailscale", []string{"--version"}, "Tunnel")
+		if !got.Installed || got.Broken || got.Error != "" || got.Path != "/usr/bin/tailscale" {
+			t.Fatalf("unexpected DepStatus: %+v", got)
+		}
+		if !hasDeadline {
+			t.Fatal("expected probeCLI to apply timeout deadline to context")
+		}
+		if !slices.Equal(gotArgs, []string{"--version"}) {
+			t.Fatalf("args = %v, want [--version]", gotArgs)
+		}
+	})
+
+	t.Run("broken binary reports summarized error", func(t *testing.T) {
+		t.Parallel()
+		rt := streamRuntime{
+			resolveTool: func(name string) string { return `C:\Python\Scripts\aws.exe` },
+			combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+				return []byte("ModuleNotFoundError: No module named 'awscli'\n"), errors.New("exit status 1")
+			},
+		}
+		got := rt.probeCLI(context.Background(), "aws", []string{"--version"}, "AWS")
+		if !got.Installed || !got.Broken {
+			t.Fatalf("expected Installed=true Broken=true, got %+v", got)
+		}
+		if !strings.Contains(got.Error, "Broken Python awscli shim") {
+			t.Fatalf("unexpected Error: %q", got.Error)
+		}
+	})
+}
+
+func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
+	t.Parallel()
+
+	rt := streamRuntime{
+		findMoonlight: func() string { return "/opt/moonlight/Moonlight" },
+		resolveTool: func(name string) string {
+			switch name {
+			case "tailscale":
+				return "/usr/bin/tailscale"
+			case "gcloud":
+				return ""
+			case "aws":
+				return "/usr/bin/aws"
+			case "ssh":
+				return "/usr/bin/ssh"
+			default:
+				return ""
+			}
+		},
+		combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			switch bin {
+			case "/usr/bin/tailscale":
+				return []byte("1.80.0"), nil
+			case "/usr/bin/aws":
+				return []byte("ModuleNotFoundError: No module named 'awscli'"), errors.New("exit status 1")
+			case "/usr/bin/ssh":
+				return []byte("OpenSSH_9.9"), nil
+			default:
+				return nil, errors.New("unexpected binary: " + bin)
+			}
+		},
+	}
+
+	// Pass nil context to verify nil-safety as well as concurrent probing.
+	var nilCtx context.Context
+	deps := rt.checkDeps(nilCtx)
+	if len(deps) != 5 {
+		t.Fatalf("len(deps) = %d, want 5", len(deps))
+	}
+
+	wantOrder := []string{"moonlight", "tailscale", "gcloud", "aws", "ssh"}
+	for i, name := range wantOrder {
+		if deps[i].Name != name {
+			t.Errorf("deps[%d].Name = %q, want %q", i, deps[i].Name, name)
+		}
+	}
+	if !deps[0].Installed || deps[0].Broken || deps[0].Path != "/opt/moonlight/Moonlight" {
+		t.Errorf("unexpected moonlight status: %+v", deps[0])
+	}
+	if !deps[1].Installed || deps[1].Broken {
+		t.Errorf("unexpected tailscale status: %+v", deps[1])
+	}
+	if deps[2].Installed || deps[2].Broken {
+		t.Errorf("unexpected gcloud status: %+v", deps[2])
+	}
+	if !deps[3].Installed || !deps[3].Broken || !strings.Contains(deps[3].Error, "Broken Python awscli shim") {
+		t.Errorf("unexpected aws status: %+v", deps[3])
+	}
+	if !deps[4].Installed || deps[4].Broken {
+		t.Errorf("unexpected ssh status: %+v", deps[4])
+	}
+}

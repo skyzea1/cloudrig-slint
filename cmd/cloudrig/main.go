@@ -90,6 +90,8 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		}
 	}
 
+	deps := defaultCLIDeps()
+
 	switch cmd {
 	case "gcp":
 		return gcpHandler(ctx, env, rest, out)
@@ -98,7 +100,7 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "latency":
 		return handleLatency(ctx, env, rest, out)
 	case "own":
-		return handleOwn(ctx, env, rest, out)
+		return handleOwn(ctx, env, rest, out, deps)
 	case "status":
 		if env.Get("CLOUD_PROVIDER") == "aws" {
 			return awsHandler(ctx, env, []string{"status"}, out)
@@ -122,37 +124,15 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		}
 		return gcpHandler(ctx, env, subArgs, out)
 	case "pair":
-		return handlePair(ctx, env, rest, out)
+		return handlePair(ctx, env, rest, out, deps)
 	case "logs", "bootstrap-log":
-		return handleLogs(ctx, env, rest, out)
+		return handleLogs(ctx, env, rest, out, deps)
 	case "ssh":
-		host := resolveActiveHost(ctx, env)
-		if err := stream.OpenSSH(ctx, host); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		return 0
+		return handleSSH(ctx, env, out, deps)
 	case "config":
 		return handleConfig(env, rest, out)
 	case "deps":
-		deps := stream.CheckDeps(ctx)
-		if out.JSON {
-			return printJSONOrFail(out, deps)
-		}
-		for _, d := range deps {
-			mark := "MISSING"
-			note := d.Required
-			if d.Broken {
-				mark = "BROKEN"
-				if d.Error != "" {
-					note = d.Error
-				}
-			} else if d.Installed {
-				mark = "OK"
-			}
-			fmt.Printf("%-10s %-8s %s\n", d.Name, mark, note)
-		}
-		return 0
+		return handleDeps(ctx, out, deps)
 	default:
 		out.Die(fmt.Sprintf("unknown command %q (run `cloudrig help`)", cmd))
 		return 1
@@ -189,10 +169,44 @@ func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bo
 	return config.SanitizeResolution(rawRes, "1920x1080"), fps
 }
 
-func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
+func handleSSH(ctx context.Context, env *config.Env, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
+	host := resolveActiveHost(ctx, env, deps)
+	if err := deps.OpenSSH(ctx, host); err != nil {
+		out.Fail(err)
+		return 1
+	}
+	return 0
+}
+
+func handleDeps(ctx context.Context, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
+	statuses := deps.CheckDeps(ctx)
+	if out.JSON {
+		return printJSONOrFail(out, statuses)
+	}
+	w := stdoutWriter(out)
+	for _, d := range statuses {
+		mark := "MISSING"
+		note := d.Required
+		if d.Broken {
+			mark = "BROKEN"
+			if d.Error != "" {
+				note = d.Error
+			}
+		} else if d.Installed {
+			mark = "OK"
+		}
+		fmt.Fprintf(w, "%-10s %-8s %s\n", d.Name, mark, note)
+	}
+	return 0
+}
+
+func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool, deps cliDeps) error {
+	deps = deps.withDefaults()
 	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
-	res, fps := resolveLaunchDisplay(env, stream.DetectPrimaryDisplay)
-	return stream.LaunchMoonlightWithContext(ctx, stream.LaunchOptions{
+	res, fps := resolveLaunchDisplay(env, deps.DetectPrimaryDisplay)
+	return deps.LaunchMoonlight(ctx, stream.LaunchOptions{
 		Host:        target,
 		Resolution:  res,
 		FPS:         fps,
@@ -204,25 +218,25 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func resolveActiveHost(ctx context.Context, env *config.Env) string {
-	if ip := stream.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
+func resolveActiveHost(ctx context.Context, env *config.Env, deps cliDeps) string {
+	deps = deps.withDefaults()
+	if ip := deps.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
 	}
 	if env.Get("CLOUD_PROVIDER") == "aws" {
-		if st, err := aws.GetStatus(ctx, env); err == nil && st.ExternalIP != "" {
+		if st, err := deps.GetAWSStatus(ctx, env); err == nil && st != nil && st.ExternalIP != "" {
 			return st.ExternalIP
 		}
 		return ""
 	}
-	if c, err := gcp.NewClient(env); err == nil {
-		if st, err := c.GetStatus(ctx, env.Get("GCP_INSTANCE_NAME")); err == nil && st.ExternalIP != "" {
-			return st.ExternalIP
-		}
+	if st, err := deps.GetGCPStatus(ctx, env, env.Get("GCP_INSTANCE_NAME"), ""); err == nil && st != nil && st.ExternalIP != "" {
+		return st.ExternalIP
 	}
 	return ""
 }
 
-func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
@@ -236,7 +250,7 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
 		return 1
 	}
-	resolved := stream.ResolveTailscaleIP(ctx, rawHost)
+	resolved := deps.ResolveTailscaleIP(ctx, rawHost)
 	target := rawHost
 	via := "direct"
 	if resolved != "" {
@@ -258,11 +272,11 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 		if out.JSON {
 			return printJSONOrFail(out, st)
 		}
-		fmt.Printf("Own PC %s -> %s (%s) | $0.00/hr\n", rawHost, target, via)
+		fmt.Fprintf(stdoutWriter(out), "Own PC %s -> %s (%s) | $0.00/hr\n", rawHost, target, via)
 		return 0
 	case "open", "start":
 		out.Step("own-moonlight", fmt.Sprintf("Launching Moonlight -> %s (%s, zero cloud cost)", target, via))
-		if err := launchMoonlightForEnv(ctx, env, target, false); err != nil {
+		if err := launchMoonlightForEnv(ctx, env, target, false, deps); err != nil {
 			out.Fail(err)
 			return 1
 		}
@@ -274,14 +288,15 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	}
 }
 
-func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
 	if len(args) < 1 {
 		out.Die("usage: cloudrig pair <4-digit-PIN>")
 		return 1
 	}
-	host := resolveActiveHost(ctx, env)
+	host := resolveActiveHost(ctx, env, deps)
 	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := stream.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+	if err := deps.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
 		out.Fail(err)
 		return 1
 	}
@@ -458,16 +473,18 @@ func parseTargetFlags(args []string) targetFlags {
 	return f
 }
 
-func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
+	w := stdoutWriter(out)
 	flags := parseTargetFlags(args)
 	osMode := env.Get("VM_OS_MODE")
 	explicitGCP := flags.Name != "" || flags.Zone != ""
 	explicitAWS := flags.InstanceID != ""
 
 	if !explicitGCP && !explicitAWS {
-		tsIP := stream.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		tsIP := deps.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
 		if tsIP != "" {
-			if bs, err := stream.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
+			if bs, err := deps.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
 				if out.JSON {
 					return printJSONOrFail(out, bs)
 				}
@@ -477,9 +494,9 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 				} else if bs.Ready {
 					state = "READY"
 				}
-				fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+				fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 				for _, l := range bs.Lines {
-					fmt.Println(l)
+					fmt.Fprintln(w, l)
 				}
 				return 0
 			}
@@ -488,7 +505,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 
 	// AWS explicit instance target
 	if explicitAWS {
-		st, err := aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
+		st, err := deps.GetAWSStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -497,7 +514,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Die(fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID))
 			return 1
 		}
-		if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+		if consoleRaw, err := deps.GetAWSConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
 			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
 			host := st.ExternalIP
 			if host == "" {
@@ -518,9 +535,9 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			} else if bs.Ready {
 				state = "READY"
 			}
-			fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+			fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 			for _, l := range bs.Lines {
-				fmt.Println(l)
+				fmt.Fprintln(w, l)
 			}
 			return 0
 		}
@@ -529,7 +546,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Die(fmt.Sprintf("AWS instance %q has no public IP yet", flags.InstanceID))
 			return 1
 		}
-		bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
+		bs, err := deps.FetchBootstrapLog(ctx, host, osMode)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -543,28 +560,20 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		} else if bs.Ready {
 			state = "READY"
 		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 		for _, l := range bs.Lines {
-			fmt.Println(l)
+			fmt.Fprintln(w, l)
 		}
 		return 0
 	}
 
 	// Fallback (or explicit GCP target) to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
 	if explicitGCP || env.Get("CLOUD_PROVIDER") != "aws" {
-		c, err := gcp.NewClient(env)
-		if err != nil {
-			out.Fail(err)
-			return 1
-		}
 		name := env.Get("GCP_INSTANCE_NAME")
 		if flags.Name != "" {
 			name = flags.Name
 		}
-		if flags.Zone != "" {
-			c.Zone = flags.Zone
-		}
-		st, err := c.GetStatus(ctx, name)
+		st, err := deps.GetGCPStatus(ctx, env, name, flags.Zone)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -573,7 +582,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Die(fmt.Sprintf("GCP VM %q does not exist yet — create a VM first", name))
 			return 1
 		}
-		serialRaw, err := c.GetSerialPortOutput(ctx, name)
+		serialRaw, err := deps.GetGCPSerialPortOutput(ctx, env, name, flags.Zone)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -594,15 +603,15 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		} else if bs.Ready {
 			state = "READY"
 		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 		for _, l := range bs.Lines {
-			fmt.Println(l)
+			fmt.Fprintln(w, l)
 		}
 		return 0
 	}
 
 	// Fallback to AWS EC2 console output when SSH is unavailable.
-	st, err := aws.GetStatus(ctx, env)
+	st, err := deps.GetAWSStatus(ctx, env)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -611,7 +620,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		out.Die(fmt.Sprintf("AWS VM %q does not exist yet — create a VM first", env.Get("AWS_INSTANCE_NAME")))
 		return 1
 	}
-	if consoleRaw, err := aws.GetConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
+	if consoleRaw, err := deps.GetAWSConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
 		ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
 		host := st.ExternalIP
 		if host == "" {
@@ -632,15 +641,15 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		} else if bs.Ready {
 			state = "READY"
 		}
-		fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+		fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 		for _, l := range bs.Lines {
-			fmt.Println(l)
+			fmt.Fprintln(w, l)
 		}
 		return 0
 	}
 
-	host := resolveActiveHost(ctx, env)
-	bs, err := stream.FetchBootstrapLog(ctx, host, osMode)
+	host := resolveActiveHost(ctx, env, deps)
+	bs, err := deps.FetchBootstrapLog(ctx, host, osMode)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -649,12 +658,14 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		return printJSONOrFail(out, bs)
 	}
 	state := "INSTALLING"
-	if bs.Ready {
+	if bs.Failed {
+		state = "FAILED"
+	} else if bs.Ready {
 		state = "READY"
 	}
-	fmt.Printf("Bootstrap status (%s): %s\n", bs.Host, state)
+	fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 	for _, l := range bs.Lines {
-		fmt.Println(l)
+		fmt.Fprintln(w, l)
 	}
 	return 0
 }
@@ -816,7 +827,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, defaultCLIDeps())
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -929,7 +940,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			}
 			return openWithMoonlight(ctx, env, out, "GCP VM "+targetName, freshIP, startedVM, refreshIP, func(stopCtx context.Context) error {
 				return c.StopInstance(stopCtx, targetName)
-			})
+			}, defaultCLIDeps())
 		}
 		return 0
 	case "stop":
@@ -1284,7 +1295,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP)
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, defaultCLIDeps())
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1422,7 +1433,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return refreshed.ExternalIP, nil
 			}
-			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS)
+			return openWithMoonlight(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopAWS, defaultCLIDeps())
 		}
 		return 0
 	case "stop":
