@@ -5,9 +5,9 @@ use crate::regions::{
 };
 use crate::settings;
 use crate::state::{
-    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo, Currency,
-    DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo,
-    UpdateInfo,
+    self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
+    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
+    SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -26,7 +26,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 600;
-const RECENT_LOG_COUNT: usize = 6;
 const DEFAULT_FX_RATE: f64 = 4.45;
 const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -529,30 +528,12 @@ impl LogBuffer {
         self.entries.iter().map(|entry| entry.text.as_str())
     }
 
-    fn collect_rows(
-        &self,
-        filter_index: i32,
-        newest_first: bool,
-        recent_limit: usize,
-    ) -> (Vec<LogRow>, Vec<LogRow>) {
-        let total = self.entries.len();
-        let recent_start = total.saturating_sub(recent_limit);
-        let mut filtered = Vec::with_capacity(total);
-        let mut recent = Vec::with_capacity(total - recent_start);
+    fn collect_rows(&self, filter_index: i32, newest_first: bool) -> Vec<LogRow> {
+        let mut filtered = Vec::with_capacity(self.entries.len());
 
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let matches_filter = entry.matches_filter(filter_index);
-            let in_recent = idx >= recent_start;
-            if matches_filter || in_recent {
-                let row = entry.to_log_row();
-                if matches_filter && in_recent {
-                    recent.push(row.clone());
-                    filtered.push(row);
-                } else if matches_filter {
-                    filtered.push(row);
-                } else {
-                    recent.push(row);
-                }
+        for entry in &self.entries {
+            if entry.matches_filter(filter_index) {
+                filtered.push(entry.to_log_row());
             }
         }
 
@@ -560,7 +541,7 @@ impl LogBuffer {
             filtered.reverse();
         }
 
-        (filtered, recent)
+        filtered
     }
 }
 
@@ -631,7 +612,6 @@ pub struct AppController {
     logs: LogBuffer,
     cleared_logs_backup: VecDeque<StoredLog>,
     all_logs_model: Rc<VecModel<LogRow>>,
-    recent_logs_model: Rc<VecModel<LogRow>>,
     pending_nav: Option<PendingNav>,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
@@ -708,7 +688,6 @@ impl AppController {
             logs: LogBuffer::new(MAX_LOG_LINES),
             cleared_logs_backup: VecDeque::new(),
             all_logs_model: Rc::new(VecModel::default()),
-            recent_logs_model: Rc::new(VecModel::default()),
             pending_nav: None,
             self_weak: None,
             tx,
@@ -730,7 +709,6 @@ impl AppController {
             ctrl.ui_weak = Some(ui.as_weak());
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
-            state.set_recent_logs(ModelRc::from(Rc::clone(&ctrl.recent_logs_model)));
             state.set_app_version(APP_VERSION.into());
             state.set_backend_ok(ctrl.backend_ok);
             state.set_cloud_synced(ctrl.cloud_synced);
@@ -1445,56 +1423,6 @@ impl AppController {
             logic.on_save_and_create_box(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_and_create_box(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_gcp_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_gcp_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_aws_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_aws_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_windows_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_windows_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_own_pc_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_own_pc_settings(&ui);
-                }
-            });
-        }
-
-        {
-            let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
-            logic.on_save_streaming_settings(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().save_streaming_settings(&ui);
                 }
             });
         }
@@ -2256,10 +2184,6 @@ impl AppController {
                         self.apply_config_entries(&entries);
                     }
                     match section.as_str() {
-                        "gcp" => state.set_gcp_dirty(false),
-                        "aws" => state.set_aws_dirty(false),
-                        "windows" => state.set_windows_dirty(false),
-                        "own" => state.set_own_dirty(false),
                         "streaming" => {
                             state.set_streaming_dirty(false);
                             let saved_ts = self
@@ -3565,7 +3489,7 @@ impl AppController {
                     .unwrap_or("");
                 if mt.is_empty() {
                     "selected GPU machine".to_string()
-                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                } else if state::is_built_in_gpu_machine_type(mt) || gpu.is_empty() {
                     mt.to_string()
                 } else {
                     let short_gpu = gpu
@@ -3780,15 +3704,6 @@ impl AppController {
 
     fn gpu_count_eq(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.001
-    }
-
-    fn is_built_in_gpu_machine(machine_type: &str) -> bool {
-        let mt = machine_type.trim().to_ascii_lowercase();
-        mt.starts_with("g2-")
-            || mt.starts_with("g4-")
-            || mt.starts_with("a2-")
-            || mt.starts_with("a3-")
-            || mt.starts_with("a4-")
     }
 
     fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
@@ -4347,133 +4262,6 @@ impl AppController {
 
         state.set_config_has_errors(!invalid.is_empty());
         invalid
-    }
-
-    fn save_gcp_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let mut invalid = Vec::new();
-        if !state.get_config_gcp_credentials_error().trim().is_empty() {
-            invalid.push("Service Account JSON (Config)".to_string());
-        }
-        let gcp_project_err = validation::validate_gcp_project(&state.get_gcp_project());
-        if gcp_project_err.is_some() {
-            invalid.push("GCP Project ID (Config)".to_string());
-        }
-        state.set_config_gcp_project_error(gcp_project_err.unwrap_or_default().into());
-
-        let gcp_instance_err =
-            validation::validate_gcp_instance_name(&state.get_gcp_instance_name());
-        if gcp_instance_err.is_some() {
-            invalid.push("GCP Instance Name (Config)".to_string());
-        }
-        state.set_config_gcp_instance_name_error(gcp_instance_err.unwrap_or_default().into());
-
-        let gcp_custom_image_err =
-            validation::validate_gcp_custom_image(&state.get_gcp_custom_image());
-        if gcp_custom_image_err.is_some() {
-            invalid.push("Windows Custom Image (Config)".to_string());
-        }
-        state.set_config_gcp_custom_image_error(gcp_custom_image_err.unwrap_or_default().into());
-
-        if !invalid.is_empty() {
-            self.report_invalid_fields(ui, &invalid);
-            return;
-        }
-        let entries = settings::serialize_gcp_settings(&Self::gcp_settings_from_state(&state));
-        self.save_entries(
-            ui,
-            "gcp",
-            "GCP settings",
-            entries,
-            self.provider == Provider::Gcp,
-        );
-    }
-
-    fn save_aws_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let mut invalid = Vec::new();
-        let aws_instance_err =
-            validation::validate_aws_instance_name(&state.get_aws_instance_name());
-        if aws_instance_err.is_some() {
-            invalid.push("EC2 Instance Name (Config)".to_string());
-        }
-        state.set_config_aws_instance_name_error(aws_instance_err.unwrap_or_default().into());
-
-        let aws_custom_ami_err = validation::validate_aws_custom_ami(&state.get_aws_windows_ami());
-        if aws_custom_ami_err.is_some() {
-            invalid.push("Windows Custom AMI (Config)".to_string());
-        }
-        state.set_config_aws_custom_ami_error(aws_custom_ami_err.unwrap_or_default().into());
-
-        if !invalid.is_empty() {
-            self.report_invalid_fields(ui, &invalid);
-            return;
-        }
-        let entries = settings::serialize_aws_settings(&Self::aws_settings_from_state(&state));
-        self.save_entries(
-            ui,
-            "aws",
-            "AWS settings",
-            entries,
-            self.provider == Provider::Aws,
-        );
-    }
-
-    fn save_windows_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let entries =
-            settings::serialize_windows_settings(&Self::windows_settings_from_state(&state));
-        self.save_entries(ui, "windows", "Windows 11 Pro settings", entries, false);
-    }
-
-    fn save_own_pc_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let own_host_err = validation::validate_own_host(&state.get_own_host());
-        state.set_config_own_host_error(own_host_err.clone().unwrap_or_default().into());
-        if own_host_err.is_some() {
-            self.report_invalid_fields(ui, &["Own PC Host / IP (Config)".to_string()]);
-            return;
-        }
-        let entries =
-            settings::serialize_own_pc_settings(&Self::own_pc_settings_from_state(&state));
-        self.save_entries(ui, "own", "Own PC settings", entries, false);
-    }
-
-    fn save_streaming_settings(&mut self, ui: &AppWindow) {
-        let state = ui.global::<AppState>();
-        let mut invalid = Vec::new();
-        let ts_host_err = validation::validate_tailscale_hostname(&state.get_tailscale_hostname());
-        if ts_host_err.is_some() {
-            invalid.push("Tailscale Hostname (Config)".to_string());
-        }
-        state.set_config_tailscale_hostname_error(ts_host_err.unwrap_or_default().into());
-
-        let game_res_err = validation::validate_game_res(&state.get_game_res());
-        if game_res_err.is_some() {
-            invalid.push("Resolution (Config)".to_string());
-        }
-        state.set_config_game_res_error(game_res_err.unwrap_or_default().into());
-
-        let game_fps_err = validation::validate_game_fps(&state.get_game_fps());
-        if game_fps_err.is_some() {
-            invalid.push("Frame Rate (Config)".to_string());
-        }
-        state.set_config_game_fps_error(game_fps_err.unwrap_or_default().into());
-
-        let game_bitrate_err =
-            validation::validate_game_bitrate_kbps(&state.get_game_bitrate_kbps());
-        if game_bitrate_err.is_some() {
-            invalid.push("Bitrate (Config)".to_string());
-        }
-        state.set_config_game_bitrate_error(game_bitrate_err.unwrap_or_default().into());
-
-        if !invalid.is_empty() {
-            self.report_invalid_fields(ui, &invalid);
-            return;
-        }
-        let entries =
-            settings::serialize_streaming_settings(&Self::streaming_settings_from_state(&state));
-        self.save_entries(ui, "streaming", "Streaming settings", entries, false);
     }
 
     fn validate_safety_inputs_with_names(&self, ui: &AppWindow) -> Vec<String> {
@@ -5091,7 +4879,7 @@ impl AppController {
                     .get("GCP_GPU_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("");
-                if Self::is_built_in_gpu_machine(mt) {
+                if state::is_built_in_gpu_machine_type(mt) {
                     self.estimate_vm_hourly_usd(mt, gpu, spot)
                 } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
                     d.presets
@@ -5973,10 +5761,78 @@ impl AppController {
         state.set_spec_stream_text(stream_text.into());
     }
 
+    fn build_active_vm_rows(
+        &self,
+        instances: &[CloudVmInfo],
+        configured_shape: &str,
+    ) -> (i32, i32, Vec<SharedString>, Vec<ActiveVmRow>) {
+        let mut running_count: i32 = 0;
+        let mut selected_est_idx: i32 = 0;
+        let mut est_options: Vec<SharedString> = Vec::with_capacity(instances.len() + 1);
+        est_options.push(format!("Configured VM ({configured_shape})").into());
+        let mut vm_rows: Vec<ActiveVmRow> = Vec::with_capacity(instances.len());
+        let aws_region = self
+            .config
+            .get("AWS_REGION")
+            .map(String::as_str)
+            .unwrap_or("ap-southeast-1");
+
+        for (idx, v) in instances.iter().enumerate() {
+            let running = v.status.eq_ignore_ascii_case("RUNNING");
+            if running {
+                running_count += 1;
+            }
+            let is_selected = self.selected_vm_name.as_deref() == Some(v.name.as_str());
+            if is_selected {
+                selected_est_idx = (idx + 1) as i32;
+            }
+            let (gpu_arg, location, instance_id, machine_type) = match self.provider {
+                Provider::Gcp => {
+                    let shape = if !v.gpu_type.is_empty() {
+                        format!("{} · {}", v.machine_type, v.gpu_type)
+                    } else {
+                        v.machine_type.clone()
+                    };
+                    (
+                        v.gpu_type.as_str(),
+                        v.zone.as_str(),
+                        SharedString::default(),
+                        shape,
+                    )
+                }
+                Provider::Aws => (
+                    "",
+                    aws_region,
+                    SharedString::from(v.instance_id.as_str()),
+                    v.machine_type.clone(),
+                ),
+            };
+            let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, gpu_arg, v.spot);
+            let rate_lbl = format!(
+                "{} {}",
+                self.format_rate(hr_usd),
+                if v.spot { "Spot" } else { "On-Demand" }
+            );
+            let status_upper = v.status.to_ascii_uppercase();
+            est_options.push(format!("{} ({} · {})", v.name, v.machine_type, status_upper).into());
+            vm_rows.push(ActiveVmRow {
+                name: v.name.as_str().into(),
+                location: location.into(),
+                instance_id,
+                machine_type: machine_type.into(),
+                status: status_upper.into(),
+                running,
+                ip: v.external_ip.as_str().into(),
+                hourly_rate: rate_lbl.into(),
+                selected: is_selected,
+            });
+        }
+
+        (running_count, selected_est_idx, est_options, vm_rows)
+    }
+
     fn sync_multi_vm_and_inventory(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let mut vm_rows: Vec<ActiveVmRow> = Vec::new();
-        let mut running_count: i32 = 0;
         let mut res_rows: Vec<ResourceRow> = Vec::new();
 
         let configured_shape = match self.provider {
@@ -5991,81 +5847,26 @@ impl AppController {
                 .cloned()
                 .unwrap_or_else(|| "g4dn.xlarge".into()),
         };
-        let mut est_options: Vec<SharedString> =
-            vec![format!("Configured VM ({configured_shape})").into()];
 
-        // Collect discovered VMs for the active provider
-        let discovered_names: Vec<String> = match self.provider {
-            Provider::Gcp => self
-                .gcp_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-            Provider::Aws => self
-                .aws_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-        };
+        let instances = match self.provider {
+            Provider::Gcp => self.gcp_disc.as_ref().map(|d| d.instances.as_slice()),
+            Provider::Aws => self.aws_disc.as_ref().map(|d| d.instances.as_slice()),
+        }
+        .unwrap_or(&[]);
 
         // Clear stale selection if the VM no longer exists
-        if let Some(sel) = &self.selected_vm_name {
-            if !discovered_names.iter().any(|n| n == sel) {
+        if let Some(sel) = self.selected_vm_name.as_deref() {
+            if !instances.iter().any(|v| v.name == sel) {
                 self.selected_vm_name = None;
             }
         }
 
-        let mut selected_est_idx: i32 = 0;
+        let (running_count, selected_est_idx, est_options, vm_rows) =
+            self.build_active_vm_rows(instances, &configured_shape);
 
         match self.provider {
             Provider::Gcp => {
                 if let Some(disc) = &self.gcp_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let shape = if !v.gpu_type.is_empty() {
-                            format!("{} · {}", v.machine_type, v.gpu_type)
-                        } else {
-                            v.machine_type.clone()
-                        };
-                        let hr_usd =
-                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: v.zone.clone().into(),
-                            instance_id: SharedString::default(),
-                            machine_type: shape.into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let status_lbl = if d.in_use {
                             "Attached"
@@ -6112,51 +5913,6 @@ impl AppController {
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, "", v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: self
-                                .config
-                                .get("AWS_REGION")
-                                .cloned()
-                                .unwrap_or_else(|| "ap-southeast-1".into())
-                                .into(),
-                            instance_id: v.instance_id.clone().into(),
-                            machine_type: v.machine_type.clone().into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let unattached = d.status.eq_ignore_ascii_case("available");
                         res_rows.push(ResourceRow {
@@ -6985,17 +6741,14 @@ impl AppController {
     }
 
     fn sync_log_models(&self, ui: &AppWindow) {
-        let (filtered, recent) = self.logs.collect_rows(
-            self.log_filter_index,
-            self.log_newest_first,
-            RECENT_LOG_COUNT,
-        );
+        let filtered = self
+            .logs
+            .collect_rows(self.log_filter_index, self.log_newest_first);
         let shown_count = filtered.len() as i32;
         let total_count = self.logs.len() as i32;
         let error_count = self.logs.error_count() as i32;
 
         self.all_logs_model.set_vec(filtered);
-        self.recent_logs_model.set_vec(recent);
 
         let state = ui.global::<AppState>();
         state.set_log_total_count(total_count);
@@ -9063,7 +8816,7 @@ exit /b 0\r\n",
         assert_eq!(buf.error_count(), 2);
 
         // Mode 0: All, oldest-first
-        let (all_oldest, recent) = buf.collect_rows(0, false, RECENT_LOG_COUNT);
+        let all_oldest = buf.collect_rows(0, false);
         assert_eq!(all_oldest.len(), 7);
         assert_eq!(all_oldest[0].text.as_str(), lines[0]);
         assert_eq!(all_oldest[0].level.as_str(), "ui");
@@ -9074,28 +8827,23 @@ exit /b 0\r\n",
         assert_eq!(all_oldest[5].level.as_str(), "info");
         assert_eq!(all_oldest[6].level.as_str(), "ok");
 
-        // Recent is always last RECENT_LOG_COUNT in chronological order
-        assert_eq!(recent.len(), RECENT_LOG_COUNT);
-        assert_eq!(recent[0].text.as_str(), lines[1]);
-        assert_eq!(recent[5].text.as_str(), lines[6]);
-
         // Mode 0: All, newest-first
-        let (all_newest, _) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+        let all_newest = buf.collect_rows(0, true);
         assert_eq!(all_newest[0].text.as_str(), lines[6]);
         assert_eq!(all_newest[6].text.as_str(), lines[0]);
 
         // Mode 1: Warn / Error
-        let (warn_err, _) = buf.collect_rows(1, false, RECENT_LOG_COUNT);
+        let warn_err = buf.collect_rows(1, false);
         let warn_err_texts: Vec<&str> = warn_err.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(warn_err_texts, vec![lines[1], lines[2], lines[4]]);
 
         // Mode 2: UI & Config
-        let (ui_cfg, _) = buf.collect_rows(2, false, RECENT_LOG_COUNT);
+        let ui_cfg = buf.collect_rows(2, false);
         let ui_cfg_texts: Vec<&str> = ui_cfg.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(ui_cfg_texts, vec![lines[0], lines[2], lines[6]]);
 
         // Mode 3: Backend CLI
-        let (backend_only, _) = buf.collect_rows(3, false, RECENT_LOG_COUNT);
+        let backend_only = buf.collect_rows(3, false);
         let backend_texts: Vec<&str> = backend_only.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(backend_texts, vec![lines[1], lines[3], lines[4], lines[5]]);
     }
@@ -9104,7 +8852,6 @@ exit /b 0\r\n",
     fn burst_drain_performs_single_sync_and_linear_work() {
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let all_model = Rc::new(VecModel::<LogRow>::default());
-        let recent_model = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
 
         // Simulate one poll_events drain pass of 600 distinct lines
@@ -9119,9 +8866,8 @@ exit /b 0\r\n",
             logs_dirty |= buf.append_at(line, t0, fixed_ts);
         }
         if logs_dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             all_model.set_vec(filtered);
-            recent_model.set_vec(recent);
             sync_calls += 1;
         }
 
@@ -9129,14 +8875,8 @@ exit /b 0\r\n",
         assert_eq!(buf.len(), MAX_LOG_LINES);
         assert_eq!(buf.error_count(), MAX_LOG_LINES / 10);
         assert_eq!(all_model.row_count(), MAX_LOG_LINES);
-        assert_eq!(recent_model.row_count(), RECENT_LOG_COUNT);
         assert!(all_model
             .row_data(0)
-            .unwrap()
-            .text
-            .contains("burst line 599"));
-        assert!(recent_model
-            .row_data(RECENT_LOG_COUNT - 1)
             .unwrap()
             .text
             .contains("burst line 599"));
@@ -9170,7 +8910,6 @@ exit /b 0\r\n",
         let before_start = Instant::now();
         let mut naive_logs: Vec<String> = Vec::new();
         let mut naive_all = ModelRc::new(VecModel::<LogRow>::default());
-        let mut naive_recent = ModelRc::new(VecModel::<LogRow>::default());
         let mut naive_errors = 0i32;
         for line in &lines {
             naive_logs.push(format!("[12:00:00] {line}"));
@@ -9198,10 +8937,7 @@ exit /b 0\r\n",
                 .count() as i32;
             let mut filtered: Vec<LogRow> = naive_logs.iter().map(to_row).collect();
             filtered.reverse();
-            let start = naive_logs.len().saturating_sub(RECENT_LOG_COUNT);
-            let recent: Vec<LogRow> = naive_logs[start..].iter().map(to_row).collect();
             naive_all = ModelRc::new(VecModel::from(filtered));
-            naive_recent = ModelRc::new(VecModel::from(recent));
         }
         let before_elapsed = before_start.elapsed();
 
@@ -9209,23 +8945,20 @@ exit /b 0\r\n",
         let after_start = Instant::now();
         let mut buf = LogBuffer::new(MAX_LOG_LINES);
         let opt_all = Rc::new(VecModel::<LogRow>::default());
-        let opt_recent = Rc::new(VecModel::<LogRow>::default());
         let t0 = Instant::now();
         let mut dirty = false;
         for line in &lines {
             dirty |= buf.append_at(line.clone(), t0, fixed_ts);
         }
         if dirty {
-            let (filtered, recent) = buf.collect_rows(0, true, RECENT_LOG_COUNT);
+            let filtered = buf.collect_rows(0, true);
             opt_all.set_vec(filtered);
-            opt_recent.set_vec(recent);
         }
         let opt_errors = buf.error_count() as i32;
         let after_elapsed = after_start.elapsed();
 
         assert_eq!(opt_errors, naive_errors);
         assert_eq!(opt_all.row_count(), naive_all.row_count());
-        assert_eq!(opt_recent.row_count(), naive_recent.row_count());
         assert!(
             after_elapsed < before_elapsed,
             "expected batched ring buffer ({after_elapsed:?}) to be faster than naive per-line sync ({before_elapsed:?})"
@@ -10024,14 +9757,14 @@ exit /b 0\r\n",
             state.set_gcp_disk_gb("90".into());
             state.set_gcp_games_disk_gb("250".into());
             state.set_gcp_disk_type_index(1); // pd-ssd
-            ctrl.save_gcp_settings(&ui);
+            ctrl.save_all_settings_with_refresh(&ui, false);
             ctrl.rx = Some(rx);
             // Commit-on-ack: self.config must not mutate until SettingsSaved ok=true
             assert_eq!(ctrl.config.get("GCP_DISK_GB"), None);
             tx.send(BackendEvent::SettingsSaved {
-                section: "gcp".into(),
+                section: "all".into(),
                 ok: true,
-                message: "GCP settings saved to .env".into(),
+                message: "All settings saved to .env".into(),
                 detail: "Saved".into(),
                 refresh_cloud: false,
             })
@@ -10052,12 +9785,15 @@ exit /b 0\r\n",
 
             state.set_aws_disk_gb("150".into());
             state.set_aws_disk_type_index(2); // io2
-            ctrl.save_aws_settings(&ui);
-            assert_eq!(ctrl.config.get("AWS_DISK_GB"), None);
+            ctrl.save_all_settings_with_refresh(&ui, false);
+            assert_ne!(
+                ctrl.config.get("AWS_DISK_GB").map(String::as_str),
+                Some("150")
+            );
             tx.send(BackendEvent::SettingsSaved {
-                section: "aws".into(),
+                section: "all".into(),
                 ok: true,
-                message: "AWS settings saved to .env".into(),
+                message: "All settings saved to .env".into(),
                 detail: "Saved".into(),
                 refresh_cloud: false,
             })
@@ -10541,5 +10277,77 @@ exit /b 0\r\n",
             assert_eq!(state.get_gcp_project().as_str(), "");
             assert!(!state.get_gcp_dirty());
         });
+    }
+
+    #[test]
+    fn build_active_vm_rows_maps_gcp_and_aws_providers() {
+        let mut ctrl = new_test_controller();
+        ctrl.provider = Provider::Gcp;
+        ctrl.selected_vm_name = Some("rig-2".into());
+        let gcp_vms = vec![
+            CloudVmInfo {
+                name: "rig-1".into(),
+                zone: "asia-southeast1-a".into(),
+                status: "running".into(),
+                machine_type: "n1-standard-4".into(),
+                gpu_type: "nvidia-tesla-t4".into(),
+                external_ip: "34.1.2.3".into(),
+                spot: true,
+                ..Default::default()
+            },
+            CloudVmInfo {
+                name: "rig-2".into(),
+                zone: "asia-southeast1-b".into(),
+                status: "TERMINATED".into(),
+                machine_type: "g2-standard-4".into(),
+                spot: false,
+                ..Default::default()
+            },
+        ];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&gcp_vms, "n1-standard-4");
+        assert_eq!((running, sel_idx), (1, 2));
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0].as_str(), "Configured VM (n1-standard-4)");
+        assert_eq!(opts[1].as_str(), "rig-1 (n1-standard-4 · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "asia-southeast1-a");
+        assert_eq!(rows[0].instance_id.as_str(), "");
+        assert_eq!(
+            rows[0].machine_type.as_str(),
+            "n1-standard-4 · nvidia-tesla-t4"
+        );
+        assert!(
+            rows[0].running && !rows[0].selected && rows[0].hourly_rate.as_str().ends_with(" Spot")
+        );
+        assert_eq!(rows[1].machine_type.as_str(), "g2-standard-4");
+        assert!(
+            !rows[1].running
+                && rows[1].selected
+                && rows[1].hourly_rate.as_str().ends_with(" On-Demand")
+        );
+
+        ctrl.provider = Provider::Aws;
+        ctrl.selected_vm_name = Some("aws-rig".into());
+        ctrl.config.insert("AWS_REGION".into(), "us-west-2".into());
+        let aws_vms = vec![CloudVmInfo {
+            name: "aws-rig".into(),
+            instance_id: "i-0abc123".into(),
+            status: "running".into(),
+            machine_type: "g4dn.xlarge".into(),
+            gpu_type: "ignored-on-aws".into(),
+            external_ip: "54.1.2.3".into(),
+            spot: true,
+            ..Default::default()
+        }];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!((running, sel_idx), (1, 1));
+        assert_eq!(opts[1].as_str(), "aws-rig (g4dn.xlarge · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "us-west-2");
+        assert_eq!(rows[0].instance_id.as_str(), "i-0abc123");
+        assert_eq!(rows[0].machine_type.as_str(), "g4dn.xlarge");
+        assert!(rows[0].running && rows[0].selected);
+
+        ctrl.config.remove("AWS_REGION");
+        let (_, _, _, fallback_rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!(fallback_rows[0].location.as_str(), "ap-southeast-1");
     }
 }
