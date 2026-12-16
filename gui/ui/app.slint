@@ -378,7 +378,7 @@ export component AppWindow inherits Window {
                         spacing: Theme.space-sm;
                         alignment: end;
 
-                        if AppState.update-available : ActionButton {
+                        if AppState.update-action-mode == "one-click" : ActionButton {
                             text: AppState.updating
                                 ? (AppState.update-progress-percent > 0
                                     ? "Updating \{AppState.update-progress-percent}%"
@@ -389,6 +389,16 @@ export component AppWindow inherits Window {
                             compact: true;
                             enabled: !AppState.updating;
                             clicked => { AppLogic.start-update(); }
+                        }
+
+                        if AppState.update-action-mode == "manual" : ActionButton {
+                            text: AppState.latest-version != ""
+                                ? "Download \{AppState.latest-version} Manually"
+                                : "Download Manually";
+                            variant: "secondary";
+                            height: 36px;
+                            compact: true;
+                            clicked => { AppLogic.open-releases(); }
                         }
 
                         Rectangle {
