@@ -69,6 +69,8 @@ export global AppState {
 
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
+    in-out property <bool> checking-backend: false;
+    in-out property <bool> backend-check-done: false;
     in-out property <bool> busy: false;
     in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
@@ -320,6 +322,7 @@ export global AppLogic {
     callback unsaved-modal-discard();
     callback unsaved-modal-cancel();
     callback sync-cloud();
+    callback retry-backend();
     callback start-update();
     callback check-updates();
     callback open-releases();

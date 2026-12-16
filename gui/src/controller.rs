@@ -550,6 +550,7 @@ pub struct AppController {
     provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
+    checking_backend: bool,
     backend_bin_path: String,
     copying_logs: bool,
     action_in_flight: bool,
@@ -627,6 +628,7 @@ impl AppController {
             provider_generation: 1,
             currency: Currency::Myr,
             backend_ok: false,
+            checking_backend: true,
             backend_bin_path: String::new(),
             copying_logs: false,
             action_in_flight: false,
@@ -723,6 +725,8 @@ impl AppController {
             state.set_app_version(APP_VERSION.into());
             state.set_env_path(ctrl.env_path.clone().into());
             state.set_backend_ok(ctrl.backend_ok);
+            state.set_checking_backend(true);
+            state.set_backend_check_done(false);
             state.set_cloud_synced(ctrl.cloud_synced);
             state.set_cloud_syncing(ctrl.cloud_syncing);
             state.set_provider_index(ctrl.provider.to_index());
@@ -897,6 +901,16 @@ impl AppController {
             logic.on_sync_cloud(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().refresh_all(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_retry_backend(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().retry_backend(&ui);
                 }
             });
         }
@@ -2051,6 +2065,23 @@ impl AppController {
         }
     }
 
+    fn retry_backend(&mut self, ui: &AppWindow) {
+        if self.checking_backend || self.backend_ok {
+            return;
+        }
+        self.checking_backend = true;
+        let state = ui.global::<AppState>();
+        state.set_checking_backend(true);
+        state.set_banner_text("Retrying CloudRig backend...".into());
+        if self.append_ui_log(
+            "ui",
+            "Retrying CloudRig backend extraction and health check...",
+        ) {
+            self.sync_log_models(ui);
+        }
+        backend::retry_backend_async(self.tx.clone());
+    }
+
     fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
         let mut logs_dirty = false;
         match ev {
@@ -2060,9 +2091,12 @@ impl AppController {
                 source,
                 extract_error,
             } => {
+                self.checking_backend = false;
                 self.backend_ok = available;
                 self.backend_bin_path = bin_path;
                 let state = ui.global::<AppState>();
+                state.set_checking_backend(false);
+                state.set_backend_check_done(true);
                 state.set_backend_ok(available);
                 if !available {
                     self.cloud_syncing = false;
@@ -2071,17 +2105,21 @@ impl AppController {
                     if let Some(ref err) = extract_error {
                         state.set_banner_text(
                             format!(
-                                "Failed to extract embedded backend ({err}). Check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin."
+                                "Failed to extract embedded backend ({err}). Check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin. Retry to repair."
                             )
                             .into(),
                         );
                     } else {
-                        state.set_banner_text(
-                            "Backend binary (cloudrig.exe) not found next to GUI or on PATH."
-                                .into(),
-                        );
+                        let msg = if cfg!(windows) {
+                            "Backend binary (cloudrig.exe) not found next to GUI or on PATH. Retry to repair."
+                        } else {
+                            "Backend binary (cloudrig) not found next to GUI or on PATH. Retry to repair."
+                        };
+                        state.set_banner_text(msg.into());
                     }
                 } else {
+                    self.cloud_syncing = true;
+                    state.set_cloud_syncing(true);
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
@@ -9778,6 +9816,76 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn retry_backend_recovers_from_startup_failure_and_syncs_cloud() {
+        run_on_slint_thread(|_| {
+            let ui = AppWindow::new().unwrap();
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.tx = tx.clone();
+            ctrl.rx = Some(rx);
+
+            // Simulate startup backend failure.
+            tx.send(BackendEvent::BackendChecked {
+                available: false,
+                bin_path: "/missing/cloudrig".into(),
+                source: crate::state::BackendSource::PathLookup,
+                extract_error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(!ctrl.backend_ok);
+            assert!(!state.get_backend_ok());
+            assert!(state.get_backend_check_done());
+            assert!(!state.get_checking_backend());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("Retry to repair"),
+                "expected actionable retry banner, got: {}",
+                state.get_banner_text()
+            );
+
+            // Trigger Retry Backend (non-blocking).
+            ctrl.retry_backend(&ui);
+            assert!(ctrl.checking_backend);
+            assert!(state.get_checking_backend());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Retrying CloudRig backend..."
+            );
+
+            // Duplicate click while checking is ignored.
+            ctrl.retry_backend(&ui);
+            assert!(ctrl.checking_backend);
+
+            // Simulate successful re-probe after lock clears.
+            let (tx2, rx2) = mpsc::channel();
+            ctrl.tx = tx2.clone();
+            ctrl.rx = Some(rx2);
+            tx2.send(BackendEvent::BackendChecked {
+                available: true,
+                bin_path: "/repaired/cloudrig".into(),
+                source: crate::state::BackendSource::PathLookup,
+                extract_error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.backend_ok);
+            assert!(!ctrl.checking_backend);
+            assert!(state.get_backend_ok());
+            assert!(!state.get_checking_backend());
+            assert!(state.get_banner_ok());
+            assert!(state.get_cloud_syncing());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Syncing cloud status & configuration..."
             );
         });
     }

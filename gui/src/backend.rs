@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -140,13 +140,13 @@ struct BackendResolution {
     extract_error: Option<BackendExtractError>,
 }
 
-static BACKEND_RESOLUTION: OnceLock<BackendResolution> = OnceLock::new();
+static BACKEND_RESOLUTION: Mutex<Option<(PathBuf, BackendSource)>> = Mutex::new(None);
 
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
 #[cfg(all(windows, has_bundled_backend))]
-static EMBEDDED_BACKEND_SHA256: OnceLock<[u8; 32]> = OnceLock::new();
+static EMBEDDED_BACKEND_SHA256: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 
 fn hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
@@ -244,14 +244,14 @@ fn extract_backend_to_dir_with_digest(
             });
         }
 
-        if let Err(source) = std::fs::rename(&tmp_path, &target) {
+        if let Err(replace_err) = crate::updater::replace_file_atomic(&tmp_path, &target) {
             let _ = std::fs::remove_file(&tmp_path);
             // Another GUI instance may have raced and extracted the exact same version.
             if !file_matches_sha256(&target, expected_len, &expected_digest) {
                 return Err(BackendExtractError {
                     stage: BackendExtractStage::Rename,
                     target_path: target,
-                    source,
+                    source: std::io::Error::other(replace_err),
                 });
             }
         }
@@ -411,8 +411,35 @@ fn resolve_backend_path() -> BackendResolution {
     }
 }
 
-fn resolve_backend() -> &'static BackendResolution {
-    BACKEND_RESOLUTION.get_or_init(resolve_backend_path)
+fn probe_backend(bin: &Path) -> bool {
+    hidden_command(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Clears any cached backend path so the next check or retry re-extracts and re-probes.
+pub fn reset_backend_cache() {
+    let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+fn cache_verified_backend(bin: PathBuf, source: BackendSource) {
+    #[cfg(test)]
+    let is_override = TEST_BACKEND_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    #[cfg(not(test))]
+    let is_override = false;
+
+    if !is_override {
+        let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((bin, source));
+    }
 }
 
 pub fn find_backend() -> PathBuf {
@@ -420,7 +447,14 @@ pub fn find_backend() -> PathBuf {
     if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
         return override_path;
     }
-    resolve_backend().path.clone()
+    if let Some((cached, _)) = BACKEND_RESOLUTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return cached;
+    }
+    resolve_backend_path().path
 }
 
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
@@ -428,13 +462,7 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
         #[cfg(test)]
         if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
             let bin_path = override_path.display().to_string();
-            let available = hidden_command(&override_path)
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let available = probe_backend(&override_path);
             let _ = tx.send(BackendEvent::BackendChecked {
                 available,
                 bin_path,
@@ -444,31 +472,49 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
             return;
         }
 
-        let res = resolve_backend();
-        let bin_path = res.path.display().to_string();
-        if let Some(err) = &res.extract_error {
+        let (path, source, extract_error) = if let Some((cached_path, cached_source)) =
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            (cached_path, cached_source, None)
+        } else {
+            let res = resolve_backend_path();
+            (res.path, res.source, res.extract_error)
+        };
+
+        let bin_path = path.display().to_string();
+        if let Some(err) = extract_error {
+            reset_backend_cache();
             let _ = tx.send(BackendEvent::BackendChecked {
                 available: false,
                 bin_path,
-                source: res.source,
+                source,
                 extract_error: Some(err.to_string()),
             });
             return;
         }
-        let available = hidden_command(&res.path)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+
+        let available = probe_backend(&path);
+        if available {
+            cache_verified_backend(path, source);
+        } else {
+            reset_backend_cache();
+        }
         let _ = tx.send(BackendEvent::BackendChecked {
             available,
             bin_path,
-            source: res.source,
+            source,
             extract_error: None,
         });
     });
+}
+
+/// Resets the cached backend path, re-resolves/re-extracts, and re-probes asynchronously.
+pub fn retry_backend_async(tx: Sender<BackendEvent>) {
+    reset_backend_cache();
+    check_backend_async(tx);
 }
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
@@ -3447,6 +3493,34 @@ for ($i = 0; $i -lt 2048; $i++) {
             parse_winget_progress("No available upgrade found.", 10, "Moonlight"),
             None
         );
+    }
+
+    #[test]
+    fn backend_cache_only_stores_verified_paths_and_resets_on_retry() {
+        // Seed a fake cached path, verify reset clears it.
+        {
+            let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((
+                PathBuf::from("/nonexistent/cached-cloudrig"),
+                BackendSource::PathLookup,
+            ));
+        }
+        reset_backend_cache();
+        assert!(
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "reset_backend_cache must clear cached path"
+        );
+
+        // Failed probe must not poison BACKEND_RESOLUTION.
+        let missing = PathBuf::from("/definitely/missing/cloudrig-binary");
+        assert!(!probe_backend(&missing));
+        assert!(BACKEND_RESOLUTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none());
     }
 
     #[test]
