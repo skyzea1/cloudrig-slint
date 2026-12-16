@@ -253,7 +253,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item dist/cloudrig-slint-gui.exe "release/cloudrig-slint-gui-$tag.exe" -Force
           Copy-Item dist/cloudrig.exe "release/cloudrig-slint-cli-$tag.exe" -Force
-          Compress-Archive -Path dist/* -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
+          Compress-Archive -Path "dist/cloudrig-slint-gui.exe", "dist/.env.example", "dist/README*" -DestinationPath "release/cloudrig-slint-x64-$tag.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)
         env:

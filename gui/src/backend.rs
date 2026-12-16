@@ -1,4 +1,6 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, Provider};
+#[cfg(any(all(windows, has_bundled_backend), test))]
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -86,10 +88,65 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
-static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg_attr(not(any(all(windows, has_bundled_backend), test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendExtractStage {
+    EmptyPayload,
+    CreateDir,
+    WriteTemp,
+    Rename,
+}
+
+impl BackendExtractStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyPayload => "empty_payload",
+            Self::CreateDir => "create_dir",
+            Self::WriteTemp => "write_temp",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BackendExtractError {
+    pub stage: BackendExtractStage,
+    pub target_path: PathBuf,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for BackendExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stage={} path={} error={}",
+            self.stage.as_str(),
+            self.target_path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for BackendExtractError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+struct BackendResolution {
+    path: PathBuf,
+    source: BackendSource,
+    extract_error: Option<BackendExtractError>,
+}
+
+static BACKEND_RESOLUTION: OnceLock<BackendResolution> = OnceLock::new();
 
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
+
+#[cfg(all(windows, has_bundled_backend))]
+static EMBEDDED_BACKEND_SHA256: OnceLock<[u8; 32]> = OnceLock::new();
 
 fn hidden_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
@@ -100,49 +157,102 @@ fn hidden_command(program: &Path) -> Command {
 }
 
 #[cfg(any(all(windows, has_bundled_backend), test))]
-fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn embedded_backend_sha256() -> [u8; 32] {
+    *EMBEDDED_BACKEND_SHA256.get_or_init(|| sha256_bytes(EMBEDDED_BACKEND))
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn file_matches_sha256(path: &Path, expected_len: u64, expected_digest: &[u8; 32]) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() == expected_len => m,
+        _ => return false,
+    };
+    let _ = meta;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().as_slice() == expected_digest.as_slice()
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn extract_backend_to_dir_with_digest(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+    expected_digest: [u8; 32],
+) -> Result<PathBuf, BackendExtractError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    if bytes.is_empty() {
-        return None;
-    }
-    std::fs::create_dir_all(dir).ok()?;
-
     let target_name = format!("cloudrig-{version}.exe");
     let target = dir.join(&target_name);
+
+    if bytes.is_empty() {
+        return Err(BackendExtractError {
+            stage: BackendExtractStage::EmptyPayload,
+            target_path: target,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded backend payload is empty",
+            ),
+        });
+    }
+
+    std::fs::create_dir_all(dir).map_err(|source| BackendExtractError {
+        stage: BackendExtractStage::CreateDir,
+        target_path: dir.to_path_buf(),
+        source,
+    })?;
+
     let expected_len = bytes.len() as u64;
 
-    let is_size_matched = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.len() == expected_len)
-            .unwrap_or(false)
-    };
-
-    if !is_size_matched(&target) {
+    if !file_matches_sha256(&target, expected_len, &expected_digest) {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(
             ".cloudrig-{version}.exe.tmp.{}.{seq}",
             std::process::id()
         ));
 
-        let write_ok = std::fs::File::create(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(bytes)?;
-                f.flush()
-            })
-            .is_ok();
-        if !write_ok {
+        let write_res = std::fs::File::create(&tmp_path).and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.flush()
+        });
+        if let Err(source) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            return None;
+            return Err(BackendExtractError {
+                stage: BackendExtractStage::WriteTemp,
+                target_path: tmp_path,
+                source,
+            });
         }
 
-        if std::fs::rename(&tmp_path, &target).is_err() {
+        if let Err(source) = std::fs::rename(&tmp_path, &target) {
             let _ = std::fs::remove_file(&tmp_path);
             // Another GUI instance may have raced and extracted the exact same version.
-            if !is_size_matched(&target) {
-                return None;
+            if !file_matches_sha256(&target, expected_len, &expected_digest) {
+                return Err(BackendExtractError {
+                    stage: BackendExtractStage::Rename,
+                    target_path: target,
+                    source,
+                });
             }
         }
     }
@@ -159,16 +269,31 @@ fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<Pat
         }
     }
 
-    Some(target)
+    Ok(target)
+}
+
+#[cfg(test)]
+fn extract_backend_to_dir(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, BackendExtractError> {
+    let expected_digest = sha256_bytes(bytes);
+    extract_backend_to_dir_with_digest(dir, version, bytes, expected_digest)
 }
 
 #[cfg(all(windows, has_bundled_backend))]
-fn extract_embedded_backend() -> Option<PathBuf> {
+fn extract_embedded_backend() -> Result<PathBuf, BackendExtractError> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("CloudRig").join("bin");
-    extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
+    extract_backend_to_dir_with_digest(
+        &dir,
+        crate::APP_VERSION,
+        EMBEDDED_BACKEND,
+        embedded_backend_sha256(),
+    )
 }
 
 #[cfg(test)]
@@ -179,28 +304,110 @@ pub fn set_test_backend_override(path: Option<PathBuf>) {
     *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
 }
 
-fn resolve_backend_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "cloudrig.exe"
+fn backend_path_from_env_value(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = val?;
+    match raw.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
             } else {
-                "cloudrig"
-            });
-            if sibling.exists() {
-                return sibling;
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => {
+            if raw.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(raw))
             }
         }
     }
-    #[cfg(all(windows, has_bundled_backend))]
-    if let Some(extracted) = extract_embedded_backend() {
-        return extracted;
+}
+
+fn resolve_backend_with<F>(
+    env_override: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    extract_bundled: Option<F>,
+    bin_name: &str,
+) -> BackendResolution
+where
+    F: FnOnce() -> Result<PathBuf, BackendExtractError>,
+{
+    if let Some(override_path) = env_override {
+        return BackendResolution {
+            path: override_path,
+            source: BackendSource::EnvOverride,
+            extract_error: None,
+        };
     }
-    PathBuf::from(if cfg!(windows) {
+
+    if let Some(extract_fn) = extract_bundled {
+        return match extract_fn() {
+            Ok(extracted) => BackendResolution {
+                path: extracted,
+                source: BackendSource::Embedded,
+                extract_error: None,
+            },
+            Err(err) => BackendResolution {
+                path: err.target_path.clone(),
+                source: BackendSource::Embedded,
+                extract_error: Some(err),
+            },
+        };
+    }
+
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return BackendResolution {
+                path: sibling,
+                source: BackendSource::Sibling,
+                extract_error: None,
+            };
+        }
+    }
+
+    BackendResolution {
+        path: PathBuf::from(bin_name),
+        source: BackendSource::PathLookup,
+        extract_error: None,
+    }
+}
+
+fn resolve_backend_path() -> BackendResolution {
+    let env_override = backend_path_from_env_value(std::env::var_os("CLOUDRIG_BACKEND_PATH"));
+    let current_exe = std::env::current_exe().ok();
+    let exe_dir = current_exe.as_deref().and_then(Path::parent);
+    let bin_name = if cfg!(windows) {
         "cloudrig.exe"
     } else {
         "cloudrig"
-    })
+    };
+
+    #[cfg(all(windows, has_bundled_backend))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            Some(extract_embedded_backend),
+            bin_name,
+        )
+    }
+
+    #[cfg(not(all(windows, has_bundled_backend)))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            bin_name,
+        )
+    }
+}
+
+fn resolve_backend() -> &'static BackendResolution {
+    BACKEND_RESOLUTION.get_or_init(resolve_backend_path)
 }
 
 pub fn find_backend() -> PathBuf {
@@ -208,14 +415,42 @@ pub fn find_backend() -> PathBuf {
     if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
         return override_path;
     }
-    BACKEND_PATH.get_or_init(resolve_backend_path).clone()
+    resolve_backend().path.clone()
 }
 
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        let bin = find_backend();
-        let bin_path = bin.display().to_string();
-        let available = hidden_command(&bin)
+        #[cfg(test)]
+        if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+            let bin_path = override_path.display().to_string();
+            let available = hidden_command(&override_path)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available,
+                bin_path,
+                source: BackendSource::EnvOverride,
+                extract_error: None,
+            });
+            return;
+        }
+
+        let res = resolve_backend();
+        let bin_path = res.path.display().to_string();
+        if let Some(err) = &res.extract_error {
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available: false,
+                bin_path,
+                source: res.source,
+                extract_error: Some(err.to_string()),
+            });
+            return;
+        }
+        let available = hidden_command(&res.path)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -225,6 +460,8 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
         let _ = tx.send(BackendEvent::BackendChecked {
             available,
             bin_path,
+            source: res.source,
+            extract_error: None,
         });
     });
 }
@@ -2702,8 +2939,192 @@ for ($i = 0; $i -lt 2048; $i++) {
             .expect("re-extraction should replace size-mismatched file");
         assert_eq!(std::fs::read(&re_extracted).unwrap(), payload);
 
-        // Empty payload returns None
-        assert!(extract_backend_to_dir(&dir, "v0.5.1", b"").is_none());
+        // Empty payload returns structured empty_payload error
+        let empty_err = extract_backend_to_dir(&dir, "v0.5.1", b"")
+            .expect_err("empty payload should fail with structured error");
+        assert_eq!(empty_err.stage, BackendExtractStage::EmptyPayload);
+        assert_eq!(empty_err.target_path, dir.join("cloudrig-v0.5.1.exe"));
+        assert!(empty_err.to_string().contains("stage=empty_payload"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_length_corrupted_cache_triggers_reextraction() {
+        let dir = make_temp_dir("sha256-cache");
+        let payload = b"valid-cloudrig-embedded-binary-payload-v0.9.0";
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.9.0", payload).expect("initial extract should pass");
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+
+        // Overwrite cached file with different bytes of the exact same length
+        let mut corrupted = payload.to_vec();
+        let last = corrupted.len() - 1;
+        corrupted[0] ^= 0xFF;
+        corrupted[last] ^= 0x55;
+        assert_eq!(corrupted.len(), payload.len());
+        assert_ne!(corrupted.as_slice(), payload);
+        std::fs::write(&extracted, &corrupted).unwrap();
+
+        let restored = extract_backend_to_dir(&dir, "v0.9.0", payload)
+            .expect("SHA-256 mismatch should trigger re-extraction");
+        assert_eq!(restored, extracted);
+        assert_eq!(std::fs::read(&restored).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_reports_structured_errors_for_invalid_dir_and_rename_failure() {
+        let dir = make_temp_dir("extract-errors");
+
+        // 1. create_dir failure: cache dir path points to an existing regular file
+        let file_as_dir = dir.join("not-a-directory");
+        std::fs::write(&file_as_dir, b"blocker").unwrap();
+        let create_err = extract_backend_to_dir(&file_as_dir, "v0.9.0", b"payload")
+            .expect_err("file blocking cache directory should fail at create_dir");
+        assert_eq!(create_err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(create_err.target_path, file_as_dir);
+        let msg = create_err.to_string();
+        assert!(msg.contains("stage=create_dir"), "got: {msg}");
+        assert!(msg.contains("not-a-directory"), "got: {msg}");
+
+        // 2. rename failure: target binary path is a non-empty directory
+        let rename_dir = dir.join("rename-case");
+        let blocking_target = rename_dir.join("cloudrig-v0.9.0.exe");
+        std::fs::create_dir_all(&blocking_target).unwrap();
+        std::fs::write(blocking_target.join("nested"), b"occupied").unwrap();
+        let rename_err = extract_backend_to_dir(&rename_dir, "v0.9.0", b"payload")
+            .expect_err("non-empty directory at target path should fail at rename");
+        assert_eq!(rename_err.stage, BackendExtractStage::Rename);
+        assert_eq!(rename_err.target_path, blocking_target);
+        assert!(rename_err.to_string().contains("stage=rename"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_prefers_embedded_over_sibling_and_preserves_sibling() {
+        let dir = make_temp_dir("resolve-embedded-first");
+        let exe_dir = dir.join("portable");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let sibling = exe_dir.join("cloudrig.exe");
+        let stale_sibling_bytes = b"stale-sibling-v0.1.0";
+        std::fs::write(&sibling, stale_sibling_bytes).unwrap();
+
+        let embedded_payload = b"embedded-backend-v0.9.0";
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&cache_dir, "v0.9.0", embedded_payload)),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, cache_dir.join("cloudrig-v0.9.0.exe"));
+        assert_eq!(std::fs::read(&res.path).unwrap(), embedded_payload);
+        // Existing user sibling binary on disk must remain untouched
+        assert_eq!(std::fs::read(&sibling).unwrap(), stale_sibling_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_bundled_extraction_error_does_not_fall_back_to_sibling() {
+        let dir = make_temp_dir("resolve-bundled-err");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"stale-sibling").unwrap();
+
+        let invalid_cache_dir = dir.join("blocked-cache");
+        std::fs::write(&invalid_cache_dir, b"file-not-dir").unwrap();
+
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&invalid_cache_dir, "v0.9.0", b"embedded-payload")),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        let err = res
+            .extract_error
+            .expect("bundled extraction failure must be surfaced");
+        assert_eq!(err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(res.path, invalid_cache_dir);
+        assert_ne!(res.path, sibling);
+        assert_ne!(res.path, PathBuf::from("cloudrig.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_env_override_takes_precedence_over_embedded_and_sibling() {
+        let dir = make_temp_dir("resolve-env-override");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("cloudrig.exe"), b"sibling").unwrap();
+
+        let custom = dir.join("custom-cloudrig.exe");
+        let env_val = backend_path_from_env_value(Some(std::ffi::OsString::from(format!(
+            "  {}  ",
+            custom.display()
+        ))));
+        assert_eq!(env_val.as_ref(), Some(&custom));
+        assert_eq!(
+            backend_path_from_env_value(Some(std::ffi::OsString::from("   "))),
+            None
+        );
+
+        let res = resolve_backend_with(
+            env_val,
+            Some(&exe_dir),
+            Some(|| -> Result<PathBuf, BackendExtractError> {
+                panic!("embedded extraction should not run when CLOUDRIG_BACKEND_PATH is set");
+            }),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::EnvOverride);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, custom);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_unbundled_uses_sibling_then_path_fallback() {
+        let dir = make_temp_dir("resolve-unbundled");
+        let exe_dir = dir.join("dev");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // Without sibling -> PATH lookup
+        let path_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(path_res.source, BackendSource::PathLookup);
+        assert!(path_res.extract_error.is_none());
+        assert_eq!(path_res.path, PathBuf::from("cloudrig.exe"));
+
+        // With sibling -> Sibling
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"dev-build").unwrap();
+        let sibling_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(sibling_res.source, BackendSource::Sibling);
+        assert!(sibling_res.extract_error.is_none());
+        assert_eq!(sibling_res.path, sibling);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

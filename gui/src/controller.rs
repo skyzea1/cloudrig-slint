@@ -2057,6 +2057,8 @@ impl AppController {
             BackendEvent::BackendChecked {
                 available,
                 bin_path,
+                source,
+                extract_error,
             } => {
                 self.backend_ok = available;
                 self.backend_bin_path = bin_path;
@@ -2066,9 +2068,19 @@ impl AppController {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
                     state.set_banner_ok(false);
-                    state.set_banner_text(
-                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
-                    );
+                    if let Some(ref err) = extract_error {
+                        state.set_banner_text(
+                            format!(
+                                "Failed to extract embedded backend ({err}). Check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin."
+                            )
+                            .into(),
+                        );
+                    } else {
+                        state.set_banner_text(
+                            "Backend binary (cloudrig.exe) not found next to GUI or on PATH."
+                                .into(),
+                        );
+                    }
                 } else {
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
@@ -2087,13 +2099,25 @@ impl AppController {
                     }
                 }
                 let startup_level = if self.backend_ok { "ui" } else { "error" };
-                let startup_msg = format!(
-                    "CloudRig {} started (provider={}, backend={}, bin={})",
-                    APP_VERSION,
-                    self.provider.short_label(),
-                    if self.backend_ok { "ready" } else { "missing" },
-                    self.backend_bin_path
-                );
+                let startup_msg = if let Some(ref err) = extract_error {
+                    format!(
+                        "CloudRig {} started (provider={}, backend=extract_failed, source={}, bin={}, error={}) - check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        source.as_str(),
+                        self.backend_bin_path,
+                        err
+                    )
+                } else {
+                    format!(
+                        "CloudRig {} started (provider={}, backend={}, source={}, bin={})",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        if self.backend_ok { "ready" } else { "missing" },
+                        source.as_str(),
+                        self.backend_bin_path
+                    )
+                };
                 logs_dirty |= self.append_ui_log(startup_level, startup_msg);
             }
             BackendEvent::ClipboardCopied {
@@ -9748,6 +9772,55 @@ exit /b 0\r\n",
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
+            );
+        });
+    }
+
+    #[test]
+    fn backend_checked_extraction_error_updates_banner_and_startup_log() {
+        run_on_ui_thread(|| {
+            let ui = AppWindow::new().expect("create AppWindow");
+            let mut ctrl = AppController::new();
+            let err_detail = "stage=create_dir path=C:\\Users\\test\\AppData\\Local\\CloudRig\\bin error=Access is denied.";
+
+            let dirty = ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BackendChecked {
+                    available: false,
+                    bin_path: "C:\\Users\\test\\AppData\\Local\\CloudRig\\bin".into(),
+                    source: crate::state::BackendSource::Embedded,
+                    extract_error: Some(err_detail.into()),
+                },
+            );
+
+            assert!(dirty, "startup extraction error should append a log entry");
+            assert!(!ctrl.backend_ok);
+            let state = ui.global::<AppState>();
+            assert!(!state.get_backend_ok());
+            assert!(!state.get_banner_ok());
+            let banner = state.get_banner_text().to_string();
+            assert!(
+                banner.contains("stage=create_dir") && banner.contains("Access is denied."),
+                "banner should include failing stage and OS error, got: {banner}"
+            );
+            assert!(
+                banner.contains("%LOCALAPPDATA%\\CloudRig\\bin"),
+                "banner should mention cache path for exclusions/permissions, got: {banner}"
+            );
+
+            let last_log = ctrl
+                .logs
+                .entries
+                .back()
+                .expect("expected startup error log entry");
+            assert_eq!(last_log.level, "error");
+            assert!(
+                last_log.text.contains("backend=extract_failed")
+                    && last_log.text.contains("source=embedded")
+                    && last_log.text.contains("stage=create_dir")
+                    && last_log.text.contains("Access is denied."),
+                "startup log should include structured extraction error details, got: {}",
+                last_log.text
             );
         });
     }
