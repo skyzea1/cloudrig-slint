@@ -1,6 +1,9 @@
 package stream
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -84,6 +87,43 @@ func TestRedactSecrets(t *testing.T) {
 				if strings.Contains(got, f) {
 					t.Errorf("RedactSecrets(%q) leaked %q in %q", tc.in, f, got)
 				}
+			}
+		})
+	}
+}
+
+func TestRedactSecretsMatchesSharedFixtures(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "testdata", "fixtures", "secret_redaction_cases.json")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared fixture %s: %v", fixturePath, err)
+	}
+	var cases []struct {
+		Name      string   `json:"name"`
+		Input     string   `json:"input"`
+		Expected  string   `json:"expected"`
+		Forbidden []string `json:"forbidden"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("parse shared fixture %s: %v", fixturePath, err)
+	}
+	if len(cases) == 0 {
+		t.Fatalf("shared fixture %s contained no test cases", fixturePath)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			got := RedactSecrets(tc.Input)
+			if got != tc.Expected {
+				t.Errorf("RedactSecrets(%q)\n got: %q\nwant: %q", tc.Input, got, tc.Expected)
+			}
+			for _, f := range tc.Forbidden {
+				if strings.Contains(got, f) {
+					t.Errorf("RedactSecrets(%q) leaked %q in %q", tc.Input, f, got)
+				}
+			}
+			if second := RedactSecrets(got); second != got {
+				t.Errorf("RedactSecrets is not idempotent for %s:\n first: %q\nsecond: %q", tc.Name, got, second)
 			}
 		})
 	}

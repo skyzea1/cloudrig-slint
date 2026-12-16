@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/skyzea1/cloudrig-slint/internal/redact"
 )
 
 // Out handles stdout data and stderr progress/NDJSON events.
@@ -28,6 +30,9 @@ type event struct {
 func (o *Out) emit(ev event) {
 	if o.Stderr == nil {
 		return
+	}
+	if ev.Text != "" {
+		ev.Text = redact.Secrets(ev.Text)
 	}
 	if o.JSON {
 		ev.TS = time.Now().UTC().Format(time.RFC3339)
