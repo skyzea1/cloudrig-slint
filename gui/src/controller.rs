@@ -5,9 +5,9 @@ use crate::regions::{
 };
 use crate::settings;
 use crate::state::{
-    AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo, Currency,
-    DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport, SnapshotInfo,
-    UpdateInfo,
+    self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
+    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
+    SnapshotInfo, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -3403,7 +3403,7 @@ impl AppController {
                     .unwrap_or("");
                 if mt.is_empty() {
                     "selected GPU machine".to_string()
-                } else if Self::is_built_in_gpu_machine(mt) || gpu.is_empty() {
+                } else if state::is_built_in_gpu_machine_type(mt) || gpu.is_empty() {
                     mt.to_string()
                 } else {
                     let short_gpu = gpu
@@ -3618,15 +3618,6 @@ impl AppController {
 
     fn gpu_count_eq(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.001
-    }
-
-    fn is_built_in_gpu_machine(machine_type: &str) -> bool {
-        let mt = machine_type.trim().to_ascii_lowercase();
-        mt.starts_with("g2-")
-            || mt.starts_with("g4-")
-            || mt.starts_with("a2-")
-            || mt.starts_with("a3-")
-            || mt.starts_with("a4-")
     }
 
     fn attachable_preset_prices(&self, p: &GcpPreset, gpu_count: f64) -> (f64, f64) {
@@ -4694,7 +4685,7 @@ impl AppController {
                     .get("GCP_GPU_TYPE")
                     .map(|s| s.as_str())
                     .unwrap_or("");
-                if Self::is_built_in_gpu_machine(mt) {
+                if state::is_built_in_gpu_machine_type(mt) {
                     self.estimate_vm_hourly_usd(mt, gpu, spot)
                 } else if let Some(p) = self.gcp_disc.as_ref().and_then(|d| {
                     d.presets
@@ -5576,10 +5567,78 @@ impl AppController {
         state.set_spec_stream_text(stream_text.into());
     }
 
+    fn build_active_vm_rows(
+        &self,
+        instances: &[CloudVmInfo],
+        configured_shape: &str,
+    ) -> (i32, i32, Vec<SharedString>, Vec<ActiveVmRow>) {
+        let mut running_count: i32 = 0;
+        let mut selected_est_idx: i32 = 0;
+        let mut est_options: Vec<SharedString> = Vec::with_capacity(instances.len() + 1);
+        est_options.push(format!("Configured VM ({configured_shape})").into());
+        let mut vm_rows: Vec<ActiveVmRow> = Vec::with_capacity(instances.len());
+        let aws_region = self
+            .config
+            .get("AWS_REGION")
+            .map(String::as_str)
+            .unwrap_or("ap-southeast-1");
+
+        for (idx, v) in instances.iter().enumerate() {
+            let running = v.status.eq_ignore_ascii_case("RUNNING");
+            if running {
+                running_count += 1;
+            }
+            let is_selected = self.selected_vm_name.as_deref() == Some(v.name.as_str());
+            if is_selected {
+                selected_est_idx = (idx + 1) as i32;
+            }
+            let (gpu_arg, location, instance_id, machine_type) = match self.provider {
+                Provider::Gcp => {
+                    let shape = if !v.gpu_type.is_empty() {
+                        format!("{} · {}", v.machine_type, v.gpu_type)
+                    } else {
+                        v.machine_type.clone()
+                    };
+                    (
+                        v.gpu_type.as_str(),
+                        v.zone.as_str(),
+                        SharedString::default(),
+                        shape,
+                    )
+                }
+                Provider::Aws => (
+                    "",
+                    aws_region,
+                    SharedString::from(v.instance_id.as_str()),
+                    v.machine_type.clone(),
+                ),
+            };
+            let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, gpu_arg, v.spot);
+            let rate_lbl = format!(
+                "{} {}",
+                self.format_rate(hr_usd),
+                if v.spot { "Spot" } else { "On-Demand" }
+            );
+            let status_upper = v.status.to_ascii_uppercase();
+            est_options.push(format!("{} ({} · {})", v.name, v.machine_type, status_upper).into());
+            vm_rows.push(ActiveVmRow {
+                name: v.name.as_str().into(),
+                location: location.into(),
+                instance_id,
+                machine_type: machine_type.into(),
+                status: status_upper.into(),
+                running,
+                ip: v.external_ip.as_str().into(),
+                hourly_rate: rate_lbl.into(),
+                selected: is_selected,
+            });
+        }
+
+        (running_count, selected_est_idx, est_options, vm_rows)
+    }
+
     fn sync_multi_vm_and_inventory(&mut self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        let mut vm_rows: Vec<ActiveVmRow> = Vec::new();
-        let mut running_count: i32 = 0;
         let mut res_rows: Vec<ResourceRow> = Vec::new();
 
         let configured_shape = match self.provider {
@@ -5594,81 +5653,26 @@ impl AppController {
                 .cloned()
                 .unwrap_or_else(|| "g4dn.xlarge".into()),
         };
-        let mut est_options: Vec<SharedString> =
-            vec![format!("Configured VM ({configured_shape})").into()];
 
-        // Collect discovered VMs for the active provider
-        let discovered_names: Vec<String> = match self.provider {
-            Provider::Gcp => self
-                .gcp_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-            Provider::Aws => self
-                .aws_disc
-                .as_ref()
-                .map(|d| d.instances.iter().map(|v| v.name.clone()).collect())
-                .unwrap_or_default(),
-        };
+        let instances = match self.provider {
+            Provider::Gcp => self.gcp_disc.as_ref().map(|d| d.instances.as_slice()),
+            Provider::Aws => self.aws_disc.as_ref().map(|d| d.instances.as_slice()),
+        }
+        .unwrap_or(&[]);
 
         // Clear stale selection if the VM no longer exists
-        if let Some(sel) = &self.selected_vm_name {
-            if !discovered_names.iter().any(|n| n == sel) {
+        if let Some(sel) = self.selected_vm_name.as_deref() {
+            if !instances.iter().any(|v| v.name == sel) {
                 self.selected_vm_name = None;
             }
         }
 
-        let mut selected_est_idx: i32 = 0;
+        let (running_count, selected_est_idx, est_options, vm_rows) =
+            self.build_active_vm_rows(instances, &configured_shape);
 
         match self.provider {
             Provider::Gcp => {
                 if let Some(disc) = &self.gcp_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let shape = if !v.gpu_type.is_empty() {
-                            format!("{} · {}", v.machine_type, v.gpu_type)
-                        } else {
-                            v.machine_type.clone()
-                        };
-                        let hr_usd =
-                            self.estimate_vm_hourly_usd(&v.machine_type, &v.gpu_type, v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: v.zone.clone().into(),
-                            instance_id: SharedString::default(),
-                            machine_type: shape.into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let status_lbl = if d.in_use {
                             "Attached"
@@ -5715,51 +5719,6 @@ impl AppController {
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
-                    for (idx, v) in disc.instances.iter().enumerate() {
-                        let running = v.status.eq_ignore_ascii_case("RUNNING");
-                        if running {
-                            running_count += 1;
-                        }
-                        let is_selected = self
-                            .selected_vm_name
-                            .as_deref()
-                            .map(|s| s == v.name)
-                            .unwrap_or(false);
-                        if is_selected {
-                            selected_est_idx = (idx + 1) as i32;
-                        }
-                        let hr_usd = self.estimate_vm_hourly_usd(&v.machine_type, "", v.spot);
-                        let rate_lbl = format!(
-                            "{} {}",
-                            self.format_rate(hr_usd),
-                            if v.spot { "Spot" } else { "On-Demand" }
-                        );
-                        est_options.push(
-                            format!(
-                                "{} ({} · {})",
-                                v.name,
-                                v.machine_type,
-                                v.status.to_ascii_uppercase()
-                            )
-                            .into(),
-                        );
-                        vm_rows.push(ActiveVmRow {
-                            name: v.name.clone().into(),
-                            location: self
-                                .config
-                                .get("AWS_REGION")
-                                .cloned()
-                                .unwrap_or_else(|| "ap-southeast-1".into())
-                                .into(),
-                            instance_id: v.instance_id.clone().into(),
-                            machine_type: v.machine_type.clone().into(),
-                            status: v.status.to_ascii_uppercase().into(),
-                            running,
-                            ip: v.external_ip.clone().into(),
-                            hourly_rate: rate_lbl.into(),
-                            selected: is_selected,
-                        });
-                    }
                     for d in &disc.disks {
                         let unattached = d.status.eq_ignore_ascii_case("available");
                         res_rows.push(ResourceRow {
@@ -9875,5 +9834,77 @@ exit /b 0\r\n",
                 "Running Arm GCP Daily Stop..."
             );
         });
+    }
+
+    #[test]
+    fn build_active_vm_rows_maps_gcp_and_aws_providers() {
+        let mut ctrl = new_test_controller();
+        ctrl.provider = Provider::Gcp;
+        ctrl.selected_vm_name = Some("rig-2".into());
+        let gcp_vms = vec![
+            CloudVmInfo {
+                name: "rig-1".into(),
+                zone: "asia-southeast1-a".into(),
+                status: "running".into(),
+                machine_type: "n1-standard-4".into(),
+                gpu_type: "nvidia-tesla-t4".into(),
+                external_ip: "34.1.2.3".into(),
+                spot: true,
+                ..Default::default()
+            },
+            CloudVmInfo {
+                name: "rig-2".into(),
+                zone: "asia-southeast1-b".into(),
+                status: "TERMINATED".into(),
+                machine_type: "g2-standard-4".into(),
+                spot: false,
+                ..Default::default()
+            },
+        ];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&gcp_vms, "n1-standard-4");
+        assert_eq!((running, sel_idx), (1, 2));
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0].as_str(), "Configured VM (n1-standard-4)");
+        assert_eq!(opts[1].as_str(), "rig-1 (n1-standard-4 · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "asia-southeast1-a");
+        assert_eq!(rows[0].instance_id.as_str(), "");
+        assert_eq!(
+            rows[0].machine_type.as_str(),
+            "n1-standard-4 · nvidia-tesla-t4"
+        );
+        assert!(
+            rows[0].running && !rows[0].selected && rows[0].hourly_rate.as_str().ends_with(" Spot")
+        );
+        assert_eq!(rows[1].machine_type.as_str(), "g2-standard-4");
+        assert!(
+            !rows[1].running
+                && rows[1].selected
+                && rows[1].hourly_rate.as_str().ends_with(" On-Demand")
+        );
+
+        ctrl.provider = Provider::Aws;
+        ctrl.selected_vm_name = Some("aws-rig".into());
+        ctrl.config.insert("AWS_REGION".into(), "us-west-2".into());
+        let aws_vms = vec![CloudVmInfo {
+            name: "aws-rig".into(),
+            instance_id: "i-0abc123".into(),
+            status: "running".into(),
+            machine_type: "g4dn.xlarge".into(),
+            gpu_type: "ignored-on-aws".into(),
+            external_ip: "54.1.2.3".into(),
+            spot: true,
+            ..Default::default()
+        }];
+        let (running, sel_idx, opts, rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!((running, sel_idx), (1, 1));
+        assert_eq!(opts[1].as_str(), "aws-rig (g4dn.xlarge · RUNNING)");
+        assert_eq!(rows[0].location.as_str(), "us-west-2");
+        assert_eq!(rows[0].instance_id.as_str(), "i-0abc123");
+        assert_eq!(rows[0].machine_type.as_str(), "g4dn.xlarge");
+        assert!(rows[0].running && rows[0].selected);
+
+        ctrl.config.remove("AWS_REGION");
+        let (_, _, _, fallback_rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
+        assert_eq!(fallback_rows[0].location.as_str(), "ap-southeast-1");
     }
 }
