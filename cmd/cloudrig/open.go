@@ -114,8 +114,6 @@ func (c *openSessionConfig) withDefaults() openSessionConfig {
 	return cfg
 }
 
-var launchMoonlightFn = launchMoonlightForEnv
-
 func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
@@ -125,8 +123,10 @@ func openWithMoonlight(
 	useTailscale bool,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
+	deps cliDeps,
 ) int {
-	bootCfg := defaultBootWaitConfigForTarget(env, useTailscale)
+	deps = deps.withDefaults()
+	bootCfg := defaultBootWaitConfigForTarget(env, useTailscale, deps)
 	return runOpenSession(ctx, out, openSessionConfig{
 		VMLabel:            vmLabel,
 		FallbackIP:         fallbackIP,
@@ -134,14 +134,15 @@ func openWithMoonlight(
 		TailscaleHost:      bootCfg.TailscaleHost,
 		TailscaleKey:       bootCfg.TailscaleAuthKey,
 		AutoStop:           env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
+		ResolveTailscaleIP: bootCfg.ResolveTailscale,
+		ProbeTCP:           bootCfg.ProbeTCPCtx,
 		ReadinessTimeout:   bootCfg.Timeout,
 		PollInterval:       bootCfg.PollInterval,
 		ProbeTimeout:       bootCfg.ProbeTimeout,
-		ResolveTailscaleIP: bootCfg.ResolveTailscale,
+		Now:                bootCfg.Now,
 		RefreshIP:          refreshIP,
-		ProbeTCP:           bootCfg.ProbeTCPCtx,
 		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
-			return launchMoonlightFn(launchCtx, env, target, waitForExit)
+			return launchMoonlightForEnv(launchCtx, env, target, waitForExit, deps)
 		},
 		StopVM: stopFn,
 	})

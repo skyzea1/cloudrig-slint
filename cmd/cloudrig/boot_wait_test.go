@@ -89,7 +89,7 @@ func TestWaitForStreamingReadyRetriesTailscaleAndSunshine(t *testing.T) {
 			}
 			return ""
 		},
-		ProbeTCP: func(host, port string, timeout time.Duration) bool {
+		ProbeTCPCtx: func(_ context.Context, host, port string, timeout time.Duration) bool {
 			if host == "100.88.14.9" && port == "47989" {
 				probeAttempts++
 				return probeAttempts >= 3
@@ -139,7 +139,7 @@ func TestWaitForStreamingReadyTimeoutNamesLastCompletedStage(t *testing.T) {
 		ResolveTailscale: func(ctx context.Context, host string) string {
 			return "100.88.14.9"
 		},
-		ProbeTCP: func(host, port string, timeout time.Duration) bool {
+		ProbeTCPCtx: func(_ context.Context, host, port string, timeout time.Duration) bool {
 			return false
 		},
 	}
@@ -173,7 +173,7 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 		TailscaleHost:    "cloudrig-box",
 		TailscaleAuthKey: "tskey-auth-test",
 		ResolveTailscale: func(ctx context.Context, host string) string { return "" },
-		ProbeTCP:         func(host, port string, timeout time.Duration) bool { return false },
+		ProbeTCPCtx:      func(_ context.Context, host, port string, timeout time.Duration) bool { return false },
 	}
 
 	_, err := waitForStreamingReady(ctx, cfg, out, "AWS EC2 VM", "54.169.42.18")
@@ -182,71 +182,160 @@ func TestWaitForStreamingReadyHonorsCancellation(t *testing.T) {
 	}
 }
 
-func TestPopulateStreamingReadinessSkipsTailscaleForSecondaryVM(t *testing.T) {
-	origResolve := resolveTailscaleIPFn
-	origProbe := probeTCPContextFn
-	t.Cleanup(func() {
-		resolveTailscaleIPFn = origResolve
-		probeTCPContextFn = origProbe
+func TestDefaultBootWaitConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uses configured timeout and trims tailscale fields", func(t *testing.T) {
+		t.Parallel()
+		fixedNow := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+		env := &config.Env{Values: map[string]string{
+			"BOOT_WAIT_TIMEOUT_SEC": "90",
+			"TAILSCALE_HOSTNAME":    "  cloudrig-box  ",
+			"TAILSCALE_AUTH_KEY":    "  tskey-auth-xyz  ",
+		}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.1" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			Now:                func() time.Time { return fixedNow },
+		}
+
+		cfg := defaultBootWaitConfig(env, deps)
+		if cfg.Timeout != 90*time.Second {
+			t.Fatalf("Timeout = %v, want 90s", cfg.Timeout)
+		}
+		if cfg.PollInterval != defaultBootPollInterval || cfg.ProbeTimeout != defaultTCPProbeTimeout || cfg.ProgressInterval != defaultProgressInterval {
+			t.Fatalf("unexpected default intervals: %+v", cfg)
+		}
+		if cfg.TailscaleHost != "cloudrig-box" || cfg.TailscaleAuthKey != "tskey-auth-xyz" {
+			t.Fatalf("unexpected trimmed Tailscale fields: host=%q key=%q", cfg.TailscaleHost, cfg.TailscaleAuthKey)
+		}
+		if cfg.ResolveTailscale(context.Background(), "cloudrig-box") != "100.64.0.1" {
+			t.Fatal("expected injected ResolveTailscaleIP to be wired")
+		}
+		if !cfg.ProbeTCPCtx(context.Background(), "100.64.0.1", "47989", time.Second) {
+			t.Fatal("expected injected ProbeTCP to be wired")
+		}
+		if !cfg.Now().Equal(fixedNow) {
+			t.Fatalf("Now() = %v, want %v", cfg.Now(), fixedNow)
+		}
 	})
 
-	tsCalled := false
-	resolveTailscaleIPFn = func(ctx context.Context, host string) string {
-		tsCalled = true
-		return "100.64.0.1"
-	}
-	var probedHost, probedPort string
-	probeTCPContextFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probedHost = host
-		probedPort = port
-		return true
-	}
-
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME": "vm-1-tailscale",
-	}}
-	tsIP, ready := populateStreamingReadiness(context.Background(), env, "34.124.88.19", false)
-	if tsCalled {
-		t.Fatal("expected ResolveTailscaleIP not to be called for secondary VM")
-	}
-	if tsIP != "" {
-		t.Fatalf("expected empty tailscaleIP for secondary VM, got %q", tsIP)
-	}
-	if !ready {
-		t.Fatal("expected sunshineReady=true when direct IP probe succeeds")
-	}
-	if probedHost != "34.124.88.19" || probedPort != "47989" {
-		t.Fatalf("expected probe on 34.124.88.19:47989, got %s:%s", probedHost, probedPort)
-	}
+	t.Run("non-positive timeout falls back to default", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{"0", "-15", ""} {
+			env := &config.Env{Values: map[string]string{"BOOT_WAIT_TIMEOUT_SEC": raw}}
+			cfg := defaultBootWaitConfig(env, cliDeps{})
+			if cfg.Timeout != defaultBootWaitTimeout {
+				t.Errorf("BOOT_WAIT_TIMEOUT_SEC=%q: Timeout = %v, want %v", raw, cfg.Timeout, defaultBootWaitTimeout)
+			}
+		}
+	})
 }
 
-func TestPopulateStreamingReadinessUsesTailscaleForDefaultVM(t *testing.T) {
-	origResolve := resolveTailscaleIPFn
-	origProbe := probeTCPContextFn
-	t.Cleanup(func() {
-		resolveTailscaleIPFn = origResolve
-		probeTCPContextFn = origProbe
+func TestPopulateStreamingReadiness(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefers tailscale IP and applies status timeout budget", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "  cloudrig-box  "}}
+		var tsHasDeadline bool
+		var probedHost, probedPort string
+		var probedTimeout time.Duration
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				_, tsHasDeadline = ctx.Deadline()
+				if hostname != "cloudrig-box" {
+					t.Errorf("hostname = %q, want cloudrig-box", hostname)
+				}
+				return " 100.64.0.88 "
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost, probedPort, probedTimeout = host, port, timeout
+				return true
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, "34.1.2.3", true, deps)
+		if tsIP != "100.64.0.88" || !ready {
+			t.Fatalf("got tsIP=%q ready=%v, want 100.64.0.88 / true", tsIP, ready)
+		}
+		if !tsHasDeadline {
+			t.Fatal("expected ResolveTailscaleIP context to have a deadline")
+		}
+		if probedHost != "100.64.0.88" || probedPort != "47989" || probedTimeout != defaultStatusTCPProbeBudget {
+			t.Fatalf("unexpected ProbeTCP args: host=%q port=%q timeout=%v", probedHost, probedPort, probedTimeout)
+		}
 	})
 
-	var resolvedHost string
-	resolveTailscaleIPFn = func(ctx context.Context, host string) string {
-		resolvedHost = host
-		return "100.64.0.1"
-	}
-	var probedHost string
-	probeTCPContextFn = func(ctx context.Context, host, port string, timeout time.Duration) bool {
-		probedHost = host
-		return true
-	}
+	t.Run("skips tailscale for secondary VM", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "vm-1-tailscale"}}
+		tsCalled := false
+		var probedHost, probedPort string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				tsCalled = true
+				return "100.64.0.1"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost, probedPort = host, port
+				return true
+			},
+		}
 
-	env := &config.Env{Values: map[string]string{
-		"TAILSCALE_HOSTNAME": "vm-1-tailscale",
-	}}
-	tsIP, ready := populateStreamingReadiness(context.Background(), env, "34.124.88.19", true)
-	if resolvedHost != "vm-1-tailscale" {
-		t.Fatalf("expected ResolveTailscaleIP(vm-1-tailscale), got %q", resolvedHost)
-	}
-	if tsIP != "100.64.0.1" || !ready || probedHost != "100.64.0.1" {
-		t.Fatalf("unexpected result: tsIP=%q ready=%v probedHost=%q", tsIP, ready, probedHost)
-	}
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, "34.124.88.19", false, deps)
+		if tsCalled {
+			t.Fatal("expected ResolveTailscaleIP not to be called for secondary VM")
+		}
+		if tsIP != "" {
+			t.Fatalf("expected empty tailscaleIP for secondary VM, got %q", tsIP)
+		}
+		if !ready {
+			t.Fatal("expected sunshineReady=true when direct IP probe succeeds")
+		}
+		if probedHost != "34.124.88.19" || probedPort != "47989" {
+			t.Fatalf("expected probe on 34.124.88.19:47989, got %s:%s", probedHost, probedPort)
+		}
+	})
+
+	t.Run("falls back to externalIP when tailscale unresolved", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
+		var probedHost string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost = host
+				return false
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, " 54.10.20.30 ", true, deps)
+		if tsIP != "" || ready {
+			t.Fatalf("got tsIP=%q ready=%v, want empty / false", tsIP, ready)
+		}
+		if probedHost != "54.10.20.30" {
+			t.Fatalf("probedHost = %q, want 54.10.20.30", probedHost)
+		}
+	})
+
+	t.Run("skips probe when both tailscale and externalIP are empty", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{}}
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				t.Fatal("ResolveTailscaleIP should not be called when TAILSCALE_HOSTNAME is empty")
+				return ""
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				t.Fatal("ProbeTCP should not be called when target is empty")
+				return false
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, "", true, deps)
+		if tsIP != "" || ready {
+			t.Fatalf("got tsIP=%q ready=%v, want empty / false", tsIP, ready)
+		}
+	})
 }
