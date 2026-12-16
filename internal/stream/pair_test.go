@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsPrivateOrTailscaleHost(t *testing.T) {
@@ -189,4 +190,164 @@ func TestPairSunshineValidHostSuccess(t *testing.T) {
 	if gotUser != "cloudrig" || gotPass != "secret" {
 		t.Fatalf("unexpected basic auth credentials: user=%q pass=%q", gotUser, gotPass)
 	}
+}
+
+func TestPairSunshineValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		host       string
+		pin        string
+		wantSubstr string
+	}{
+		{name: "empty pin", host: "127.0.0.1", pin: "", wantSubstr: "must be 4 digits"},
+		{name: "whitespace pin", host: "127.0.0.1", pin: "   ", wantSubstr: "must be 4 digits"},
+		{name: "too short pin", host: "127.0.0.1", pin: "123", wantSubstr: "must be 4 digits"},
+		{name: "too long pin", host: "127.0.0.1", pin: "12345", wantSubstr: "must be 4 digits"},
+		{name: "empty host", host: "", pin: "1234", wantSubstr: "target host IP is empty"},
+		{name: "whitespace host", host: "   ", pin: "1234", wantSubstr: "target host IP is empty"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := pairSunshine(context.Background(), tc.host, "47990", "cloudrig", "secret", tc.pin)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestPairSunshineHTTPAndResponseErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    bool
+		wantSubstr string
+	}{
+		{
+			name:       "http 400 bad request",
+			statusCode: http.StatusBadRequest,
+			body:       "invalid pin format",
+			wantErr:    true,
+			wantSubstr: "sunshine rejected PIN (400): invalid pin format",
+		},
+		{
+			name:       "http 401 unauthorized",
+			statusCode: http.StatusUnauthorized,
+			body:       "Unauthorized",
+			wantErr:    true,
+			wantSubstr: "sunshine rejected PIN (401): Unauthorized",
+		},
+		{
+			name:       "http 500 internal server error",
+			statusCode: http.StatusInternalServerError,
+			body:       "server crash",
+			wantErr:    true,
+			wantSubstr: "sunshine rejected PIN (500): server crash",
+		},
+		{
+			name:       "status false payload",
+			statusCode: http.StatusOK,
+			body:       `{"status":false}`,
+			wantErr:    true,
+			wantSubstr: "status=false",
+		},
+		{
+			name:       "malformed json on 200 tolerated",
+			statusCode: http.StatusOK,
+			body:       `not-json`,
+			wantErr:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host/port: %v", err)
+			}
+
+			err = pairSunshine(context.Background(), host, portStr, "cloudrig", "secret", "1234")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantSubstr)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+			} else if err != nil {
+				t.Fatalf("expected nil error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPairSunshineContextCancelAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre-cancelled context", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":true}`))
+		}))
+		defer srv.Close()
+
+		u, _ := url.Parse(srv.URL)
+		host, portStr, _ := net.SplitHostPort(u.Host)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := pairSunshine(ctx, host, portStr, "cloudrig", "secret", "1234")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("request timeout", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		u, _ := url.Parse(srv.URL)
+		host, portStr, _ := net.SplitHostPort(u.Host)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		err := pairSunshine(ctx, host, portStr, "cloudrig", "secret", "1234")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+	})
 }
