@@ -24,12 +24,89 @@ const DEFAULT_RELEASE_PUBLIC_KEY_HEX: &str = "";
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4096;
 
-fn is_gui_exe_asset(name: &str) -> bool {
-    let low = name.to_ascii_lowercase();
-    low == "cloudrig-slint-gui.exe"
-        || (low.starts_with("cloudrig-slint-gui-") && low.ends_with(".exe"))
-        || low == "cloudrig-gui.exe"
-        || (low.starts_with("cloudrig-gui-") && low.ends_with(".exe"))
+const GUI_ASSET_PREFIX: &str = "cloudrig-slint-gui-";
+const GUI_ASSET_SUFFIX: &str = ".exe";
+
+/// Parses a strict semantic version tag matching `v<MAJOR>.<MINOR>.<PATCH>` (case-insensitive `v`/`V`).
+/// Rejects pre-release suffixes, build metadata, whitespace, and malformed components.
+fn parse_strict_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let rest = tag.strip_prefix('v').or_else(|| tag.strip_prefix('V'))?;
+    let mut parts = rest.split('.');
+    let major_str = parts.next()?;
+    let minor_str = parts.next()?;
+    let patch_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_part = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+    Some((
+        parse_part(major_str)?,
+        parse_part(minor_str)?,
+        parse_part(patch_str)?,
+    ))
+}
+
+/// Extracts the strict semantic version (e.g. `v0.7.0`) from a versioned GUI release asset filename
+/// matching `cloudrig-slint-gui-v<MAJOR>.<MINOR>.<PATCH>.exe`.
+/// Rejects unversioned filenames (such as `cloudrig-slint-gui.exe` or `cloudrig-gui.exe`) and
+/// pre-release or malformed version strings.
+pub fn extract_gui_asset_version(name: &str) -> Option<&str> {
+    if name.len() <= GUI_ASSET_PREFIX.len() + GUI_ASSET_SUFFIX.len() {
+        return None;
+    }
+    let prefix_end = GUI_ASSET_PREFIX.len();
+    let suffix_start = name.len() - GUI_ASSET_SUFFIX.len();
+    if !name.is_char_boundary(prefix_end) || !name.is_char_boundary(suffix_start) {
+        return None;
+    }
+    if !name[..prefix_end].eq_ignore_ascii_case(GUI_ASSET_PREFIX)
+        || !name[suffix_start..].eq_ignore_ascii_case(GUI_ASSET_SUFFIX)
+    {
+        return None;
+    }
+    let ver = &name[prefix_end..suffix_start];
+    parse_strict_semver(ver)?;
+    Some(ver)
+}
+
+/// Validates that `asset_name` encodes a strict semantic version matching `expected_version`
+/// (case-insensitive `v`/`V`) and strictly greater than `current_version`.
+pub fn validate_signed_update_version(
+    current_version: &str,
+    expected_version: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    let Some(signed_ver) = extract_gui_asset_version(asset_name) else {
+        return Err(format!(
+            "release asset '{asset_name}' is not a valid versioned GUI executable (expected cloudrig-slint-gui-vMAJOR.MINOR.PATCH.exe)."
+        ));
+    };
+    let Some(expected_semver) = parse_strict_semver(expected_version) else {
+        return Err(format!(
+            "release version '{expected_version}' is not a valid strict semantic version (expected vMAJOR.MINOR.PATCH)."
+        ));
+    };
+    let Some(signed_semver) = parse_strict_semver(signed_ver) else {
+        return Err(format!(
+            "signed asset version '{signed_ver}' is not a valid strict semantic version."
+        ));
+    };
+    if signed_semver != expected_semver || !signed_ver.eq_ignore_ascii_case(expected_version) {
+        return Err(format!(
+            "signed asset '{asset_name}' version ({signed_ver}) does not match release version ({expected_version})."
+        ));
+    }
+    if !is_newer(current_version, signed_ver) {
+        return Err(format!(
+            "signed asset '{asset_name}' version ({signed_ver}) is not newer than current version ({current_version})."
+        ));
+    }
+    Ok(signed_ver.to_string())
 }
 
 /// Validates that a GitHub release asset API URL uses HTTPS and targets only this
@@ -405,7 +482,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-fn hidden_cmd(program: &str) -> Command {
+fn hidden_cmd(program: &Path) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -492,7 +569,8 @@ fn run_curl_output(
     args: &[String],
     auth_config: Option<&str>,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = hidden_cmd(curl_bin());
+    let curl_path = curl_bin().map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    let mut cmd = hidden_cmd(&curl_path);
     cmd.args(args);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -561,12 +639,9 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(windows) {
-        "curl.exe"
-    } else {
-        "curl"
-    }
+fn curl_bin() -> Result<PathBuf, String> {
+    let name = if cfg!(windows) { "curl.exe" } else { "curl" };
+    crate::sysbin::resolve_system_binary(name)
 }
 
 /// Removes any leftover `*.exe.old` left behind after an in-app self-update.
@@ -945,6 +1020,179 @@ fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_github_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn redact_authorization_headers(input: &str) -> String {
+    const HEADER: &str = "authorization:";
+    const SCHEMES: &[&str] = &["bearer", "basic", "token"];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_boundary = i == 0 || !is_github_token_char(bytes[i - 1]);
+        if at_word_boundary && starts_with_ignore_ascii_case(&input[i..], HEADER) {
+            out.push_str(&input[i..i + HEADER.len()]);
+            i += HEADER.len();
+
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+
+            for scheme in SCHEMES {
+                if starts_with_ignore_ascii_case(&input[i..], scheme)
+                    && i + scheme.len() < bytes.len()
+                    && matches!(bytes[i + scheme.len()], b' ' | b'\t')
+                {
+                    out.push_str(&input[i..i + scheme.len()]);
+                    i += scheme.len();
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+
+            let val_start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace() || ch == '"' || ch == '\'' {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > val_start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_github_tokens(input: &str) -> String {
+    const PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_boundary = i == 0 || !is_github_token_char(bytes[i - 1]);
+        if at_word_boundary {
+            let mut matched = false;
+            for prefix in PREFIXES {
+                if input[i..].starts_with(prefix) {
+                    let val_start = i + prefix.len();
+                    let mut end = val_start;
+                    while end < bytes.len() && is_github_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end > val_start {
+                        out.push_str("[REDACTED]");
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_presigned_url_query_tokens(input: &str) -> String {
+    const PARAMS: &[&str] = &[
+        "token",
+        "access_token",
+        "jwt",
+        "sig",
+        "signature",
+        "x-amz-signature",
+        "x-amz-security-token",
+        "x-amz-credential",
+        "auth",
+        "api_key",
+        "apikey",
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'?' | b'&') {
+            out.push(bytes[i] as char);
+            i += 1;
+            for param in PARAMS {
+                if starts_with_ignore_ascii_case(&input[i..], param)
+                    && i + param.len() < bytes.len()
+                    && bytes[i + param.len()] == b'='
+                {
+                    out.push_str(&input[i..i + param.len() + 1]);
+                    i += param.len() + 1;
+                    let val_start = i;
+                    while i < bytes.len() {
+                        let ch = input[i..].chars().next().unwrap();
+                        if ch.is_whitespace()
+                            || matches!(ch, '&' | '#' | '\'' | '"' | '>' | ')' | ']' | ',')
+                        {
+                            break;
+                        }
+                        i += ch.len_utf8();
+                    }
+                    if i > val_start {
+                        out.push_str("[REDACTED]");
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_curl_stderr(stderr: &str, active_token: &str) -> String {
+    let mut s = stderr.trim().to_string();
+    if s.is_empty() {
+        return s;
+    }
+
+    let trimmed_token = active_token.trim();
+    if !trimmed_token.is_empty() {
+        s = s.replace(trimmed_token, "[REDACTED]");
+    }
+
+    s = redact_authorization_headers(&s);
+    s = redact_github_tokens(&s);
+    s = redact_presigned_url_query_tokens(&s);
+    s
+}
+
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
 /// is strictly scoped to `api.github.com`. Returns `Ok(None)` if the response was HTTP 200
 /// (body written to `dest_path`), or `Ok(Some(redirect_url))` if a validated HTTPS redirect
@@ -964,7 +1212,8 @@ fn resolve_asset_download(
     if !out.status.success() {
         let _ = fs::remove_file(dest_path);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Asset request failed: {}", stderr.trim()));
+        let detail = redact_curl_stderr(&stderr, token);
+        return Err(format!("Asset request failed: {detail}"));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -994,7 +1243,8 @@ fn download_small_asset(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if let Some(redirect_url) = resolve_asset_download(asset_api_url, token, dest_path)? {
-        let mut cmd = hidden_cmd(curl_bin());
+        let curl_path = curl_bin().map_err(|e| format!("Failed to locate curl: {e}"))?;
+        let mut cmd = hidden_cmd(&curl_path);
         cmd.args([
             "-fsSL",
             "--proto",
@@ -1018,7 +1268,8 @@ fn download_small_asset(
         if !out.status.success() {
             let _ = fs::remove_file(dest_path);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Asset download failed: {}", stderr.trim()));
+            let detail = redact_curl_stderr(&stderr, token);
+            return Err(format!("Asset download failed: {detail}"));
         }
     }
 
@@ -1032,6 +1283,85 @@ fn download_small_asset(
     }
 
     fs::read(dest_path).map_err(|e| format!("Failed to read downloaded asset: {e}"))
+}
+
+fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
+    let mut info = UpdateInfo {
+        release_url: RELEASES_PAGE_URL.to_string(),
+        latest_version: rel.tag_name.clone(),
+        release_notes: rel.body,
+        ..Default::default()
+    };
+
+    if !rel.html_url.is_empty() && validate_release_url(&rel.html_url).is_ok() {
+        info.release_url = rel.html_url;
+    }
+
+    if let Some(sums) = rel.assets.iter().find(|a| a.name == CHECKSUMS_ASSET_NAME) {
+        match validate_asset_api_url(&sums.url) {
+            Ok(()) => info.checksums_api_url = sums.url.clone(),
+            Err(e) => {
+                info.error = Some(format!(
+                    "Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"
+                ));
+            }
+        }
+    }
+
+    if let Some(sig) = rel
+        .assets
+        .iter()
+        .find(|a| a.name == CHECKSUMS_SIG_ASSET_NAME)
+    {
+        match validate_asset_api_url(&sig.url) {
+            Ok(()) => info.signature_api_url = sig.url.clone(),
+            Err(e) => {
+                if info.error.is_none() {
+                    info.error = Some(format!(
+                        "Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if parse_strict_semver(&rel.tag_name).is_none() {
+        info.error = Some(format!(
+            "Rejected release with invalid version tag '{}' (expected vMAJOR.MINOR.PATCH).",
+            rel.tag_name
+        ));
+        return info;
+    }
+
+    if !is_newer(current_version, &rel.tag_name) {
+        return info;
+    }
+
+    if let Some(asset) = rel
+        .assets
+        .iter()
+        .find(|a| validate_signed_update_version(current_version, &rel.tag_name, &a.name).is_ok())
+    {
+        match validate_asset_api_url(&asset.url) {
+            Ok(()) => {
+                info.update_available = true;
+                info.asset_name = asset.name.clone();
+                info.asset_api_url = asset.url.clone();
+                info.asset_size = asset.size;
+            }
+            Err(e) => {
+                info.error = Some(format!("Rejected untrusted release asset URL: {e}"));
+            }
+        }
+    } else {
+        info.error = Some(format!(
+            "Rejected release {}: no matching versioned GUI executable asset (expected cloudrig-slint-gui-{}.exe).",
+            rel.tag_name,
+            rel.tag_name.to_ascii_lowercase()
+        ));
+    }
+
+    info
 }
 
 pub fn check_for_updates(
@@ -1065,63 +1395,7 @@ pub fn check_for_updates(
                 if code == "200" {
                     match serde_json::from_str::<GhRelease>(&body) {
                         Ok(rel) => {
-                            info.latest_version = rel.tag_name.clone();
-                            if !rel.html_url.is_empty()
-                                && validate_release_url(&rel.html_url).is_ok()
-                            {
-                                info.release_url = rel.html_url;
-                            }
-                            info.release_notes = rel.body;
-                            info.update_available = is_newer(&current_version, &rel.tag_name);
-
-                            if let Some(asset) =
-                                rel.assets.iter().find(|a| is_gui_exe_asset(&a.name))
-                            {
-                                match validate_asset_api_url(&asset.url) {
-                                    Ok(()) => {
-                                        info.asset_name = asset.name.clone();
-                                        info.asset_api_url = asset.url.clone();
-                                        info.asset_size = asset.size;
-                                    }
-                                    Err(e) => {
-                                        info.error = Some(format!(
-                                            "Rejected untrusted release asset URL: {e}"
-                                        ));
-                                    }
-                                }
-                            }
-
-                            if let Some(sums) =
-                                rel.assets.iter().find(|a| a.name == CHECKSUMS_ASSET_NAME)
-                            {
-                                match validate_asset_api_url(&sums.url) {
-                                    Ok(()) => info.checksums_api_url = sums.url.clone(),
-                                    Err(e) => {
-                                        if info.error.is_none() {
-                                            info.error = Some(format!(
-                                                "Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(sig) = rel
-                                .assets
-                                .iter()
-                                .find(|a| a.name == CHECKSUMS_SIG_ASSET_NAME)
-                            {
-                                match validate_asset_api_url(&sig.url) {
-                                    Ok(()) => info.signature_api_url = sig.url.clone(),
-                                    Err(e) => {
-                                        if info.error.is_none() {
-                                            info.error = Some(format!(
-                                                "Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
+                            info = evaluate_release(&current_version, rel);
                         }
                         Err(e) => {
                             info.error = Some(format!("Failed to parse release metadata: {e}"));
@@ -1147,7 +1421,7 @@ pub fn check_for_updates(
                     ));
                 } else if code.is_empty() || code == "000" || !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    let detail = err.trim();
+                    let detail = redact_curl_stderr(&err, &token);
                     info.error = Some(if detail.is_empty() {
                         "Could not reach GitHub API (check internet connection).".to_string()
                     } else {
@@ -1192,6 +1466,12 @@ pub fn apply_update(
         }
         if asset_name.trim().is_empty() {
             send_error("Update rejected: missing release asset filename.".to_string());
+            return;
+        }
+        if let Err(e) =
+            validate_signed_update_version(crate::APP_VERSION, &new_version, &asset_name)
+        {
+            send_error(format!("Update rejected: {e}"));
             return;
         }
         if checksums_api_url.is_empty() || signature_api_url.is_empty() {
@@ -1322,7 +1602,14 @@ pub fn apply_update(
         };
 
         if let Some(redirect_url) = redirect_opt {
-            let mut cmd = hidden_cmd(curl_bin());
+            let curl_path = match curl_bin() {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(format!("Failed to locate curl: {e}"));
+                    return;
+                }
+            };
+            let mut cmd = hidden_cmd(&curl_path);
             cmd.args([
                 "-fsSL",
                 "--proto",
@@ -1399,7 +1686,8 @@ pub fn apply_update(
                 .unwrap_or_default();
 
             if !status.success() {
-                send_error(format!("Download failed: {}", err_buf.trim()));
+                let detail = redact_curl_stderr(&err_buf, &token);
+                send_error(format!("Download failed: {detail}"));
                 return;
             }
         }
@@ -2549,5 +2837,294 @@ mod tests {
         assert_protected_owner_only_dacl(&env_path);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_gui_asset_version_accepts_only_strict_versioned_gui_exe() {
+        assert_eq!(
+            extract_gui_asset_version("cloudrig-slint-gui-v0.7.0.exe"),
+            Some("v0.7.0")
+        );
+        assert_eq!(
+            extract_gui_asset_version("cloudrig-slint-gui-V1.23.45.exe"),
+            Some("V1.23.45")
+        );
+        assert_eq!(
+            extract_gui_asset_version("CLOUDRIG-SLINT-GUI-v0.7.0.EXE"),
+            Some("v0.7.0")
+        );
+
+        let rejected = [
+            "",
+            "cloudrig-slint-gui.exe",
+            "cloudrig-gui.exe",
+            "cloudrig-gui-v0.7.0.exe",
+            "cloudrig-slint-gui-0.7.0.exe",
+            "cloudrig-slint-gui-vv0.7.0.exe",
+            "cloudrig-slint-gui-v0.7.0-rc1.exe",
+            "cloudrig-slint-gui-v0.7.0-beta.1.exe",
+            "cloudrig-slint-gui-v0.7.0+meta.exe",
+            "cloudrig-slint-gui-v0.7.exe",
+            "cloudrig-slint-gui-v0.7.0.1.exe",
+            "cloudrig-slint-gui-v 0.7.0.exe",
+            "cloudrig-slint-gui-v0.7.0.exe ",
+            "cloudrig-slint-gui-v0.7.0.exe.sig",
+            "cloudrig-setup-v0.7.0.exe",
+            "cloudrig-slint-cli-v0.7.0.exe",
+            "../cloudrig-slint-gui-v0.7.0.exe",
+            "🔥cloudrig-slint-gui-v0.7.0.exe",
+        ];
+        for name in rejected {
+            assert_eq!(
+                extract_gui_asset_version(name),
+                None,
+                "expected asset name to be rejected: {name:?}"
+            );
+        }
+    }
+
+    fn make_test_release(tag_name: &str, asset_names: &[&str]) -> GhRelease {
+        let mut assets: Vec<GhAsset> = asset_names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| GhAsset {
+                name: (*name).to_string(),
+                url: format!(
+                    "https://api.github.com/repos/{GITHUB_REPO}/releases/assets/{}",
+                    1000 + idx
+                ),
+                size: 1_048_576,
+            })
+            .collect();
+        assets.push(GhAsset {
+            name: CHECKSUMS_ASSET_NAME.to_string(),
+            url: format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/9001"),
+            size: 256,
+        });
+        assets.push(GhAsset {
+            name: CHECKSUMS_SIG_ASSET_NAME.to_string(),
+            url: format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/9002"),
+            size: 128,
+        });
+        GhRelease {
+            tag_name: tag_name.to_string(),
+            html_url: format!("{RELEASES_PAGE_URL}/tag/{tag_name}"),
+            body: "Release notes".to_string(),
+            assets,
+        }
+    }
+
+    #[test]
+    fn evaluate_release_rejects_mismatched_downgrade_asset_under_spoofed_tag() {
+        let rel = make_test_release("v9.9.9", &["cloudrig-slint-gui-v0.5.0.exe"]);
+        let info = evaluate_release("v0.6.0", rel);
+        assert!(!info.update_available);
+        assert!(info.asset_api_url.is_empty());
+        assert!(info.asset_name.is_empty());
+        assert!(
+            info.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no matching versioned GUI executable asset"),
+            "unexpected error: {:?}",
+            info.error
+        );
+    }
+
+    #[test]
+    fn evaluate_release_rejects_unversioned_and_prerelease_assets() {
+        let unversioned =
+            make_test_release("v0.7.0", &["cloudrig-slint-gui.exe", "cloudrig-gui.exe"]);
+        let info = evaluate_release("v0.6.0", unversioned);
+        assert!(!info.update_available);
+        assert!(info.asset_api_url.is_empty());
+        assert!(info.error.is_some());
+
+        let prerelease = make_test_release("v0.7.0-rc1", &["cloudrig-slint-gui-v0.7.0-rc1.exe"]);
+        let info = evaluate_release("v0.6.0", prerelease);
+        assert!(!info.update_available);
+        assert!(info.asset_api_url.is_empty());
+        assert!(
+            info.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid version tag"),
+            "unexpected error: {:?}",
+            info.error
+        );
+    }
+
+    #[test]
+    fn evaluate_release_accepts_matching_newer_versioned_asset_case_insensitively() {
+        let rel = make_test_release("v0.7.0", &["cloudrig-slint-gui-v0.7.0.exe"]);
+        let info = evaluate_release("v0.6.0", rel);
+        assert!(info.update_available);
+        assert_eq!(info.asset_name, "cloudrig-slint-gui-v0.7.0.exe");
+        assert!(!info.asset_api_url.is_empty());
+        assert!(info.error.is_none());
+
+        let upper = make_test_release("V0.7.0", &["cloudrig-slint-gui-v0.7.0.exe"]);
+        let info = evaluate_release("v0.6.0", upper);
+        assert!(info.update_available);
+        assert_eq!(info.asset_name, "cloudrig-slint-gui-v0.7.0.exe");
+        assert!(info.error.is_none());
+
+        let up_to_date = make_test_release("v0.6.0", &["cloudrig-slint-gui-v0.6.0.exe"]);
+        let info = evaluate_release("v0.6.0", up_to_date);
+        assert!(!info.update_available);
+        assert!(info.asset_api_url.is_empty());
+        assert!(info.error.is_none());
+    }
+
+    #[test]
+    fn validate_signed_update_version_enforces_binding_and_monotonicity() {
+        assert!(validate_signed_update_version(
+            "v0.6.0",
+            "v0.7.0",
+            "cloudrig-slint-gui-v0.7.0.exe"
+        )
+        .is_ok());
+        assert!(validate_signed_update_version(
+            "v0.6.0",
+            "V0.7.0",
+            "cloudrig-slint-gui-v0.7.0.exe"
+        )
+        .is_ok());
+        assert!(validate_signed_update_version(
+            "v0.6.0",
+            "v9.9.9",
+            "cloudrig-slint-gui-v0.5.0.exe"
+        )
+        .is_err());
+        assert!(validate_signed_update_version(
+            "v0.6.0",
+            "v0.5.0",
+            "cloudrig-slint-gui-v0.5.0.exe"
+        )
+        .is_err());
+        assert!(validate_signed_update_version(
+            "v0.6.0",
+            "v0.6.0",
+            "cloudrig-slint-gui-v0.6.0.exe"
+        )
+        .is_err());
+        assert!(
+            validate_signed_update_version("v0.6.0", "v0.7.0", "cloudrig-slint-gui.exe").is_err()
+        );
+    }
+
+    #[test]
+    fn apply_update_rejects_mismatched_downgrade_and_unversioned_assets_directly() {
+        let asset_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/1001");
+        let sums_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/9001");
+        let sig_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/assets/9002");
+
+        let cases = [
+            // Spoofed tag paired with an older signed asset
+            (
+                "cloudrig-slint-gui-v0.0.1.exe".to_string(),
+                "v9.9.9".to_string(),
+            ),
+            // Direct downgrade where tag and asset match but are older than APP_VERSION
+            (
+                "cloudrig-slint-gui-v0.0.1.exe".to_string(),
+                "v0.0.1".to_string(),
+            ),
+            // Same version as APP_VERSION (non-monotonic)
+            (
+                format!("cloudrig-slint-gui-{}.exe", crate::APP_VERSION),
+                crate::APP_VERSION.to_string(),
+            ),
+            // Unversioned asset filename
+            ("cloudrig-slint-gui.exe".to_string(), "v9.9.9".to_string()),
+        ];
+
+        for (asset_name, new_version) in cases {
+            let (tx, rx) = std::sync::mpsc::channel();
+            apply_update(
+                tx,
+                asset_url.clone(),
+                asset_name.clone(),
+                sums_url.clone(),
+                sig_url.clone(),
+                new_version.clone(),
+                1_048_576,
+                String::new(),
+            );
+            let ev = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected UpdateApplied event");
+            match ev {
+                BackendEvent::UpdateApplied {
+                    ok,
+                    message,
+                    restart_exe,
+                } => {
+                    assert!(
+                        !ok,
+                        "expected apply_update to reject asset={asset_name} version={new_version}"
+                    );
+                    assert!(restart_exe.is_none());
+                    assert!(
+                        message.starts_with("Update rejected:"),
+                        "expected 'Update rejected:' prefix, got: {message}"
+                    );
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn redact_curl_stderr_scrubs_tokens_headers_and_presigned_urls() {
+        let active = "custom_active_secret_98765";
+        let raw = concat!(
+            "  curl: (22) The requested URL returned error: 403\n",
+            "Authorization: Bearer custom_active_secret_98765\n",
+            "authorization: token ghp_AbCdEf1234567890\n",
+            "Authorization: Basic dXNlcjpwYXNz\n",
+            "leak github_pat_11AAAAAA_secretvalue and gho_OAuthToken999\n",
+            "URL https://objects.githubusercontent.com/a/b?jwt=eyJhbGciOiJIUzI1NiJ9.payload.sig&sig=AzureSasSig%3D&X-Amz-Signature=deadbeef&X-Amz-Security-Token=sts_tok&ok=1  "
+        );
+
+        let got = redact_curl_stderr(raw, active);
+
+        for forbidden in [
+            active,
+            "ghp_AbCdEf1234567890",
+            "dXNlcjpwYXNz",
+            "github_pat_11AAAAAA_secretvalue",
+            "gho_OAuthToken999",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "AzureSasSig%3D",
+            "deadbeef",
+            "sts_tok",
+        ] {
+            assert!(
+                !got.contains(forbidden),
+                "redact_curl_stderr leaked {forbidden:?} in: {got}"
+            );
+        }
+
+        assert!(got.contains("curl: (22) The requested URL returned error: 403"));
+        assert!(got.contains("Authorization: Bearer [REDACTED]"));
+        assert!(got.contains("authorization: token [REDACTED]"));
+        assert!(got.contains("Authorization: Basic [REDACTED]"));
+        assert!(got.contains("jwt=[REDACTED]"));
+        assert!(got.contains("sig=[REDACTED]"));
+        assert!(got.contains("X-Amz-Signature=[REDACTED]"));
+        assert!(got.contains("X-Amz-Security-Token=[REDACTED]"));
+        assert!(got.contains("&ok=1"));
+    }
+
+    #[test]
+    fn redact_curl_stderr_preserves_plain_errors_and_handles_unicode() {
+        let raw = "  curl: (6) Could not resolve host: api.github.com — réseau indisponible  ";
+        let got = redact_curl_stderr(raw, "");
+        assert_eq!(
+            got,
+            "curl: (6) Could not resolve host: api.github.com — réseau indisponible"
+        );
+        assert_eq!(redact_curl_stderr("   \n\t ", "secret"), "");
     }
 }

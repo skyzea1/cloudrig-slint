@@ -79,19 +79,28 @@ func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
 		t.Fatalf("BuildStartupScript returned error: %v", err)
 	}
 
-	// Verify all 7 exports use single quotes, not double quotes, and strip newlines.
+	// Verify secret vars are NOT exported, while non-secret vars remain exported,
+	// and all values use single quotes with newlines stripped.
 	wantLines := []string{
-		`export CLOUDRIG_TS_AUTH_KEY='tskey-auth-$(id)` + "`whoami`" + `$HOME'\''quote'\''injected'`,
+		`CLOUDRIG_TS_AUTH_KEY='tskey-auth-$(id)` + "`whoami`" + `$HOME'\''quote'\''injected'`,
 		`export CLOUDRIG_TS_HOSTNAME='rig-$USER'\''01'`,
 		`export CLOUDRIG_IDLE_MIN='15$(touch /tmp/pwn)'`,
 		`export CLOUDRIG_MAX_SESSION_HOURS='6` + "`id`" + `'`,
 		`export CLOUDRIG_SUNSHINE_USER='admin'\''$(whoami)'`,
-		`export CLOUDRIG_SUNSHINE_PASS='p@ss'\''word"$HOME$(id)` + "`uname`" + `'`,
+		`CLOUDRIG_SUNSHINE_PASS='p@ss'\''word"$HOME$(id)` + "`uname`" + `'`,
 		`export CLOUDRIG_GAME_RES='2560x1440'`,
 	}
 	for _, want := range wantLines {
 		if !strings.Contains(script, want) {
 			t.Errorf("expected script to contain %q\nheader:\n%s", want, script[:min(len(script), 500)])
+		}
+	}
+	for _, forbidden := range []string{
+		"export CLOUDRIG_TS_AUTH_KEY=",
+		"export CLOUDRIG_SUNSHINE_PASS=",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("expected secret variable not to be exported: found %q", forbidden)
 		}
 	}
 	if strings.Contains(script, "\ninjected") {
@@ -104,6 +113,8 @@ func TestBuildStartupScriptQuotingAndHardening(t *testing.T) {
 		`if [ -f "$READY_FILE" ]; then`,
 		`if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then`,
 		`runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS"`,
+		`unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY`,
+		`unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS`,
 		`IDLE_LIMIT='${IDLE_MIN}'`,
 		`MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'`,
 		`Virtual     ${VIRTUAL_W} ${VIRTUAL_H}`,
@@ -828,12 +839,19 @@ func TestBuildWindowsReinstallScriptFirstBootHandoff(t *testing.T) {
 		t.Fatalf("expected strict bash error handling (set -euo pipefail)")
 	}
 
-	// Verify WIN_PASSWORD shell escaping strips newlines and escapes single quotes
+	// Verify WIN_PASSWORD shell escaping strips newlines, escapes single quotes into the 0600 temp file,
+	// and avoids embedding a literal password directly in reinstall.sh argv.
 	if strings.Contains(script, "\nrm -rf /") {
 		t.Fatalf("newline injection in WIN_PASSWORD was not stripped")
 	}
-	if !strings.Contains(script, `--password='WinPass'\''123rm -rf /'`) {
-		t.Fatalf("expected shellSingleQuote escaping for WIN_PASSWORD, got:\n%s", script)
+	if !strings.Contains(script, `printf '%s' 'WinPass'\''123rm -rf /' > "$WIN_PASS_FILE"`) {
+		t.Fatalf("expected shellSingleQuote escaping for WIN_PASSWORD temp file write, got:\n%s", script)
+	}
+	if strings.Contains(script, `--password='WinPass`) {
+		t.Fatalf("expected reinstall.sh command to avoid inline literal --password=..., got:\n%s", script)
+	}
+	if !strings.Contains(script, `"--password=$WIN_PASS_VAL"`) {
+		t.Fatalf("expected reinstall.sh to read password from WIN_PASS_VAL, got:\n%s", script)
 	}
 
 	// Verify GCP BIOS boot mode flag
@@ -2208,27 +2226,66 @@ func TestBuildWindowsReinstallScriptHardening(t *testing.T) {
 		t.Fatalf("expected umask 077 before creating /var/log/cloudrig-reinstall.log:\n%s", script)
 	}
 
+	for _, want := range []string{
+		`chmod 600 "$WIN_PASS_FILE"`,
+		`trap 'rm -f "${WIN_PASS_FILE:-}"' EXIT INT TERM`,
+		`redact_reinstall_output`,
+		`unset WIN_PASS_VAL`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected ISO reinstall script to contain %q:\n%s", want, script)
+		}
+	}
+
+	// Verify DD mode omits WIN_PASSWORD completely from reinstall.sh argv and script body.
+	ddEnv := &config.Env{
+		Values: map[string]string{
+			"WIN_DD_IMAGE_URL": "https://example.com/win11.raw.gz",
+			"WIN_PASSWORD":     "MARKER_DD_SECRET_99999",
+		},
+	}
+	ddScript := BuildWindowsReinstallScript(ddEnv, true, "")
+	if strings.Contains(ddScript, "MARKER_DD_SECRET_99999") {
+		t.Fatalf("DD mode reinstall script must not embed WIN_PASSWORD:\n%s", ddScript)
+	}
+	var ddCmdLine string
+	for _, line := range strings.Split(ddScript, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "bash /root/reinstall.sh dd ") {
+			ddCmdLine = line
+			break
+		}
+	}
+	if ddCmdLine == "" {
+		t.Fatalf("expected DD mode reinstall.sh command line in script:\n%s", ddScript)
+	}
+	if strings.Contains(ddCmdLine, "--password") {
+		t.Fatalf("DD mode reinstall.sh argv must omit --password, got: %s", ddCmdLine)
+	}
+
 	if runtime.GOOS != "windows" {
-		var setLine, reinstallLine string
-		for _, line := range strings.Split(script, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "set -") {
-				setLine = trimmed
-			}
-			if strings.HasPrefix(trimmed, "bash /root/reinstall.sh ") {
-				reinstallLine = strings.Replace(trimmed, "bash /root/reinstall.sh", "stub_reinstall", 1)
-			}
+		// Extract redact_reinstall_output and the ISO password + reinstall block, stubbing reinstall.sh
+		// to echo the password and verifying that output is redacted and the temp file is removed.
+		startIdx := strings.Index(script, "redact_reinstall_output() {")
+		endIdx := strings.Index(script, "stage_cloudrig_windows_handoff() {")
+		if startIdx == -1 || endIdx == -1 || endIdx <= startIdx {
+			t.Fatalf("failed to extract reinstall block from script:\n%s", script)
 		}
-		if setLine == "" || reinstallLine == "" {
-			t.Fatalf("failed to extract set or reinstall line from script:\n%s", script)
-		}
-		testCmd := setLine + "\nstub_reinstall() { echo 'stub ran'; }\n" + reinstallLine
+		block := strings.Replace(
+			script[startIdx:endIdx],
+			"bash /root/reinstall.sh",
+			"stub_reinstall",
+			1,
+		)
+		testCmd := "set -euo pipefail\numask 077\nstub_reinstall() { echo \"echoing $* and MARKER_WIN_PASS_12345\"; }\n" + block + "\nif [ -e \"${WIN_PASS_FILE:-}\" ]; then echo 'TEMP_FILE_LEAKED'; exit 1; fi\n"
 		out, err := exec.Command("bash", "-c", testCmd).CombinedOutput()
 		if err != nil {
 			t.Fatalf("bash execution failed: %v\noutput: %s", err, string(out))
 		}
 		if strings.Contains(string(out), "MARKER_WIN_PASS_12345") {
 			t.Fatalf("reinstall script leaked password to stdout/stderr:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "[REDACTED]") {
+			t.Fatalf("expected redacted marker in stub_reinstall output:\n%s", string(out))
 		}
 	}
 }
@@ -3518,5 +3575,256 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 	}
 	if strings.Contains(script, "\r\n") {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
+	}
+}
+
+func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
+	t.Run("SetupComplete_restricts_ACLs_and_deletes_bootstrap_when_ready", func(t *testing.T) {
+		cmd := BuildWindowsSetupCompleteCmd()
+
+		mkdirSnippet := `if not exist "%CLOUDRIG_DIR%" mkdir "%CLOUDRIG_DIR%"`
+		dirACL := `icacls "%CLOUDRIG_DIR%" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+		stagedACL := `if exist "%CLOUDRIG_DIR%\bootstrap.ps1" icacls "%CLOUDRIG_DIR%\bootstrap.ps1" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"`
+		setupDirACL := `if exist "%~dp0bootstrap.ps1" icacls "%~dp0bootstrap.ps1" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F"`
+		runPS := `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CLOUDRIG_DIR%\bootstrap.ps1"`
+		readyCheck := `if exist "C:\cloudrig-ready" (`
+		delStaged := `if exist "%CLOUDRIG_DIR%\bootstrap.ps1" del /F /Q "%CLOUDRIG_DIR%\bootstrap.ps1"`
+		delSetupDir := `if exist "%~dp0bootstrap.ps1" del /F /Q "%~dp0bootstrap.ps1"`
+
+		for _, want := range []string{mkdirSnippet, dirACL, stagedACL, setupDirACL, runPS, readyCheck, delStaged, delSetupDir} {
+			if !strings.Contains(cmd, want) {
+				t.Fatalf("SetupComplete.cmd missing %q:\n%s", want, cmd)
+			}
+		}
+
+		mkdirIdx := strings.Index(cmd, mkdirSnippet)
+		dirACLIdx := strings.Index(cmd, dirACL)
+		stagedACLIdx := strings.Index(cmd, stagedACL)
+		setupDirACLIdx := strings.Index(cmd, setupDirACL)
+		runPSIdx := strings.Index(cmd, runPS)
+		readyIdx := strings.Index(cmd, readyCheck)
+		delStagedIdx := strings.Index(cmd, delStaged)
+		delSetupDirIdx := strings.Index(cmd, delSetupDir)
+
+		if !(mkdirIdx < dirACLIdx && dirACLIdx < stagedACLIdx && stagedACLIdx < runPSIdx && setupDirACLIdx < runPSIdx) {
+			t.Fatalf("expected icacls ACL restrictions after mkdir and before powershell.exe:\n%s", cmd)
+		}
+		if !(runPSIdx < readyIdx && readyIdx < delStagedIdx && readyIdx < delSetupDirIdx) {
+			t.Fatalf("expected bootstrap.ps1 deletion only inside if exist C:\\cloudrig-ready after powershell.exe:\n%s", cmd)
+		}
+	})
+
+	t.Run("BootstrapScript_restricts_dir_ACL_and_deletes_bootstrap_only_after_ready", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"TAILSCALE_AUTH_KEY": "tskey-auth-secret-acl",
+				"TAILSCALE_HOSTNAME": "cloudrig-win",
+				"SUNSHINE_USER":      "cloudrig",
+				"SUNSHINE_PASS":      "sunshine-secret-acl",
+			},
+		}
+		script := BuildWindowsBootstrapScript(env)
+
+		mkdirLine := "New-Item -ItemType Directory -Force -Path $crDir | Out-Null"
+		dirACL := "icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null"
+		readyLine := "Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o) -Encoding UTF8"
+		rmProgramData := "Remove-Item -LiteralPath 'C:\\ProgramData\\CloudRig\\bootstrap.ps1' -Force -ErrorAction SilentlyContinue"
+		rmSetupScripts := "Remove-Item -LiteralPath 'C:\\Windows\\Setup\\Scripts\\bootstrap.ps1' -Force -ErrorAction SilentlyContinue"
+		catchLine := "\n} catch {\n"
+
+		for _, want := range []string{mkdirLine, dirACL, readyLine, rmProgramData, rmSetupScripts, catchLine} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("BuildWindowsBootstrapScript missing %q", want)
+			}
+		}
+
+		mkdirIdx := strings.Index(script, mkdirLine)
+		dirACLIdx := strings.Index(script, dirACL)
+		readyIdx := strings.Index(script, readyLine)
+		rmPDIdx := strings.Index(script, rmProgramData)
+		rmSSIdx := strings.Index(script, rmSetupScripts)
+		catchIdx := strings.LastIndex(script, catchLine)
+
+		if !(mkdirIdx < dirACLIdx && dirACLIdx < readyIdx) {
+			t.Fatalf("expected icacls on $crDir right after directory creation and before ready marker")
+		}
+		if !(readyIdx < rmPDIdx && rmPDIdx < catchIdx && readyIdx < rmSSIdx && rmSSIdx < catchIdx) {
+			t.Fatalf("expected bootstrap.ps1 cleanup right after writing C:\\cloudrig-ready and before catch block")
+		}
+		catchBlock := script[catchIdx:]
+		if strings.Contains(catchBlock, "bootstrap.ps1") {
+			t.Fatalf("catch block must not delete bootstrap.ps1 so failed first-boot setup can retry:\n%s", catchBlock)
+		}
+	})
+
+	t.Run("ReinstallScript_heredocs_enforce_ACLs_and_cleanup", func(t *testing.T) {
+		env := &config.Env{
+			Values: map[string]string{
+				"WIN_PASSWORD":       "WinPass123!",
+				"TAILSCALE_AUTH_KEY": "tskey-auth-secret-reinstall",
+				"TAILSCALE_HOSTNAME": "cloudrig-win",
+				"SUNSHINE_USER":      "cloudrig",
+				"SUNSHINE_PASS":      "sunshine-secret-reinstall",
+			},
+		}
+		reinstallScript := BuildWindowsReinstallScript(env, true, "")
+		bootstrap := extractHeredocB64(t, reinstallScript, "CLOUDRIG_BOOTSTRAP_B64")
+		setupComplete := extractHeredocB64(t, reinstallScript, "CLOUDRIG_SETUPCOMPLETE_B64")
+
+		for name, content := range map[string]string{
+			"CLOUDRIG_BOOTSTRAP_B64":     bootstrap,
+			"CLOUDRIG_SETUPCOMPLETE_B64": setupComplete,
+		} {
+			if !strings.Contains(content, "icacls") || !strings.Contains(content, "*S-1-5-18") || !strings.Contains(content, "*S-1-5-32-544") {
+				t.Fatalf("%s must restrict ACLs to SYSTEM (*S-1-5-18) and Administrators (*S-1-5-32-544)", name)
+			}
+		}
+		if !strings.Contains(bootstrap, `Remove-Item -LiteralPath 'C:\ProgramData\CloudRig\bootstrap.ps1'`) ||
+			!strings.Contains(bootstrap, `Remove-Item -LiteralPath 'C:\Windows\Setup\Scripts\bootstrap.ps1'`) {
+			t.Fatalf("CLOUDRIG_BOOTSTRAP_B64 must delete bootstrap.ps1 from both staged locations")
+		}
+		if !strings.Contains(setupComplete, `del /F /Q "%CLOUDRIG_DIR%\bootstrap.ps1"`) ||
+			!strings.Contains(setupComplete, `del /F /Q "%~dp0bootstrap.ps1"`) {
+			t.Fatalf("CLOUDRIG_SETUPCOMPLETE_B64 must delete bootstrap.ps1 from both staged locations when ready")
+		}
+	})
+}
+
+func TestBootstrapDownloadsPinnedAndVerified(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "secret-pass-123",
+			"WIN_PASSWORD":           "WinPass123!",
+			"GAME_RES":               "1920x1080",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+		},
+	}
+
+	linuxScript, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+	winBootstrap := BuildWindowsBootstrapScript(env)
+	winReinstall := BuildWindowsReinstallScript(env, true, winBootstrap)
+
+	// 1. Reinstall script: pinned 40-char commit SHA + SHA-256 verification before execution.
+	if strings.Contains(winReinstall, "raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh") {
+		t.Fatalf("BuildWindowsReinstallScript must not fetch reinstall.sh from floating main branch")
+	}
+	reinstallCommitRE := regexp.MustCompile(`https://raw\.githubusercontent\.com/bin456789/reinstall/[0-9a-f]{40}/reinstall\.sh`)
+	if !reinstallCommitRE.MatchString(winReinstall) {
+		t.Fatalf("BuildWindowsReinstallScript must pin reinstall.sh to a 40-char commit SHA URL")
+	}
+	shaIdx := strings.Index(winReinstall, "sha256sum -c -")
+	runIdx := strings.Index(winReinstall, "bash /root/reinstall.sh ")
+	if shaIdx == -1 || runIdx == -1 || shaIdx >= runIdx {
+		t.Fatalf("BuildWindowsReinstallScript must verify reinstall.sh with sha256sum -c - (idx %d) before running bash /root/reinstall.sh (idx %d)", shaIdx, runIdx)
+	}
+	if !strings.Contains(winReinstall, "rm -f /root/reinstall.sh") {
+		t.Fatalf("BuildWindowsReinstallScript must remove unverified /root/reinstall.sh on checksum failure")
+	}
+
+	// 2. Windows bootstrap script: no floating URLs, mandatory integrity checks in Invoke-CloudRigDownload.
+	for _, forbidden := range []string{
+		"releases/latest/download/",
+		"tailscale-setup-latest-amd64.msi",
+		"aka.ms/vs/17/release/vc_redist.x64.exe",
+	} {
+		if strings.Contains(winBootstrap, forbidden) {
+			t.Fatalf("BuildWindowsBootstrapScript must not contain floating URL %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		"[string]$ExpectedSha256 = ''",
+		"[switch]$RequireAuthenticode",
+		"[string]$ExpectedSignerSubject = ''",
+		"Get-FileHash -Algorithm SHA256 -Path $OutFile",
+		"Get-AuthenticodeSignature -FilePath $OutFile",
+		"$sig.Status -ne 'Valid'",
+		"Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue",
+	} {
+		if !strings.Contains(winBootstrap, required) {
+			t.Fatalf("BuildWindowsBootstrapScript missing integrity verification logic %q", required)
+		}
+	}
+
+	// Every Invoke-CloudRigDownload invocation must specify either a 64-hex -ExpectedSha256
+	// or -RequireAuthenticode with -ExpectedSignerSubject.
+	sha256ArgRE := regexp.MustCompile(`-ExpectedSha256 '[0-9a-f]{64}'`)
+	signerArgRE := regexp.MustCompile(`-RequireAuthenticode -ExpectedSignerSubject '[^']+'`)
+	downloadCalls := 0
+	for _, line := range strings.Split(winBootstrap, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "Invoke-CloudRigDownload ") {
+			continue
+		}
+		downloadCalls++
+		if !sha256ArgRE.MatchString(trimmed) && !signerArgRE.MatchString(trimmed) {
+			t.Errorf("unverified Invoke-CloudRigDownload call: %s", trimmed)
+		}
+	}
+	if downloadCalls < 8 {
+		t.Fatalf("expected at least 8 Invoke-CloudRigDownload calls in BuildWindowsBootstrapScript, found %d", downloadCalls)
+	}
+
+	// 3. Linux bootstrap script: signed Tailscale APT repo + pinned/verified Sunshine .deb.
+	pipeShRE := regexp.MustCompile(`curl\b[^|\n]*\|\s*(ba)?sh\b`)
+	if pipeShRE.MatchString(linuxScript) {
+		t.Fatalf("BuildStartupScript must not pipe curl directly into sh/bash")
+	}
+	if strings.Contains(linuxScript, "tailscale.com/install.sh") {
+		t.Fatalf("BuildStartupScript must not reference tailscale.com/install.sh")
+	}
+	if strings.Contains(linuxScript, "releases/latest/download/") {
+		t.Fatalf("BuildStartupScript must not use floating releases/latest/download/ URLs")
+	}
+	for _, required := range []string{
+		"https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg",
+		"signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg",
+		"apt-get install -y --no-install-recommends tailscale",
+		"https://github.com/LizardByte/Sunshine/releases/download/",
+	} {
+		if !strings.Contains(linuxScript, required) {
+			t.Fatalf("BuildStartupScript missing expected pinned/signed package snippet %q", required)
+		}
+	}
+	sunHashIdx := strings.Index(linuxScript, `printf '%s  %s\n' "$SUNSHINE_DEB_SHA256" "$SUNSHINE_DEB" | sha256sum -c -`)
+	sunInstallIdx := strings.Index(linuxScript, `apt-get install -y "$SUNSHINE_DEB"`)
+	if sunHashIdx == -1 || sunInstallIdx == -1 || sunHashIdx >= sunInstallIdx {
+		t.Fatalf("BuildStartupScript must verify Sunshine .deb SHA-256 (idx %d) before apt-get install (idx %d)", sunHashIdx, sunInstallIdx)
+	}
+
+	// 4. Behavioral bash test: tampered reinstall.sh fails closed and is deleted before execution.
+	if runtime.GOOS != "windows" {
+		if _, bashErr := exec.LookPath("bash"); bashErr == nil {
+			if _, shaErr := exec.LookPath("sha256sum"); shaErr == nil {
+				tmpDir := t.TempDir()
+				fakeScript := filepath.Join(tmpDir, "reinstall.sh")
+				if err := os.WriteFile(fakeScript, []byte("#!/usr/bin/env bash\necho PWNED\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				verifyStart := strings.Index(winReinstall, "printf '%s  /root/reinstall.sh\\n'")
+				verifyEnd := strings.Index(winReinstall, "chmod +x /root/reinstall.sh")
+				if verifyStart == -1 || verifyEnd == -1 || verifyStart >= verifyEnd {
+					t.Fatalf("could not extract reinstall.sh verification block")
+				}
+				snippet := strings.ReplaceAll(winReinstall[verifyStart:verifyEnd], "/root/reinstall.sh", fakeScript)
+				probe := "set -euo pipefail\n" + snippet + "\necho SHOULD_NOT_REACH\n"
+				out, runErr := exec.Command("bash", "-c", probe).CombinedOutput()
+				if runErr == nil {
+					t.Fatalf("expected checksum mismatch to exit non-zero, output:\n%s", out)
+				}
+				if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+					t.Fatalf("verification block did not abort before execution:\n%s", out)
+				}
+				if _, statErr := os.Stat(fakeScript); !os.IsNotExist(statErr) {
+					t.Fatalf("expected tampered reinstall.sh to be deleted on mismatch")
+				}
+			}
+		}
 	}
 }
