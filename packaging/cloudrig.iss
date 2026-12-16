@@ -57,6 +57,7 @@ Name: "{autodesktop}\CloudRig"; Filename: "{app}\cloudrig-slint-gui.exe"; Workin
 
 [UninstallDelete]
 Type: files; Name: "{app}\cloudrig-slint-gui.exe.old"
+Type: files; Name: "{app}\*.old"
 Type: files; Name: "{app}\cloudrig-slint-gui.exe.new"
 Type: files; Name: "{app}\cloudrig-slint-gui.exe.SHA256SUMS.txt"
 Type: files; Name: "{app}\cloudrig-slint-gui.exe.SHA256SUMS.txt.sig"
