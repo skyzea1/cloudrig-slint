@@ -83,7 +83,23 @@ echo "[cloudrig] [1/8] Installing Tailscale VPN..."
 apt-get update -y
 apt-get install -y --no-install-recommends curl wget ca-certificates gnupg lsb-release jq
 if ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL https://tailscale.com/install.sh | sh
+  TAILSCALE_KEYRING_URL="https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg"
+  TAILSCALE_KEYRING_SHA256="3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39"
+  TAILSCALE_KEYRING_TMP="$(mktemp /tmp/tailscale-keyring.XXXXXX.gpg)"
+  curl -fsSL "$TAILSCALE_KEYRING_URL" -o "$TAILSCALE_KEYRING_TMP"
+  if ! printf '%s  %s\n' "$TAILSCALE_KEYRING_SHA256" "$TAILSCALE_KEYRING_TMP" | sha256sum -c -; then
+    echo "[cloudrig] [ERROR] Tailscale APT keyring SHA-256 verification failed" >&2
+    rm -f "$TAILSCALE_KEYRING_TMP"
+    exit 1
+  fi
+  install -d -m 0755 /usr/share/keyrings
+  install -m 0644 "$TAILSCALE_KEYRING_TMP" /usr/share/keyrings/tailscale-archive-keyring.gpg
+  rm -f "$TAILSCALE_KEYRING_TMP"
+  cat << 'TS_REPO_EOF' > /etc/apt/sources.list.d/tailscale.list
+deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu jammy main
+TS_REPO_EOF
+  apt-get update -y
+  apt-get install -y --no-install-recommends tailscale
 fi
 if [ -n "$TS_AUTH_KEY" ]; then
   if ! run_tailscale_up; then
@@ -223,11 +239,16 @@ unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
 if ! command -v sunshine >/dev/null 2>&1; then
   SUNSHINE_DEB="/tmp/sunshine.deb"
-  curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true
-  if [ -s "$SUNSHINE_DEB" ]; then
-    apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  SUNSHINE_DEB_URL="https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/sunshine_2026.914.233613-1+ubuntu22.04_amd64.deb"
+  SUNSHINE_DEB_SHA256="c7645396027b0601a09d49de89674b80b3c9ac7a3dffe0d52703738dab072f1c"
+  curl -fsSL "$SUNSHINE_DEB_URL" -o "$SUNSHINE_DEB"
+  if ! printf '%s  %s\n' "$SUNSHINE_DEB_SHA256" "$SUNSHINE_DEB" | sha256sum -c -; then
+    echo "[cloudrig] [ERROR] Sunshine .deb SHA-256 verification failed" >&2
     rm -f "$SUNSHINE_DEB"
+    exit 1
   fi
+  apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  rm -f "$SUNSHINE_DEB"
 fi
 
 if command -v sunshine >/dev/null 2>&1; then
