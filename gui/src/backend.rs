@@ -68,18 +68,21 @@ impl ActiveProcess {
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if let Ok(taskkill) = crate::sysbin::resolve_system_binary("taskkill.exe") {
+            let mut cmd = hidden_command(&taskkill);
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(kill_bin) = crate::sysbin::resolve_system_binary("kill") {
+            let _ = Command::new(&kill_bin)
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -228,8 +231,9 @@ pub fn check_backend_async(tx: Sender<BackendEvent>) {
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("clip");
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let clip_path = crate::sysbin::resolve_system_binary("clip.exe")
+            .map_err(|e| format!("failed to locate trusted clip.exe: {e}"))?;
+        let mut cmd = hidden_command(&clip_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -261,7 +265,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             ("xclip", &["-selection", "clipboard"][..]),
             ("pbcopy", &[][..]),
         ] {
-            if let Ok(mut child) = Command::new(bin)
+            let Ok(bin_path) = crate::sysbin::resolve_system_binary(bin) else {
+                continue;
+            };
+            if let Ok(mut child) = Command::new(&bin_path)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -376,7 +383,9 @@ pub fn open_url(url: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(valid_url).spawn();
+        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
+            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        }
     }
 }
 
@@ -721,9 +730,25 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
             .map(|p| format!("\"{}\" configure", p.display()))
             .unwrap_or_else(|| "aws configure".to_string());
 
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", &aws_cmd])
-                .spawn();
+            let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Could not open terminal for `aws configure`: {e}"
+                    )));
+                    return;
+                }
+            };
+            let cmd_str = cmd_path.to_string_lossy().into_owned();
+            if let Err(e) = Command::new(&cmd_path)
+                .args(["/C", "start", "", &cmd_str, "/K", &aws_cmd])
+                .spawn()
+            {
+                let _ = tx.send(BackendEvent::LogLine(format!(
+                    "[ERROR] Failed to launch terminal for `aws configure`: {e}"
+                )));
+                return;
+            }
         }
         let _ = tx.send(BackendEvent::LogLine(
             "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
@@ -1619,6 +1644,10 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+fn config_list_args() -> &'static [&'static str] {
+    &["config", "list", "--json", "--reveal-secrets"]
+}
+
 pub fn fetch_config(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         if let Ok(path) = run_json_cmd(&["config", "path"]) {
@@ -1627,7 +1656,7 @@ pub fn fetch_config(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(&["config", "list", "--json"]);
+        let result = run_json_cmd(config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -3312,5 +3341,13 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn config_list_args_requests_revealed_secrets() {
+        assert_eq!(
+            config_list_args(),
+            &["config", "list", "--json", "--reveal-secrets"]
+        );
     }
 }
