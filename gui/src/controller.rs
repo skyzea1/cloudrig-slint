@@ -2686,8 +2686,7 @@ impl AppController {
                 logs_dirty |=
                     self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
                 if ok {
-                    if let Some(exe) = restart_exe {
-                        let exe_path = std::path::PathBuf::from(&exe);
+                    if let Some(exe_path) = restart_exe {
                         updater::release_app_mutex();
                         match restart_or_rollback(&exe_path, |p| {
                             build_restart_command(p).spawn().map(|_| ())
@@ -6823,7 +6822,7 @@ fn restart_or_rollback(
     match spawn_fn(exe_path) {
         Ok(()) => Ok(()),
         Err(spawn_err) => {
-            let old_path = std::path::PathBuf::from(format!("{}.old", exe_path.display()));
+            let old_path = updater::append_path_suffix(exe_path, ".old");
             if old_path.exists() {
                 match updater::replace_file_atomic(&old_path, exe_path) {
                     Ok(()) => Err(format!(
@@ -7579,6 +7578,43 @@ exit /b 0\r\n",
         assert!(err.contains("simulated spawn failure"));
         assert!(err.contains("Restored previous binary"));
         assert_eq!(fs::read(&exe).unwrap(), b"working-old-binary");
+        assert!(!old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_or_rollback_preserves_paths_with_spaces_and_native_os_segments() {
+        let dir = unique_temp_dir("rollback spaces");
+        #[cfg(unix)]
+        let exe = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let mut raw = dir.as_os_str().as_encoded_bytes().to_vec();
+            raw.extend_from_slice(b"/cloudrig-\xff-gui.exe");
+            PathBuf::from(OsString::from_vec(raw))
+        };
+        #[cfg(not(unix))]
+        let exe = dir.join("CloudRig App").join("cloudrig-gui.exe");
+
+        if let Some(parent) = exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let old = updater::append_path_suffix(&exe, ".old");
+        fs::write(&exe, b"broken-new").unwrap();
+        fs::write(&old, b"good-old").unwrap();
+
+        let err = restart_or_rollback(&exe, |p| {
+            assert_eq!(p, exe.as_path());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "spawn failed",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("Restored previous binary"));
+        assert_eq!(fs::read(&exe).unwrap(), b"good-old");
         assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,6 +1,8 @@
 use crate::state::{BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, Provider};
 #[cfg(any(all(windows, has_bundled_backend), test))]
 use sha2::{Digest, Sha256};
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -15,6 +17,10 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+#[cfg(windows)]
+const AWS_CONFIGURE_RAW_ARG: &str = r#"/K ""%CLOUDRIG_AWS_BIN%" configure""#;
 
 /// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -994,30 +1000,41 @@ fn run_winget_install_with_command(
     });
 }
 
+#[cfg(any(windows, test))]
+fn resolve_aws_cli_bin_from(
+    program_files: Option<OsString>,
+    program_files_x86: Option<OsString>,
+) -> PathBuf {
+    [program_files, program_files_x86]
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            PathBuf::from(p)
+                .join("Amazon")
+                .join("AWSCLIV2")
+                .join("aws.exe")
+        })
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("aws"))
+}
+
+#[cfg(windows)]
+fn build_aws_configure_command(cmd_path: &Path, aws_bin: &Path) -> Command {
+    let mut cmd = Command::new(cmd_path);
+    cmd.creation_flags(CREATE_NEW_CONSOLE)
+        .env("CLOUDRIG_AWS_BIN", aws_bin)
+        .raw_arg(AWS_CONFIGURE_RAW_ARG);
+    cmd
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         #[cfg(windows)]
         {
-            let aws_cmd = [
-                std::env::var("ProgramFiles").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-                std::env::var("ProgramFiles(x86)").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.exists())
-            .map(|p| format!("\"{}\" configure", p.display()))
-            .unwrap_or_else(|| "aws configure".to_string());
-
+            let aws_bin = resolve_aws_cli_bin_from(
+                std::env::var_os("ProgramFiles"),
+                std::env::var_os("ProgramFiles(x86)"),
+            );
             let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
                 Ok(p) => p,
                 Err(e) => {
@@ -1027,21 +1044,29 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
                     return;
                 }
             };
-            let cmd_str = cmd_path.to_string_lossy().into_owned();
-            if let Err(e) = Command::new(&cmd_path)
-                .args(["/C", "start", "", &cmd_str, "/K", &aws_cmd])
-                .spawn()
-            {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] Failed to launch terminal for `aws configure`: {e}"
-                )));
-                return;
+            let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+            match cmd.spawn() {
+                Ok(_) => {
+                    let _ = tx.send(BackendEvent::LogLine(
+                        "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Failed to launch terminal for `aws configure` ({}): {e}",
+                        aws_bin.display()
+                    )));
+                }
             }
         }
-        let _ = tx.send(BackendEvent::LogLine(
-            "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                .to_string(),
-        ));
+        #[cfg(not(windows))]
+        {
+            let _ = tx.send(BackendEvent::LogLine(
+                "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            ));
+        }
     });
 }
 
@@ -3842,6 +3867,74 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_aws_cli_bin_prefers_program_files_with_spaces_and_falls_back() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cloudrig-aws-bin-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let pf = root.join("Program Files");
+        let pf86 = root.join("Program Files (x86)");
+        let aws64 = pf.join("Amazon").join("AWSCLIV2").join("aws.exe");
+        let aws32 = pf86.join("Amazon").join("AWSCLIV2").join("aws.exe");
+
+        // Fallback when neither exists.
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            PathBuf::from("aws")
+        );
+
+        // Falls back to Program Files (x86) when only x86 exists.
+        std::fs::create_dir_all(aws32.parent().unwrap()).unwrap();
+        std::fs::write(&aws32, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws32
+        );
+
+        // Prefers Program Files over Program Files (x86).
+        std::fs::create_dir_all(aws64.parent().unwrap()).unwrap();
+        std::fs::write(&aws64, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws64
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_aws_configure_command_sets_cmd_env_and_raw_arg() {
+        use std::ffi::OsStr;
+
+        let cmd_path = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let aws_bin = PathBuf::from(r"C:\Program Files\Amazon\AWSCLIV2\aws.exe");
+        let cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+
+        assert_eq!(cmd.get_program(), cmd_path.as_os_str());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![OsStr::new(AWS_CONFIGURE_RAW_ARG)]);
+        let env_val = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("CLOUDRIG_AWS_BIN"))
+            .and_then(|(_, v)| v);
+        assert_eq!(env_val, Some(aws_bin.as_os_str()));
     }
 
     #[test]

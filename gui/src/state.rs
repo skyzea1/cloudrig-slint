@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Deserializes JSON `null` as `T::default()` (Go encodes nil slices as `null`).
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -519,7 +520,7 @@ pub enum BackendEvent {
     UpdateApplied {
         ok: bool,
         message: String,
-        restart_exe: Option<String>,
+        restart_exe: Option<PathBuf>,
     },
     DepInstallProgress {
         tool_name: String,
