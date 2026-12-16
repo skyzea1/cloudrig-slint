@@ -19,6 +19,7 @@ import (
 	"time"
 
 	cloudrig "github.com/skyzea1/cloudrig-slint"
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 )
 
@@ -64,9 +65,6 @@ type Client struct {
 	BaseURL      string        // optional override for tests (defaults to computeBaseURL)
 	PollInterval time.Duration // optional override for tests (defaults to 3s)
 
-	// pollInterval is an optional override used by unit tests.
-	pollInterval time.Duration
-
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
@@ -90,21 +88,11 @@ func IsStockoutError(err error) bool {
 		strings.Contains(upper, "STOCKOUT")
 }
 
-func formatZoneList(zones []string) string {
-	switch len(zones) {
-	case 0:
-		return ""
-	case 1:
-		return zones[0]
-	case 2:
-		return zones[0] + " and " + zones[1]
-	default:
-		return strings.Join(zones[:len(zones)-1], ", ") + ", and " + zones[len(zones)-1]
-	}
-}
-
 func (c *Client) opPollInterval(defaultInterval time.Duration) time.Duration {
-	return cmp.Or(c.PollInterval, c.pollInterval, defaultInterval)
+	if c.PollInterval > 0 {
+		return c.PollInterval
+	}
+	return defaultInterval
 }
 
 // APIError represents an unsuccessful HTTP status response from the GCP API.
@@ -442,7 +430,7 @@ func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time
 		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
 		defer cancel()
 	}
-	ticker := time.NewTicker(cmp.Or(c.pollInterval, interval))
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -493,7 +481,7 @@ func (c *Client) waitRegionalOp(ctx context.Context, region, opName string) erro
 	if err != nil {
 		return err
 	}
-	return c.pollOp(ctx, reqURL, opName, cmp.Or(c.pollInterval, 3*time.Second), "gcp regional operation")
+	return c.pollOp(ctx, reqURL, opName, c.opPollInterval(3*time.Second), "gcp regional operation")
 }
 
 type gceInstanceResp struct {
@@ -572,7 +560,7 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 	needAccelCheck := !BuiltInGPUMachine(mtLower) && gpuLower != ""
 	diskName := ""
 	if checkExistingDisk && strings.TrimSpace(instanceName) != "" {
-		diskName = GamesDiskName(instanceName)
+		diskName = cloudutil.GamesStorageName(instanceName)
 	}
 
 	var (
@@ -807,7 +795,7 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 		}
 	}
 	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
-	lastStart := normalizeRFC3339(inst.LastStartTimestamp)
+	lastStart := cloudutil.NormalizeRFC3339(inst.LastStartTimestamp)
 	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
 	return &InstanceStatus{
 		Provider:      "gcp",
@@ -825,17 +813,6 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 		EstHourlyUSD:  estHourly,
 		LastStartTime: lastStart,
 	}, nil
-}
-
-func normalizeRFC3339(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t.UTC().Format(time.RFC3339)
-	}
-	return s
 }
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
@@ -1760,12 +1737,8 @@ func (c *Client) CreateInstance(ctx context.Context, env *config.Env) error {
 //     with full Windows 11 Pro gaming drivers bootstrap metadata
 //   - Windows mode (GCP_CUSTOM_IMAGE set): boots the pre-baked custom Windows image
 func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts CreateOptions) error {
-	for _, key := range []string{"GAME_IDLE_MIN", "GAME_MAX_SESSION_HOURS"} {
-		if val := strings.TrimSpace(env.Get(key)); val != "" {
-			if msg := config.Validate(key, val); msg != "" {
-				return fmt.Errorf("invalid safety setting %s: %s", key, msg)
-			}
-		}
+	if err := env.ValidateSafetySettings(); err != nil {
+		return err
 	}
 	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
 		if msg := config.ValidateCron(cron); msg != "" {
@@ -1883,7 +1856,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
 			opts.OnWarn(fmt.Sprintf(
 				"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
-				GamesDiskName(name), existingDiskZone, zone,
+				cloudutil.GamesStorageName(name), existingDiskZone, zone,
 			))
 		}
 		if idx > 0 && opts.OnProgress != nil {
@@ -1994,7 +1967,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
 		if err != nil {
 			if createdGamesDisk {
-				_ = c.DeleteDisk(ctx, GamesDiskName(name))
+				_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
 			}
 			c.Zone = origZone
 			return err
@@ -2011,7 +1984,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 
 		// Clean up newly created empty games disk in the failed zone before moving on.
 		if createdGamesDisk {
-			_ = c.DeleteDisk(ctx, GamesDiskName(name))
+			_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
 		}
 
 		if IsStockoutError(createErr) {
@@ -2047,7 +2020,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		mode = "On-Demand"
 	}
 	return fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
-		mode, formatZoneList(exhaustedZones), shape, lastStockoutErr)
+		mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
 }
 
 // StartInstance boots a stopped GCP VM.
