@@ -27,6 +27,7 @@ const DEFAULT_RELEASE_PUBLIC_KEY_HEX: &str = "";
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4096;
+const MIN_PE_FILE_BYTES: u64 = 100_000;
 
 const GUI_ASSET_PREFIX: &str = "cloudrig-slint-gui-";
 const GUI_ASSET_SUFFIX: &str = ".exe";
@@ -452,19 +453,29 @@ impl Drop for TempFilesGuard {
 
 /// Cleans a user-pasted GitHub token (strips whitespace, quotes, newlines, and Bearer/token prefix).
 pub fn sanitize_token(raw: &str) -> String {
-    let mut s = raw
-        .replace(['\r', '\n'], "")
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_string();
-    for prefix in ["Bearer ", "bearer ", "token ", "Token "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim().to_string();
+    let cleaned = raw.replace(['\r', '\n'], "");
+    let mut s = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+    loop {
+        let mut stripped = false;
+        for prefix in ["bearer ", "token "] {
+            if s.len() >= prefix.len()
+                && s.is_char_boundary(prefix.len())
+                && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                s = s[prefix.len()..]
+                    .trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
-    s
+    if s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("token") {
+        return String::new();
+    }
+    s.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1362,13 +1373,14 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
         let res = (|| -> Result<(), String> {
             let mut buf_len: u32 = 0;
             GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut buf_len);
-            if buf_len == 0 {
+            if (buf_len as usize) < std::mem::size_of::<TokenUser>() {
                 return Err(format!(
                     "query token user size: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-            let mut buf = vec![0u8; buf_len as usize];
+            let word_len = (buf_len as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; word_len];
             if GetTokenInformation(
                 token,
                 TOKEN_USER_CLASS,
@@ -1382,7 +1394,10 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
                     std::io::Error::last_os_error()
                 ));
             }
-            let token_user = &*(buf.as_ptr() as *const TokenUser);
+            if (buf_len as usize) < std::mem::size_of::<TokenUser>() {
+                return Err(format!("token user buffer too small ({buf_len} bytes)"));
+            }
+            let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TokenUser);
             let mut sid_ptr: *mut u16 = null_mut();
             if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
                 return Err(format!(
@@ -1529,18 +1544,127 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_semver(tag: &str) -> (u64, u64, u64) {
-    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
-    let core = clean.split('-').next().unwrap_or(clean);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreReleaseIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let core_cmp =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_cmp != std::cmp::Ordering::Equal {
+            return core_cmp;
+        }
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => self.pre.cmp(&other.pre),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(tag: &str) -> SemVer {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    let pre = pre_str
+        .map(|p| {
+            p.split('.')
+                .map(|ident| {
+                    if !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(n) = ident.parse::<u64>() {
+                            return PreReleaseIdent::Numeric(n);
+                        }
+                    }
+                    PreReleaseIdent::AlphaNumeric(ident.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    }
 }
 
 fn is_newer(current: &str, latest: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
+}
+
+fn is_valid_pe_file(path: &Path) -> bool {
+    File::open(path)
+        .and_then(|mut f| {
+            let len = f.metadata()?.len();
+            if len <= MIN_PE_FILE_BYTES {
+                return Ok(false);
+            }
+            let mut magic = [0u8; 2];
+            f.read_exact(&mut magic)?;
+            Ok(&magic == b"MZ")
+        })
+        .unwrap_or(false)
+}
+
+fn swap_binary_with_rollback(
+    exe_path: &Path,
+    new_path: &Path,
+    old_path: &Path,
+) -> Result<(), String> {
+    let _ = fs::remove_file(old_path);
+    if let Err(e) = replace_file_atomic(exe_path, old_path) {
+        return Err(format!("Could not stage current exe for replacement: {e}"));
+    }
+
+    if let Err(e) = replace_file_atomic(new_path, exe_path) {
+        let _ = replace_file_atomic(old_path, exe_path);
+        return Err(format!("Could not activate new exe (rolled back): {e}"));
+    }
+
+    Ok(())
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -1714,6 +1838,62 @@ fn redact_curl_stderr(stderr: &str, active_token: &str) -> String {
     s = redact_github_tokens(&s);
     s = redact_presigned_url_query_tokens(&s);
     s
+}
+
+fn parse_release_check_response(
+    stdout: &str,
+    stderr: &str,
+    cmd_success: bool,
+    current_version: &str,
+    active_token: &str,
+) -> UpdateInfo {
+    let mut info = UpdateInfo {
+        release_url: RELEASES_PAGE_URL.to_string(),
+        ..Default::default()
+    };
+
+    let has_token = !active_token.is_empty();
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    let code = lines.pop().unwrap_or("").trim().to_string();
+    let body = lines.join("\n");
+
+    if code == "200" {
+        match serde_json::from_str::<GhRelease>(&body) {
+            Ok(rel) => return evaluate_release(current_version, rel),
+            Err(e) => {
+                info.error = Some(format!("Failed to parse release metadata: {e}"));
+            }
+        }
+    } else if (code == "404" || code == "401") && !has_token {
+        info.private_hint = Some(
+            "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
+                .to_string(),
+        );
+    } else if code == "401" {
+        info.error = Some(
+            "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read."
+                .to_string(),
+        );
+    } else if code == "403" {
+        info.error = Some(format!(
+            "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
+        ));
+    } else if code == "404" {
+        info.error = Some(format!(
+            "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
+        ));
+    } else if code.is_empty() || code == "000" || !cmd_success {
+        let detail = redact_curl_stderr(stderr, active_token);
+        info.error = Some(if detail.is_empty() {
+            "Could not reach GitHub API (check internet connection).".to_string()
+        } else {
+            format!("Update check failed: {detail}")
+        });
+    } else {
+        info.error = Some(format!("GitHub API returned HTTP {code}"));
+    }
+
+    info
 }
 
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
@@ -1903,61 +2083,24 @@ pub fn check_for_updates(
         let auth_cfg = format_curl_auth_config(&token);
         let args = build_check_release_args(&url, auth_cfg.is_some());
 
-        let mut info = UpdateInfo {
-            release_url: RELEASES_PAGE_URL.to_string(),
-            ..Default::default()
-        };
-
-        match run_curl_output(&args, auth_cfg.as_deref()) {
+        let info = match run_curl_output(&args, auth_cfg.as_deref()) {
             Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut lines: Vec<&str> = text.lines().collect();
-                let code = lines.pop().unwrap_or("").trim().to_string();
-                let body = lines.join("\n");
-
-                if code == "200" {
-                    match serde_json::from_str::<GhRelease>(&body) {
-                        Ok(rel) => {
-                            info = evaluate_release(&current_version, rel);
-                        }
-                        Err(e) => {
-                            info.error = Some(format!("Failed to parse release metadata: {e}"));
-                        }
-                    }
-                } else if (code == "404" || code == "401") && token.is_empty() {
-                    info.private_hint = Some(
-                        "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
-                            .to_string(),
-                    );
-                } else if code == "401" {
-                    info.error = Some(
-                        "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read."
-                            .to_string(),
-                    );
-                } else if code == "403" {
-                    info.error = Some(format!(
-                        "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
-                    ));
-                } else if code == "404" {
-                    info.error = Some(format!(
-                        "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
-                    ));
-                } else if code.is_empty() || code == "000" || !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let detail = redact_curl_stderr(&err, &token);
-                    info.error = Some(if detail.is_empty() {
-                        "Could not reach GitHub API (check internet connection).".to_string()
-                    } else {
-                        format!("Update check failed: {detail}")
-                    });
-                } else {
-                    info.error = Some(format!("GitHub API returned HTTP {code}"));
-                }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                parse_release_check_response(
+                    &stdout,
+                    &stderr,
+                    out.status.success(),
+                    &current_version,
+                    &token,
+                )
             }
-            Err(e) => {
-                info.error = Some(format!("Update check failed (curl): {e}"));
-            }
-        }
+            Err(e) => UpdateInfo {
+                release_url: RELEASES_PAGE_URL.to_string(),
+                error: Some(format!("Update check failed (curl): {e}")),
+                ..Default::default()
+            },
+        };
 
         let _ = tx.send(BackendEvent::UpdateChecked(info));
     });
@@ -2225,15 +2368,7 @@ pub fn apply_update(
             stage: format!("Verifying signature & SHA-256 for CloudRig {new_version}..."),
         });
 
-        let valid_pe = File::open(&new_path)
-            .and_then(|mut f| {
-                let len = f.metadata()?.len();
-                let mut magic = [0u8; 2];
-                f.read_exact(&mut magic)?;
-                Ok(len > 100_000 && &magic == b"MZ")
-            })
-            .unwrap_or(false);
-        if !valid_pe {
+        if !is_valid_pe_file(&new_path) {
             send_error(
                 "Downloaded file was not a valid Windows executable (check token/network)."
                     .to_string(),
@@ -2252,15 +2387,8 @@ pub fn apply_update(
             return;
         }
 
-        let _ = fs::remove_file(&old_path);
-        if let Err(e) = replace_file_atomic(&exe_path, &old_path) {
-            send_error(format!("Could not stage current exe for replacement: {e}"));
-            return;
-        }
-
-        if let Err(e) = replace_file_atomic(&new_path, &exe_path) {
-            let _ = replace_file_atomic(&old_path, &exe_path);
-            send_error(format!("Could not activate new exe (rolled back): {e}"));
+        if let Err(e) = swap_binary_with_rollback(&exe_path, &new_path, &old_path) {
+            send_error(e);
             return;
         }
         temp_guard.keep(&new_path);
@@ -3658,6 +3786,282 @@ mod tests {
         assert!(win_mutex::is_held());
         drop(guard);
         assert!(!win_mutex::is_held());
+    }
+
+    #[test]
+    fn semver_parsing_handles_prerelease_and_build_metadata() {
+        // Basic major/minor/patch and v/V prefixes
+        assert!(is_newer("v0.5.0", "v0.5.1"));
+        assert!(is_newer("0.5.9", "V0.6.0"));
+        assert!(!is_newer("v1.2.3", "v1.2.3"));
+        assert!(!is_newer("v1.2.4", "v1.2.3"));
+
+        // Pre-release vs stable (SemVer 2.0.0 §11.3)
+        assert!(is_newer("v0.5.1-rc.1", "v0.5.1"));
+        assert!(!is_newer("v0.5.1", "v0.5.1-rc.1"));
+
+        // Build metadata is ignored and does not corrupt patch parsing (SemVer 2.0.0 §10)
+        assert!(is_newer("1.2.2", "1.2.3+build"));
+        assert!(!is_newer("1.2.3+build.1", "1.2.3+build.2"));
+        assert!(!is_newer("1.2.3+build", "1.2.3"));
+        assert!(is_newer("v0.5.1-rc.1+sha.abc", "v0.5.1+sha.def"));
+
+        // Full SemVer 2.0.0 §11.4 precedence chain
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                is_newer(pair[0], pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                !is_newer(pair[1], pair[0]),
+                "expected {} not < {}",
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_token_handles_case_insensitive_prefixes_and_quotes() {
+        assert_eq!(sanitize_token("  ghp_plain  \r\n"), "ghp_plain");
+        assert_eq!(sanitize_token("Bearer \"tok\""), "tok");
+        assert_eq!(sanitize_token("BEARER tok"), "tok");
+        assert_eq!(sanitize_token("bEaReR 'tok'"), "tok");
+        assert_eq!(sanitize_token("TOKEN \"tok\""), "tok");
+        assert_eq!(sanitize_token("token 'ghp_123'"), "ghp_123");
+        assert_eq!(sanitize_token("\"Bearer 'ghp_456'\""), "ghp_456");
+        assert_eq!(sanitize_token("Bearer   \"  ghp_789  \""), "ghp_789");
+        assert_eq!(sanitize_token("Bearer "), "");
+        assert_eq!(sanitize_token("bearer_not_a_prefix"), "bearer_not_a_prefix");
+        assert_eq!(sanitize_token("token_not_a_prefix"), "token_not_a_prefix");
+    }
+
+    #[test]
+    fn parse_release_check_response_handles_200_and_assets() {
+        let body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "Release notes here",
+            "assets": [
+                {
+                    "name": "cloudrig-slint-gui-v0.9.8.exe",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101",
+                    "size": 5242880
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102",
+                    "size": 256
+                },
+                {
+                    "name": "SHA256SUMS.txt.sig",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103",
+                    "size": 128
+                }
+            ]
+        }"#;
+        let stdout = format!("{body}\n200");
+        let info = parse_release_check_response(&stdout, "", true, "v0.9.7", "");
+
+        assert!(info.error.is_none());
+        assert!(info.private_hint.is_none());
+        assert_eq!(info.latest_version, "v0.9.8");
+        assert!(info.update_available);
+        assert_eq!(
+            info.release_url,
+            "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8"
+        );
+        assert_eq!(info.release_notes, "Release notes here");
+        assert_eq!(info.asset_name, "cloudrig-slint-gui-v0.9.8.exe");
+        assert_eq!(
+            info.asset_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101"
+        );
+        assert_eq!(info.asset_size, 5_242_880);
+        assert_eq!(
+            info.checksums_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102"
+        );
+        assert_eq!(
+            info.signature_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103"
+        );
+
+        // Already up to date
+        let up_to_date = parse_release_check_response(&stdout, "", true, "v0.9.8", "");
+        assert!(!up_to_date.update_available);
+    }
+
+    #[test]
+    fn parse_release_check_response_rejects_untrusted_urls_and_bad_json() {
+        let untrusted = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://evil.example.com/releases/tag/v0.9.8",
+            "assets": [
+                {
+                    "name": "cloudrig-slint-gui-v0.9.8.exe",
+                    "url": "https://evil.example.com/assets/1",
+                    "size": 100
+                }
+            ]
+        }"#;
+        let info =
+            parse_release_check_response(&format!("{untrusted}\n200"), "", true, "v0.9.7", "");
+        assert_eq!(info.release_url, RELEASES_PAGE_URL);
+        assert!(info.asset_api_url.is_empty());
+        assert!(info
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Rejected untrusted release asset URL"));
+
+        let bad_json = parse_release_check_response("{not-json\n200", "", true, "v0.9.7", "");
+        assert!(bad_json
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Failed to parse release metadata"));
+    }
+
+    #[test]
+    fn parse_release_check_response_dispatches_http_status_codes() {
+        // 401 and 404 without token produce private_hint
+        let no_tok_401 = parse_release_check_response("\n401", "", true, "v0.9.7", "");
+        assert!(no_tok_401.private_hint.is_some());
+        assert!(no_tok_401.error.is_none());
+
+        let no_tok_404 = parse_release_check_response("\n404", "", true, "v0.9.7", "");
+        assert!(no_tok_404.private_hint.is_some());
+        assert!(no_tok_404.error.is_none());
+
+        // 401, 403, 404 with token produce actionable errors
+        let tok_401 = parse_release_check_response("\n401", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_401.private_hint.is_none());
+        assert!(tok_401.error.as_deref().unwrap_or("").contains("HTTP 401"));
+
+        let tok_403 = parse_release_check_response("\n403", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_403.error.as_deref().unwrap_or("").contains("HTTP 403"));
+
+        let tok_404 = parse_release_check_response("\n404", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_404.error.as_deref().unwrap_or("").contains("HTTP 404"));
+
+        // Network failure (000 / empty / failed command) redacts active token in stderr
+        let net_err = parse_release_check_response(
+            "000",
+            "curl: (6) Could not resolve host with secret_active_tok_123",
+            false,
+            "v0.9.7",
+            "secret_active_tok_123",
+        );
+        let net_err_msg = net_err.error.as_deref().unwrap_or("");
+        assert!(net_err_msg.contains("Could not resolve host"));
+        assert!(!net_err_msg.contains("secret_active_tok_123"));
+        assert!(net_err_msg.contains("[REDACTED]"));
+
+        let net_empty = parse_release_check_response("", "", false, "v0.9.7", "");
+        assert!(net_empty
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Could not reach GitHub API"));
+
+        // Unexpected HTTP status
+        let err_500 = parse_release_check_response("\n500", "", true, "v0.9.7", "");
+        assert_eq!(
+            err_500.error.as_deref(),
+            Some("GitHub API returned HTTP 500")
+        );
+    }
+
+    #[test]
+    fn is_valid_pe_file_checks_size_and_mz_header() {
+        let dir = make_test_dir("pe_check");
+
+        // Valid PE: > 100_000 bytes starting with MZ
+        let valid_path = dir.join("valid.exe");
+        let mut valid_bytes = vec![0u8; (MIN_PE_FILE_BYTES as usize) + 1];
+        valid_bytes[0] = b'M';
+        valid_bytes[1] = b'Z';
+        fs::write(&valid_path, &valid_bytes).unwrap();
+        assert!(is_valid_pe_file(&valid_path));
+
+        // Exact boundary (100_000 bytes) is rejected
+        let boundary_path = dir.join("boundary.exe");
+        fs::write(&boundary_path, &valid_bytes[..MIN_PE_FILE_BYTES as usize]).unwrap();
+        assert!(!is_valid_pe_file(&boundary_path));
+
+        // Truncated file
+        let truncated_path = dir.join("truncated.exe");
+        fs::write(&truncated_path, b"MZ").unwrap();
+        assert!(!is_valid_pe_file(&truncated_path));
+
+        // Empty file
+        let empty_path = dir.join("empty.exe");
+        fs::write(&empty_path, b"").unwrap();
+        assert!(!is_valid_pe_file(&empty_path));
+
+        // Large non-PE file (wrong magic)
+        let non_pe_path = dir.join("not_pe.bin");
+        let mut non_pe = vec![0u8; (MIN_PE_FILE_BYTES as usize) + 16];
+        non_pe[..4].copy_from_slice(b"\x7fELF");
+        fs::write(&non_pe_path, &non_pe).unwrap();
+        assert!(!is_valid_pe_file(&non_pe_path));
+
+        // Missing file
+        assert!(!is_valid_pe_file(&dir.join("does_not_exist.exe")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_binary_with_rollback_handles_success_and_failures() {
+        let dir = make_test_dir("swap");
+        let exe_path = dir.join("cloudrig.exe");
+        let new_path = dir.join("cloudrig.exe.new");
+        let old_path = dir.join("cloudrig.exe.old");
+
+        // 1. Happy path replaces stale .old and activates new binary
+        fs::write(&exe_path, b"v1-binary").unwrap();
+        fs::write(&new_path, b"v2-binary").unwrap();
+        fs::write(&old_path, b"stale-old").unwrap();
+
+        swap_binary_with_rollback(&exe_path, &new_path, &old_path).expect("swap should succeed");
+        assert_eq!(fs::read(&exe_path).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&old_path).unwrap(), b"v1-binary");
+        assert!(!new_path.exists());
+
+        // 2. Rollback path when new_path is missing restores original binary
+        let err = swap_binary_with_rollback(&exe_path, &new_path, &old_path).unwrap_err();
+        assert!(
+            err.contains("Could not activate new exe (rolled back)"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"v2-binary");
+        assert!(!old_path.exists());
+
+        // 3. Staging failure when current exe_path is missing
+        let missing_exe = dir.join("missing.exe");
+        fs::write(&new_path, b"v3-binary").unwrap();
+        let stage_err = swap_binary_with_rollback(&missing_exe, &new_path, &old_path).unwrap_err();
+        assert!(
+            stage_err.contains("Could not stage current exe for replacement"),
+            "unexpected error: {stage_err}"
+        );
+        assert_eq!(fs::read(&new_path).unwrap(), b"v3-binary");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
