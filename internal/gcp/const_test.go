@@ -1,6 +1,10 @@
 package gcp
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
+)
 
 func TestBuiltInGPUAndRegionFromZone(t *testing.T) {
 	if !BuiltInGPUMachine("g2-standard-4") {
@@ -36,7 +40,7 @@ func TestBuiltInGPUAndRegionFromZone(t *testing.T) {
 	if got := RegionFromZone("asia-southeast1-b"); got != "asia-southeast1" {
 		t.Fatalf("RegionFromZone got %q, want asia-southeast1", got)
 	}
-	if got := GamesDiskName("cloudrig-box"); got != "cloudrig-box-games" {
-		t.Fatalf("GamesDiskName got %q", got)
+	if got := cloudutil.GamesStorageName("cloudrig-box"); got != "cloudrig-box-games" {
+		t.Fatalf("GamesStorageName got %q", got)
 	}
 }
