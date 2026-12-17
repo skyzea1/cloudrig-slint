@@ -686,8 +686,10 @@ type targetFlags struct {
 	Name             string
 	Zone             string
 	ZoneSet          bool
+	Disk             string
 	InstanceID       string
 	ImageName        string
+	SizeGB           int
 	TailscaleHost    string
 	IncludeAll       bool
 	Force            bool
@@ -739,6 +741,22 @@ func parseTargetFlags(args []string) (targetFlags, error) {
 			}
 			f.Zone = normalizeZoneFlag(val)
 			f.ZoneSet = true
+		case "--disk":
+			val, err := readValue("--disk", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
+			}
+			f.Disk = val
+		case "--size":
+			val, err := readValue("--size", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
+			}
+			parsedSize, err := strconv.Atoi(val)
+			if err != nil {
+				return targetFlags{}, fmt.Errorf("invalid --size %q: expected integer GB", val)
+			}
+			f.SizeGB = parsedSize
 		case "--instance-id":
 			val, err := readValue("--instance-id", &i, hasEq, eqVal)
 			if err != nil {
@@ -1046,7 +1064,7 @@ func handleGCPDiskResize(
 	out *output.Out,
 ) int {
 	if len(args) < 1 {
-		out.Die("usage: cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>]")
+		out.Die("usage: cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>] [--zone <zone>]")
 		return 1
 	}
 	newSize, err := strconv.Atoi(strings.TrimSpace(args[0]))
@@ -1066,8 +1084,13 @@ func handleGCPDiskResize(
 			configKey = "GCP_GAMES_DISK_GB"
 		case "--name":
 			if i+1 < len(args) {
-				diskName = args[i+1]
+				diskName = strings.TrimSpace(args[i+1])
 				configKey = ""
+				i++
+			}
+		case "--zone":
+			if i+1 < len(args) {
+				*zone = strings.TrimSpace(args[i+1])
 				i++
 			}
 		}
@@ -1494,8 +1517,33 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 			}
 			out.OK("gcp-disk-attach", fmt.Sprintf("Attached persistent games disk %s (cloudrig-games) to %s in %s", cloudutil.GamesStorageName(targetName), targetName, c.Zone))
 			return 0
+		case "delete":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig gcp disk delete <disk-name> [--zone <zone>]")
+				return 1
+			}
+			diskName := strings.TrimSpace(args[2])
+			flags, err := parseTargetFlags(args[3:])
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if flags.Zone != "" {
+				c.Zone = flags.Zone
+			}
+			if c.Zone != "" {
+				out.Step("gcp-disk-del", fmt.Sprintf("Deleting GCP disk %s in %s...", diskName, c.Zone))
+			} else {
+				out.Step("gcp-disk-del", fmt.Sprintf("Deleting GCP disk %s (resolving zone)...", diskName))
+			}
+			if err := c.DeleteDisk(ctx, diskName); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("gcp-disk-del", fmt.Sprintf("Deleted GCP disk %s", diskName))
+			return 0
 		default:
-			out.Die("usage: cloudrig gcp disk [attach [--name <vm-name>] [--zone <zone>] [--size <gb>] | resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
+			out.Die("usage: cloudrig gcp disk [attach [--name <vm-name>] [--zone <zone>] [--size <gb>] | resize <size-gb> [--games|--boot|--name <disk>] [--zone <zone>] | restore <snapshot-name> [--size <gb>] [--name <vm>] [--zone <zone>] | delete <disk-name> [--zone <zone>]]")
 			return 1
 		}
 	case "snapshot":
@@ -1518,16 +1566,42 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 			}
 			return 0
 		case "create":
+			flags, err := parseTargetFlags(args[2:])
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			targetName := name
+			if flags.Name != "" {
+				targetName = flags.Name
+			}
+			if flags.Zone != "" {
+				c.Zone = flags.Zone
+			}
+			targetDisk := flags.Disk
+			if targetDisk == "" {
+				targetDisk = cloudutil.GamesStorageName(targetName)
+			}
 			if c.Zone == "" {
-				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
-					if _, diskErr := c.ResolveDiskZone(ctx, cloudutil.GamesStorageName(name)); diskErr != nil {
+				if flags.Disk != "" {
+					if _, diskErr := c.ResolveDiskZone(ctx, targetDisk); diskErr != nil {
+						out.Fail(diskErr)
+						return 1
+					}
+				} else if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
+					if _, diskErr := c.ResolveDiskZone(ctx, targetDisk); diskErr != nil {
 						out.Fail(err)
 						return 1
 					}
 				}
 			}
-			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of persistent games disk %s in %s...", cloudutil.GamesStorageName(name), c.Zone))
-			snapName, err := c.CreateGamesSnapshot(ctx, name)
+			out.Step("gcp-snap", fmt.Sprintf("Creating snapshot of GCP disk %s in %s...", targetDisk, c.Zone))
+			var snapName string
+			if flags.Disk != "" {
+				snapName, err = c.CreateDiskSnapshot(ctx, targetDisk)
+			} else {
+				snapName, err = c.CreateGamesSnapshot(ctx, targetName)
+			}
 			if err != nil {
 				out.Fail(err)
 				return 1
@@ -1547,7 +1621,7 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 			out.OK("gcp-snap-del", "Deleted snapshot "+args[2])
 			return 0
 		default:
-			out.Die("usage: cloudrig gcp snapshot [list|create|delete <name>]")
+			out.Die("usage: cloudrig gcp snapshot [list|create [--name <vm>] [--zone <zone>] [--disk <disk>]|delete <name>]")
 			return 1
 		}
 	case "watchdog":
@@ -1605,7 +1679,7 @@ func runGCPDiskRestore(
 	restoreFn func(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error),
 ) int {
 	if len(args) < 3 {
-		out.Die("usage: cloudrig gcp disk restore <snapshot-name> [--size <gb>]")
+		out.Die("usage: cloudrig gcp disk restore <snapshot-name> [--size <gb>] [--name <vm>] [--zone <zone>]")
 		return 1
 	}
 	snapName := strings.TrimSpace(args[2])
@@ -1614,8 +1688,20 @@ func runGCPDiskRestore(
 		out.Die(err.Error())
 		return 1
 	}
+	flags, err := parseTargetFlags(args[3:])
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	targetName := name
+	if flags.Name != "" {
+		targetName = flags.Name
+	}
+	if flags.ZoneSet {
+		c.Zone = flags.Zone
+	}
 	if c.Zone == "" {
-		if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+		if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
 			if _, zoneErr := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); zoneErr != nil {
 				out.Fail(zoneErr)
 				return 1
@@ -1629,13 +1715,13 @@ func runGCPDiskRestore(
 			return 1
 		}
 	}
-	out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", cloudutil.GamesStorageName(name), c.Zone, snapName))
-	ref, restoredSizeGB, err := restoreFn(ctx, name, snapName, sizeGB, diskType)
+	out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", cloudutil.GamesStorageName(targetName), c.Zone, snapName))
+	ref, restoredSizeGB, err := restoreFn(ctx, targetName, snapName, sizeGB, diskType)
 	if err != nil {
 		out.Fail(err)
 		return 1
 	}
-	if restoredSizeGB > 0 {
+	if restoredSizeGB > 0 && targetName == name {
 		_ = env.Set("GCP_GAMES_DISK_GB", strconv.Itoa(restoredSizeGB))
 	}
 	out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
@@ -1653,8 +1739,8 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		if out.JSON {
 			return printJSONOrFail(out, disc)
 		}
-		fmt.Printf("AWS Regions: %d | GPU Presets: %d | Instances: %d | Volumes: %d\n",
-			len(disc.Regions), len(disc.Presets), len(disc.Instances), len(disc.Disks))
+		fmt.Printf("AWS Regions: %d | GPU Presets: %d | Instances: %d | Volumes: %d | Snapshots: %d\n",
+			len(disc.Regions), len(disc.Presets), len(disc.Instances), len(disc.Disks), len(disc.Snapshots))
 		return 0
 	case "quota":
 		rep := aws.CheckGPUQuotas(ctx, env)
@@ -1861,6 +1947,106 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		out.OK("aws-destroy", "AWS EC2 VM terminated")
 		return 0
+	case "disk", "volume":
+		action := ""
+		if len(args) > 1 {
+			action = args[1]
+		}
+		region := strings.TrimSpace(env.Get("AWS_REGION"))
+		switch action {
+		case "resize":
+			if len(args) < 4 {
+				out.Die("usage: cloudrig aws disk resize <volume-id> <size-gb>")
+				return 1
+			}
+			volID := strings.TrimSpace(args[2])
+			newSize, err := strconv.Atoi(strings.TrimSpace(args[3]))
+			if err != nil || newSize <= 0 {
+				out.Die(fmt.Sprintf("invalid volume size %q (expected positive integer GB)", args[3]))
+				return 1
+			}
+			out.Step("aws-disk-resize", fmt.Sprintf("Resizing AWS EBS volume %s in %s to %d GB...", volID, region, newSize))
+			if err := aws.ResizeVolume(ctx, region, volID, newSize); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-disk-resize", fmt.Sprintf("EBS volume %s in %s resized to %d GB — guest OS filesystem expands automatically on next boot (or extend live in Windows Disk Management).", volID, region, newSize))
+			return 0
+		case "delete":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig aws disk delete <volume-id>")
+				return 1
+			}
+			volID := strings.TrimSpace(args[2])
+			out.Step("aws-disk-del", fmt.Sprintf("Deleting AWS EBS volume %s in %s...", volID, region))
+			if err := aws.DeleteVolume(ctx, region, volID); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-disk-del", fmt.Sprintf("Deleted AWS EBS volume %s", volID))
+			return 0
+		default:
+			out.Die("usage: cloudrig aws disk [resize <volume-id> <size-gb> | delete <volume-id>]")
+			return 1
+		}
+	case "snapshot":
+		action := "list"
+		if len(args) > 1 {
+			action = args[1]
+		}
+		region := strings.TrimSpace(env.Get("AWS_REGION"))
+		switch action {
+		case "list":
+			snaps, err := aws.ListSnapshots(ctx, region)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			if out.JSON {
+				return printJSONOrFail(out, snaps)
+			}
+			for _, s := range snaps {
+				fmt.Printf("%-24s %-10s %s GB  %s\n", s.Name, s.Status, s.DiskSizeGB, s.CreatedAt)
+			}
+			return 0
+		case "create":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig aws snapshot create <volume-id> [--description <text>]")
+				return 1
+			}
+			volID := strings.TrimSpace(args[2])
+			desc := ""
+			for i := 3; i < len(args); i++ {
+				if args[i] == "--description" && i+1 < len(args) {
+					desc = strings.TrimSpace(args[i+1])
+					i++
+				}
+			}
+			out.Step("aws-snap", fmt.Sprintf("Creating AWS EBS snapshot of volume %s in %s...", volID, region))
+			snapID, err := aws.CreateSnapshot(ctx, region, volID, desc)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-snap", fmt.Sprintf("Created AWS EBS snapshot %s (region %s)", snapID, region))
+			return 0
+		case "delete":
+			if len(args) < 3 {
+				out.Die("usage: cloudrig aws snapshot delete <snapshot-id>")
+				return 1
+			}
+			snapID := strings.TrimSpace(args[2])
+			out.Step("aws-snap-del", fmt.Sprintf("Deleting AWS EBS snapshot %s in %s...", snapID, region))
+			if err := aws.DeleteSnapshot(ctx, region, snapID); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("aws-snap-del", fmt.Sprintf("Deleted AWS EBS snapshot %s", snapID))
+			return 0
+		default:
+			out.Die("usage: cloudrig aws snapshot [list | create <volume-id> [--description <text>] | delete <snapshot-id>]")
+			return 1
+		}
 	case "watchdog":
 		out.Step("aws-watchdog", "Arming AWS EventBridge Scheduler daily stop...")
 		if err := aws.AttachDailyStopSchedule(ctx, env); err != nil {
@@ -1870,7 +2056,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-watchdog", fmt.Sprintf("AWS cloud-side daily stop armed (%s %s)", env.Get("AWS_DAILY_STOP_CRON"), env.Get("AWS_TIMEZONE")))
 		return 0
 	default:
-		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|watchdog|quota|spend]")
+		out.Die("usage: cloudrig aws [discover|init|status|start|open|stop|destroy|disk|snapshot|watchdog|quota|spend]")
 		return 1
 	}
 }

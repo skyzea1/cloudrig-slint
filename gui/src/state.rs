@@ -162,7 +162,11 @@ pub struct SnapshotInfo {
     #[serde(default)]
     pub disk_size_gb: String,
     #[serde(default)]
+    pub storage_mb: i64,
+    #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub source_disk: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -320,6 +324,8 @@ pub struct AwsDiskInfo {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
     pub size_gb: String,
     #[serde(default)]
     pub r#type: String,
@@ -337,6 +343,8 @@ pub struct AwsDiscovery {
     pub instances: Vec<CloudVmInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<AwsDiskInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub snapshots: Vec<SnapshotInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]

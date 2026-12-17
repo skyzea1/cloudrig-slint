@@ -27,11 +27,22 @@ export struct DepRow {
 }
 
 export struct DiskRow {
-    summary: string,
+    name: string,
+    location: string,
+    size-gb: int,
+    disk-type: string,
+    status: string,
+    in-use: bool,
+    can-delete: bool,
 }
 
 export struct SnapshotRow {
-    summary: string,
+    name: string,
+    status: string,
+    disk-size-gb: int,
+    storage-size-text: string,
+    created-at: string,
+    source-disk: string,
 }
 
 export struct LogRow {
@@ -52,11 +63,13 @@ export struct ActiveVmRow {
 }
 
 export struct ResourceRow {
-    kind: string,   // "Disk" | "Snapshot" | "Firewall" | "Schedule"
+    kind: string,   // "Disk" | "EBS" | "Snapshot" | "Firewall" | "Schedule"
     name: string,
+    location: string,
     detail: string,
     status: string,
     warn: bool,
+    can-delete: bool,
 }
 
 export global AppState {
@@ -111,6 +124,16 @@ export global AppState {
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
     in-out property <bool> destroy-include-resources: false;
+
+    // Storage action confirmation & resize modal
+    in-out property <bool> storage-modal-open: false;
+    in-out property <string> storage-modal-mode: ""; // "resize" | "delete-disk" | "delete-snapshot" | "restore-snapshot"
+    in-out property <string> storage-modal-name: "";
+    in-out property <string> storage-modal-location: "";
+    in-out property <int> storage-modal-current-size-gb: 0;
+    in-out property <string> storage-modal-new-size-gb: "";
+    in-out property <string> storage-modal-error: "";
+    in-out property <string> storage-modal-detail: "";
 
     // Top-bar update badge & Tools & Updates state
     in-out property <bool> update-available: false;
@@ -408,6 +431,14 @@ export global AppLogic {
     callback refresh-aws-spend();
     callback open-aws-billing();
     callback create-gcp-snapshot();
+    callback snapshot-disk(string, string);
+    callback open-resize-disk-modal(string, string, int, string);
+    callback open-delete-disk-modal(string, string, string);
+    callback open-delete-snapshot-modal(string, string);
+    callback open-restore-snapshot-modal(string, int);
+    callback validate-storage-resize(string);
+    callback confirm-storage-modal();
+    callback cancel-storage-modal();
 
     // Config & Wizard actions
     callback browse-gcp-credentials();

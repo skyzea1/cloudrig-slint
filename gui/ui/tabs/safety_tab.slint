@@ -579,10 +579,29 @@ export component SafetyTab inherits VerticalLayout {
                     }
                 }
 
-                StatusPill {
-                    text: item.status;
-                    accent: item.warn ? Theme.accent-amber : Theme.accent-green;
-                    bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: end;
+
+                    StatusPill {
+                        text: item.status;
+                        accent: item.warn ? Theme.accent-amber : Theme.accent-green;
+                        bg: item.warn ? Theme.accent-amber-soft : Theme.accent-green-soft;
+                    }
+
+                    if item.can-delete : ActionButton {
+                        text: "Delete";
+                        variant: "danger";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => {
+                            if (item.kind == "Snapshot") {
+                                AppLogic.open-delete-snapshot-modal(item.name, item.detail);
+                            } else {
+                                AppLogic.open-delete-disk-modal(item.name, item.location, item.detail);
+                            }
+                        }
+                    }
                 }
             }
         }
