@@ -1439,7 +1439,52 @@ fn extract_exhausted_zones(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionContext {
+    pub provider: Option<String>,
+    pub verb: Option<String>,
+    pub is_on_demand: bool,
+}
+
+impl ActionContext {
+    pub fn from_args(args: &[String]) -> Self {
+        let mut positional = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(|a| a.to_ascii_lowercase());
+        let provider = positional.next();
+        let verb = positional.next();
+        let is_on_demand = args.iter().any(|a| a.eq_ignore_ascii_case("--on-demand"));
+        Self {
+            provider,
+            verb,
+            is_on_demand,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.provider.is_none() && self.verb.is_none() && !self.is_on_demand
+    }
+
+    pub fn is_vm_create(&self) -> bool {
+        matches!(self.provider.as_deref(), Some("gcp" | "aws"))
+            && matches!(self.verb.as_deref(), Some("create" | "init"))
+    }
+
+    pub fn is_start_or_open(&self) -> bool {
+        matches!(self.provider.as_deref(), Some("gcp" | "aws"))
+            && matches!(self.verb.as_deref(), Some("start" | "open"))
+    }
+}
+
 pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>) {
+    classify_error_hint_for_action(raw, &ActionContext::default())
+}
+
+pub fn classify_error_hint_for_action(
+    raw: &str,
+    action: &ActionContext,
+) -> (Option<String>, Option<ErrorRecovery>) {
     let lower = raw.to_lowercase();
     let is_gcp_stockout = lower.contains("zone_resource_pool_exhausted")
         || lower.contains("resource_exhausted")
@@ -1448,28 +1493,91 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
         || lower.contains("insufficient instance capacity")
         || lower.contains("insufficientcapacity")
         || lower.contains("spotmaxpricetoolow");
-    let is_generic_stockout = lower.contains("spot capacity exhausted");
+    let is_generic_stockout = lower.contains("spot capacity exhausted")
+        || lower.contains("on-demand capacity exhausted")
+        || lower.contains("on-demand capacity unavailable");
 
     if is_gcp_stockout || is_aws_stockout || is_generic_stockout {
         let exhausted_zones = extract_exhausted_zones(raw);
-        let hint = if lower.contains("existing games disk") {
-            raw.trim().to_string()
-        } else if !exhausted_zones.is_empty() {
+        let mentions_on_demand_exhaustion = lower.contains("on-demand capacity exhausted")
+            || lower.contains("on-demand capacity unavailable")
+            || (lower.contains("on-demand")
+                && !lower.contains("spot capacity exhausted")
+                && !lower.contains("spot capacity unavailable")
+                && !lower.contains("--on-demand")
+                && !lower.contains("switch to on-demand"));
+        let is_on_demand = action.is_on_demand || mentions_on_demand_exhaustion;
+        let is_aws = is_aws_stockout || action.provider.as_deref() == Some("aws");
+
+        if is_on_demand {
+            let hint = if !exhausted_zones.is_empty() {
+                format!(
+                    "On-Demand GPU capacity is temporarily exhausted across {}. Try another region/zone or GPU shape in the Machine tab, or retry later.",
+                    exhausted_zones.join(", ")
+                )
+            } else if is_aws {
+                "AWS On-Demand GPU capacity is temporarily exhausted in this region. Try another region/AZ or GPU shape in the Machine tab, or retry later."
+                    .to_string()
+            } else {
+                "GCP On-Demand GPU capacity is temporarily exhausted in this region. Try another region/zone or GPU shape in the Machine tab, or retry later."
+                    .to_string()
+            };
+            return (Some(hint), None);
+        }
+
+        if action.is_start_or_open() {
+            let verb_label = if action.verb.as_deref() == Some("open") {
+                "start and connect to"
+            } else {
+                "start"
+            };
+            let provider_label = if is_aws { "AWS" } else { "GCP" };
+            let hint = if !exhausted_zones.is_empty() {
+                format!(
+                    "{provider_label} GPU capacity is temporarily unavailable in {} while trying to {verb_label} your existing VM. Retry in a few minutes, or delete the VM (keeping your games disk) and recreate it in another zone.",
+                    exhausted_zones.join(", ")
+                )
+            } else {
+                format!(
+                    "{provider_label} GPU capacity is temporarily unavailable in your VM's zone while trying to {verb_label} your existing VM. Retry in a few minutes, or delete the VM (keeping your games disk) and recreate it in another zone."
+                )
+            };
+            return (Some(hint), None);
+        }
+
+        if action.is_empty() || action.is_vm_create() {
+            let hint = if lower.contains("existing games disk") {
+                raw.trim().to_string()
+            } else if !exhausted_zones.is_empty() {
+                format!(
+                    "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
+                    exhausted_zones.join(", ")
+                )
+            } else if is_aws {
+                "AWS Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                    .to_string()
+            } else {
+                "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
+                    .to_string()
+            };
+            return (
+                Some(hint),
+                Some(ErrorRecovery::SpotStockout { exhausted_zones }),
+            );
+        }
+
+        let provider_label = if is_aws { "AWS" } else { "GCP" };
+        let hint = if !exhausted_zones.is_empty() {
             format!(
-                "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
+                "{provider_label} capacity is temporarily exhausted in {}. Retry in a few minutes or try another zone.",
                 exhausted_zones.join(", ")
             )
-        } else if is_aws_stockout {
-            "AWS Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
-                .to_string()
         } else {
-            "GCP Spot GPU capacity is temporarily exhausted in this region. Retry Spot or launch On-Demand."
-                .to_string()
+            format!(
+                "{provider_label} capacity is temporarily exhausted in this zone. Retry in a few minutes or try another zone."
+            )
         };
-        return (
-            Some(hint),
-            Some(ErrorRecovery::SpotStockout { exhausted_zones }),
-        );
+        return (Some(hint), None);
     }
     if lower.contains("quota") || lower.contains("vcpu limit") {
         return (
@@ -1801,13 +1909,22 @@ pub fn run_action(
 ) -> Arc<ActiveProcess> {
     let label = label.into();
     let timeout = configured_action_timeout();
+    let action_ctx = ActionContext::from_args(&args);
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     let bin = find_backend();
     thread::spawn(move || {
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
-        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+        run_action_command_blocking(
+            tx,
+            action_id,
+            cmd,
+            label,
+            timeout,
+            worker_handle,
+            action_ctx,
+        );
     });
     proc_handle
 }
@@ -1820,11 +1937,38 @@ fn run_action_with_command(
     label: impl Into<String>,
     timeout: Duration,
 ) -> Arc<ActiveProcess> {
+    run_action_with_command_and_context(
+        tx,
+        action_id,
+        cmd,
+        label,
+        timeout,
+        ActionContext::default(),
+    )
+}
+
+#[cfg(test)]
+fn run_action_with_command_and_context(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    cmd: Command,
+    label: impl Into<String>,
+    timeout: Duration,
+    action_ctx: ActionContext,
+) -> Arc<ActiveProcess> {
     let label = label.into();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-        run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
+        run_action_command_blocking(
+            tx,
+            action_id,
+            cmd,
+            label,
+            timeout,
+            worker_handle,
+            action_ctx,
+        );
     });
     proc_handle
 }
@@ -1836,6 +1980,7 @@ fn run_action_command_blocking(
     label: String,
     timeout: Duration,
     worker_handle: Arc<ActiveProcess>,
+    action_ctx: ActionContext,
 ) {
     if worker_handle.is_cancelled() {
         let _ = tx.send(BackendEvent::ActionFinished {
@@ -1998,7 +2143,7 @@ fn run_action_command_blocking(
             let (hint, recovery) = if ok {
                 (None, None)
             } else {
-                classify_error_hint(&last_error_text)
+                classify_error_hint_for_action(&last_error_text, &action_ctx)
             };
             let message = if ok {
                 format!("{label} completed.")
@@ -3589,6 +3734,168 @@ for ($i = 0; $i -lt 2048; $i++) {
         let (hint, recovery) = classify_error_hint(raw);
         assert!(hint.unwrap_or_default().contains("GPU quota"));
         assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn gcp_ondemand_exhaustion_returns_ondemand_hint_without_spot_recovery() {
+        let raw = "On-Demand capacity exhausted across asia-southeast1-a and asia-southeast1-b for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): pool exhausted";
+        let action = ActionContext::from_args(&["gcp".into(), "create".into()]);
+        let (hint, recovery) = classify_error_hint_for_action(raw, &action);
+        let hint_text = hint.unwrap_or_default();
+        assert!(
+            hint_text.contains("On-Demand GPU capacity"),
+            "unexpected hint: {hint_text}"
+        );
+        assert!(hint_text.contains("asia-southeast1-a, asia-southeast1-b"));
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn aws_ondemand_exhaustion_returns_ondemand_hint_without_spot_recovery() {
+        let raw = "On-Demand capacity exhausted across ap-southeast-1a and ap-southeast-1b for g4dn.xlarge (InsufficientInstanceCapacity): capacity unavailable";
+        let (hint, recovery) = classify_error_hint(raw);
+        let hint_text = hint.unwrap_or_default();
+        assert!(
+            hint_text.contains("On-Demand GPU capacity"),
+            "unexpected hint: {hint_text}"
+        );
+        assert!(hint_text.contains("ap-southeast-1a, ap-southeast-1b"));
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn explicit_ondemand_flag_suppresses_spot_recovery_on_raw_capacity_error() {
+        let raw = "An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation";
+        let action =
+            ActionContext::from_args(&["aws".into(), "create".into(), "--on-demand".into()]);
+        assert!(action.is_on_demand);
+        let (hint, recovery) = classify_error_hint_for_action(raw, &action);
+        let hint_text = hint.unwrap_or_default();
+        assert!(
+            hint_text.contains("AWS On-Demand GPU capacity"),
+            "unexpected hint: {hint_text}"
+        );
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn start_and_open_capacity_errors_never_emit_spot_stockout_recovery() {
+        let gcp_raw = "ZONE_RESOURCE_POOL_EXHAUSTED: The zone does not have enough resources";
+        let gcp_start = ActionContext::from_args(&[
+            "gcp".into(),
+            "start".into(),
+            "--name".into(),
+            "cloudrig-vm".into(),
+        ]);
+        let (hint, recovery) = classify_error_hint_for_action(gcp_raw, &gcp_start);
+        let hint_text = hint.unwrap_or_default();
+        assert!(
+            hint_text.contains("trying to start your existing VM"),
+            "unexpected hint: {hint_text}"
+        );
+        assert_eq!(recovery, None);
+
+        let aws_raw = "An error occurred (InsufficientInstanceCapacity) when calling the StartInstances operation";
+        let aws_open = ActionContext::from_args(&[
+            "aws".into(),
+            "open".into(),
+            "--instance-id".into(),
+            "i-0123456789abcdef0".into(),
+        ]);
+        let (hint, recovery) = classify_error_hint_for_action(aws_raw, &aws_open);
+        let hint_text = hint.unwrap_or_default();
+        assert!(
+            hint_text.contains("trying to start and connect to your existing VM"),
+            "unexpected hint: {hint_text}"
+        );
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn nested_image_and_snapshot_create_actions_do_not_emit_spot_stockout_recovery() {
+        let raw = "ZONE_RESOURCE_POOL_EXHAUSTED: temporary pool exhaustion";
+
+        let image_create = ActionContext::from_args(&[
+            "gcp".into(),
+            "image".into(),
+            "create".into(),
+            "--name".into(),
+            "cloudrig-vm".into(),
+        ]);
+        assert!(!image_create.is_vm_create());
+        let (hint, recovery) = classify_error_hint_for_action(raw, &image_create);
+        assert!(hint.is_some());
+        assert_eq!(recovery, None);
+
+        let snapshot_create =
+            ActionContext::from_args(&["gcp".into(), "snapshot".into(), "create".into()]);
+        assert!(!snapshot_create.is_vm_create());
+        let (hint, recovery) = classify_error_hint_for_action(raw, &snapshot_create);
+        assert!(hint.is_some());
+        assert_eq!(recovery, None);
+    }
+
+    #[test]
+    fn spot_vm_create_still_emits_spot_stockout_recovery() {
+        let raw = "Spot capacity exhausted across asia-southeast1-a and asia-southeast1-b for g2-standard-4 (ZONE_RESOURCE_POOL_EXHAUSTED)";
+        let action = ActionContext::from_args(&["gcp".into(), "create".into()]);
+        assert!(action.is_vm_create());
+        let (hint, recovery) = classify_error_hint_for_action(raw, &action);
+        assert!(hint.unwrap_or_default().contains("Retry Spot"));
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec![
+                    "asia-southeast1-a".to_string(),
+                    "asia-southeast1-b".to_string(),
+                ],
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_action_command_blocking_gates_spot_stockout_by_action_context() {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"echo '{"t":"error","text":"ZONE_RESOURCE_POOL_EXHAUSTED: pool exhausted"}' >&2; exit 1"#,
+        ]);
+        let start_ctx = ActionContext::from_args(&["gcp".into(), "start".into()]);
+        let _proc = run_action_with_command_and_context(
+            tx,
+            41,
+            cmd,
+            "Start VM",
+            Duration::from_secs(5),
+            start_ctx,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ActionFinished {
+                    ok,
+                    error_hint,
+                    error_recovery,
+                    ..
+                }) => {
+                    finished = Some((ok, error_hint, error_recovery));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (ok, error_hint, error_recovery) = finished.expect("action should finish");
+        assert!(!ok);
+        assert!(error_hint
+            .unwrap_or_default()
+            .contains("trying to start your existing VM"));
+        assert_eq!(error_recovery, None);
     }
 
     #[test]
