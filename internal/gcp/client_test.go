@@ -3126,6 +3126,8 @@ func TestDeleteInstanceAndDiskWithEmptyZone(t *testing.T) {
 						},
 					},
 				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "users": []string{}})
 			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/disks/cloudrig-box-games":
 				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-disk"})
 			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/operations/op-del-disk":
@@ -3439,6 +3441,8 @@ func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-create-policy", "status": "DONE"})
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/missing":
 			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/missing":
+			http.Error(w, "not found", http.StatusNotFound)
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/missing":
 			http.Error(w, "not found", http.StatusNotFound)
 		case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/missing":
@@ -3696,12 +3700,16 @@ func TestValidRequestsSucceedAndBuildExpectedURLs(t *testing.T) {
 	if err := c.DeleteSnapshot(ctx, "cloudrig-box-games-20261212-120000"); err != nil {
 		t.Fatalf("DeleteSnapshot valid failed: %v", err)
 	}
-	if len(tr.reqs) != 1 {
-		t.Fatalf("expected 1 request, got %d", len(tr.reqs))
+	if len(tr.reqs) != 2 {
+		t.Fatalf("expected 2 requests (DELETE + global op poll), got %d", len(tr.reqs))
 	}
 	want := "https://compute.googleapis.com/compute/v1/projects/demo-proj/global/snapshots/cloudrig-box-games-20261212-120000"
 	if got := tr.reqs[0].URL.String(); got != want {
 		t.Fatalf("DeleteSnapshot URL = %q, want %q", got, want)
+	}
+	wantOp := "https://compute.googleapis.com/compute/v1/projects/demo-proj/global/operations/op-1?fields=name%2Cstatus%2Cerror%28errors%28code%2Cmessage%29%29"
+	if got := tr.reqs[1].URL.String(); got != wantOp {
+		t.Fatalf("DeleteSnapshot op poll URL = %q, want %q", got, wantOp)
 	}
 
 	// Operation names with uppercase/underscores/dots are accepted
@@ -6154,6 +6162,10 @@ func TestCreateInstanceRollbackOnCanceledContext(t *testing.T) {
 		case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
 			writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{{"name": "us-central1-a", "status": "UP"}}})
 		case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+			if r.URL.Query().Get("fields") == fieldsDiskUsers {
+				writeJSON(w, http.StatusOK, map[string]any{})
+				return
+			}
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
 			mu.Lock()
@@ -6230,6 +6242,10 @@ func TestCreateInstanceRollbackFailureReporting(t *testing.T) {
 					},
 				})
 			case r.Method == http.MethodGet && strings.Contains(p, "/disks/cloudrig-box-games"):
+				if r.URL.Query().Get("fields") == fieldsDiskUsers {
+					writeJSON(w, http.StatusOK, map[string]any{})
+					return
+				}
 				w.WriteHeader(http.StatusNotFound)
 			case r.Method == http.MethodPost && strings.HasSuffix(p, "/disks"):
 				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
@@ -6310,6 +6326,10 @@ func TestCreateInstanceRollbackFailureReporting(t *testing.T) {
 			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
 				writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{{"name": "us-central1-a", "status": "UP"}}})
 			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				if r.URL.Query().Get("fields") == fieldsDiskUsers {
+					writeJSON(w, http.StatusOK, map[string]any{})
+					return
+				}
 				w.WriteHeader(http.StatusNotFound)
 			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
 				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
@@ -6364,6 +6384,10 @@ func TestCreateInstanceRollbackFailureReporting(t *testing.T) {
 					},
 				})
 			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				if r.URL.Query().Get("fields") == fieldsDiskUsers {
+					writeJSON(w, http.StatusOK, map[string]any{})
+					return
+				}
 				w.WriteHeader(http.StatusNotFound)
 			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
 				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
@@ -6414,6 +6438,208 @@ func TestCreateInstanceRollbackFailureReporting(t *testing.T) {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("returned error %q missing expected %q", err.Error(), want)
 			}
+		}
+	})
+}
+
+func TestDeleteDiskUsersPreflight(t *testing.T) {
+	t.Run("blocks deletion when users is non-empty", func(t *testing.T) {
+		var sawDelete bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				if got := r.URL.Query().Get("fields"); got != fieldsDiskUsers {
+					t.Errorf("preflight fields = %q, want %q", got, fieldsDiskUsers)
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"users": []string{
+						"https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/instances/cloudrig-box",
+					},
+				})
+			case r.Method == http.MethodDelete:
+				sawDelete = true
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-should-not-run"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+		c.Zone = "us-central1-a"
+
+		err := c.DeleteDisk(context.Background(), "cloudrig-box-games")
+		if err == nil {
+			t.Fatalf("expected DeleteDisk to fail when disk has active users")
+		}
+		if !strings.Contains(err.Error(), "still attached") || !strings.Contains(err.Error(), "cloudrig-box") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if sawDelete {
+			t.Fatalf("expected no HTTP DELETE when disk users is non-empty")
+		}
+	})
+
+	t.Run("succeeds when users is empty", func(t *testing.T) {
+		var sawGet, sawDelete, sawOp bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				sawGet = true
+				writeJSON(w, http.StatusOK, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				sawDelete = true
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-del-disk":
+				sawOp = true
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-del-disk", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+		c.Zone = "us-central1-a"
+
+		if err := c.DeleteDisk(context.Background(), "cloudrig-box-games"); err != nil {
+			t.Fatalf("DeleteDisk failed when users is empty: %v", err)
+		}
+		if !sawGet || !sawDelete || !sawOp {
+			t.Fatalf("expected preflight GET, DELETE, and op poll; got get=%v delete=%v op=%v", sawGet, sawDelete, sawOp)
+		}
+	})
+
+	t.Run("returns nil on 404 from DELETE after preflight GET", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+		c.Zone = "us-central1-a"
+
+		if err := c.DeleteDisk(context.Background(), "cloudrig-box-games"); err != nil {
+			t.Fatalf("DeleteDisk on 404 from DELETE: %v", err)
+		}
+	})
+}
+
+func TestListSnapshotsPreservesSourceZoneAndURL(t *testing.T) {
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items": []map[string]any{
+					{
+						"name":              "cloudrig-box-games-20261215-010000",
+						"status":            "READY",
+						"diskSizeGb":        "200",
+						"storageBytes":      "209715200",
+						"creationTimestamp": "2026-12-15T01:00:00Z",
+						"sourceDisk":        "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games",
+					},
+					{
+						"name":              "cloudrig-box-games-20261215-020000",
+						"status":            "READY",
+						"diskSizeGb":        "200",
+						"storageBytes":      "104857600",
+						"creationTimestamp": "2026-12-15T02:00:00Z",
+						"sourceDisk":        "projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games",
+					},
+				},
+			})
+			return
+		}
+		http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+	})
+
+	snaps, err := c.ListSnapshots(context.Background())
+	if err != nil {
+		t.Fatalf("ListSnapshots failed: %v", err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("got %d snapshots, want 2", len(snaps))
+	}
+
+	if snaps[0].SourceDisk != "cloudrig-box-games" {
+		t.Errorf("snaps[0].SourceDisk = %q, want cloudrig-box-games", snaps[0].SourceDisk)
+	}
+	if snaps[0].SourceZone != "asia-southeast1-b" {
+		t.Errorf("snaps[0].SourceZone = %q, want asia-southeast1-b", snaps[0].SourceZone)
+	}
+	wantURL0 := "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games"
+	if snaps[0].SourceDiskURL != wantURL0 {
+		t.Errorf("snaps[0].SourceDiskURL = %q, want %q", snaps[0].SourceDiskURL, wantURL0)
+	}
+	if !snaps[0].MatchesSourceDisk("test-proj", "asia-southeast1-b", "cloudrig-box-games") {
+		t.Errorf("expected snaps[0] to match asia-southeast1-b/cloudrig-box-games")
+	}
+	if snaps[0].MatchesSourceDisk("test-proj", "us-central1-a", "cloudrig-box-games") {
+		t.Errorf("expected snaps[0] NOT to match different zone us-central1-a")
+	}
+	if snaps[0].MatchesSourceDisk("other-proj", "asia-southeast1-b", "cloudrig-box-games") {
+		t.Errorf("expected snaps[0] NOT to match different project")
+	}
+
+	if snaps[1].SourceZone != "us-central1-a" {
+		t.Errorf("snaps[1].SourceZone = %q, want us-central1-a", snaps[1].SourceZone)
+	}
+	if !snaps[1].MatchesSourceDisk("test-proj", "us-central1-a", "cloudrig-box-games") {
+		t.Errorf("expected snaps[1] relative path to match us-central1-a/cloudrig-box-games")
+	}
+}
+
+func TestDeleteSnapshotPollsGlobalOperation(t *testing.T) {
+	t.Run("polls until DONE", func(t *testing.T) {
+		polls := 0
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/snap-1":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "gop-del-snap-1", "status": "RUNNING"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/operations/gop-del-snap-1":
+				polls++
+				status := "RUNNING"
+				if polls >= 2 {
+					status = "DONE"
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"name": "gop-del-snap-1", "status": status})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		if err := c.DeleteSnapshot(context.Background(), "snap-1"); err != nil {
+			t.Fatalf("DeleteSnapshot failed: %v", err)
+		}
+		if polls != 2 {
+			t.Fatalf("expected 2 global operation polls, got %d", polls)
+		}
+	})
+
+	t.Run("returns error when global operation fails", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/snap-fail":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "gop-del-snap-fail", "status": "RUNNING"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/operations/gop-del-snap-fail":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "gop-del-snap-fail",
+					"status": "DONE",
+					"error": map[string]any{
+						"errors": []map[string]any{
+							{"code": "RESOURCE_IN_USE", "message": "snapshot is in use"},
+						},
+					},
+				})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		err := c.DeleteSnapshot(context.Background(), "snap-fail")
+		if err == nil {
+			t.Fatalf("expected DeleteSnapshot to return global operation error")
+		}
+		if !strings.Contains(err.Error(), "snapshot is in use") {
+			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 }

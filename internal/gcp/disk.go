@@ -14,12 +14,59 @@ import (
 
 // SnapshotInfo describes a GCP Compute Engine disk snapshot.
 type SnapshotInfo struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	DiskSizeGB string `json:"disk_size_gb"`
-	StorageMB  int64  `json:"storage_mb"`
-	CreatedAt  string `json:"created_at"`
-	SourceDisk string `json:"source_disk"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	DiskSizeGB    string `json:"disk_size_gb"`
+	StorageMB     int64  `json:"storage_mb"`
+	CreatedAt     string `json:"created_at"`
+	SourceDisk    string `json:"source_disk"`
+	SourceZone    string `json:"source_zone,omitempty"`
+	SourceDiskURL string `json:"source_disk_url,omitempty"`
+}
+
+// parseSourceDiskPath extracts the canonical "projects/<project>/zones/<zone>/disks/<disk>"
+// path (when present) and the zone segment from a GCP sourceDisk URL or relative path.
+func parseSourceDiskPath(raw string) (canonicalPath string, zone string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	path := raw
+	if u, err := url.Parse(raw); err == nil && u.Path != "" {
+		path = u.Path
+	}
+	path = strings.Trim(path, "/")
+	parts := strings.Split(path, "/")
+	for i := 0; i+5 < len(parts); i++ {
+		if parts[i] == "projects" && parts[i+2] == "zones" && parts[i+4] == "disks" &&
+			parts[i+1] != "" && parts[i+3] != "" && parts[i+5] != "" && i+6 == len(parts) {
+			return strings.Join(parts[i:i+6], "/"), parts[i+3]
+		}
+	}
+	for i := 0; i+3 < len(parts); i++ {
+		if parts[i] == "zones" && parts[i+2] == "disks" &&
+			parts[i+1] != "" && parts[i+3] != "" && i+4 == len(parts) {
+			return "", parts[i+1]
+		}
+	}
+	return "", ""
+}
+
+// MatchesSourceDisk reports whether the snapshot was created from the exact
+// zonal disk identified by project, zone, and diskName.
+func (s SnapshotInfo) MatchesSourceDisk(project, zone, diskName string) bool {
+	project = strings.TrimSpace(project)
+	zone = strings.TrimSpace(zone)
+	diskName = strings.TrimSpace(diskName)
+	if project == "" || zone == "" || diskName == "" {
+		return false
+	}
+	canonical, _ := parseSourceDiskPath(s.SourceDiskURL)
+	if canonical == "" {
+		return false
+	}
+	want := fmt.Sprintf("projects/%s/zones/%s/disks/%s", project, zone, diskName)
+	return canonical == want
 }
 
 type gceDiskResp struct {
@@ -343,7 +390,8 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 }
 
 // DeleteDisk permanently removes a persistent disk in the client's zone.
-// Missing disks (404) are treated as already deleted.
+// It inspects disk users before issuing DELETE and rejects deletion when
+// attachments exist. Missing disks (404) are treated as already deleted.
 func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 	if err := validateGCPName("disk", diskName); err != nil {
 		return err
@@ -354,6 +402,29 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 	}
 	if !found {
 		return nil
+	}
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskUsers}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+	if err != nil {
+		return err
+	}
+	var existing gceDiskResp
+	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if len(existing.Users) > 0 {
+		attached := make([]string, 0, len(existing.Users))
+		for _, u := range existing.Users {
+			if n := shortName(strings.TrimSpace(u)); n != "" {
+				attached = append(attached, n)
+			}
+		}
+		if len(attached) > 0 {
+			return fmt.Errorf("disk %q in zone %s is still attached to %s", diskName, c.Zone, strings.Join(attached, ", "))
+		}
+		return fmt.Errorf("disk %q in zone %s is still attached to %d instance(s)", diskName, c.Zone, len(existing.Users))
 	}
 	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
@@ -495,19 +566,25 @@ func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 	out := make([]SnapshotInfo, 0, len(resp.Items))
 	for _, it := range resp.Items {
 		sb, _ := strconv.ParseInt(it.StorageBytes, 10, 64)
+		rawSource := strings.TrimSpace(it.SourceDisk)
+		_, sourceZone := parseSourceDiskPath(rawSource)
 		out = append(out, SnapshotInfo{
-			Name:       it.Name,
-			Status:     it.Status,
-			DiskSizeGB: it.DiskSizeGb,
-			StorageMB:  sb / (1024 * 1024),
-			CreatedAt:  it.CreationTimestamp,
-			SourceDisk: shortName(it.SourceDisk),
+			Name:          it.Name,
+			Status:        it.Status,
+			DiskSizeGB:    it.DiskSizeGb,
+			StorageMB:     sb / (1024 * 1024),
+			CreatedAt:     it.CreationTimestamp,
+			SourceDisk:    shortName(rawSource),
+			SourceZone:    sourceZone,
+			SourceDiskURL: rawSource,
 		})
 	}
 	return out, nil
 }
 
-// DeleteSnapshot deletes a GCP snapshot by name.
+// DeleteSnapshot deletes a GCP snapshot by name and waits for the global
+// operation to complete when GCP returns an operation name. Missing snapshots
+// (404) are treated as already deleted.
 func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
 	reqURL, err := c.computeURL("projects", c.Project, "global", "snapshots", snapName)
 	if err != nil {
@@ -520,6 +597,8 @@ func (c *Client) DeleteSnapshot(ctx context.Context, snapName string) error {
 		}
 		return err
 	}
-	// Global operation polling is optional; return nil once accepted.
-	return nil
+	if strings.TrimSpace(op.Name) == "" {
+		return nil
+	}
+	return c.waitGlobalOp(ctx, op.Name)
 }

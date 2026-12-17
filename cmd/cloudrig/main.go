@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -33,8 +34,9 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler = handleGCP
-	awsHandler = handleAWS
+	gcpHandler   = handleGCP
+	awsHandler   = handleAWS
+	newGCPClient = gcp.NewClient
 )
 
 func main() {
@@ -606,6 +608,7 @@ type targetFlags struct {
 	ImageName         string
 	IncludeAll        bool
 	Force             bool
+	IncludeSnapshots  bool
 }
 
 func parseTargetFlags(args []string) targetFlags {
@@ -650,6 +653,8 @@ func parseTargetFlags(args []string) targetFlags {
 			f.IncludeAll = true
 		case args[i] == "--force":
 			f.Force = true
+		case args[i] == "--include-snapshots":
+			f.IncludeSnapshots = true
 		}
 	}
 	return f
@@ -974,7 +979,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	}
 
-	c, err := gcp.NewClient(env)
+	c, err := newGCPClient(env)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -1101,6 +1106,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 	case "destroy", "delete":
 		flags := parseTargetFlags(args[1:])
 		includeResources := flags.IncludeAll
+		includeSnapshots := flags.IncludeSnapshots
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
@@ -1110,7 +1116,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		if c.Zone == "" {
 			if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
-				if !includeResources {
+				if !includeResources && !includeSnapshots {
 					out.Fail(err)
 					return 1
 				}
@@ -1120,31 +1126,60 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 			}
 		}
-		if includeResources {
+		switch {
+		case includeResources && includeSnapshots:
 			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s and related disks/schedules/snapshots...", targetName, c.Zone))
-		} else {
-			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s (persistent games disk is kept)...", targetName, c.Zone))
+		case includeResources:
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s and related disks/schedules (global snapshots are kept)...", targetName, c.Zone))
+		case includeSnapshots:
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s and matching snapshots (persistent games disk is kept)...", targetName, c.Zone))
+		default:
+			out.Step("gcp-destroy", fmt.Sprintf("Deleting GCP VM %s in %s (persistent games disk and snapshots are kept)...", targetName, c.Zone))
 		}
 		if err := c.DeleteInstance(ctx, targetName); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		if includeResources {
+		if includeResources || includeSnapshots {
 			gamesDisk := cloudutil.GamesStorageName(targetName)
-			out.Step("gcp-destroy-disk", fmt.Sprintf("Deleting persistent games disk %s...", gamesDisk))
-			if err := c.DeleteDisk(ctx, gamesDisk); err != nil {
-				out.Warn("Could not delete games disk: " + err.Error())
+			var cleanupErrs []error
+			if includeResources {
+				out.Step("gcp-destroy-disk", fmt.Sprintf("Deleting persistent games disk %s...", gamesDisk))
+				if err := c.DeleteDisk(ctx, gamesDisk); err != nil {
+					out.Warn("Could not delete games disk: " + err.Error())
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("delete games disk %s: %w", gamesDisk, err))
+				}
 			}
-			if snaps, err := c.ListSnapshots(ctx); err == nil {
-				for _, s := range snaps {
-					if s.SourceDisk == gamesDisk || strings.HasPrefix(s.Name, gamesDisk+"-") {
-						_ = c.DeleteSnapshot(ctx, s.Name)
+			if includeSnapshots {
+				out.Step("gcp-destroy-snapshots", fmt.Sprintf("Deleting snapshots for %s in %s...", gamesDisk, c.Zone))
+				if strings.TrimSpace(c.Zone) == "" {
+					err := fmt.Errorf("cannot delete snapshots for %s: resolved GCP zone is empty", gamesDisk)
+					out.Warn(err.Error())
+					cleanupErrs = append(cleanupErrs, err)
+				} else if snaps, err := c.ListSnapshots(ctx); err != nil {
+					out.Warn("Could not list snapshots: " + err.Error())
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("list snapshots: %w", err))
+				} else {
+					for _, s := range snaps {
+						if s.MatchesSourceDisk(c.Project, c.Zone, gamesDisk) {
+							if err := c.DeleteSnapshot(ctx, s.Name); err != nil {
+								out.Warn(fmt.Sprintf("Could not delete snapshot %s: %v", s.Name, err))
+								cleanupErrs = append(cleanupErrs, fmt.Errorf("delete snapshot %s: %w", s.Name, err))
+							}
+						}
 					}
 				}
 			}
-			out.Step("gcp-destroy-schedule", fmt.Sprintf("Removing daily stop schedule %s...", gcp.SchedulePolicyName(targetName)))
-			if err := c.DeleteDailyStopSchedule(ctx, targetName); err != nil {
-				out.Warn("Could not delete daily stop schedule: " + err.Error())
+			if includeResources {
+				out.Step("gcp-destroy-schedule", fmt.Sprintf("Removing daily stop schedule %s...", gcp.SchedulePolicyName(targetName)))
+				if err := c.DeleteDailyStopSchedule(ctx, targetName); err != nil {
+					out.Warn("Could not delete daily stop schedule: " + err.Error())
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("delete daily stop schedule: %w", err))
+				}
+			}
+			if len(cleanupErrs) > 0 {
+				out.Fail(errors.Join(cleanupErrs...))
+				return 1
 			}
 			if c.Zone != "" {
 				out.OK("gcp-destroy", fmt.Sprintf("GCP VM %s and related resources deleted (zone %s)", targetName, c.Zone))
