@@ -653,18 +653,45 @@ fi
 
 mkdir -p "$STATE"
 
+notify_user() {
+  local msg=$1 uid
+  uid=$(id -u gamer 2>/dev/null || true)
+  if [[ -n "$uid" ]] && command -v notify-send >/dev/null 2>&1; then
+    timeout 3 runuser -u gamer -- env DISPLAY=:0 XAUTHORITY=/home/gamer/.Xauthority \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+      notify-send -u critical -t 15000 "CloudRig Shutdown Warning" "$msg" >/dev/null 2>&1 || true
+  fi
+  wall "CloudRig: $msg" >/dev/null 2>&1 || true
+}
+
 # Hard max-session cap (protects against runaway sessions)
 uptime_sec=$(awk '{print int($1)}' /proc/uptime)
 uptime_min=$(( uptime_sec / 60 ))
-if (( MAX_SESSION_HOURS > 0 && uptime_sec >= MAX_SESSION_HOURS * 3600 )); then
-  logger -t cloudrig-watchdog "Max session limit (${MAX_SESSION_HOURS}h) reached. Powering off."
-  /sbin/shutdown -h now "cloudrig max session cap"
-  exit 0
+if (( MAX_SESSION_HOURS > 0 )); then
+  max_sec=$(( MAX_SESSION_HOURS * 3600 ))
+  if (( uptime_sec >= max_sec )); then
+    if [[ ! -f "$STATE/pending_max" ]]; then
+      touch "$STATE/pending_max"
+      logger -t cloudrig-watchdog "Max session limit (${MAX_SESSION_HOURS}h) reached. Scheduling shutdown in 2 minutes."
+      notify_user "Max session limit (${MAX_SESSION_HOURS}h) reached. VM shutting down in 2 minutes. Save your game now!"
+      /sbin/shutdown -h +2 "cloudrig max session cap"
+    fi
+    exit 0
+  elif (( uptime_sec >= max_sec - 300 )); then
+    if [[ ! -f "$STATE/warned_max" ]]; then
+      touch "$STATE/warned_max"
+      logger -t cloudrig-watchdog "Max session limit (${MAX_SESSION_HOURS}h) in 5 minutes."
+      notify_user "Max session limit (${MAX_SESSION_HOURS}h) in 5 minutes. Save your game soon."
+    fi
+  else
+    rm -f "$STATE/warned_max" "$STATE/pending_max"
+  fi
 fi
 
 # Boot grace window: reset persisted idle counter so wake-up never shuts down immediately
 if (( uptime_min < BOOT_GRACE )); then
   echo 0 > "$STATE/idle" 2>/dev/null || true
+  rm -f "$STATE/warned_idle" "$STATE/pending_idle"
   exit 0
 fi
 
@@ -728,6 +755,13 @@ installing=0;  steam_working && installing=1
 idle=$(cat "$STATE/idle" 2>/dev/null || echo 0)
 if (( streaming || downloading || installing )); then
   idle=0
+  rm -f "$STATE/warned_idle"
+  if [[ -f "$STATE/pending_idle" ]]; then
+    /sbin/shutdown -c >/dev/null 2>&1 || true
+    rm -f "$STATE/pending_idle"
+    logger -t cloudrig-watchdog "Activity resumed; cancelled pending idle shutdown."
+    notify_user "Activity detected. Pending idle shutdown cancelled."
+  fi
 else
   idle=$(( idle + 1 ))
 fi
@@ -737,8 +771,19 @@ logger -t cloudrig-watchdog \
   "tx=${tx_delta}B rx=${rx_delta}B streaming=${streaming} downloading=${downloading} installing=${installing} idle=${idle}/${IDLE_LIMIT}"
 
 if (( idle >= IDLE_LIMIT )); then
-  logger -t cloudrig-watchdog "Idle limit (${IDLE_LIMIT}m) reached with no stream, download, or Steam install. Powering off."
-  /sbin/shutdown -h now "cloudrig idle watchdog"
+  if [[ ! -f "$STATE/pending_idle" ]]; then
+    touch "$STATE/pending_idle"
+    logger -t cloudrig-watchdog "Idle limit (${IDLE_LIMIT}m) reached with no stream, download, or Steam install. Scheduling shutdown in 2 minutes."
+    notify_user "VM idle for ${IDLE_LIMIT}m. Shutting down in 2 minutes unless activity resumes."
+    /sbin/shutdown -h +2 "cloudrig idle watchdog"
+  fi
+elif (( IDLE_LIMIT > 2 && idle >= IDLE_LIMIT - 2 )); then
+  if [[ ! -f "$STATE/warned_idle" ]]; then
+    touch "$STATE/warned_idle"
+    rem_min=$(( IDLE_LIMIT - idle ))
+    logger -t cloudrig-watchdog "Idle warning: ${idle}/${IDLE_LIMIT}m idle. Shutdown countdown starts in ${rem_min}m unless activity resumes."
+    notify_user "VM idle (${idle}/${IDLE_LIMIT}m). Shutdown countdown starts in ${rem_min} minute(s)."
+  fi
 fi
 WATCHDOG_EOF
 chmod +x /usr/local/bin/cloudrig-idle-watchdog.sh

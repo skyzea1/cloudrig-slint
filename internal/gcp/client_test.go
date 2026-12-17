@@ -1172,7 +1172,9 @@ func TestBuildWindowsBootstrapScriptInstallsWatchdog(t *testing.T) {
 		`$rxThreshold = [int64]10485760`,
 		`-band 1024`,
 		`$bootGrace = 20`,
-		`shutdown.exe /s /t 0 /f`,
+		`msg.exe *`,
+		`shutdown.exe /s /t 120`,
+		`shutdown.exe /a`,
 	}
 	for _, want := range required {
 		if !strings.Contains(script, want) {
@@ -7317,4 +7319,89 @@ func TestResolveInstanceAndDiskZoneNormalizeAny(t *testing.T) {
 			t.Fatalf("unexpected status: %+v", st)
 		}
 	})
+}
+
+func TestLinuxWatchdogGraceWarningsAndCancellation(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-box",
+			"GAME_IDLE_MIN":          "15",
+			"GAME_MAX_SESSION_HOURS": "6",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "secret",
+			"GAME_RES":               "1920x1080",
+		},
+	}
+	script, err := BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript failed: %v", err)
+	}
+
+	const startMarker = "cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh\n"
+	const endMarker = "\nWATCHDOG_EOF\n"
+	start := strings.Index(script, startMarker)
+	end := strings.Index(script, endMarker)
+	if start < 0 || end <= start {
+		t.Fatalf("failed to extract embedded Linux watchdog script")
+	}
+	watchdog := script[start+len(startMarker) : end]
+
+	wantSubstrings := []string{
+		"DISPLAY=:0",
+		"runuser -u gamer",
+		"notify-send",
+		`wall "CloudRig: $msg"`,
+		"/sbin/shutdown -h +2",
+		"/sbin/shutdown -c",
+		"$STATE/pending_max",
+		"$STATE/warned_max",
+		"$STATE/pending_idle",
+		"$STATE/warned_idle",
+		"max_sec - 300",
+		"IDLE_LIMIT - 2",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(watchdog, want) {
+			t.Errorf("Linux watchdog script missing expected substring %q", want)
+		}
+	}
+	if strings.Contains(watchdog, "/sbin/shutdown -h now") {
+		t.Errorf("Linux watchdog script must not use immediate '/sbin/shutdown -h now'")
+	}
+
+	if runtime.GOOS != "windows" {
+		if bashPath, err := exec.LookPath("bash"); err == nil {
+			cmd := exec.Command(bashPath, "-n")
+			cmd.Stdin = strings.NewReader(watchdog)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("bash -n syntax check failed for Linux watchdog: %v\n%s", err, out)
+			}
+		}
+	}
+}
+
+func TestWindowsWatchdogGraceWarnings(t *testing.T) {
+	body := BuildWindowsWatchdogScript()
+	wantSubstrings := []string{
+		"function Send-WatchdogWarning",
+		`& msg.exe * /TIME:120 "CloudRig: $msg"`,
+		`& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig max session cap"`,
+		`& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig idle watchdog"`,
+		`& shutdown.exe /a`,
+		"$pendingMaxFile",
+		"$warnedMaxFile",
+		"$pendingIdleFile",
+		"$warnedIdleFile",
+		"($maxSec - 300)",
+		"($idleLimit - 2)",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(body, want) {
+			t.Errorf("BuildWindowsWatchdogScript missing expected substring %q", want)
+		}
+	}
+	if strings.Contains(body, "/t 0 /f") {
+		t.Errorf("BuildWindowsWatchdogScript must not use immediate '/t 0 /f' shutdown")
+	}
 }

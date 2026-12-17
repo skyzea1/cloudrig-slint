@@ -89,7 +89,7 @@ export component SafetyTab inherits VerticalLayout {
                 font-weight: 700;
             }
             Text {
-                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period).";
+                text: "Monitors Tailscale stream traffic (>= 200 KB/min), WAN game downloads (>= 10 MB/min), and Steam disk writes (with a 20-min boot grace period). Watchdogs send an in-VM warning and give a 2-minute grace countdown before power-off.";
                 color: Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;

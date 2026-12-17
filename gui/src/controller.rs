@@ -70,6 +70,15 @@ pub(crate) fn is_vm_stopped_or_deleted_state(state: &str) -> bool {
 pub(crate) fn is_valid_pair_pin(pin: &str) -> bool {
     let trimmed = pin.trim();
     trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit())
+
+const SESSION_WARN_10M_SECS: u64 = 10 * 60;
+const SESSION_WARN_2M_SECS: u64 = 2 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SessionWarningLevel {
+    None = 0,
+    Warn10m = 1,
+    Crit2m = 2,
 }
 
 pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -> Duration {
@@ -656,6 +665,9 @@ pub struct AppController {
     bootstrap_poll_timer: Timer,
     ui_weak: Option<Weak<AppWindow>>,
     last_rendered_session_sec: Option<u64>,
+    session_warning_level: SessionWarningLevel,
+    session_warning_toast_level: SessionWarningLevel,
+    session_warning_dismissed: bool,
     session_timer: Timer,
     env_path: String,
     log_filter_index: i32,
@@ -744,6 +756,9 @@ impl AppController {
             bootstrap_poll_timer: Timer::default(),
             ui_weak: None,
             last_rendered_session_sec: None,
+            session_warning_level: SessionWarningLevel::None,
+            session_warning_toast_level: SessionWarningLevel::None,
+            session_warning_dismissed: false,
             session_timer: Timer::default(),
             env_path: updater::env_file_path().display().to_string(),
             log_filter_index: 0,
@@ -1042,6 +1057,16 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<AppState>()
                         .set_preflight_error(SharedString::default());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_dismiss_session_warning(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().dismiss_session_warning(&ui);
                 }
             });
         }
@@ -3485,7 +3510,15 @@ impl AppController {
         self.running_since = None;
         self.running_started_unix = None;
         self.last_rendered_session_sec = None;
+        self.session_warning_level = SessionWarningLevel::None;
+        self.session_warning_toast_level = SessionWarningLevel::None;
+        self.session_warning_dismissed = false;
         self.session_timer.stop();
+    }
+
+    fn dismiss_session_warning(&mut self, ui: &AppWindow) {
+        self.session_warning_dismissed = true;
+        ui.global::<AppState>().set_session_warning_dismissed(true);
     }
 
     fn clear_all_dirty_flags(&self, ui: &AppWindow) {
@@ -5174,6 +5207,7 @@ impl AppController {
                 "Applies on Next Start — No existing VM detected yet; limits will apply automatically on launch.".into(),
             );
         }
+        self.sync_session_timer(ui, true);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
@@ -5309,6 +5343,7 @@ impl AppController {
         self.update_setup_incomplete(ui);
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
+        self.sync_session_timer(ui, true);
         if self.backend_ok && !entries.is_empty() {
             self.post_save_action = post_action;
         }
@@ -5982,6 +6017,32 @@ impl AppController {
         self.sync_session_timer(ui, true);
     }
 
+    fn max_session_hours(&self) -> u64 {
+        self.config
+            .get("GAME_MAX_SESSION_HOURS")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(6)
+    }
+
+    fn session_remaining_and_level(&self, elapsed_secs: u64) -> (Option<u64>, SessionWarningLevel) {
+        let max_hours = self.max_session_hours();
+        if max_hours == 0 {
+            return (None, SessionWarningLevel::None);
+        }
+        let limit_secs = max_hours.saturating_mul(3600);
+        let remaining_secs = limit_secs.saturating_sub(elapsed_secs);
+        let level = if remaining_secs <= SESSION_WARN_2M_SECS {
+            SessionWarningLevel::Crit2m
+        } else if remaining_secs <= SESSION_WARN_10M_SECS {
+            SessionWarningLevel::Warn10m
+        } else {
+            SessionWarningLevel::None
+        };
+        (Some(remaining_secs), level)
+    }
+
     fn format_session_timer_text_at(
         &mut self,
         now: Instant,
@@ -6001,33 +6062,117 @@ impl AppController {
                 return None;
             }
             self.last_rendered_session_sec = Some(secs);
-            let hrs = secs / 3600;
-            let mins = (secs % 3600) / 60;
-            let rem = secs % 60;
+            let (remaining_opt, level) = self.session_remaining_and_level(secs);
+            self.session_warning_level = level;
             let usd = (secs as f64 / 3600.0) * self.active_target_hourly_usd();
-            Some(format!(
-                "{hrs:02}:{mins:02}:{rem:02} ({})",
-                self.format_money(usd)
-            ))
+            if level == SessionWarningLevel::None {
+                self.session_warning_toast_level = SessionWarningLevel::None;
+                self.session_warning_dismissed = false;
+                let hrs = secs / 3600;
+                let mins = (secs % 3600) / 60;
+                let rem = secs % 60;
+                Some(format!(
+                    "{hrs:02}:{mins:02}:{rem:02} ({})",
+                    self.format_money(usd)
+                ))
+            } else {
+                let remaining_secs = remaining_opt.unwrap_or(0);
+                let rem_m = remaining_secs / 60;
+                let rem_s = remaining_secs % 60;
+                Some(format!(
+                    "{rem_m:02}:{rem_s:02} left ({})",
+                    self.format_money(usd)
+                ))
+            }
         } else {
             self.last_rendered_session_sec = None;
+            self.session_warning_level = SessionWarningLevel::None;
+            self.session_warning_toast_level = SessionWarningLevel::None;
+            self.session_warning_dismissed = false;
             Some(format!("Idle ({})", self.format_money(0.0)))
         }
     }
 
     fn sync_session_timer(&mut self, ui: &AppWindow, force: bool) {
-        if !self.cloud_synced || self.cloud_syncing {
-            self.last_rendered_session_sec = None;
-            ui.global::<AppState>()
-                .set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
-            return;
-        }
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|d| d.as_secs() as i64);
-        if let Some(text) = self.format_session_timer_text_at(Instant::now(), now_unix, force) {
-            ui.global::<AppState>().set_vm_session_timer(text.into());
+        self.sync_session_timer_at(ui, Instant::now(), now_unix, force);
+    }
+
+    fn sync_session_timer_at(
+        &mut self,
+        ui: &AppWindow,
+        now: Instant,
+        now_unix: Option<i64>,
+        force: bool,
+    ) {
+        let state = ui.global::<AppState>();
+        if !self.cloud_synced || self.cloud_syncing {
+            self.last_rendered_session_sec = None;
+            self.session_warning_level = SessionWarningLevel::None;
+            self.session_warning_toast_level = SessionWarningLevel::None;
+            self.session_warning_dismissed = false;
+            state.set_vm_session_timer(format!("Idle ({})", self.format_money(0.0)).into());
+            state.set_vm_session_timer_subtext(SharedString::default());
+            state.set_session_warning_level(0);
+            state.set_session_warning_text(SharedString::default());
+            state.set_session_warning_dismissed(false);
+            return;
+        }
+        if let Some(text) = self.format_session_timer_text_at(now, now_unix, force) {
+            state.set_vm_session_timer(text.into());
+            if self.session_warning_level == SessionWarningLevel::None {
+                state.set_vm_session_timer_subtext(SharedString::default());
+                state.set_session_warning_level(0);
+                state.set_session_warning_text(SharedString::default());
+                state.set_session_warning_dismissed(false);
+            } else {
+                let secs = self.last_rendered_session_sec.unwrap_or(0);
+                let hrs = secs / 3600;
+                let mins = (secs % 3600) / 60;
+                let rem = secs % 60;
+                state.set_vm_session_timer_subtext(
+                    format!("Elapsed {hrs:02}:{mins:02}:{rem:02}").into(),
+                );
+
+                let (remaining_opt, _) = self.session_remaining_and_level(secs);
+                let remaining_secs = remaining_opt.unwrap_or(0);
+                let max_hours = self.max_session_hours();
+                let banner_msg = if remaining_secs == 0 {
+                    format!(
+                        "Max session cap ({max_hours}h) reached. The in-VM watchdog is scheduling a 2-minute shutdown — save your game now!"
+                    )
+                } else {
+                    let rem_m = remaining_secs / 60;
+                    let rem_s = remaining_secs % 60;
+                    if self.session_warning_level == SessionWarningLevel::Crit2m {
+                        format!(
+                            "Session cap ({max_hours}h) in {rem_m:02}:{rem_s:02} — save your game now before the VM shuts down!"
+                        )
+                    } else {
+                        format!(
+                            "Session cap ({max_hours}h) in {rem_m:02}:{rem_s:02} — finish your match and save your game soon."
+                        )
+                    }
+                };
+
+                if self.session_warning_level > self.session_warning_toast_level {
+                    self.session_warning_toast_level = self.session_warning_level;
+                    self.session_warning_dismissed = false;
+                    let toast_msg = if self.session_warning_level == SessionWarningLevel::Crit2m {
+                        format!("Session cap ({max_hours}h) in <= 2 min — save your game now!")
+                    } else {
+                        format!("Session cap ({max_hours}h) in <= 10 min — save your game soon.")
+                    };
+                    self.show_toast(ui, false, toast_msg);
+                }
+
+                state.set_session_warning_level(self.session_warning_level as i32);
+                state.set_session_warning_text(banner_msg.into());
+                state.set_session_warning_dismissed(self.session_warning_dismissed);
+            }
         }
     }
 
@@ -10843,6 +10988,89 @@ exit /b 0\r\n",
                 .as_deref(),
             Some("Idle (RM 0.00)")
         );
+    }
+
+    #[test]
+    fn session_timer_transitions_to_10m_and_2m_warnings_and_clears_on_stop_or_zero_cap() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.currency = Currency::Usd;
+            ctrl.status.exists = true;
+            ctrl.status.est_hourly_usd = 1.0;
+            ctrl.config
+                .insert("GAME_MAX_SESSION_HOURS".into(), "2".into());
+
+            let t0 = Instant::now();
+            let start_unix = 1_700_000_000i64;
+            ctrl.running_started_unix = Some(start_unix);
+            ctrl.running_since = Some(t0);
+
+            // 15 minutes remaining (1h45m elapsed): normal elapsed display, no warning.
+            let at_15m_left = start_unix + 2 * 3600 - 15 * 60;
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_15m_left), true);
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_vm_session_timer().as_str(), "01:45:00 ($1.75)");
+            assert_eq!(state.get_vm_session_timer_subtext().as_str(), "");
+            assert_eq!(state.get_session_warning_level(), 0);
+            assert_eq!(state.get_session_warning_text().as_str(), "");
+            assert!(!state.get_toast_visible());
+
+            // 10 minutes remaining: amber warning (level 1), countdown text, banner, and one-shot toast.
+            let at_10m_left = start_unix + 2 * 3600 - 10 * 60;
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_10m_left), false);
+            assert_eq!(state.get_vm_session_timer().as_str(), "10:00 left ($1.83)");
+            assert_eq!(
+                state.get_vm_session_timer_subtext().as_str(),
+                "Elapsed 01:50:00"
+            );
+            assert_eq!(state.get_session_warning_level(), 1);
+            assert!(state.get_session_warning_text().contains("10:00"));
+            assert!(!state.get_session_warning_dismissed());
+            assert!(state.get_toast_visible());
+            assert!(state.get_toast_text().contains("<= 10 min"));
+
+            // Dismissing the banner and clearing toast stays dismissed within level 1.
+            ctrl.dismiss_session_warning(&ui);
+            state.set_toast_visible(false);
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_10m_left + 1), false);
+            assert!(state.get_session_warning_dismissed());
+            assert!(!state.get_toast_visible());
+
+            // 2 minutes remaining: red warning (level 2), re-opens banner, fires one-shot 2m toast.
+            let at_2m_left = start_unix + 2 * 3600 - 2 * 60;
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_2m_left), false);
+            assert_eq!(state.get_vm_session_timer().as_str(), "02:00 left ($1.97)");
+            assert_eq!(state.get_session_warning_level(), 2);
+            assert!(state.get_session_warning_text().contains("02:00"));
+            assert!(!state.get_session_warning_dismissed());
+            assert!(state.get_toast_visible());
+            assert!(state.get_toast_text().contains("<= 2 min"));
+
+            // Setting GAME_MAX_SESSION_HOURS=0 suppresses countdown warnings and restores elapsed time.
+            ctrl.config
+                .insert("GAME_MAX_SESSION_HOURS".into(), "0".into());
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_2m_left), true);
+            assert_eq!(state.get_vm_session_timer().as_str(), "01:58:00 ($1.97)");
+            assert_eq!(state.get_vm_session_timer_subtext().as_str(), "");
+            assert_eq!(state.get_session_warning_level(), 0);
+            assert_eq!(state.get_session_warning_text().as_str(), "");
+
+            // Re-enable cap and verify stopping the VM clears warning state.
+            ctrl.config
+                .insert("GAME_MAX_SESSION_HOURS".into(), "2".into());
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_2m_left), true);
+            assert_eq!(state.get_session_warning_level(), 2);
+
+            ctrl.stop_session_timer();
+            ctrl.sync_session_timer_at(&ui, t0, Some(at_2m_left + 1), true);
+            assert_eq!(state.get_vm_session_timer().as_str(), "Idle ($0.00)");
+            assert_eq!(state.get_vm_session_timer_subtext().as_str(), "");
+            assert_eq!(state.get_session_warning_level(), 0);
+            assert_eq!(state.get_session_warning_text().as_str(), "");
+            assert!(!state.get_session_warning_dismissed());
+        });
     }
 
     #[test]

@@ -1193,25 +1193,19 @@ func BuildWindowsBootTaskScript() string {
 // registers the CloudRigBoot scheduled task during first-boot handoff, and
 // runs bootstrap.ps1 when C:\cloudrig-ready does not yet exist.
 func BuildWindowsSetupCompleteCmd() string {
-	var b strings.Builder
-	b.WriteString("@echo off\r\n")
-	b.WriteString("setlocal\r\n")
-	b.WriteString("set \"CLOUDRIG_DIR=C:\\ProgramData\\CloudRig\"\r\n")
-	b.WriteString("if not exist \"%CLOUDRIG_DIR%\" mkdir \"%CLOUDRIG_DIR%\"\r\n")
-	b.WriteString("icacls \"%CLOUDRIG_DIR%\" /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" >nul 2>&1\r\n")
-	b.WriteString("if exist \"%~dp0bootstrap.ps1\" copy /Y \"%~dp0bootstrap.ps1\" \"%CLOUDRIG_DIR%\\bootstrap.ps1\" >nul\r\n")
-	b.WriteString("if exist \"%~dp0boot.ps1\" copy /Y \"%~dp0boot.ps1\" \"%CLOUDRIG_DIR%\\boot.ps1\" >nul\r\n")
-	b.WriteString("if exist \"%CLOUDRIG_DIR%\\bootstrap.ps1\" icacls \"%CLOUDRIG_DIR%\\bootstrap.ps1\" /inheritance:r /grant:r \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" >nul 2>&1\r\n")
-	b.WriteString("if exist \"%~dp0bootstrap.ps1\" icacls \"%~dp0bootstrap.ps1\" /inheritance:r /grant:r \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" >nul 2>&1\r\n")
-	b.WriteString("schtasks /Create /TN \"CloudRigBoot\" /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1\" >nul 2>&1\r\n")
-	b.WriteString("if not exist \"C:\\cloudrig-ready\" (\r\n")
-	b.WriteString("  powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%CLOUDRIG_DIR%\\bootstrap.ps1\"\r\n")
-	b.WriteString(")\r\n")
-	b.WriteString("if exist \"C:\\cloudrig-ready\" (\r\n")
-	b.WriteString("  if exist \"%CLOUDRIG_DIR%\\bootstrap.ps1\" del /F /Q \"%CLOUDRIG_DIR%\\bootstrap.ps1\" >nul 2>&1\r\n")
-	b.WriteString("  if exist \"%~dp0bootstrap.ps1\" del /F /Q \"%~dp0bootstrap.ps1\" >nul 2>&1\r\n")
-	b.WriteString(")\r\n")
-	return b.String()
+	return "@echo off\r\nsetlocal\r\n" +
+		"set \"CLOUDRIG_DIR=C:\\ProgramData\\CloudRig\"\r\n" +
+		"if not exist \"%CLOUDRIG_DIR%\" mkdir \"%CLOUDRIG_DIR%\"\r\n" +
+		"icacls \"%CLOUDRIG_DIR%\" /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" >nul 2>&1\r\n" +
+		"for %%F in (bootstrap.ps1 boot.ps1) do if exist \"%~dp0%%F\" copy /Y \"%~dp0%%F\" \"%CLOUDRIG_DIR%\\%%F\" >nul\r\n" +
+		"if exist \"%CLOUDRIG_DIR%\\bootstrap.ps1\" icacls \"%CLOUDRIG_DIR%\\bootstrap.ps1\" /inheritance:r /grant:r \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" >nul 2>&1\r\n" +
+		"if exist \"%~dp0bootstrap.ps1\" icacls \"%~dp0bootstrap.ps1\" /inheritance:r /grant:r \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" >nul 2>&1\r\n" +
+		"schtasks /Create /TN \"CloudRigBoot\" /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1\" >nul 2>&1\r\n" +
+		"if not exist \"C:\\cloudrig-ready\" powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%CLOUDRIG_DIR%\\bootstrap.ps1\"\r\n" +
+		"if exist \"C:\\cloudrig-ready\" (\r\n" +
+		"  if exist \"%CLOUDRIG_DIR%\\bootstrap.ps1\" del /F /Q \"%CLOUDRIG_DIR%\\bootstrap.ps1\" >nul 2>&1\r\n" +
+		"  if exist \"%~dp0bootstrap.ps1\" del /F /Q \"%~dp0bootstrap.ps1\" >nul 2>&1\r\n" +
+		")\r\n"
 }
 
 // compactWatchdogPowerShell strips blank lines, indentation, and full-line comments
@@ -1287,7 +1281,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\nset -euo pipefail\numask 077\nexec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
-	b.WriteString("[ -f /root/.cloudrig-reinstall-started ] && exit 0\nLOCK_DIR=/run/cloudrig-reinstall.lock\nif ! mkdir \"$LOCK_DIR\" 2>/dev/null;then exit 0;fi\ntrap 'rmdir \"$LOCK_DIR\" 2>/dev/null||true' EXIT\n")
+	b.WriteString("[ -f /root/.cloudrig-reinstall-started ]&&exit 0;LOCK_DIR=/run/cloudrig-reinstall.lock;if ! mkdir \"$LOCK_DIR\" 2>/dev/null;then exit 0;fi;trap 'rmdir \"$LOCK_DIR\" 2>/dev/null||:' 0\n")
 	b.WriteString("cd /root\n")
 
 	// Stage first-boot Windows handoff payloads before running reinstall.sh so both
@@ -1297,12 +1291,12 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	fmt.Fprintf(&b, "u \"$H/bootstrap.ps1\"<<'CLOUDRIG_BOOTSTRAP_B64'\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
 	fmt.Fprintf(&b, "u \"$H/boot.ps1\"<<'CLOUDRIG_BOOT_B64'\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
 	fmt.Fprintf(&b, "u \"$H/SetupComplete.cmd\"<<'CLOUDRIG_SETUPCOMPLETE_B64'\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
-	b.WriteString("cp -f \"$H/bootstrap.ps1\" \"$O\"'/$1/ProgramData/CloudRig/bootstrap.ps1'\ncp -f \"$H/boot.ps1\" \"$O\"'/$1/ProgramData/CloudRig/boot.ps1'\ncp -f \"$H\"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} \"$O\"'/$$/Setup/Scripts/'\n")
+	b.WriteString("cp -f $H/bootstrap.ps1 $O'/$1/ProgramData/CloudRig/bootstrap.ps1';cp -f $H/boot.ps1 $O'/$1/ProgramData/CloudRig/boot.ps1';cp -f $H/* $O'/$$/Setup/Scripts/'\n")
 
-	fmt.Fprintf(&b, "REINSTALL_URL=%s\ncurl -fsSL \"$REINSTALL_URL\" -o /root/reinstall.sh||wget -O /root/reinstall.sh \"$REINSTALL_URL\"\n", shellSingleQuote(reinstallURL))
+	fmt.Fprintf(&b, "REINSTALL_URL=%s\nR=/root/reinstall.sh;curl -fsSL \"$REINSTALL_URL\" -o $R||wget -O $R \"$REINSTALL_URL\"\n", shellSingleQuote(reinstallURL))
 	fmt.Fprintf(&b, "printf '%%s  /root/reinstall.sh\\n' %s | sha256sum -c -||{ echo '[cloudrig] reinstall.sh SHA256 mismatch' >&2;rm -f /root/reinstall.sh;exit 1;}\nchmod +x /root/reinstall.sh\n", shellSingleQuote(reinstallSHA256))
 
-	b.WriteString(`redact_reinstall_output() { awk -v p="${1:-}" 'BEGIN{w="";if(p!=""&&(getline w<p)>0)close(p)}{if(w!="")while((i=index($0,w))>0)$0=substr($0,1,i-1)"[REDACTED]"substr($0,i+length(w));gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/,"--password=[REDACTED]");print;fflush()}'; }
+	b.WriteString(`redact_reinstall_output() { awk -v p="${1:-}" 'BEGIN{if(p!=""&&(getline w<p)>0)close(p)}{if(w!="")while(i=index($0,w))$0=substr($0,1,i-1)"[REDACTED]"substr($0,i+length(w));gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/,"--password=[REDACTED]");print;fflush()}'; }
 `)
 
 	if ddURL != "" {
@@ -1328,18 +1322,18 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 			// Avoids UEFI WinPE reboot loops on GCP with modern Windows 11 ISOs
 			args = append(args, "--force-boot-mode", "bios")
 		}
-		fmt.Fprintf(&b, "bash /root/reinstall.sh %s 2>&1|redact_reinstall_output \"$WIN_PASS_FILE\"\nunset WIN_PASS_VAL\nrm -f \"$WIN_PASS_FILE\"\n", strings.Join(args, " "))
+		fmt.Fprintf(&b, "bash /root/reinstall.sh %s 2>&1|redact_reinstall_output \"$WIN_PASS_FILE\"\nunset WIN_PASS_VAL;rm -f \"$WIN_PASS_FILE\"\n", strings.Join(args, " "))
 	}
 
 	b.WriteString(`stage_cloudrig_windows_handoff() {
 local t c d i=() p=ProgramData/CloudRig s=Setup/Scripts a='$OEM$/$1/'$p b='$OEM$/$$/'$s
-for t in /{os,mnt,boot/reinstall,reinstall}/sources;do [ -d "$t" ]||continue;mkdir -p "$t/$a" "$t/$b";cp -f "$H"/*.ps1 "$t/$a/";cp -f "$H"/*.{cmd,ps1} "$t/$b/";done
-for t in /os /mnt /mnt/windows;do [ -d "$t/Windows/System32" ]||continue;mkdir -p "$t/$p" "$t/Windows/$s";cp -f "$H"/*.ps1 "$t/$p/";cp -f "$H/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd";done
-command -v cpio>/dev/null||return 0
-for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall;do [ -f "$c" ]&&i+=("$c");done
+for t in /{os,mnt,boot/reinstall,reinstall}/sources;do [ -d $t ]&&mkdir -p $t/"$a" $t/"$b"&&cp -f $H/*.ps1 $t/"$a"/&&cp -f $H/* $t/"$b"/;done
+for t in /os /mnt{,/windows};do [ -d $t/Windows/System32 ]&&mkdir -p $t/$p $t/Windows/$s&&cp -f $H/*.ps1 $t/$p/&&cp -f $H/SetupComplete.cmd $t/Windows/Setup/Scripts/SetupComplete.cmd;done
+type cpio>/dev/null||return 0
+for c in /{,boot/}reinstall-initrd /os/initrd.img /boot/initrd.reinstall;do [ -f $c ]&&i+=($c);done
 ((${#i[@]}))||return 0
-d=$(mktemp -d);mkdir -p "$d/cloudrig-handoff";cp -f "$H"/*.{ps1,cmd} "$d/cloudrig-handoff/"
-for c in "${i[@]}";do (cd "$d"&&find cloudrig-handoff -print0|cpio --null -ov --format=newc 2>/dev/null|gzip -9)>>"$c";done;rm -rf "$d"
+d=$(mktemp -d);mkdir $d/cloudrig-handoff;cp -f $H/* $d/cloudrig-handoff/
+for c in "${i[@]}";do (cd $d&&find cloudrig-handoff -print0|cpio --null -ov --format=newc 2>/dev/null|gzip -9)>>$c;done;rm -rf $d
 }
 stage_cloudrig_windows_handoff
 touch /root/.cloudrig-reinstall-started
@@ -1368,30 +1362,34 @@ func BuildWindowsWatchdogConfig(env *config.Env) string {
 func BuildWindowsWatchdogScript() string {
 	return `$ErrorActionPreference='SilentlyContinue'
 $cr='C:\ProgramData\CloudRig';$confPath="$cr\watchdog.json";$sd="$cr\watchdog";$lp="$cr\watchdog.log";md -Force $sd|Out-Null
-$il=15;$mh=6;$bootGrace = 20;$txThreshold = [int64]204800;$rxThreshold = [int64]10485760
-function rd($o){if("$($o.IDLE_LIMIT)" -match '^\d+$'){$script:il=[int]$o.IDLE_LIMIT;$script:ms=$true};if("$($o.MAX_SESSION_HOURS)" -match '^\d+$'){$script:mh=[int]$o.MAX_SESSION_HOURS;$script:ms=$true};if("$($o.BOOT_GRACE)" -match '^\d+$'){$script:bootGrace=[int]$o.BOOT_GRACE}}
+$idleLimit=15;$mh=6;$bootGrace = 20;$txThreshold = [int64]204800;$rxThreshold = [int64]10485760
+function rd($o){if("$($o.IDLE_LIMIT)" -match '^\d+$'){$script:idleLimit=[int]$o.IDLE_LIMIT;$script:ms=$true};if("$($o.MAX_SESSION_HOURS)" -match '^\d+$'){$script:mh=[int]$o.MAX_SESSION_HOURS;$script:ms=$true};if("$($o.BOOT_GRACE)" -match '^\d+$'){$script:bootGrace=[int]$o.BOOT_GRACE}}
 if(Test-Path $confPath){try{rd(gc $confPath -Raw -EA Stop|ConvertFrom-Json)}catch{}}
 $ms=$false
 try{$r=irm -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://169.254.169.254/computeMetadata/v1/instance/attributes/cloudrig-watchdog-config' -TimeoutSec 2 -EA Stop;$g=if($r -is [string]){$r|ConvertFrom-Json}else{$r};if($g){rd $g}}catch{}
-if(!$ms){try{$t=irm -Method Put -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='60'} -Uri 'http://169.254.169.254/latest/api/token' -TimeoutSec 2 -EA Stop;if($t){$h=@{'X-aws-ec2-metadata-token'="$t"};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$il=[int]$v;$ms=$true};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$mh=[int]$v;$ms=$true}}}catch{}}
-if($ms){$refreshedJson=(@{IDLE_LIMIT=$il;MAX_SESSION_HOURS=$mh;BOOT_GRACE=$bootGrace}|ConvertTo-Json -Compress);Set-Content -Path $confPath -Value $refreshedJson -Encoding UTF8}
-function wl([string]$x){ac $lp "$((Get-Date).ToUniversalTime().ToString('s'))Z [cloudrig-watchdog] $x"}
+if(!$ms){try{$t=irm -Method Put -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='60'} -Uri 'http://169.254.169.254/latest/api/token' -TimeoutSec 2 -EA Stop;if($t){$h=@{'X-aws-ec2-metadata-token'="$t"};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$idleLimit=[int]$v;$ms=$true};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$mh=[int]$v;$ms=$true}}}catch{}}
+if($ms){$refreshedJson=(@{IDLE_LIMIT=$idleLimit;MAX_SESSION_HOURS=$mh;BOOT_GRACE=$bootGrace}|ConvertTo-Json -Compress);Set-Content -Path $confPath -Value $refreshedJson -Encoding UTF8}
+function wl($x){ac $lp "$((Get-Date).ToUniversalTime().ToString('s'))Z [cloudrig-watchdog] $x"}
+function Send-WatchdogWarning([string]$msg){try{& msg.exe * /TIME:120 "CloudRig: $msg" 2>$null|Out-Null}catch{}}
+function nw($f,$m){sc $f '1' -Encoding Ascii;wl $m;Send-WatchdogWarning $m}
+$warnedMaxFile="$sd\warned_max";$pendingMaxFile="$sd\pending_max";$warnedIdleFile="$sd\warned_idle";$pendingIdleFile="$sd\pending_idle"
 $up=[int64]0;try{$up=[int64]((Get-Date)-(Get-CimInstance Win32_OperatingSystem -EA Stop).LastBootUpTime).TotalSeconds}catch{$up=[int64]([Environment]::TickCount64/1000)}
 if($up -lt 0){$up=0}
-if($mh -gt 0 -and $up -ge ($mh*3600)){wl "Max session (${mh}h) reached";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig max session cap";exit 0}
-if([math]::Floor($up/60) -lt $bootGrace){sc "$sd\idle" '0' -Encoding Ascii;exit 0}
-if($il -le 0){exit 0}
-function cdlt([string]$k,[int64]$n){$p="$sd\$k";$pv=$n;if(Test-Path $p){$r=gc $p -Raw;if($r -and $r.Trim() -match '^\d+$'){$pv=[int64]$r.Trim()}};sc $p "$n" -Encoding Ascii;$d=$n-$pv;if($d -lt 0){0}else{$d}}
-$tsTx=[int64]0;foreach($a in (Get-NetAdapter|?{$_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*')})){$s=Get-NetAdapterStatistics $a.Name;if($s){$tsTx+=[int64]$s.SentBytes}}
-$wanRx=[int64]0;$isWan={$_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*'}
+if($mh -gt 0){$maxSec=[int64]$mh*3600;if($up -ge $maxSec){if(!(Test-Path $pendingMaxFile)){nw $pendingMaxFile "Max ${mh}h; 2m";& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig max session cap"};exit 0}elseif($up -ge ($maxSec - 300)){if(!(Test-Path $warnedMaxFile)){nw $warnedMaxFile "Max ${mh}h in 5m"}}else{rm $warnedMaxFile,$pendingMaxFile -Force}}
+if([math]::Floor($up/60) -lt $bootGrace){sc "$sd\idle" '0' -Encoding Ascii;rm $warnedIdleFile,$pendingIdleFile -Force;exit 0}
+if($idleLimit -le 0){exit 0}
+function cdlt($k,[int64]$n){$p="$sd\$k";$pv=$n;if(Test-Path $p){$r=gc $p -Raw;if($r -and $r.Trim() -match '^\d+$'){$pv=[int64]$r.Trim()}};sc $p "$n" -Encoding Ascii;$d=$n-$pv;if($d -lt 0){0}else{$d}}
+$tsTx=[int64]0;$na=Get-NetAdapter|?{$_.Status -eq 'Up'}
+$na|?{"$($_.Name)$($_.InterfaceDescription)" -match 'Tailscale'}|%{$s=Get-NetAdapterStatistics $_.Name;if($s){$tsTx+=[int64]$s.SentBytes}}
+$wanRx=[int64]0;$isWan={$_.Status -eq 'Up' -and "$($_.Name)$($_.InterfaceDescription)" -notmatch 'Tailscale|Loopback'}
 $wanIf=Get-NetRoute 0.0.0.0/0|sort{$_.RouteMetric+$_.InterfaceMetric}|%{Get-NetAdapter -ifIndex $_.ifIndex}|?$isWan|select -First 1
-if(!$wanIf){$wanIf=Get-NetAdapter|?$isWan|select -First 1};if($wanIf){$s=Get-NetAdapterStatistics $wanIf.Name;if($s){$wanRx=[int64]$s.ReceivedBytes}}
-function sw{$L=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($b in @('C:\Program Files (x86)\Steam','C:\Program Files\Steam')){if(Test-Path $b){[void]$L.Add($b)};foreach($vf in @("$b\steamapps\libraryfolders.vdf","$b\config\libraryfolders.vdf")){if(Test-Path $vf){foreach($l in (gc $vf)){if($l -match '"path"\s*"([^"]+)"'){$p=$Matches[1] -replace '\\\\','\';if(Test-Path $p){[void]$L.Add($p)}}}}}};foreach($dr in (gdr -PSProvider FileSystem)){foreach($sb in @('SteamLibrary','Games')){$x="$($dr.Root)$sb";if(Test-Path "$x\steamapps"){[void]$L.Add($x)}}};$cut=(Get-Date).AddMinutes(-10);foreach($lb in $L){$sa="$lb\steamapps";if(!(Test-Path $sa)){continue};foreach($mf in (gci $sa -Filter 'appmanifest_*.acf' -File)){if((gc $mf.FullName -Raw) -match '"StateFlags"\s*"(\d+)"' -and (([int64]$Matches[1] -band 1024) -ne 0)){foreach($dn in @('downloading','common')){$d="$sa\$dn";if((Test-Path $d) -and (gci $d -Recurse -File|?{$_.LastWriteTime -ge $cut}|select -First 1)){return $true}}}}};$false}
-$txD=cdlt 'tx' $tsTx;$rxD=cdlt 'rx' $wanRx;$st=if($txD -ge $txThreshold){1}else{0};$dl=if($rxD -ge $rxThreshold){1}else{0};$in=if(sw){1}else{0}
+if(!$wanIf){$wanIf=$na|?$isWan|select -First 1};if($wanIf){$s=Get-NetAdapterStatistics $wanIf.Name;if($s){$wanRx=[int64]$s.ReceivedBytes}}
+function sw{$L=@{};foreach($b in 'C:\Program Files (x86)\Steam','C:\Program Files\Steam'){if(Test-Path $b){$L[$b]=1};foreach($k in 'steamapps','config'){$vf="$b\$k\libraryfolders.vdf";if(Test-Path $vf){gc $vf|?{$_ -match '"path"\s*"([^"]+)"'}|%{$p=$Matches[1] -replace '\\\\','\';if(Test-Path $p){$L[$p]=1}}}}};gdr -PS FileSystem|%{foreach($sb in 'SteamLibrary','Games'){$x="$($_.Root)$sb";if(Test-Path "$x\steamapps"){$L[$x]=1}}};$cut=(Get-Date).AddMinutes(-10);foreach($lb in $L.Keys){$sa="$lb\steamapps";if(!(Test-Path $sa)){continue};foreach($mf in gci $sa -Filter appmanifest_*.acf -File){if((gc $mf.FullName -Raw) -match '"StateFlags"\s*"(\d+)"' -and (([int64]$Matches[1] -band 1024) -ne 0)){foreach($dn in 'downloading','common'){$d="$sa\$dn";if((Test-Path $d) -and (gci $d -Recurse -File|?{$_.LastWriteTime -ge $cut}|select -First 1)){return $true}}}}};$false}
+$txD=cdlt tx $tsTx;$rxD=cdlt rx $wanRx;$st=[int]($txD -ge $txThreshold);$dl=[int]($rxD -ge $rxThreshold);$in=[int](sw)
 $idleFile="$sd\idle";$idle=0;if(Test-Path $idleFile){$ri=gc $idleFile -Raw;if($ri -and $ri.Trim() -match '^\d+$'){$idle=[int]$ri.Trim()}}
-if($st -eq 1 -or $dl -eq 1 -or $in -eq 1){$idle=0}else{$idle++}
-sc $idleFile "$idle" -Encoding Ascii;wl "tx=${txD}B rx=${rxD}B st=${st} dl=${dl} in=${in} idle=${idle}/${il}"
-if($idle -ge $il){wl "Idle limit (${il}m) reached";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig idle watchdog"}
+if($st -or $dl -or $in){$idle=0;rm $warnedIdleFile -Force;if(Test-Path $pendingIdleFile){& shutdown.exe /a 2>$null|Out-Null;rm $pendingIdleFile -Force;wl "Cancel";Send-WatchdogWarning "Shutdown cancelled"}}else{$idle++}
+sc $idleFile "$idle" -Encoding Ascii;wl "tx=$txD rx=$rxD s=$st d=$dl i=$in idle=$idle/$idleLimit"
+if($idle -ge $idleLimit){if(!(Test-Path $pendingIdleFile)){nw $pendingIdleFile "Idle ${idleLimit}m; 2m";& shutdown.exe /s /t 120 /d p:4:1 /c "cloudrig idle watchdog"}}elseif($idleLimit -gt 2 -and $idle -ge ($idleLimit - 2)){if(!(Test-Path $warnedIdleFile)){nw $warnedIdleFile "Idle ${idle}/${idleLimit}m"}}
 `
 }
 
@@ -1413,7 +1411,7 @@ func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkE
 		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended *>$null\n")
 		b.WriteString("  if ($LASTEXITCODE -ne 0) {\n")
 		b.WriteString("    $script:LastExitCode = $LASTEXITCODE\n")
-		b.WriteString("    throw \"Tailscale authentication failed with exit code $LASTEXITCODE\"\n")
+		b.WriteString("    throw \"Tailscale auth failed ($LASTEXITCODE)\"\n")
 		b.WriteString("  }\n")
 	} else {
 		b.WriteString("  & 'C:\\Program Files\\Tailscale\\tailscale.exe' up \"--authkey=file:$tsKeyFile\" --hostname=$tsHost --unattended 2>$null\n")
@@ -1457,22 +1455,23 @@ func buildWindowsDiskSetupScript(indent string, env *config.Env, strict bool) st
 		lines = append(lines, "if($expectGamesDisk -and $gd.Count -eq 0){$script:LastExitCode=1;throw 'Expected persistent Games disk was not detected before timeout'}")
 	}
 	lines = append(lines,
+		"function dk($l,$b){try{& $b}catch{Write-DiskLog \"disk=$diskNum $l: $($_.Exception.Message)\""+rethrow+"}}",
 		"$gd|%{",
 		"$diskNum=$_.Number",
-		"if($_.OperationalStatus -eq 'Offline'){try{Set-Disk -Number $_.Number -IsOffline $false -ErrorAction Stop}catch{Write-DiskLog \"disk=$diskNum online failed: $($_.Exception.Message)\""+rethrow+"}}",
-		"if($_.IsReadOnly){try{Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction Stop}catch{Write-DiskLog \"disk=$diskNum ro failed: $($_.Exception.Message)\""+rethrow+"}}",
+		"if($_.OperationalStatus -eq 'Offline'){dk 'online' {Set-Disk -Number $_.Number -IsOffline $false -ErrorAction Stop}}",
+		"if($_.IsReadOnly){dk 'ro' {Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction Stop}}",
 		"Update-HostStorageCache -EA 0;$disk=Get-Disk -Number $diskNum -EA 0;if(!$disk){return}",
 		"if($disk.PartitionStyle -eq 'RAW'){",
 		"$buf = New-Object byte[] 2048;$readOk=$false;$fs=$null",
-		"try{$fs=[System.IO.FileStream]::new(\"\\\\.\\PhysicalDrive$diskNum\",3,1,3);$readOk=($fs.Read($buf,0,$buf.Length) -eq $buf.Length)}catch{Write-DiskLog \"disk=$diskNum hdr err: $($_.Exception.Message)\"}finally{if($fs){$fs.Dispose()}}",
+		"try{$fs=[System.IO.FileStream]::new(\"\\\\.\\PhysicalDrive$diskNum\",3,1,3);$readOk=($fs.Read($buf,0,$buf.Length) -eq $buf.Length)}catch{Write-DiskLog \"disk=$diskNum hdr err\"}finally{if($fs){$fs.Dispose()}}",
 		"if(!$readOk){return}",
 		"if($buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF){Write-DiskLog \"disk=$diskNum ext4; skip\";return}",
 		"for($i=0;$i -lt $buf.Length;$i++){if($buf[$i] -ne 0){Write-DiskLog \"disk=$diskNum non-zero; skip\";return}}",
-		"try{$part=Initialize-Disk -Number $diskNum -PartitionStyle GPT -PassThru -EA Stop|New-Partition -AssignDriveLetter -UseMaximumSize -EA Stop;$vol=$part|Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -ErrorAction Stop;if(!$part.DriveLetter -and !($vol -and $vol.DriveLetter)){throw \"Mount Games disk $diskNum failed\"};Write-DiskLog \"disk=$diskNum init GPT/NTFS\"}catch{Write-DiskLog \"disk=$diskNum init failed: $($_.Exception.Message)\""+rethrow+"}}",
+		"dk 'init' {$part=Initialize-Disk -Number $diskNum -PartitionStyle GPT -PassThru -EA Stop|New-Partition -AssignDriveLetter -UseMaximumSize -EA Stop;$vol=$part|Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -ErrorAction Stop;if(!$part.DriveLetter -and !($vol -and $vol.DriveLetter)){throw \"Mount $diskNum failed\"};Write-DiskLog \"disk=$diskNum init GPT/NTFS\"}}",
 		"else{",
 		"$part=Get-Partition -DiskNumber $diskNum -EA 0|?{$_.Type -eq 'Basic'}|select -Last 1",
 		"if($part){",
-		"if(!$part.DriveLetter -and (!$part.AccessPaths -or $part.AccessPaths.Count -eq 0)){try{Add-PartitionAccessPath -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -AssignDriveLetter -EA Stop;$part=Get-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -EA 0}catch{Write-DiskLog \"disk=$diskNum mount failed: $($_.Exception.Message)\""+rethrow+"}}",
+		"if(!$part.DriveLetter -and (!$part.AccessPaths -or $part.AccessPaths.Count -eq 0)){dk 'mount' {Add-PartitionAccessPath -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -AssignDriveLetter -EA Stop;$part=Get-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -EA 0}}",
 		"$max=(Get-PartitionSupportedSize -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -EA 0).SizeMax",
 		"if($max -gt $part.Size){try{Resize-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction Stop;Write-DiskLog \"disk=$diskNum resized $max\"}catch{Write-DiskLog \"disk=$diskNum resize failed: $($_.Exception.Message)\""+rethrow+"}}",
 		"}}}",
@@ -1606,7 +1605,7 @@ $tp="$xp.$PID.tmp"
 try{$doc.Save($tp);try{[IO.File]::Replace($tp,$xp,$null)}catch{mv $tp $xp -Force}}finally{rm $tp -Force -EA 0}
 ` + windowsVDDReloadLine + `
 sleep -m 500
-}catch{}finally{if($lk -and $m){try{$m.ReleaseMutex()}catch{}};if($m){try{$m.Dispose()}catch{}}}
+}catch{}finally{if($lk -and $m){$m.ReleaseMutex()};if($m){$m.Dispose()}}
 exit 0
 `
 
@@ -1637,7 +1636,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	b.WriteString("  return\n")
 	b.WriteString("}\n")
-	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue\n")
+	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -EA 0\n")
 	b.WriteString("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n")
 	b.WriteString("$script:CurrentStep = 'init'\n")
 	b.WriteString("$script:LastExitCode = 0\n")
@@ -1652,7 +1651,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("$eh=$ExpectedSha256.Trim().ToLowerInvariant();if($eh -and $eh -notmatch '^[0-9a-f]{64}$'){throw \"Bad SHA256 $Step\"}\n")
 	b.WriteString("Write-CloudRigLog \"[cloudrig] Downloading $Step...\"\n")
 	b.WriteString("$resp=Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -PassThru\n")
-	b.WriteString("if($resp -and $resp.StatusCode -and ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300)){Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue;$script:LastExitCode=[int]$resp.StatusCode;throw \"HTTP $($resp.StatusCode) $Step\"}\n")
+	b.WriteString("if($resp.StatusCode -and ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300)){Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue;$script:LastExitCode=[int]$resp.StatusCode;throw \"HTTP $($resp.StatusCode) $Step\"}\n")
 	b.WriteString("if(!(Test-Path $OutFile) -or ((gi $OutFile).Length -le 0)){rm $OutFile -Force -EA 0;throw \"Empty $Step\"}\n")
 	b.WriteString("if($eh -and (Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLowerInvariant() -ne $eh){rm $OutFile -Force -EA 0;throw \"SHA-256 mismatch $Step\"}\n")
 	b.WriteString("if($RequireAuthenticode){$sig=Get-AuthenticodeSignature -FilePath $OutFile;if(!$sig -or $sig.Status -ne 'Valid'){rm $OutFile -Force -EA 0;throw \"Authenticode failed $Step\"};if($ExpectedSignerSubject){$sb=if($sig.SignerCertificate){$sig.SignerCertificate.Subject}else{''};if($sb -notlike $ExpectedSignerSubject){rm $OutFile -Force -EA 0;throw \"Signer mismatch $Step\"}}}\n")
@@ -1671,7 +1670,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("$tmpDir='C:\\Windows\\Temp\\cloudrig';md -Force $tmpDir|Out-Null\n")
 
 	b.WriteString("  $script:CurrentStep = 'power-plan'\n")
-	b.WriteString("  powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null;powercfg /change monitor-timeout-ac 0 2>$null;powercfg /change standby-timeout-ac 0 2>$null;powercfg /h off 2>$null\n")
+	b.WriteString("  powercfg /s 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null;powercfg /x monitor-timeout-ac 0 2>$null;powercfg /x standby-timeout-ac 0 2>$null;powercfg /h off 2>$null\n")
 
 	b.WriteString("  $script:CurrentStep = 'firewall'\n")
 	fmt.Fprintf(&b, "  if(!(Get-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -EA 0)){New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -RemoteAddress %s -Action Allow|Out-Null}\n", tailscaleRemoteAddress)
