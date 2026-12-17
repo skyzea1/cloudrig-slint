@@ -331,8 +331,17 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 	isPostLaunchErr := errors.As(err, &exitErr)
 	if err != nil && !isPostLaunchErr {
 		// Pre-launch error (e.g. Moonlight binary not found or process failed to start).
-		// Do not trigger auto-stop.
 		out.Fail(err)
+		if cfg.StartedVM && cfg.AutoStop && cfg.StopVM != nil {
+			_ = stopVMDetached(
+				ctx,
+				out,
+				cfg.VMLabel,
+				cfg.StopTimeout,
+				fmt.Sprintf("Moonlight failed to launch — auto-stopping %s to halt GPU billing...", cfg.VMLabel),
+				cfg.StopVM,
+			)
+		}
 		return 1
 	}
 

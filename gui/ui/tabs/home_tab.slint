@@ -16,6 +16,24 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
+    if AppState.preflight-error != "" : CalloutBanner {
+        message: AppState.preflight-error;
+        primary-action-label: "Open Setup";
+        action-label: "Dismiss";
+        action-ghost: true;
+        show-alert-icon: true;
+        accent: Theme.accent-red;
+        text-color: #FFDAD6;
+        bg: Theme.accent-red-soft;
+        primary-action-clicked => {
+            AppLogic.dismiss-preflight-error();
+            AppLogic.request-tab-switch(1);
+        }
+        action-clicked => {
+            AppLogic.dismiss-preflight-error();
+        }
+    }
+
     if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
         message: AppState.error-hint;
         secondary-action-label: "Retry Spot";
@@ -622,9 +640,9 @@ export component HomeTab inherits VerticalLayout {
                     alignment: start;
 
                     ActionButton {
-                        text: "Start & Play";
+                        text: AppState.preflight-running ? "Checking..." : "Start & Play";
                         variant: "success";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        enabled: !AppState.busy && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {

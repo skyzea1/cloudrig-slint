@@ -2958,7 +2958,7 @@ func TestGCPCommandsAndLogsNormalizeZoneAnyBeforeAPI(t *testing.T) {
 		{
 			name: "gcp open --zone any",
 			run: func(out *output.Out, deps cliDeps) int {
-				return handleGCPWithDeps(context.Background(), env, []string{"open", "--name", "secondary-vm", "--zone", "any"}, out, deps)
+				return handleGCPWithDeps(context.Background(), env, []string{"open", "--skip-preflight", "--name", "secondary-vm", "--zone", "any"}, out, deps)
 			},
 		},
 		{

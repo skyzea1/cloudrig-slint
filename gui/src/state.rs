@@ -416,6 +416,32 @@ pub struct RegionLatency {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct PreflightCheck {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PreflightReport {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub checks: Vec<PreflightCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct LatencyReport {
     #[serde(default)]
     pub provider: String,
@@ -589,6 +615,15 @@ pub enum BackendEvent {
     AwsSpendError(String),
     LatencyLoaded(LatencyReport),
     LatencyError(String),
+    CredentialsTested {
+        provider: Provider,
+        ok: bool,
+        message: String,
+    },
+    PreflightCompleted {
+        provider: Provider,
+        result: Result<PreflightReport, String>,
+    },
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
