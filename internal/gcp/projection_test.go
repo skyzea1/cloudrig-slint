@@ -488,7 +488,7 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
 			diskGetFields = r.URL.Query().Get("fields")
-			_, _ = w.Write([]byte(`{"sizeGb":"200"}`))
+			_, _ = w.Write([]byte(`{"sizeGb":"200","status":"READY"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/missing-disk":
 			diskGetFields = r.URL.Query().Get("fields")
 			w.WriteHeader(http.StatusNotFound)
@@ -522,16 +522,19 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
-	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced")
-	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskSize {
-		t.Fatalf("EnsureGamesDisk: ref=%q err=%v fields=%q", ref, err, diskGetFields)
+	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced", "linux")
+	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskState {
+		t.Fatalf("EnsureGamesDisk: ref=%q err=%v fields=%q (want %q)", ref, err, diskGetFields, fieldsDiskState)
+	}
+	if fieldsDiskState != "sizeGb,status,users,labels" {
+		t.Fatalf("fieldsDiskState = %q, want %q", fieldsDiskState, "sizeGb,status,users,labels")
 	}
 
 	if err := c.ResizeDisk(ctx, "missing-disk", 300); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("ResizeDisk missing: expected not found, got %v", err)
 	}
 
-	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil || !resizedCalled || diskGetFields != fieldsDiskSize {
+	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil || !resizedCalled || diskGetFields != fieldsDiskResize {
 		t.Fatalf("ResizeDisk: err=%v resized=%v fields=%q", err, resizedCalled, diskGetFields)
 	}
 
@@ -710,8 +713,8 @@ func TestWave3ProjectionAndURLCompatibility(t *testing.T) {
 		t.Fatalf("billingCatalogFields missing resourceFamily: %q", billingCatalogFields)
 	}
 
-	// #72: GetStatus projection must retain lastStartTimestamp and guestAccelerators.acceleratorCount.
-	for _, want := range []string{"lastStartTimestamp", "guestAccelerators(acceleratorType,acceleratorCount)"} {
+	// #72: GetStatus projection must retain lastStartTimestamp, labels, and guestAccelerators.acceleratorCount.
+	for _, want := range []string{"lastStartTimestamp", "labels", "guestAccelerators(acceleratorType,acceleratorCount)"} {
 		if !strings.Contains(fieldsInstanceStatus, want) {
 			t.Fatalf("fieldsInstanceStatus missing %q: %q", want, fieldsInstanceStatus)
 		}
@@ -730,6 +733,342 @@ func TestWave3ProjectionAndURLCompatibility(t *testing.T) {
 	if got, err := c.computeURL("projects", c.Project, "zones", "us-central1-a", "acceleratorTypes", "nvidia-l4"); err != nil || !strings.HasSuffix(got, "/zones/us-central1-a/acceleratorTypes/nvidia-l4") {
 		t.Fatalf("zones/.../acceleratorTypes/<gpu> failed: got=%q err=%v", got, err)
 	}
+}
+
+func TestGetStatusEmptyZoneSingleFilteredRequest(t *testing.T) {
+	origDir := billingCacheDir
+	billingCacheDir = t.TempDir()
+	t.Cleanup(func() { billingCacheDir = origDir })
+	saveBillingCache(map[string]regionBillingRates{
+		"us-central1": {
+			Spot:     map[string]float64{"nvidia-l4": 0.25},
+			OnDemand: map[string]float64{"nvidia-l4": 0.70},
+		},
+	})
+
+	var (
+		mu             sync.Mutex
+		aggGETs        int
+		zonalGETs      int
+		gotFilter      string
+		gotFields      string
+		gotMaxResults  string
+		returnNotFound bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/aggregated/instances":
+			aggGETs++
+			gotFilter = r.URL.Query().Get("filter")
+			gotFields = r.URL.Query().Get("fields")
+			gotMaxResults = r.URL.Query().Get("maxResults")
+			if returnNotFound {
+				_, _ = w.Write([]byte(`{"items":{}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"items":{
+					"zones/us-central1-a":{
+						"instances":[{
+							"name":"rig-1",
+							"status":"RUNNING",
+							"machineType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4",
+							"lastStartTimestamp":"2026-01-01T00:05:00.000-08:00",
+							"networkInterfaces":[{"networkIP":"10.128.0.2","accessConfigs":[{"natIP":"34.1.2.3","networkTier":"STANDARD"}]}],
+							"guestAccelerators":[{"acceleratorType":"https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/acceleratorTypes/nvidia-l4","acceleratorCount":1}],
+							"scheduling":{"provisioningModel":"SPOT","preemptible":true}
+						}]
+					}
+				}
+			}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/demo-proj/zones/") && strings.Contains(r.URL.Path, "/instances/"):
+			zonalGETs++
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestServerClient(srv, "", "us-central1")
+	ctx := context.Background()
+
+	st, err := c.GetStatus(ctx, "rig-1")
+	if err != nil {
+		t.Fatalf("GetStatus: %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 {
+		t.Fatalf("expected 1 aggregated GET and 0 zonal GETs, got agg=%d zonal=%d", aggGETs, zonalGETs)
+	}
+	if gotFilter != `name="rig-1"` || gotFields != fieldsAggregatedInstanceStatus || gotMaxResults != "500" {
+		t.Fatalf("unexpected query: filter=%q fields=%q maxResults=%q", gotFilter, gotFields, gotMaxResults)
+	}
+	if c.Zone != "us-central1-a" {
+		t.Fatalf("expected c.Zone mutated to us-central1-a, got %q", c.Zone)
+	}
+	if !st.Exists || st.Name != "rig-1" || st.Zone != "us-central1-a" || st.Status != "RUNNING" ||
+		st.MachineType != "g2-standard-4" || st.GPUType != "nvidia-l4" || st.ExternalIP != "34.1.2.3" ||
+		st.InternalIP != "10.128.0.2" || st.NetworkTier != "STANDARD" || !st.Spot || st.LastStartTime != "2026-01-01T08:05:00Z" {
+		t.Fatalf("unexpected InstanceStatus: %+v", st)
+	}
+
+	// Missing instance returns NOT_FOUND in 1 aggregated GET and 0 zonal GETs.
+	mu.Lock()
+	aggGETs = 0
+	zonalGETs = 0
+	returnNotFound = true
+	mu.Unlock()
+	c.Zone = ""
+
+	stMissing, err := c.GetStatus(ctx, "missing-vm")
+	if err != nil {
+		t.Fatalf("GetStatus missing: %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 {
+		t.Fatalf("missing expected 1 aggregated GET and 0 zonal GETs, got agg=%d zonal=%d", aggGETs, zonalGETs)
+	}
+	if gotFilter != `name="missing-vm"` {
+		t.Fatalf("missing filter = %q, want name=\"missing-vm\"", gotFilter)
+	}
+	if stMissing.Exists || stMissing.Status != "NOT_FOUND" || stMissing.Zone != "" {
+		t.Fatalf("unexpected missing InstanceStatus: %+v", stMissing)
+	}
+}
+
+func TestResizeDiskEmptyZoneSingleFilteredRequest(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		aggGETs        int
+		zonalGETs      int
+		resizePOSTs    int
+		gotFilter      string
+		gotFields      string
+		gotMaxResults  string
+		returnNotFound bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/aggregated/disks":
+			aggGETs++
+			gotFilter = r.URL.Query().Get("filter")
+			gotFields = r.URL.Query().Get("fields")
+			gotMaxResults = r.URL.Query().Get("maxResults")
+			if returnNotFound {
+				_, _ = w.Write([]byte(`{"items":{}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"items":{
+					"zones/us-central1-a":{
+						"disks":[{"name":"rig-1-games","sizeGb":"200","status":"READY"}]
+					}
+				}
+			}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
+			zonalGETs++
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games/resize":
+			resizePOSTs++
+			_, _ = w.Write([]byte(`{"name":"op-resize","status":"DONE"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/operations/op-resize":
+			_, _ = w.Write([]byte(`{"name":"op-resize","status":"DONE"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestServerClient(srv, "", "us-central1")
+	c.PollInterval = time.Millisecond
+	ctx := context.Background()
+
+	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil {
+		t.Fatalf("ResizeDisk: %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 1 {
+		t.Fatalf("expected 1 agg GET, 0 zonal GETs, 1 resize POST; got agg=%d zonal=%d post=%d", aggGETs, zonalGETs, resizePOSTs)
+	}
+	if gotFilter != `name="rig-1-games"` || gotFields != fieldsAggregatedDiskResize || gotMaxResults != "500" {
+		t.Fatalf("unexpected query: filter=%q fields=%q maxResults=%q", gotFilter, gotFields, gotMaxResults)
+	}
+	if c.Zone != "us-central1-a" {
+		t.Fatalf("expected c.Zone mutated to us-central1-a, got %q", c.Zone)
+	}
+
+	// Requesting the same size is a clean no-op without zonal GET or resize POST.
+	mu.Lock()
+	aggGETs = 0
+	zonalGETs = 0
+	resizePOSTs = 0
+	mu.Unlock()
+	c.Zone = ""
+
+	if err := c.ResizeDisk(ctx, "rig-1-games", 200); err != nil {
+		t.Fatalf("expected same-size no-op nil error, got %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 0 {
+		t.Fatalf("same-size check expected 1 agg GET, 0 zonal GETs, 0 POSTs; got agg=%d zonal=%d post=%d", aggGETs, zonalGETs, resizePOSTs)
+	}
+
+	// Requesting < current size fails directly from aggregated sizeGb without zonal GET or resize POST.
+	mu.Lock()
+	aggGETs = 0
+	zonalGETs = 0
+	resizePOSTs = 0
+	mu.Unlock()
+	c.Zone = ""
+
+	if err := c.ResizeDisk(ctx, "rig-1-games", 150); err == nil || !strings.Contains(err.Error(), "already 200 GB") {
+		t.Fatalf("expected already-200-GB error, got %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 0 {
+		t.Fatalf("shrink check expected 1 agg GET, 0 zonal GETs, 0 POSTs; got agg=%d zonal=%d post=%d", aggGETs, zonalGETs, resizePOSTs)
+	}
+
+	// Missing disk returns not found in project without zonal GET.
+	mu.Lock()
+	aggGETs = 0
+	zonalGETs = 0
+	returnNotFound = true
+	mu.Unlock()
+	c.Zone = ""
+
+	if err := c.ResizeDisk(ctx, "missing-games", 300); err == nil || !strings.Contains(err.Error(), "not found in project") {
+		t.Fatalf("expected not found in project error, got %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 {
+		t.Fatalf("missing disk expected 1 agg GET, 0 zonal GETs; got agg=%d zonal=%d", aggGETs, zonalGETs)
+	}
+}
+
+func TestZoneOnlyCallersFilteredMinimalProjections(t *testing.T) {
+	type capturedQuery struct {
+		path       string
+		filter     string
+		fields     string
+		maxResults string
+	}
+	var (
+		mu      sync.Mutex
+		queries []capturedQuery
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.URL.Path == "/projects/demo-proj/aggregated/instances" || r.URL.Path == "/projects/demo-proj/aggregated/disks" {
+			queries = append(queries, capturedQuery{
+				path:       r.URL.Path,
+				filter:     r.URL.Query().Get("filter"),
+				fields:     r.URL.Query().Get("fields"),
+				maxResults: r.URL.Query().Get("maxResults"),
+			})
+		}
+		mu.Unlock()
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/aggregated/instances":
+			_, _ = w.Write([]byte(`{"items":{"zones/us-central1-a":{"instances":[{"name":"rig-1"}]}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/aggregated/disks":
+			_, _ = w.Write([]byte(`{"items":{"zones/us-central1-a":{"disks":[{"name":"rig-1-games"}]}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones":
+			_, _ = w.Write([]byte(`{"items":[{"name":"us-central1-a"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/instances/rig-1/serialPort":
+			_, _ = w.Write([]byte(`{"contents":"serial ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies/rig-1-daily-stop":
+			_, _ = w.Write([]byte(`{"name":"rig-1-daily-stop","instanceSchedulePolicy":{"timeZone":"UTC","vmStopSchedule":{"schedule":"0 4 * * *"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
+			_, _ = w.Write([]byte(`{"name":"rig-1-games","status":"READY"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/demo-proj/global/snapshots/"):
+			_, _ = w.Write([]byte(`{"name":"rig-1-games-snap","status":"READY","diskSizeGb":"100"}`))
+		case r.Method == http.MethodPost || r.Method == http.MethodDelete:
+			_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestServerClient(srv, "", "us-central1")
+	c.PollInterval = time.Millisecond
+	ctx := context.Background()
+
+	assertLastAgg := func(caller, wantPath, wantFilter, wantFields string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(queries) == 0 {
+			t.Fatalf("%s: expected aggregated query, got none", caller)
+		}
+		got := queries[len(queries)-1]
+		if got.path != wantPath || got.filter != wantFilter || got.fields != wantFields || got.maxResults != "500" {
+			t.Fatalf("%s: got %+v, want path=%q filter=%q fields=%q maxResults=500", caller, got, wantPath, wantFilter, wantFields)
+		}
+	}
+
+	c.Zone = ""
+	if err := c.StartInstance(ctx, "rig-1"); err != nil {
+		t.Fatalf("StartInstance: %v", err)
+	}
+	assertLastAgg("StartInstance", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if err := c.StopInstance(ctx, "rig-1"); err != nil {
+		t.Fatalf("StopInstance: %v", err)
+	}
+	assertLastAgg("StopInstance", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if err := c.DeleteInstance(ctx, "rig-1"); err != nil {
+		t.Fatalf("DeleteInstance: %v", err)
+	}
+	assertLastAgg("DeleteInstance", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if out, err := c.GetSerialPortOutput(ctx, "rig-1"); err != nil || out != "serial ok" {
+		t.Fatalf("GetSerialPortOutput: out=%q err=%v", out, err)
+	}
+	assertLastAgg("GetSerialPortOutput", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if err := c.AttachDailyStopSchedule(ctx, "rig-1", "0 4 * * *", "UTC"); err != nil {
+		t.Fatalf("AttachDailyStopSchedule: %v", err)
+	}
+	assertLastAgg("AttachDailyStopSchedule", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if err := c.DeleteDisk(ctx, "rig-1-games"); err != nil {
+		t.Fatalf("DeleteDisk: %v", err)
+	}
+	assertLastAgg("DeleteDisk", "/projects/demo-proj/aggregated/disks", `name="rig-1-games"`, fieldsAggregatedDiskName)
+
+	c.Zone = ""
+	if snap, err := c.CreateGamesSnapshot(ctx, "rig-1"); err != nil || snap == "" {
+		t.Fatalf("CreateGamesSnapshot: snap=%q err=%v", snap, err)
+	}
+	assertLastAgg("CreateGamesSnapshot", "/projects/demo-proj/aggregated/disks", `name="rig-1-games"`, fieldsAggregatedDiskName)
+
+	c.Zone = ""
+	if z, err := c.ResolveInstanceZone(ctx, "rig-1"); err != nil || z != "us-central1-a" {
+		t.Fatalf("ResolveInstanceZone: z=%q err=%v", z, err)
+	}
+	assertLastAgg("ResolveInstanceZone", "/projects/demo-proj/aggregated/instances", `name="rig-1"`, fieldsAggregatedInstanceName)
+
+	c.Zone = ""
+	if z, err := c.ResolveDiskZone(ctx, "rig-1-games"); err != nil || z != "us-central1-a" {
+		t.Fatalf("ResolveDiskZone: z=%q err=%v", z, err)
+	}
+	assertLastAgg("ResolveDiskZone", "/projects/demo-proj/aggregated/disks", `name="rig-1-games"`, fieldsAggregatedDiskName)
+
+	c.Zone = ""
+	if _, diskZone, err := c.ResolveCandidateZones(ctx, "rig-1", "", ""); err != nil || diskZone != "us-central1-a" {
+		t.Fatalf("ResolveCandidateZones: diskZone=%q err=%v", diskZone, err)
+	}
+	assertLastAgg("ResolveCandidateZones", "/projects/demo-proj/aggregated/disks", `name="rig-1-games"`, fieldsAggregatedDiskName)
 }
 
 func buildFullInstanceFixture() []byte {
@@ -875,4 +1214,233 @@ func BenchmarkDecodeAggregatedInstances(b *testing.B) {
 			}
 		}
 	})
+}
+
+func buildMockAggregatedInstancesPayload(totalVMs int, targetName string, filtered bool) []byte {
+	targetInst := map[string]any{
+		"name":               targetName,
+		"status":             "RUNNING",
+		"machineType":        "https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/machineTypes/g2-standard-4",
+		"lastStartTimestamp": "2026-01-01T00:05:00.000-08:00",
+		"networkInterfaces": []map[string]any{
+			{
+				"networkIP": "10.128.0.2",
+				"accessConfigs": []map[string]any{
+					{"natIP": "34.1.2.3", "networkTier": "STANDARD"},
+				},
+			},
+		},
+		"guestAccelerators": []map[string]any{
+			{"acceleratorType": "https://compute.googleapis.com/compute/v1/projects/demo-proj/zones/us-central1-a/acceleratorTypes/nvidia-l4", "acceleratorCount": 1},
+		},
+		"scheduling": map[string]any{
+			"provisioningModel": "SPOT",
+			"preemptible":       true,
+		},
+	}
+
+	items := make(map[string]any)
+	if filtered {
+		items["zones/us-central1-a"] = map[string]any{
+			"instances": []any{targetInst},
+		}
+	} else {
+		zoneBuckets := make(map[string][]any)
+		zoneBuckets["zones/us-central1-a"] = append(zoneBuckets["zones/us-central1-a"], targetInst)
+		for i := 1; i < totalVMs; i++ {
+			z := fmt.Sprintf("zones/us-central1-%c", 'a'+(i%4))
+			zoneBuckets[z] = append(zoneBuckets[z], map[string]any{
+				"name":        fmt.Sprintf("other-vm-%04d", i),
+				"status":      "TERMINATED",
+				"machineType": "https://compute.googleapis.com/compute/v1/projects/demo-proj/" + z + "/machineTypes/n2-standard-8",
+				"networkInterfaces": []map[string]any{
+					{
+						"networkIP": fmt.Sprintf("10.128.%d.%d", i/250, (i%250)+1),
+						"accessConfigs": []map[string]any{
+							{"natIP": fmt.Sprintf("34.1.%d.%d", i/250, (i%250)+1), "networkTier": "STANDARD"},
+						},
+					},
+				},
+				"guestAccelerators": []map[string]any{
+					{"acceleratorType": "https://compute.googleapis.com/compute/v1/projects/demo-proj/" + z + "/acceleratorTypes/nvidia-l4", "acceleratorCount": 1},
+				},
+				"scheduling": map[string]any{
+					"provisioningModel": "SPOT",
+					"preemptible":       true,
+				},
+			})
+		}
+		for z, list := range zoneBuckets {
+			items[z] = map[string]any{"instances": list}
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"items": items})
+	return b
+}
+
+func buildMockAggregatedDisksPayload(totalDisks int, targetName string, filtered bool) []byte {
+	targetDisk := map[string]any{
+		"name":   targetName,
+		"sizeGb": "200",
+	}
+	items := make(map[string]any)
+	if filtered {
+		items["zones/us-central1-a"] = map[string]any{
+			"disks": []any{targetDisk},
+		}
+	} else {
+		zoneBuckets := make(map[string][]any)
+		zoneBuckets["zones/us-central1-a"] = append(zoneBuckets["zones/us-central1-a"], map[string]any{
+			"name":   targetName,
+			"sizeGb": "200",
+			"type":   "zones/us-central1-a/diskTypes/pd-balanced",
+			"status": "READY",
+			"users":  []string{"zones/us-central1-a/instances/rig-1"},
+		})
+		for i := 1; i < totalDisks; i++ {
+			z := fmt.Sprintf("zones/us-central1-%c", 'a'+(i%4))
+			zoneBuckets[z] = append(zoneBuckets[z], map[string]any{
+				"name":   fmt.Sprintf("other-disk-%04d", i),
+				"sizeGb": "500",
+				"type":   z + "/diskTypes/pd-balanced",
+				"status": "READY",
+				"users":  []string{fmt.Sprintf("%s/instances/other-vm-%04d", z, i)},
+			})
+		}
+		for z, list := range zoneBuckets {
+			items[z] = map[string]any{"disks": list}
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"items": items})
+	return b
+}
+
+func BenchmarkGetStatusEmptyZone(b *testing.B) {
+	origDir := billingCacheDir
+	billingCacheDir = b.TempDir()
+	b.Cleanup(func() { billingCacheDir = origDir })
+	saveBillingCache(map[string]regionBillingRates{
+		"us-central1": {
+			Spot:     map[string]float64{"nvidia-l4": 0.25},
+			OnDemand: map[string]float64{"nvidia-l4": 0.70},
+		},
+	})
+
+	for _, totalVMs := range []int{100, 500} {
+		b.Run(fmt.Sprintf("%d_VMs", totalVMs), func(b *testing.B) {
+			unfilteredBody := buildMockAggregatedInstancesPayload(totalVMs, "rig-1", false)
+			filteredBody := buildMockAggregatedInstancesPayload(totalVMs, "rig-1", true)
+			zonalBody := buildProjectedInstanceFixture()
+
+			var mu sync.Mutex
+			var totalGETs int64
+			var totalBytes int64
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body []byte
+				switch r.URL.Path {
+				case "/projects/demo-proj/aggregated/instances":
+					if r.URL.Query().Get("filter") == `name="rig-1"` {
+						body = filteredBody
+					} else {
+						body = unfilteredBody
+					}
+				case "/projects/demo-proj/zones/us-central1-a/instances/rig-1":
+					body = zonalBody
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				mu.Lock()
+				if r.Method == http.MethodGet {
+					totalGETs++
+				}
+				totalBytes += int64(len(body))
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+
+			c := newTestServerClient(srv, "", "us-central1")
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				c.Zone = ""
+				st, err := c.GetStatus(ctx, "rig-1")
+				if err != nil || !st.Exists || st.Zone != "us-central1-a" {
+					b.Fatalf("GetStatus: st=%+v err=%v", st, err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalGETs)/float64(b.N), "gets/op")
+			b.ReportMetric(float64(totalBytes)/float64(b.N), "resp-bytes/op")
+		})
+	}
+}
+
+func BenchmarkResizeDiskEmptyZone(b *testing.B) {
+	for _, totalDisks := range []int{100, 500} {
+		b.Run(fmt.Sprintf("%d_Disks", totalDisks), func(b *testing.B) {
+			unfilteredBody := buildMockAggregatedDisksPayload(totalDisks, "rig-1-games", false)
+			filteredBody := buildMockAggregatedDisksPayload(totalDisks, "rig-1-games", true)
+			zonalBody := []byte(`{"sizeGb":"200"}`)
+			opDone := []byte(`{"name":"op-resize","status":"DONE"}`)
+
+			var mu sync.Mutex
+			var totalGETs int64
+			var totalLookupBytes int64
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body []byte
+				isLookupGET := false
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/aggregated/disks":
+					isLookupGET = true
+					if r.URL.Query().Get("filter") == `name="rig-1-games"` {
+						body = filteredBody
+					} else {
+						body = unfilteredBody
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
+					isLookupGET = true
+					body = zonalBody
+				case r.Method == http.MethodPost && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games/resize":
+					body = opDone
+				case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/operations/op-resize":
+					body = opDone
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if isLookupGET {
+					mu.Lock()
+					totalGETs++
+					totalLookupBytes += int64(len(body))
+					mu.Unlock()
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+
+			c := newTestServerClient(srv, "", "us-central1")
+			c.PollInterval = time.Microsecond
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				c.Zone = ""
+				if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil {
+					b.Fatalf("ResizeDisk: %v", err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalGETs)/float64(b.N), "lookup-gets/op")
+			b.ReportMetric(float64(totalLookupBytes)/float64(b.N), "resp-bytes/op")
+		})
+	}
 }
