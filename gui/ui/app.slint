@@ -36,109 +36,6 @@ export {
     BootstrapStageRow,
 }
 
-component ErrorHintBanner inherits VerticalLayout {
-    spacing: Theme.space-sm;
-    vertical-stretch: 0;
-
-    if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
-        message: AppState.error-hint;
-        secondary-action-label: "Retry Spot";
-        primary-action-label: AppState.error-hint-ondemand-label;
-        action-label: "Dismiss";
-        action-ghost: true;
-        actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
-        show-alert-icon: true;
-        accent: Theme.accent-red;
-        text-color: #FFDAD6;
-        bg: Theme.accent-red-soft;
-        secondary-action-clicked => { AppLogic.retry-spot-create(); }
-        primary-action-clicked => { AppLogic.launch-on-demand(); }
-        action-clicked => { AppLogic.dismiss-error-hint(); }
-    }
-
-    if AppState.error-hint != "" && !AppState.error-hint-is-stockout : Rectangle {
-        vertical-stretch: 0;
-        background: Theme.accent-red-soft;
-        border-color: Theme.accent-red;
-        border-width: 1px;
-        border-radius: Theme.radius-md;
-
-        HorizontalLayout {
-            padding: 12px;
-            spacing: 10px;
-            alignment: space-between;
-
-            HorizontalLayout {
-                spacing: 10px;
-                horizontal-stretch: 1;
-                alignment: start;
-
-                Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
-                    border-width: 1.5px;
-                    border-color: Theme.accent-red;
-                    background: transparent;
-                    y: (parent.height - self.height) / 2;
-
-                    Text {
-                        accessible-role: none;
-                        text: "!";
-                        color: Theme.accent-red;
-                        font-size: Theme.font-xs;
-                        font-weight: 800;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Text {
-                    text: "Tip: \{AppState.error-hint}";
-                    color: #FFDAD6;
-                    font-size: Theme.font-sm;
-                    font-weight: 600;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
-
-                if AppState.vm-running : ActionButton {
-                    text: "Check Bootstrap";
-                    variant: "secondary";
-                    compact: true;
-                    enabled: !AppState.checking-bootstrap && AppState.backend-ok;
-                    loading: AppState.checking-bootstrap;
-                    loading-text: "Checking...";
-                    clicked => { AppLogic.check-bootstrap(); }
-                }
-
-                if AppState.vm-running : ActionButton {
-                    text: "Stop VM";
-                    variant: "warning";
-                    compact: true;
-                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
-                    loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
-                    loading-text: "Stopping...";
-                    clicked => { AppLogic.stop-box(); }
-                }
-
-                ActionButton {
-                    text: "Dismiss";
-                    variant: "secondary";
-                    compact: true;
-                    clicked => { AppLogic.dismiss-error-hint(); }
-                }
-            }
-        }
-    }
-}
-
 component UnsavedChangesModal inherits Rectangle {
     callback cancel();
     callback discard();
@@ -642,6 +539,36 @@ export component AppWindow inherits Window {
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
+            // Global Non-Blocking Error Recovery Banner (visible above all seven tabs)
+            if AppState.error-hint != "" : VerticalLayout {
+                vertical-stretch: 0;
+                padding-left: Theme.space-lg;
+                padding-right: Theme.space-lg;
+                padding-top: Theme.space-md;
+
+                CalloutBanner {
+                    message: AppState.error-hint;
+                    secondary-action-label: AppState.error-hint-secondary-label;
+                    primary-action-label: AppState.error-hint-primary-label;
+                    action-label: "Dismiss";
+                    action-ghost: true;
+                    actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    show-alert-icon: true;
+                    accent: Theme.accent-red;
+                    text-color: #FFDAD6;
+                    bg: Theme.accent-red-soft;
+                    secondary-action-clicked => {
+                        AppLogic.invoke-error-recovery(AppState.error-hint-secondary-action);
+                    }
+                    primary-action-clicked => {
+                        AppLogic.invoke-error-recovery(AppState.error-hint-primary-action);
+                    }
+                    action-clicked => {
+                        AppLogic.dismiss-error-hint();
+                    }
+                }
+            }
+
             // Scrollable Main Content Viewport for non-Logs tabs (alignment: start prevents vertical stretching!)
             if AppState.active-tab != 6 : content-scroll := ScrollView {
                 vertical-stretch: 1;
@@ -652,8 +579,6 @@ export component AppWindow inherits Window {
                     padding: Theme.space-lg;
                     spacing: Theme.space-md;
                     alignment: start;
-
-                    if AppState.error-hint != "" : ErrorHintBanner { }
 
                     if AppState.active-tab == 0 : HomeTab { }
                     if AppState.active-tab == 1 : SetupTab { }
@@ -670,8 +595,6 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
                 padding: Theme.space-lg;
                 spacing: Theme.space-md;
-
-                if AppState.error-hint != "" : ErrorHintBanner { }
 
                 LogsTab {
                     vertical-stretch: 1;

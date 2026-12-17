@@ -7,9 +7,9 @@ use crate::regions::{
 use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus,
-    ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport,
-    OwnStatus, Provider, QuotaItem, QuotaReport, SnapshotInfo, UpdateCapability, UpdateError,
-    UpdateErrorKind, UpdateInfo,
+    ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, ErrorRecovery, GcpDiscovery, GcpPreset,
+    LatencyReport, OwnStatus, Provider, QuotaItem, QuotaReport, SnapshotInfo, UpdateCapability,
+    UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -801,6 +801,7 @@ pub struct AppController {
     all_logs_model: Rc<VecModel<LogRow>>,
     all_logs_model_dirty: bool,
     pending_nav: Option<PendingNav>,
+    active_error_recovery: Option<ErrorRecovery>,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
@@ -904,6 +905,7 @@ impl AppController {
             all_logs_model: Rc::new(VecModel::default()),
             all_logs_model_dirty: false,
             pending_nav: None,
+            active_error_recovery: None,
             self_weak: None,
             tx,
             rx: Some(rx),
@@ -1182,7 +1184,18 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_dismiss_error_hint(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow().clear_error_hint(&ui);
+                    ctrl.borrow_mut().clear_error_hint(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_invoke_error_recovery(move |action| {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut()
+                        .invoke_error_recovery(&ui, action.as_str());
                 }
             });
         }
@@ -1212,9 +1225,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_retry_spot_create(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    c.start_action(&ui, vec![p, "create".into()], "Retry Spot Create");
+                    ctrl.borrow_mut().retry_spot_create(&ui);
                 }
             });
         }
@@ -1224,13 +1235,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_launch_on_demand(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    c.start_action(
-                        &ui,
-                        vec![p, "create".into(), "--on-demand".into()],
-                        "Launch On-Demand",
-                    );
+                    ctrl.borrow_mut().launch_on_demand(&ui);
                 }
             });
         }
@@ -1300,14 +1305,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_stop_box(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    c.stop_bootstrap_polling(&ui);
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "stop".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Stop VM ({})", target.name);
-                    c.start_action(&ui, args, &label);
+                    ctrl.borrow_mut().stop_box(&ui);
                 }
             });
         }
@@ -2055,9 +2053,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_quotas(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let c = ctrl.borrow();
-                    ui.global::<AppState>().set_checking_quota(true);
-                    backend::fetch_quota(c.tx.clone(), c.provider, c.provider_generation);
+                    ctrl.borrow().check_quotas(&ui);
                 }
             });
         }
@@ -2412,43 +2408,12 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_install_dep(move |winget_id, name, force_reinstall| {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    if c.is_action_busy() {
-                        c.push_ui_log(
-                            &ui,
-                            "warn",
-                            format!(
-                                "Ignored dependency install '{name}': another cloud action or dependency install is already running."
-                            ),
-                        );
-                        return;
-                    }
-                    let action_id = c.allocate_action_id();
-                    c.active_action_id = Some(action_id);
-                    c.active_action_kind = Some(ActiveActionKind::DepInstall);
-                    c.dep_installing = true;
-                    let verb = if force_reinstall {
-                        "Reinstalling"
-                    } else {
-                        "Installing"
-                    };
-                    let status = format!("{verb} {name} via winget...");
-                    c.sync_busy_state(&ui);
-                    let state = ui.global::<AppState>();
-                    state.set_dep_installing_name(name.clone());
-                    state.set_dep_install_progress(0.05);
-                    state.set_dep_install_percent(5);
-                    state.set_dep_install_text(status.clone().into());
-                    state.set_banner_ok(true);
-                    state.set_banner_text(status.into());
-                    let proc_handle = backend::run_winget_install(
-                        c.tx.clone(),
-                        action_id,
+                    ctrl.borrow_mut().install_dep(
+                        &ui,
                         winget_id.to_string(),
                         name.to_string(),
                         force_reinstall,
                     );
-                    c.active_process = Some(proc_handle);
                 }
             });
         }
@@ -3103,9 +3068,7 @@ impl AppController {
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
                 self.status_synced = true;
@@ -3412,9 +3375,7 @@ impl AppController {
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3470,9 +3431,7 @@ impl AppController {
                 let state = ui.global::<AppState>();
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3501,9 +3460,7 @@ impl AppController {
                 let msg = format!("{} quota check failed: {error}", provider.short_label());
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3519,9 +3476,7 @@ impl AppController {
                 let msg = format!("AWS spend check failed: {error}");
                 state.set_banner_ok(false);
                 state.set_banner_text(msg.clone().into());
-                if let Some(hint) = backend::translate_error_hint(&error) {
-                    state.set_error_hint(hint.into());
-                }
+                self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3856,23 +3811,18 @@ impl AppController {
                     state.set_banner_ok(ok || cancelled);
                     state.set_banner_text(message.clone().into());
                 }
-                match (!ok && !cancelled).then_some(error_recovery).flatten() {
-                    Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
-                        let banner_msg = self.format_stockout_message(&exhausted_zones, error_hint);
-                        let ondemand_label = self.current_ondemand_button_label();
-                        state.set_error_hint(banner_msg.into());
-                        state.set_error_hint_is_stockout(true);
-                        state.set_error_hint_ondemand_label(ondemand_label.into());
-                    }
-                    None => {
-                        state.set_error_hint(if cancelled {
-                            SharedString::default()
-                        } else {
-                            error_hint.unwrap_or_default().into()
-                        });
-                        state.set_error_hint_is_stockout(false);
-                        state.set_error_hint_ondemand_label(SharedString::default());
-                    }
+                if ok || cancelled {
+                    self.clear_error_hint(ui);
+                } else if error_recovery.is_some() {
+                    self.set_error_hint_with_recovery(ui, error_hint, error_recovery);
+                } else {
+                    let (classified_hint, classified_recovery) =
+                        backend::classify_error_hint(&message);
+                    self.set_error_hint_with_recovery(
+                        ui,
+                        error_hint.or(classified_hint),
+                        classified_recovery,
+                    );
                 }
                 if was_dep_install
                     || (ok && (message.contains("resized") || message.contains("Resize")))
@@ -5032,11 +4982,273 @@ impl AppController {
         self.active_process = Some(backend::run_action(self.tx.clone(), action_id, args, label));
     }
 
-    fn clear_error_hint(&self, ui: &AppWindow) {
+    fn clear_error_hint(&mut self, ui: &AppWindow) {
+        self.active_error_recovery = None;
         let state = ui.global::<AppState>();
         state.set_error_hint(SharedString::default());
-        state.set_error_hint_is_stockout(false);
-        state.set_error_hint_ondemand_label(SharedString::default());
+        state.set_error_hint_primary_label(SharedString::default());
+        state.set_error_hint_secondary_label(SharedString::default());
+        state.set_error_hint_primary_action(SharedString::default());
+        state.set_error_hint_secondary_action(SharedString::default());
+    }
+
+    fn apply_classified_error(&mut self, ui: &AppWindow, raw_error: &str) {
+        let (hint, recovery) = backend::classify_error_hint(raw_error);
+        if hint.is_some() || recovery.is_some() {
+            self.set_error_hint_with_recovery(ui, hint, recovery);
+        }
+    }
+
+    fn set_error_hint_with_recovery(
+        &mut self,
+        ui: &AppWindow,
+        error_hint: Option<String>,
+        error_recovery: Option<ErrorRecovery>,
+    ) {
+        if error_hint.is_none() && error_recovery.is_none() {
+            self.clear_error_hint(ui);
+            return;
+        }
+
+        let (message, primary_label, primary_action, secondary_label, secondary_action) =
+            match &error_recovery {
+                Some(ErrorRecovery::SpotStockout { exhausted_zones }) => (
+                    self.format_stockout_message(exhausted_zones, error_hint),
+                    self.current_ondemand_button_label(),
+                    "launch_on_demand".to_string(),
+                    "Retry Spot".to_string(),
+                    "retry_spot_create".to_string(),
+                ),
+                Some(ErrorRecovery::QuotaExceeded) => (
+                    error_hint.unwrap_or_default(),
+                    "Check Quotas".to_string(),
+                    "check_quotas".to_string(),
+                    "Open Quota Console".to_string(),
+                    "open_quotas_console".to_string(),
+                ),
+                Some(ErrorRecovery::TailscaleAuthKey) => (
+                    error_hint.unwrap_or_default(),
+                    "Open Tailscale Keys".to_string(),
+                    "open_tailscale_keys".to_string(),
+                    "Open Config".to_string(),
+                    "open_config_cloud".to_string(),
+                ),
+                Some(ErrorRecovery::MoonlightMissing) => (
+                    error_hint.unwrap_or_default(),
+                    "Install Moonlight".to_string(),
+                    "install_moonlight".to_string(),
+                    "Open Tools".to_string(),
+                    "open_config_tools".to_string(),
+                ),
+                Some(ErrorRecovery::BootTimeout) => (
+                    error_hint.unwrap_or_default(),
+                    "Check Bootstrap".to_string(),
+                    "check_bootstrap".to_string(),
+                    "Stop VM".to_string(),
+                    "stop_box".to_string(),
+                ),
+                Some(ErrorRecovery::CloudPermissionDenied) => (
+                    error_hint.unwrap_or_default(),
+                    "Open Config".to_string(),
+                    "open_config_cloud".to_string(),
+                    "Sync Cloud".to_string(),
+                    "sync_cloud".to_string(),
+                ),
+                Some(ErrorRecovery::WingetInstallFailed { winget_missing, .. }) => {
+                    let (primary_lbl, primary_act) = if *winget_missing {
+                        (
+                            "Get App Installer".to_string(),
+                            "open_app_installer".to_string(),
+                        )
+                    } else {
+                        (
+                            "Retry Install".to_string(),
+                            "retry_winget_install".to_string(),
+                        )
+                    };
+                    (
+                        error_hint.unwrap_or_default(),
+                        primary_lbl,
+                        primary_act,
+                        "Open Tools".to_string(),
+                        "open_config_tools".to_string(),
+                    )
+                }
+                None => (
+                    error_hint.unwrap_or_default(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+
+        self.active_error_recovery = error_recovery;
+        let state = ui.global::<AppState>();
+        state.set_error_hint(message.into());
+        state.set_error_hint_primary_label(primary_label.into());
+        state.set_error_hint_primary_action(primary_action.into());
+        state.set_error_hint_secondary_label(secondary_label.into());
+        state.set_error_hint_secondary_action(secondary_action.into());
+    }
+
+    fn retry_spot_create(&mut self, ui: &AppWindow) {
+        let p = self.provider.as_str().to_string();
+        self.start_action(ui, vec![p, "create".into()], "Retry Spot Create");
+    }
+
+    fn launch_on_demand(&mut self, ui: &AppWindow) {
+        let p = self.provider.as_str().to_string();
+        self.start_action(
+            ui,
+            vec![p, "create".into(), "--on-demand".into()],
+            "Launch On-Demand",
+        );
+    }
+
+    fn stop_box(&mut self, ui: &AppWindow) {
+        self.stop_bootstrap_polling(ui);
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "stop".into()];
+        self.append_target_flags(&mut args, &target);
+        let label = format!("Stop VM ({})", target.name);
+        self.start_action(ui, args, &label);
+    }
+
+    fn check_bootstrap(&mut self, ui: &AppWindow) {
+        self.request_bootstrap_check(ui, false);
+    }
+
+    fn check_quotas(&self, ui: &AppWindow) {
+        ui.global::<AppState>().set_checking_quota(true);
+        backend::fetch_quota(self.tx.clone(), self.provider, self.provider_generation);
+    }
+
+    fn quota_console_url_for_recovery(&self, ui: &AppWindow) -> String {
+        let existing = ui.global::<AppState>().get_quota_console_url().to_string();
+        if !existing.is_empty() {
+            return existing;
+        }
+        match self.provider {
+            Provider::Gcp => {
+                let project = self
+                    .config
+                    .get("GCP_PROJECT")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if project.is_empty()
+                    || !project
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    "https://console.cloud.google.com/iam-admin/quotas".to_string()
+                } else {
+                    format!("https://console.cloud.google.com/iam-admin/quotas?project={project}")
+                }
+            }
+            Provider::Aws => {
+                "https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas".to_string()
+            }
+        }
+    }
+
+    fn install_dep(
+        &mut self,
+        ui: &AppWindow,
+        winget_id: String,
+        name: String,
+        force_reinstall: bool,
+    ) {
+        if self.is_action_busy() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                format!(
+                    "Ignored dependency install '{name}': another cloud action or dependency install is already running."
+                ),
+            );
+            return;
+        }
+        let action_id = self.allocate_action_id();
+        self.active_action_id = Some(action_id);
+        self.active_action_kind = Some(ActiveActionKind::DepInstall);
+        self.dep_installing = true;
+        let verb = if force_reinstall {
+            "Reinstalling"
+        } else {
+            "Installing"
+        };
+        let status = format!("{verb} {name} via winget...");
+        self.sync_busy_state(ui);
+        let state = ui.global::<AppState>();
+        state.set_dep_installing_name(name.clone().into());
+        state.set_dep_install_progress(0.05);
+        state.set_dep_install_percent(5);
+        state.set_dep_install_text(status.clone().into());
+        state.set_banner_ok(true);
+        state.set_banner_text(status.into());
+        let proc_handle = backend::run_winget_install(
+            self.tx.clone(),
+            action_id,
+            winget_id,
+            name,
+            force_reinstall,
+        );
+        self.active_process = Some(proc_handle);
+    }
+
+    fn open_config_section_from_recovery(&mut self, ui: &AppWindow, section: i32) {
+        self.request_tab_switch(ui, 5);
+        if ui.global::<AppState>().get_active_tab() == 5 {
+            self.request_config_section(ui, section);
+        }
+    }
+
+    fn invoke_error_recovery(&mut self, ui: &AppWindow, action: &str) {
+        match action {
+            "launch_on_demand" => self.launch_on_demand(ui),
+            "retry_spot_create" => self.retry_spot_create(ui),
+            "check_quotas" => {
+                self.request_tab_switch(ui, 3);
+                self.check_quotas(ui);
+            }
+            "open_quotas_console" => {
+                let url = self.quota_console_url_for_recovery(ui);
+                backend::open_url(&url);
+            }
+            "open_tailscale_keys" => {
+                backend::open_url("https://login.tailscale.com/admin/settings/keys");
+            }
+            "open_config_cloud" => self.open_config_section_from_recovery(ui, 0),
+            "open_config_tools" => self.open_config_section_from_recovery(ui, 1),
+            "install_moonlight" => self.install_dep(
+                ui,
+                "MoonlightGameStreamingProject.Moonlight".to_string(),
+                "Moonlight".to_string(),
+                false,
+            ),
+            "check_bootstrap" => self.check_bootstrap(ui),
+            "stop_box" => self.stop_box(ui),
+            "sync_cloud" => self.refresh_all(ui),
+            "retry_winget_install" => {
+                if let Some(ErrorRecovery::WingetInstallFailed {
+                    winget_id,
+                    tool_name,
+                    force_reinstall,
+                    ..
+                }) = self.active_error_recovery.clone()
+                {
+                    self.install_dep(ui, winget_id, tool_name, force_reinstall);
+                } else {
+                    self.open_config_section_from_recovery(ui, 1);
+                }
+            }
+            "open_app_installer" => {
+                backend::open_url("https://apps.microsoft.com/detail/9NBLGGH4NNS1");
+            }
+            _ => {}
+        }
     }
 
     fn current_ondemand_usd_per_hr(&self) -> f64 {
@@ -16365,6 +16577,133 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn non_home_error_events_populate_global_recovery_banner_without_switching_tabs() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            let tx = ctrl.tx.clone();
+
+            // Safety tab (3): QuotaError
+            state.set_active_tab(3);
+            tx.send(BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                error: "Quota 'PREEMPTIBLE_NVIDIA_T4_GPUS' exceeded".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 3);
+            assert!(state.get_error_hint().contains("GPU quota"));
+            assert_eq!(
+                state.get_error_hint_primary_label().as_str(),
+                "Check Quotas"
+            );
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "check_quotas"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_label().as_str(),
+                "Open Quota Console"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "open_quotas_console"
+            );
+
+            // Spending tab (4): AwsSpendError (permission denied)
+            state.set_active_tab(4);
+            tx.send(BackendEvent::AwsSpendError(
+                "AccessDeniedException: ce:GetCostAndUsage not authorized".into(),
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 4);
+            assert!(state.get_error_hint().contains("permission"));
+            assert_eq!(state.get_error_hint_primary_label().as_str(), "Open Config");
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "open_config_cloud"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_label().as_str(),
+                "Sync Cloud"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "sync_cloud"
+            );
+
+            // Machine tab (2): StatusError (Tailscale auth key)
+            state.set_active_tab(2);
+            tx.send(BackendEvent::StatusError {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                target_generation: ctrl.target_generation,
+                error: "tailscale auth key expired".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 2);
+            assert!(state.get_error_hint().contains("Tailscale Auth Key"));
+            assert_eq!(
+                state.get_error_hint_primary_label().as_str(),
+                "Open Tailscale Keys"
+            );
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "open_tailscale_keys"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_label().as_str(),
+                "Open Config"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "open_config_cloud"
+            );
+
+            // Setup tab (1): GcpDiscoverError (permission 403)
+            state.set_active_tab(1);
+            tx.send(BackendEvent::GcpDiscoverError {
+                generation: ctrl.provider_generation,
+                error: "googleapi: Error 403: forbidden".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 1);
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "open_config_cloud"
+            );
+
+            // Config tab (5): AwsDiscoverError (quota)
+            ctrl.provider = Provider::Aws;
+            state.set_active_tab(5);
+            tx.send(BackendEvent::AwsDiscoverError {
+                generation: ctrl.provider_generation,
+                error: "vCPU limit exceeded for G instances".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 5);
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "check_quotas"
+            );
+
+            // Dismiss clears all fields and active_error_recovery
+            ctrl.clear_error_hint(&ui);
+            assert_eq!(state.get_error_hint().as_str(), "");
+            assert_eq!(state.get_error_hint_primary_label().as_str(), "");
+            assert_eq!(state.get_error_hint_secondary_label().as_str(), "");
+            assert_eq!(state.get_error_hint_primary_action().as_str(), "");
+            assert_eq!(state.get_error_hint_secondary_action().as_str(), "");
+            assert_eq!(ctrl.active_error_recovery, None);
+        });
+    }
+
+    #[test]
     fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -17071,7 +17410,10 @@ exit /b 0\r\n",
             assert!(state.get_banner_ok());
             assert_eq!(state.get_banner_text().as_str(), "Create VM succeeded");
             assert!(state.get_error_hint().is_empty());
-            assert!(!state.get_error_hint_is_stockout());
+            assert_ne!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch-on-demand"
+            );
             let ok_cmds = fake.wait_for_invocations(5, Duration::from_secs(10));
             assert!(
                 ok_cmds.iter().any(|c| c.contains("config list")),
@@ -17098,7 +17440,10 @@ exit /b 0\r\n",
             assert!(!ctrl.action_in_flight);
             assert!(!state.get_banner_ok());
             assert_eq!(state.get_error_hint().as_str(), "Check GCP credentials");
-            assert!(!state.get_error_hint_is_stockout());
+            assert_ne!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch-on-demand"
+            );
             let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
             ctrl.poll_events(&ui);
@@ -17122,9 +17467,12 @@ exit /b 0\r\n",
             ctrl.poll_events(&ui);
             assert!(!ctrl.action_in_flight);
             assert!(!state.get_banner_ok());
-            assert!(state.get_error_hint_is_stockout());
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch-on-demand"
+            );
             assert!(!state.get_error_hint().is_empty());
-            assert!(!state.get_error_hint_ondemand_label().is_empty());
+            assert!(!state.get_error_hint_primary_label().is_empty());
             let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
             ctrl.poll_events(&ui);
@@ -17148,7 +17496,10 @@ exit /b 0\r\n",
             assert!(state.get_banner_ok());
             assert_eq!(state.get_banner_text().as_str(), "Action cancelled by user");
             assert!(state.get_error_hint().is_empty());
-            assert!(!state.get_error_hint_is_stockout());
+            assert_ne!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch-on-demand"
+            );
             let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
             ctrl.poll_events(&ui);
@@ -17179,11 +17530,18 @@ exit /b 0\r\n",
             ctrl.poll_events(&ui);
 
             let state = ui.global::<AppState>();
-            assert!(state.get_error_hint_is_stockout());
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch_on_demand"
+            );
             assert!(state
-                .get_error_hint_ondemand_label()
+                .get_error_hint_primary_label()
                 .as_str()
                 .contains("Launch On-Demand"));
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "retry_spot_create"
+            );
             let hint_text = state.get_error_hint().to_string();
             assert!(hint_text.contains("cloudrig-box-games"));
             assert!(hint_text.contains("asia-southeast1-c"));
@@ -17259,6 +17617,225 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Syncing cloud status & configuration..."
             );
+        });
+    }
+
+    #[test]
+    fn action_finished_and_invoke_error_recovery_dispatch_all_seven_categories() {
+        run_on_ui_thread(|| {
+            let (ui, ctrl) = setup_ui_and_controller();
+            let ctrl_rc = Rc::new(RefCell::new(ctrl));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // 1. SpotStockout via ActionFinished -> Retry Spot & Launch On-Demand
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                let aid = c.begin_action();
+                let tx = c.tx.clone();
+                tx.send(BackendEvent::ActionFinished {
+                    action_id: aid,
+                    ok: false,
+                    cancelled: false,
+                    message: "Create failed".into(),
+                    error_hint: Some("Spot capacity exhausted".into()),
+                    error_recovery: Some(ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec!["asia-southeast1-a".into()],
+                    }),
+                })
+                .unwrap();
+                c.poll_events(&ui);
+            }
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "launch_on_demand"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "retry_spot_create"
+            );
+            logic.invoke_invoke_error_recovery("retry_spot_create".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Retry Spot Create..."
+            );
+            ctrl_rc.borrow_mut().finish_action();
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            logic.invoke_invoke_error_recovery("launch_on_demand".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Running Launch On-Demand..."
+            );
+            ctrl_rc.borrow_mut().finish_action();
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            // 2. QuotaExceeded -> Check Quotas switches to Safety tab (3) & sets checking_quota
+            state.set_active_tab(0);
+            logic.invoke_invoke_error_recovery("check_quotas".into());
+            assert_eq!(state.get_active_tab(), 3);
+            assert!(state.get_checking_quota());
+            // Quota console URL fallback for GCP & AWS
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+                assert_eq!(
+                    c.quota_console_url_for_recovery(&ui),
+                    "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj"
+                );
+                c.provider = Provider::Aws;
+                assert_eq!(
+                    c.quota_console_url_for_recovery(&ui),
+                    "https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas"
+                );
+                c.provider = Provider::Gcp;
+            }
+
+            // 3. TailscaleAuthKey & CloudPermissionDenied -> open_config_cloud switches to Config (5) section 0
+            state.set_active_tab(2);
+            state.set_config_section(1);
+            logic.invoke_invoke_error_recovery("open_config_cloud".into());
+            assert_eq!(state.get_active_tab(), 5);
+            assert_eq!(state.get_config_section(), 0);
+
+            // Unsaved-changes guard is respected when navigating from recovery banner
+            state.set_active_tab(2);
+            state.set_gcp_dirty(true);
+            logic.invoke_invoke_error_recovery("open_config_tools".into());
+            assert_eq!(state.get_active_tab(), 2);
+            assert!(state.get_unsaved_modal_open());
+            state.set_unsaved_modal_open(false);
+            state.set_gcp_dirty(false);
+            ctrl_rc.borrow_mut().pending_nav = None;
+
+            // 4. MoonlightMissing -> open_config_tools & install_moonlight
+            logic.invoke_invoke_error_recovery("open_config_tools".into());
+            assert_eq!(state.get_active_tab(), 5);
+            assert_eq!(state.get_config_section(), 1);
+
+            logic.invoke_invoke_error_recovery("install_moonlight".into());
+            assert!(ctrl_rc.borrow().dep_installing);
+            assert_eq!(state.get_dep_installing_name().as_str(), "Moonlight");
+            ctrl_rc.borrow_mut().finish_action();
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            // 5. BootTimeout -> Check Bootstrap & Stop VM
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                let aid = c.begin_action();
+                let tx = c.tx.clone();
+                tx.send(BackendEvent::ActionFinished {
+                    action_id: aid,
+                    ok: false,
+                    cancelled: false,
+                    message: "timed out after 4m0s waiting for Sunshine".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                })
+                .unwrap();
+                c.poll_events(&ui);
+            }
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "check_bootstrap"
+            );
+            assert_eq!(state.get_error_hint_secondary_action().as_str(), "stop_box");
+
+            logic.invoke_invoke_error_recovery("check_bootstrap".into());
+            assert!(state.get_checking_bootstrap());
+
+            logic.invoke_invoke_error_recovery("stop_box".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert!(state.get_banner_text().starts_with("Running Stop VM"));
+            ctrl_rc.borrow_mut().finish_action();
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            // 6. CloudPermissionDenied -> sync_cloud triggers refresh_all
+            let logs_before_sync = ctrl_rc.borrow().logs.len();
+            logic.invoke_invoke_error_recovery("sync_cloud".into());
+            assert!(ctrl_rc.borrow().logs.len() > logs_before_sync);
+
+            // 7. WingetInstallFailed -> Retry Install uses stored metadata; winget_missing uses Get App Installer
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                let aid = c.begin_action();
+                let tx = c.tx.clone();
+                tx.send(BackendEvent::ActionFinished {
+                    action_id: aid,
+                    ok: false,
+                    cancelled: false,
+                    message: "winget install for Tailscale failed".into(),
+                    error_hint: Some("Try running winget install".into()),
+                    error_recovery: Some(ErrorRecovery::WingetInstallFailed {
+                        winget_id: "Tailscale.Tailscale".into(),
+                        tool_name: "Tailscale".into(),
+                        force_reinstall: true,
+                        winget_missing: false,
+                    }),
+                })
+                .unwrap();
+                c.poll_events(&ui);
+            }
+            assert_eq!(
+                state.get_error_hint_primary_label().as_str(),
+                "Retry Install"
+            );
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "retry_winget_install"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_label().as_str(),
+                "Open Tools"
+            );
+            assert_eq!(
+                state.get_error_hint_secondary_action().as_str(),
+                "open_config_tools"
+            );
+
+            logic.invoke_invoke_error_recovery("retry_winget_install".into());
+            assert!(ctrl_rc.borrow().dep_installing);
+            assert_eq!(state.get_dep_installing_name().as_str(), "Tailscale");
+            assert!(state
+                .get_dep_install_text()
+                .contains("Reinstalling Tailscale"));
+            ctrl_rc.borrow_mut().finish_action();
+            ctrl_rc.borrow().sync_busy_state(&ui);
+
+            // Winget missing variant exposes Get App Installer
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.set_error_hint_with_recovery(
+                    &ui,
+                    Some("Install App Installer".into()),
+                    Some(ErrorRecovery::WingetInstallFailed {
+                        winget_id: "Tailscale.Tailscale".into(),
+                        tool_name: "Tailscale".into(),
+                        force_reinstall: false,
+                        winget_missing: true,
+                    }),
+                );
+            }
+            assert_eq!(
+                state.get_error_hint_primary_label().as_str(),
+                "Get App Installer"
+            );
+            assert_eq!(
+                state.get_error_hint_primary_action().as_str(),
+                "open_app_installer"
+            );
+
+            // Dismiss callback clears everything
+            logic.invoke_dismiss_error_hint();
+            assert_eq!(state.get_error_hint().as_str(), "");
+            assert_eq!(state.get_error_hint_primary_label().as_str(), "");
+            assert_eq!(state.get_error_hint_secondary_label().as_str(), "");
+            assert_eq!(state.get_error_hint_primary_action().as_str(), "");
+            assert_eq!(state.get_error_hint_secondary_action().as_str(), "");
+            assert_eq!(ctrl_rc.borrow().active_error_recovery, None);
         });
     }
 

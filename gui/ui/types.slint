@@ -106,8 +106,10 @@ export global AppState {
     in-out property <string> banner-text: "Ready — sync cloud or click Start & Play.";
     in-out property <bool> banner-ok: true;
     in-out property <string> error-hint: "";
-    in-out property <bool> error-hint-is-stockout: false;
-    in-out property <string> error-hint-ondemand-label: "";
+    in-out property <string> error-hint-primary-label: "";
+    in-out property <string> error-hint-secondary-label: "";
+    in-out property <string> error-hint-primary-action: "";
+    in-out property <string> error-hint-secondary-action: "";
     in-out property <bool> toast-visible: false;
     in-out property <bool> toast-ok: true;
     in-out property <string> toast-text: "";
@@ -416,6 +418,7 @@ export global AppLogic {
     callback dismiss-error-hint();
     callback dismiss-preflight-error();
     callback dismiss-session-warning();
+    callback invoke-error-recovery(string);
     callback retry-spot-create();
     callback launch-on-demand();
     callback dismiss-toast();
