@@ -47,6 +47,7 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 	out, stderr := newTestOut()
 
 	refreshCalls := 0
+	tsAttempts := 0
 	probeAttempts := 0
 	var probedHosts []string
 	launchedTarget := ""
@@ -68,10 +69,12 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 		MinSessionDuration: 5 * time.Second,
 		Now:                func() time.Time { return fakeNow },
 		ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+			tsAttempts++
 			// Tailscale comes up on the 3rd attempt
-			if probeAttempts >= 2 {
+			if tsAttempts >= 3 {
 				return "100.64.0.42"
 			}
+			fakeNow = fakeNow.Add(6 * time.Second)
 			return ""
 		},
 		RefreshIP: func(ctx context.Context) (string, error) {
@@ -81,10 +84,6 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 		ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
 			probeAttempts++
 			probedHosts = append(probedHosts, host)
-			if probeAttempts < 3 {
-				fakeNow = fakeNow.Add(6 * time.Second)
-				return false
-			}
 			return true
 		},
 		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
@@ -104,8 +103,8 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 	if refreshCalls != 1 {
 		t.Fatalf("expected 1 RefreshIP call, got %d", refreshCalls)
 	}
-	if len(probedHosts) != 3 || probedHosts[0] != "34.87.1.2" || probedHosts[2] != "100.64.0.42" {
-		t.Fatalf("unexpected probed hosts: %v", probedHosts)
+	if len(probedHosts) != 1 || probedHosts[0] != "100.64.0.42" {
+		t.Fatalf("expected ProbeTCP only on Tailscale IP 100.64.0.42, got %v", probedHosts)
 	}
 	if launchedTarget != "100.64.0.42" {
 		t.Fatalf("expected Moonlight to launch against 100.64.0.42, got %q", launchedTarget)
@@ -128,25 +127,28 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 
 func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.T) {
 	cases := []struct {
-		name       string
-		tsIP       string
-		tsKey      string
-		fallbackIP string
-		wantSubstr string
+		name           string
+		tsIP           string
+		tsKey          string
+		fallbackIP     string
+		wantSubstr     string
+		wantProbeCalls bool
 	}{
 		{
-			name:       "tailscale peer not online yet",
-			tsIP:       "",
-			tsKey:      "tskey-auth-123",
-			fallbackIP: "34.87.1.2",
-			wantSubstr: "not online yet",
+			name:           "tailscale peer not online yet",
+			tsIP:           "",
+			tsKey:          "tskey-auth-123",
+			fallbackIP:     "34.87.1.2",
+			wantSubstr:     "not online yet",
+			wantProbeCalls: false,
 		},
 		{
-			name:       "tailscale connected but sunshine not listening",
-			tsIP:       "100.64.0.99",
-			tsKey:      "tskey-auth-123",
-			fallbackIP: "34.87.1.2",
-			wantSubstr: "not listening on port 47989",
+			name:           "tailscale connected but sunshine not listening",
+			tsIP:           "100.64.0.99",
+			tsKey:          "tskey-auth-123",
+			fallbackIP:     "34.87.1.2",
+			wantSubstr:     "not listening on port 47989",
+			wantProbeCalls: true,
 		},
 	}
 
@@ -155,6 +157,7 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 			out, stderr := newTestOut()
 			stopCalled := false
 			launchCalled := false
+			probeCalls := 0
 			fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 
 			rc := runOpenSession(context.Background(), out, openSessionConfig{
@@ -168,9 +171,13 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 				PollInterval:     time.Millisecond,
 				Now:              func() time.Time { return fakeNow },
 				ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+					if tc.tsIP == "" {
+						fakeNow = fakeNow.Add(6 * time.Second)
+					}
 					return tc.tsIP
 				},
 				ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+					probeCalls++
 					fakeNow = fakeNow.Add(6 * time.Second)
 					return false
 				},
@@ -192,6 +199,12 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 			}
 			if stopCalled {
 				t.Fatal("VM must be left running on readiness timeout (first-boot bootstrap)")
+			}
+			if tc.wantProbeCalls && probeCalls == 0 {
+				t.Fatal("expected ProbeTCP to be called when Tailscale is connected")
+			}
+			if !tc.wantProbeCalls && probeCalls != 0 {
+				t.Fatalf("expected ProbeTCP not to be called before Tailscale resolves, got %d calls", probeCalls)
 			}
 			if !strings.Contains(stderr.String(), tc.wantSubstr) {
 				t.Fatalf("expected stderr to contain %q for GUI error hint matching, got %s", tc.wantSubstr, stderr.String())
