@@ -19,14 +19,17 @@ import (
 	_ "time/tzdata"
 )
 
-// Safe bounds for dynamic display matching.
+// Safe bounds for dynamic display matching and streaming bitrate.
 const (
-	MinResWidth  = 640
-	MaxResWidth  = 7680
-	MinResHeight = 480
-	MaxResHeight = 4320
-	MinGameFPS   = 24
-	MaxGameFPS   = 240
+	MinResWidth            = 640
+	MaxResWidth            = 7680
+	MinResHeight           = 480
+	MaxResHeight           = 4320
+	MinGameFPS             = 24
+	MaxGameFPS             = 240
+	MinGameBitrateKbps     = 500
+	MaxGameBitrateKbps     = 150000
+	DefaultGameBitrateKbps = 20000
 )
 
 // Setting describes one configurable key in .env.
@@ -93,7 +96,7 @@ var Registry = []Setting{
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
 	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
-	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
+	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500-150000", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
 	{Key: "GAME_PERF_OVERLAY", Kind: "choice", Default: "0", Rule: "0,1", Label: "Performance Overlay", Group: "Streaming", Note: "1 = show live FPS, bitrate, and decode latency overlay inside Moonlight."},
@@ -111,25 +114,64 @@ type Env struct {
 
 var executablePathFunc = os.Executable
 
-// DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
+// DefaultEnvPath returns the absolute .env path using the shared CloudRig precedence:
+//  1. CLOUDRIG_ENV when set and non-empty after trimming whitespace.
+//  2. <exe_dir>/.env when <exe_dir>/.env or <exe_dir>/.portable exists and
+//     <exe_dir> is not inside cloudrig/bin (extracted backend cache).
+//  3. Per-user OS config directory (e.g. %APPDATA%\CloudRig\.env on Windows).
 func DefaultEnvPath() string {
-	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
-		return p
+	exePath, _ := executablePathFunc()
+	cfgDir, _ := os.UserConfigDir()
+	return resolveEnvPath(os.Getenv("CLOUDRIG_ENV"), exePath, cfgDir)
+}
+
+func resolveEnvPath(overrideEnv, exePath, userConfigDir string) string {
+	if p := strings.TrimSpace(overrideEnv); p != "" {
+		return toAbsolutePath(p)
 	}
-	if _, err := os.Stat(".env"); err == nil {
-		return ".env"
-	}
-	if exe, err := executablePathFunc(); err == nil {
-		dir := filepath.Dir(exe)
-		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
-		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
+	if strings.TrimSpace(exePath) != "" {
+		dir := filepath.Dir(exePath)
+		if !isExtractedBackendDir(dir) {
 			candidate := filepath.Join(dir, ".env")
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
+			portableMarker := filepath.Join(dir, ".portable")
+			if isRegularFile(candidate) || isRegularFile(portableMarker) {
+				return toAbsolutePath(candidate)
 			}
 		}
 	}
-	return ".env"
+	if cfgDir := strings.TrimSpace(userConfigDir); cfgDir != "" {
+		return toAbsolutePath(filepath.Join(cfgDir, "CloudRig", ".env"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return toAbsolutePath(filepath.Join(home, ".cloudrig", ".env"))
+	}
+	return toAbsolutePath(filepath.Join("CloudRig", ".env"))
+}
+
+func isExtractedBackendDir(dir string) bool {
+	normalized := strings.ReplaceAll(strings.ToLower(dir), "\\", "/")
+	parts := strings.Split(normalized, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "cloudrig" && parts[i+1] == "bin" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func toAbsolutePath(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
 }
 
 // Load reads defaults, then .env, then process environment overrides.
@@ -153,7 +195,7 @@ func Load(path string) *Env {
 				continue
 			}
 			k = strings.TrimSpace(k)
-			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			v = parseEnvValue(v)
 			vals[k] = v
 		}
 		_ = sc.Err()
@@ -250,10 +292,15 @@ func (e *Env) Save() error {
 		if hasControlChar(v) {
 			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
-		fmt.Fprintf(&b, "%s=%s\n", k, v)
+		fmt.Fprintf(&b, "%s=%s\n", k, formatEnvValue(v))
 	}
 
 	dir := filepath.Dir(e.Path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create config directory %q: %w", dir, err)
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp config file: %w", err)
@@ -296,6 +343,70 @@ func (e *Env) Save() error {
 	}
 	cleanup = false
 	return nil
+}
+
+func needsEnvQuoting(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.TrimSpace(v) != v {
+		return true
+	}
+	return strings.ContainsAny(v, `"'\#`)
+}
+
+func formatEnvValue(v string) string {
+	if !needsEnvQuoting(v) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func parseEnvValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 {
+		return trimmed
+	}
+	quote := trimmed[0]
+	if quote == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		return trimmed[1 : len(trimmed)-1]
+	}
+	if quote == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+					i++
+					continue
+				case '"':
+					b.WriteByte('"')
+					i++
+					continue
+				}
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return trimmed
 }
 
 // ParseResolution parses and validates a strict <width>x<height> string
@@ -349,6 +460,19 @@ func SanitizeFPS(raw string, fallback int) int {
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < MinGameFPS || n > MaxGameFPS {
+		return fallback
+	}
+	return n
+}
+
+// SanitizeBitrateKbps returns a validated bitrate in [MinGameBitrateKbps, MaxGameBitrateKbps], or fallback.
+func SanitizeBitrateKbps(raw string, fallback int) int {
+	s := strings.TrimSpace(raw)
+	if !isASCIIUnsignedInt(s) {
+		return fallback
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < MinGameBitrateKbps || n > MaxGameBitrateKbps {
 		return fallback
 	}
 	return n

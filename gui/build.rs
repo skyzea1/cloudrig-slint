@@ -2,6 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 #[allow(dead_code)]
+mod build_version;
+
+#[allow(dead_code)]
 mod win_icon {
     use std::fs;
     use std::path::Path;
@@ -243,6 +246,7 @@ mod win_icon {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_bundled_backend)");
     println!("cargo:rerun-if-changed=assets/cloudrig.exe");
+    println!("cargo:rerun-if-env-changed=CLOUDRIG_VERSION");
 
     let backend_path = PathBuf::from("assets").join("cloudrig.exe");
     if let Ok(meta) = fs::metadata(&backend_path) {
@@ -264,6 +268,21 @@ fn main() {
 
     #[cfg(windows)]
     {
+        let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+        let cloudrig_version = std::env::var("CLOUDRIG_VERSION").ok();
+        let cargo_pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        let resolved = match build_version::resolve_pe_version(
+            cloudrig_version.as_deref(),
+            &cargo_pkg_version,
+            is_release,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("{err}"),
+        };
+        if let Some(warning) = resolved.warning {
+            println!("cargo:warning={warning}");
+        }
+
         if let Ok(out_dir) = std::env::var("OUT_DIR") {
             let ico_path = PathBuf::from(out_dir).join("cloudrig.ico");
             win_icon::write_ico(&ico_path);
@@ -271,13 +290,27 @@ fn main() {
             if let Some(p) = ico_path.to_str() {
                 res.set_icon(p);
             }
+            res.set_version_info(
+                winresource::VersionInfo::FILEVERSION,
+                resolved.version.numeric,
+            );
+            res.set_version_info(
+                winresource::VersionInfo::PRODUCTVERSION,
+                resolved.version.numeric,
+            );
+            res.set("FileVersion", &resolved.version.display);
+            res.set("ProductVersion", &resolved.version.display);
             res.set("ProductName", "CloudRig");
             res.set(
                 "FileDescription",
                 "CloudRig — Native Windows GCP & AWS Spot Cloud Gaming (Slint)",
             );
+            res.set_manifest(build_version::WINDOWS_MANIFEST);
             if let Err(e) = res.compile() {
-                println!("cargo:warning=winresource icon embed skipped: {e}");
+                if is_release {
+                    panic!("winresource resource compilation failed in release build: {e}");
+                }
+                println!("cargo:warning=winresource resource embed skipped: {e}");
             }
         }
     }

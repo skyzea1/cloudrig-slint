@@ -354,6 +354,313 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 	})
 }
 
+func TestBootstrapI386OrderingAndSunshineFailureGating(t *testing.T) {
+	script, err := BuildStartupScript(&config.Env{})
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+
+	// 1. Verify i386 architecture is added once without || true before apt-get update -y.
+	if strings.Contains(script, "dpkg --add-architecture i386 || true") {
+		t.Fatalf("expected dpkg --add-architecture i386 not to mask errors with || true")
+	}
+	if count := strings.Count(script, "dpkg --add-architecture i386"); count != 1 {
+		t.Fatalf("expected exactly 1 dpkg --add-architecture i386 call, got %d", count)
+	}
+	archIdx := strings.Index(script, "dpkg --add-architecture i386")
+	aptUpdateIdx := strings.Index(script, "apt-get update -y")
+	if archIdx == -1 || aptUpdateIdx == -1 || archIdx >= aptUpdateIdx {
+		t.Fatalf("expected dpkg --add-architecture i386 (idx %d) before apt-get update -y (idx %d)", archIdx, aptUpdateIdx)
+	}
+
+	// 2. Verify ERR trap and failure marker are installed after DEBIAN_FRONTEND=noninteractive.
+	debFrontendIdx := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	trapIdx := strings.Index(script, "trap on_bootstrap_error ERR")
+	if debFrontendIdx == -1 || trapIdx == -1 || trapIdx <= debFrontendIdx {
+		t.Fatalf("expected trap on_bootstrap_error ERR (idx %d) after export DEBIAN_FRONTEND=noninteractive (idx %d)", trapIdx, debFrontendIdx)
+	}
+	if !strings.Contains(script, `FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`) {
+		t.Fatalf("expected FAILED_FILE definition in bootstrap script")
+	}
+
+	// 3. Verify Sunshine download/install do not mask errors and Sunshine is verified before READY_FILE.
+	if strings.Contains(script, `sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true`) {
+		t.Fatalf("expected Sunshine download not to mask errors with || true")
+	}
+	if strings.Contains(script, `apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y`) {
+		t.Fatalf("expected Sunshine apt-get install not to mask errors with fallback")
+	}
+	readyIdx := strings.Index(script, `touch "$READY_FILE"`)
+	verifySunshineIdx := strings.LastIndex(script, `command -v sunshine >/dev/null 2>&1`)
+	verifyServiceIdx := strings.Index(script, `systemctl is-enabled cloudrig-sunshine.service`)
+	if readyIdx == -1 || verifySunshineIdx == -1 || verifyServiceIdx == -1 {
+		t.Fatalf("missing ready or sunshine verification commands (ready=%d, sunshine=%d, service=%d)", readyIdx, verifySunshineIdx, verifyServiceIdx)
+	}
+	if verifySunshineIdx >= readyIdx || verifyServiceIdx >= readyIdx {
+		t.Fatalf("expected sunshine (%d) and service (%d) verification before touch READY_FILE (%d)", verifySunshineIdx, verifyServiceIdx, readyIdx)
+	}
+
+	// 4. Behavioral bash tests for ERR trap, Sunshine failure gating, and optional steam-installer tolerance.
+	if runtime.GOOS == "windows" {
+		t.Skip("bash behavioral test runs on Unix")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	trapStart := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	trapEnd := strings.Index(script, "run_tailscale_up()")
+	if trapStart == -1 || trapEnd == -1 || trapStart >= trapEnd {
+		t.Fatalf("failed to extract ERR trap section")
+	}
+	trapSection := script[trapStart:trapEnd]
+
+	sunStart := strings.Index(script, `CURRENT_STEP="sunshine-install"`)
+	sunEnd := strings.Index(script, `CURRENT_STEP="sunshine-config"`)
+	if sunStart == -1 || sunEnd == -1 || sunStart >= sunEnd {
+		t.Fatalf("failed to extract sunshine-install section")
+	}
+	sunshineInstallSection := script[sunStart:sunEnd]
+
+	verifyStart := strings.Index(script, `CURRENT_STEP="verify-sunshine"`)
+	verifyEnd := strings.Index(script, `if [ "$NEED_REBOOT" -eq 1 ]; then`)
+	if verifyStart == -1 || verifyEnd == -1 || verifyStart >= verifyEnd {
+		t.Fatalf("failed to extract verify-sunshine section")
+	}
+	verifySection := script[verifyStart:verifyEnd]
+
+	writeStub := func(t *testing.T, dir, name, body string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+	}
+
+	t.Run("sunshine download failure triggers ERR trap and writes failed marker", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "curl", "exit 22")
+		writeStub(t, binDir, "apt-get", "exit 0")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyReady, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n" +
+			"echo SHOULD_NOT_REACH\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on curl failure, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+			t.Fatalf("script continued past failed Sunshine download:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22") {
+			t.Fatalf("expected failure log with step and exit code, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected READY_FILE to be removed, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(legacyReady); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected legacy ready file to be removed, stat err = %v", statErr)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		failedText := string(failedBytes)
+		if !strings.Contains(failedText, "step=sunshine-install") || !strings.Contains(failedText, "exit_code=22") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", failedText)
+		}
+	})
+
+	t.Run("sunshine sha256 mismatch removes deb and triggers ERR trap", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		writeStub(t, binDir, "curl", "printf 'tampered-bytes' > "+shellSingleQuote(sunDeb))
+		writeStub(t, binDir, "sha256sum", "exit 1")
+		writeStub(t, binDir, "apt-get", "exit 0")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n" +
+			"echo SHOULD_NOT_REACH\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on sha256 mismatch, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+			t.Fatalf("script continued past SHA-256 verification failure:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=1") {
+			t.Fatalf("expected failure log with step=sunshine-install exit_code=1, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(sunDeb); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected unverified sunshine.deb to be removed, stat err = %v", statErr)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		if !strings.Contains(string(failedBytes), "step=sunshine-install") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", string(failedBytes))
+		}
+	})
+
+	t.Run("sunshine apt-get install failure triggers ERR trap", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		writeStub(t, binDir, "curl", "printf 'deb-bytes' > "+shellSingleQuote(sunDeb))
+		writeStub(t, binDir, "sha256sum", "exit 0")
+		writeStub(t, binDir, "apt-get", "exit 100")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on apt-get failure, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=100") {
+			t.Fatalf("expected failure log with exit_code=100, got:\n%s", out)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		if !strings.Contains(string(failedBytes), "exit_code=100") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", string(failedBytes))
+		}
+	})
+
+	t.Run("disabled sunshine service fails before writing ready marker", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "sunshine", "exit 0")
+		writeStub(t, binDir, "systemctl", "exit 1")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(verifySection, "/var/run/cloudrig-ready", legacyReady) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit when cloudrig-sunshine.service is not enabled, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "[cloudrig] Bootstrap complete") {
+			t.Fatalf("must not log Bootstrap complete when sunshine service is disabled:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=verify-sunshine") {
+			t.Fatalf("expected verify-sunshine failure log, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected READY_FILE not to exist, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(failedFile); statErr != nil {
+			t.Errorf("expected FAILED_FILE to exist, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("optional steam-installer failure does not trip ERR trap and stale failed file is cleared", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "sunshine", "exit 0")
+		writeStub(t, binDir, "systemctl", "exit 0")
+		writeStub(t, binDir, "debconf-set-selections", "exit 1")
+		writeStub(t, binDir, "apt-get", "exit 1")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+		if err := os.WriteFile(failedFile, []byte("stale failure\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		steamStart := strings.Index(script, `CURRENT_STEP="steam"`)
+		steamEnd := strings.Index(script, `CURRENT_STEP="watchdog"`)
+		if steamStart == -1 || steamEnd == -1 || steamStart >= steamEnd {
+			t.Fatalf("failed to extract steam section")
+		}
+		steamSection := script[steamStart:steamEnd]
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			steamSection + "\n" +
+			strings.ReplaceAll(verifySection, "/var/run/cloudrig-ready", legacyReady) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected clean exit 0 when optional steam-installer fails, got %v\noutput:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap complete") {
+			t.Fatalf("expected Bootstrap complete log, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); statErr != nil {
+			t.Errorf("expected READY_FILE to exist, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(failedFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected stale FAILED_FILE to be removed, stat err = %v", statErr)
+		}
+	})
+}
+
 type captureTransport struct {
 	reqs []*http.Request
 	resp func(*http.Request) *http.Response
@@ -2440,7 +2747,7 @@ func TestZonalURLRejectsEmptyZone(t *testing.T) {
 	if _, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", "cloudrig-box"); err == nil {
 		t.Fatalf("expected error from computeURL with empty zone")
 	}
-	if _, err := c.EnsureGamesDisk(context.Background(), "cloudrig-box", 100, "pd-balanced"); err == nil {
+	if _, err := c.EnsureGamesDisk(context.Background(), "cloudrig-box", 100, "pd-balanced", "linux"); err == nil {
 		t.Fatalf("expected EnsureGamesDisk to reject empty zone")
 	}
 	if hits != 0 {
@@ -2817,7 +3124,7 @@ func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
 	if err != nil || st.Exists || st.Status != "NOT_FOUND" {
 		t.Fatalf("GetStatus on 404: st=%+v err=%v", st, err)
 	}
-	if _, err := c.EnsureGamesDisk(ctx, "box", 100, "pd-balanced"); err != nil || !createdDisk {
+	if _, err := c.EnsureGamesDisk(ctx, "box", 100, "pd-balanced", "linux"); err != nil || !createdDisk {
 		t.Fatalf("EnsureGamesDisk on 404: err=%v createdDisk=%v", err, createdDisk)
 	}
 	if _, err := c.EnsureDailyStopSchedule(ctx, "box", "0 4 * * *", "UTC"); err != nil || !createdPolicy {
@@ -3709,6 +4016,345 @@ func TestBuildWindowsBootTaskScriptReadyAwareAndAWSResume(t *testing.T) {
 	if !strings.Contains(customBoot, "watchdog.json") {
 		t.Fatalf("expected custom-image BuildWindowsBootScript to refresh watchdog.json")
 	}
+}
+
+func TestAggregatedLookupPaginationAndDisambiguation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("match on second nextPageToken page resolves GetStatus and ResizeDisk without zonal GET", func(t *testing.T) {
+		var instPages, diskPages, zonalGETs int
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/instances":
+				instPages++
+				if r.URL.Query().Get("filter") != `name="rig-page2"` {
+					t.Errorf("unexpected instance filter: %q", r.URL.Query().Get("filter"))
+				}
+				switch r.URL.Query().Get("pageToken") {
+				case "":
+					// Page 1 has a regions/ scope and a non-matching name (defensive check) plus nextPageToken.
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"regions/us-central1": map[string]any{
+								"instances": []map[string]any{{"name": "rig-page2", "status": "RUNNING"}},
+							},
+							"zones/us-central1-a": map[string]any{
+								"instances": []map[string]any{{"name": "rig-page2-other", "status": "RUNNING"}},
+							},
+						},
+						"nextPageToken": "inst-p2",
+					})
+				case "inst-p2":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"zones/asia-southeast1-b": map[string]any{
+								"instances": []map[string]any{{
+									"name":        "rig-page2",
+									"status":      "RUNNING",
+									"machineType": "zones/asia-southeast1-b/machineTypes/g2-standard-4",
+								}},
+							},
+						},
+					})
+				default:
+					http.Error(w, "unexpected token", http.StatusBadRequest)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/aggregated/disks":
+				diskPages++
+				if r.URL.Query().Get("filter") != `name="rig-page2-games"` {
+					t.Errorf("unexpected disk filter: %q", r.URL.Query().Get("filter"))
+				}
+				switch r.URL.Query().Get("pageToken") {
+				case "":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"regions/asia-southeast1": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "500"}},
+							},
+							"zones/us-central1-a": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games-other", "sizeGb": "500"}},
+							},
+						},
+						"nextPageToken": "disk-p2",
+					})
+				case "disk-p2":
+					writeJSON(w, http.StatusOK, map[string]any{
+						"items": map[string]any{
+							"zones/asia-southeast1-c": map[string]any{
+								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "150"}},
+							},
+						},
+					})
+				default:
+					http.Error(w, "unexpected token", http.StatusBadRequest)
+				}
+			case r.Method == http.MethodGet && (strings.Contains(r.URL.Path, "/instances/") || strings.Contains(r.URL.Path, "/disks/")):
+				zonalGETs++
+				http.Error(w, "unexpected zonal GET", http.StatusInternalServerError)
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/disks/rig-page2-games/resize":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-c/operations/op-resize":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+
+		c.Zone = ""
+		c.Region = ""
+		st, err := c.GetStatus(ctx, "rig-page2")
+		if err != nil {
+			t.Fatalf("GetStatus page2: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-b" || st.MachineType != "g2-standard-4" || c.Zone != "asia-southeast1-b" {
+			t.Fatalf("unexpected GetStatus page2 result: st=%+v c.Zone=%q", st, c.Zone)
+		}
+		if instPages != 2 || zonalGETs != 0 {
+			t.Fatalf("expected 2 instance pages and 0 zonal GETs, got pages=%d zonal=%d", instPages, zonalGETs)
+		}
+
+		c.Zone = ""
+		if err := c.ResizeDisk(ctx, "rig-page2-games", 250); err != nil {
+			t.Fatalf("ResizeDisk page2: %v", err)
+		}
+		if c.Zone != "asia-southeast1-c" || diskPages != 2 || zonalGETs != 0 {
+			t.Fatalf("ResizeDisk page2: zone=%q diskPages=%d zonalGETs=%d", c.Zone, diskPages, zonalGETs)
+		}
+	})
+
+	t.Run("duplicate matches across pages respect regional preference and return ambiguity error", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/projects/test-proj/aggregated/instances" {
+				http.Error(w, "unexpected: "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/us-central1-a": map[string]any{
+							"instances": []map[string]any{{"name": "dup-paged", "status": "TERMINATED"}},
+						},
+					},
+					"nextPageToken": "p2",
+				})
+			case "p2":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-b": map[string]any{
+							"instances": []map[string]any{{"name": "dup-paged", "status": "RUNNING"}},
+						},
+					},
+				})
+			default:
+				http.Error(w, "unexpected token", http.StatusBadRequest)
+			}
+		})
+
+		// Regional preference selects page 2 match and reuses its RUNNING status.
+		c.Zone = ""
+		c.Region = "asia-southeast1"
+		st, err := c.GetStatus(ctx, "dup-paged")
+		if err != nil {
+			t.Fatalf("GetStatus regional preference across pages: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-b" || st.Status != "RUNNING" || c.Zone != "asia-southeast1-b" {
+			t.Fatalf("expected asia-southeast1-b RUNNING, got st=%+v c.Zone=%q", st, c.Zone)
+		}
+
+		// Without region, duplicate across pages returns ambiguity error listing both zones.
+		c.Zone = ""
+		c.Region = ""
+		if _, err := c.GetStatus(ctx, "dup-paged"); err == nil {
+			t.Fatalf("expected ambiguity error across pages")
+		} else if !strings.Contains(err.Error(), "asia-southeast1-b") || !strings.Contains(err.Error(), "us-central1-a") {
+			t.Fatalf("ambiguity error missing both zones: %v", err)
+		}
+	})
+
+	t.Run("pagination loop is bounded on repeating or endless nextPageToken", func(t *testing.T) {
+		var endlessCalls int
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			endlessCalls++
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items":         map[string]any{},
+				"nextPageToken": fmt.Sprintf("tok-%d", endlessCalls),
+			})
+		})
+		c.Zone = ""
+		st, err := c.GetStatus(ctx, "never-found")
+		if err != nil {
+			t.Fatalf("GetStatus endless pagination error: %v", err)
+		}
+		if st.Exists || st.Status != "NOT_FOUND" {
+			t.Fatalf("expected NOT_FOUND, got %+v", st)
+		}
+		if endlessCalls != maxAggregatedLookupPages {
+			t.Fatalf("expected pagination capped at %d pages, got %d", maxAggregatedLookupPages, endlessCalls)
+		}
+
+		var repeatCalls int
+		c2, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			repeatCalls++
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items":         map[string]any{},
+				"nextPageToken": "same-token",
+			})
+		})
+		c2.Zone = ""
+		if _, err := c2.GetStatus(ctx, "never-found"); err != nil {
+			t.Fatalf("GetStatus repeating token error: %v", err)
+		}
+		if repeatCalls != 2 {
+			t.Fatalf("expected repeating token to stop after 2 requests, got %d", repeatCalls)
+		}
+	})
+}
+
+func assertWindowsDiskSetupScript(t *testing.T, name, script string) {
+	t.Helper()
+	required := []string{
+		`Get-Disk | Where-Object { $_.Number -gt 0 }`,
+		`Set-Disk -Number $_.Number -IsOffline $false`,
+		`Set-Disk -Number $_.Number -IsReadOnly $false`,
+		`Update-HostStorageCache`,
+		`[System.IO.FileStream]::new("\\.\PhysicalDrive$diskNum"`,
+		`New-Object byte[] 2048`,
+		`$buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF`,
+		`C:\cloudrig-disk.log`,
+		`Resize-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction Stop`,
+	}
+	for _, want := range required {
+		if !strings.Contains(script, want) {
+			t.Errorf("%s missing expected disk setup snippet %q", name, want)
+		}
+	}
+	if strings.Contains(script, "Resize-Partition") && strings.Contains(script, "-Size $max -ErrorAction SilentlyContinue") {
+		t.Errorf("%s must not swallow Resize-Partition errors with -ErrorAction SilentlyContinue", name)
+	}
+
+	ext4Idx := strings.Index(script, `$buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF`)
+	initIdx := strings.Index(script, `Initialize-Disk`)
+	if ext4Idx == -1 || initIdx == -1 || ext4Idx >= initIdx {
+		t.Errorf("%s must check ext4 magic bytes (idx %d) before Initialize-Disk (idx %d)", name, ext4Idx, initIdx)
+	}
+	cacheIdx := strings.Index(script, `Update-HostStorageCache`)
+	sizeIdx := strings.Index(script, `Get-PartitionSupportedSize`)
+	if cacheIdx == -1 || sizeIdx == -1 || cacheIdx >= sizeIdx {
+		t.Errorf("%s must call Update-HostStorageCache (idx %d) before Get-PartitionSupportedSize (idx %d)", name, cacheIdx, sizeIdx)
+	}
+}
+
+func TestBuildWindowsBootScriptDiskSetup(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+		},
+	}
+	script := BuildWindowsBootScript(env)
+	assertWindowsDiskSetupScript(t, "BuildWindowsBootScript", script)
+}
+
+func TestBuildWindowsBootstrapScriptDiskSetup(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "StrongPass123!",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	assertWindowsDiskSetupScript(t, "BuildWindowsBootstrapScript", script)
+	if !strings.Contains(script, `resize failed: $($_.Exception.Message)`) {
+		t.Errorf("BuildWindowsBootstrapScript must log Resize-Partition failures with error message to C:\\cloudrig-disk.log")
+	}
+}
+
+func TestCreateInstanceWindowsCustomImageDiskWiring(t *testing.T) {
+	var (
+		diskCreatePayload     map[string]any
+		instanceCreatePayload map[string]any
+	)
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/aggregated/disks"):
+			return jsonResponse(http.StatusOK, `{"items":{}}`), nil
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/zones"):
+			return jsonResponse(http.StatusOK, `{"items":[{"name":"us-central1-a","status":"UP"}]}`), nil
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/aggregated/machineTypes"):
+			return jsonResponse(http.StatusOK, `{"items":{"zones/us-central1-a":{"machineTypes":[{"name":"g2-standard-4"}]}}}`), nil
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/win-rig-games"):
+			return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"message":"not found"}}`), nil
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/zones/us-central1-a/disks"):
+			if err := json.NewDecoder(req.Body).Decode(&diskCreatePayload); err != nil {
+				t.Errorf("decode disk create payload: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-disk","status":"DONE"}`), nil
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/zones/us-central1-a/instances"):
+			if err := json.NewDecoder(req.Body).Decode(&instanceCreatePayload); err != nil {
+				t.Errorf("decode instance create payload: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-inst","status":"DONE"}`), nil
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/operations/"):
+			return jsonResponse(http.StatusOK, `{"name":"op","status":"DONE"}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"message":"unexpected `+req.Method+` `+req.URL.Path+`"}}`), nil
+		}
+	})
+
+	env := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":         "windows",
+			"GCP_CUSTOM_IMAGE":   "my-win11-baked",
+			"GCP_INSTANCE_NAME":  "win-rig",
+			"GCP_MACHINE_TYPE":   "g2-standard-4",
+			"GCP_GPU_TYPE":       "nvidia-l4",
+			"GCP_DISK_GB":        "60",
+			"GCP_GAMES_DISK_GB":  "150",
+			"GCP_DISK_TYPE":      "pd-balanced",
+			"GCP_NETWORK_TIER":   "STANDARD",
+			"GCP_SPOT":           "1",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-win",
+			"TAILSCALE_HOSTNAME": "win-rig",
+			"SUNSHINE_PASS":      "StrongPass123!",
+			"WIN_PASSWORD":       "StrongWinPass123!",
+		},
+	}
+
+	if err := c.CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance failed: %v", err)
+	}
+
+	if diskCreatePayload == nil {
+		t.Fatalf("expected games disk creation request")
+	}
+	labels, ok := diskCreatePayload["labels"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected labels object on created disk, got %T %#v", diskCreatePayload["labels"], diskCreatePayload["labels"])
+	}
+	if labels["os-mode"] != "windows" {
+		t.Fatalf("created games disk labels[os-mode] = %v, want %q", labels["os-mode"], "windows")
+	}
+
+	if instanceCreatePayload == nil {
+		t.Fatalf("expected instance creation request")
+	}
+	meta, _ := instanceCreatePayload["metadata"].(map[string]any)
+	items, _ := meta["items"].([]any)
+	wantBoot := BuildWindowsBootScript(env)
+	var gotWinScript string
+	for _, raw := range items {
+		it, _ := raw.(map[string]any)
+		if it["key"] == "windows-startup-script-ps1" {
+			gotWinScript, _ = it["value"].(string)
+		}
+	}
+	if gotWinScript != wantBoot {
+		t.Fatalf("windows-startup-script-ps1 metadata did not match BuildWindowsBootScript")
+	}
+	assertWindowsDiskSetupScript(t, "CreateInstance(custom Windows image)", gotWinScript)
 }
 
 func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {

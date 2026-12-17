@@ -28,10 +28,12 @@ Use this procedure when upgrading/downgrading your GPU (e.g., `NVIDIA T4` → `N
    - Click **Save Machine Settings**.
 3. **Create the new VM:**
    - Return to **Home** and click **Create / Build Box** (or run `cloudrig gcp create`).
-   - `EnsureGamesDisk` detects the existing `<GCP_INSTANCE_NAME>-games` disk (`HTTP 200`) and automatically re-attaches it (`deviceName: cloudrig-games`, `autoDelete: false`) without formatting it.
+   - `EnsureGamesDisk` detects the existing `<GCP_INSTANCE_NAME>-games` disk (`HTTP 200`), verifies its GCP `os-mode` label matches the target `VM_OS_MODE`, and automatically re-attaches it (`deviceName: cloudrig-games`, `autoDelete: false`) without formatting it.
    - On Linux, `lib/bootstrap.sh` detects the existing `ext4` filesystem via `blkid` and mounts it directly at `/home/gamer/Games`. On Windows, the existing NTFS partition is preserved and mounted automatically.
 
-> **Note on Linux ↔ Windows transitions:** Linux formats the persistent games disk as `ext4`, whereas Windows uses `NTFS`. If you switch OS families, back up saves or use a separate disk/snapshot rather than reusing an `ext4` disk directly on Windows.
+> **Protection on Linux ↔ Windows transitions:** Linux formats the persistent games disk directly as `ext4` (without a partition table), whereas Windows uses GPT + `NTFS`. CloudRig enforces two layers of protection against accidental cross-OS wipes:
+> 1. **Control-plane `os-mode` label guard (`EnsureGamesDisk`):** Newly created games disks are labeled `os-mode=linux` or `os-mode=windows`. If you switch `VM_OS_MODE` and try to attach an existing disk with a conflicting `os-mode` label, `cloudrig gcp create` aborts before resizing or creating the VM and prompts you to snapshot/delete the disk or switch `VM_OS_MODE` back.
+> 2. **Guest-side Windows `ext4` & raw-header guard:** Legacy disks created before `os-mode` labeling are still allowed to attach, and before Windows initializes any `RAW` secondary disk it reads the first 2048 bytes of `\\.\PhysicalDrive<N>`. If an `ext4` superblock signature (`0x53 0xEF` at offset `0x438`) or any non-zero bytes are present, Windows refuses to initialize or format the disk and logs a warning to `C:\cloudrig-disk.log`.
 
 ---
 
@@ -92,7 +94,7 @@ After GCP increases the underlying block device size, the guest OS filesystem mu
 
 - **Automatic on next boot / rebuild:**
   - **Linux (`lib/bootstrap.sh`):** Automatically runs `resize2fs "$GAMES_DEV"` after mounting `/home/gamer/Games`.
-  - **Windows (`BuildWindowsBootstrapScript`):** Automatically runs `Resize-Partition` on secondary Basic partitions when unallocated space is detected.
+  - **Windows (fresh installs via `BuildWindowsBootstrapScript` and custom images via `BuildWindowsBootScript`):** On every boot (executed via the `CloudRigBoot` scheduled task), the shared disk setup helper brings offline secondary disks online, clears read-only flags, runs `Update-HostStorageCache`, and expands secondary Basic NTFS partitions with `Resize-Partition`. Any disk warnings or resize errors are logged to `C:\cloudrig-disk.log`.
 - **Immediate expansion on an already-running VM (without rebooting):**
   - **Linux (over `cloudrig ssh`):**
     ```bash

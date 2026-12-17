@@ -34,8 +34,18 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "gcp name and zone",
 			args: []string{"--name", "cloudrig-dev-l4", "--zone", "asia-southeast1-b"},
 			want: targetFlags{
-				Name: "cloudrig-dev-l4",
-				Zone: "asia-southeast1-b",
+				Name:    "cloudrig-dev-l4",
+				Zone:    "asia-southeast1-b",
+				HasZone: true,
+			},
+		},
+		{
+			name: "gcp zone any normalizes to empty with HasZone",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "Any"},
+			want: targetFlags{
+				Name:    "cloudrig-dev-l4",
+				Zone:    "",
+				HasZone: true,
 			},
 		},
 		{
@@ -44,6 +54,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:      "cloudrig-dev-l4",
 				Zone:      "us-central1-a",
+				HasZone:   true,
 				ImageName: "win11-baked",
 			},
 		},
@@ -51,17 +62,36 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "aws instance id and include disks",
 			args: []string{"--include-disks", "--instance-id", "i-0123456789abcdef0"},
 			want: targetFlags{
-				InstanceID: "i-0123456789abcdef0",
-				IncludeAll: true,
+				InstanceID:    "i-0123456789abcdef0",
+				HasInstanceID: true,
+				IncludeAll:    true,
+			},
+		},
+		{
+			name: "aws instance-id equals syntax",
+			args: []string{"--instance-id=i-0123456789abcdef0"},
+			want: targetFlags{
+				InstanceID:    "i-0123456789abcdef0",
+				HasInstanceID: true,
+			},
+		},
+		{
+			name: "aws missing instance-id value",
+			args: []string{"--instance-id"},
+			want: targetFlags{
+				HasInstanceID:     true,
+				MissingInstanceID: true,
 			},
 		},
 		{
 			name: "trims surrounding whitespace",
 			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-abc  "},
 			want: targetFlags{
-				Name:       "vm-2",
-				Zone:       "asia-east1-a",
-				InstanceID: "i-abc",
+				Name:          "vm-2",
+				Zone:          "asia-east1-a",
+				HasZone:       true,
+				InstanceID:    "i-abc",
+				HasInstanceID: true,
 			},
 		},
 	}
@@ -71,6 +101,79 @@ func TestParseTargetFlags(t *testing.T) {
 			got := parseTargetFlags(tc.args)
 			if got != tc.want {
 				t.Fatalf("parseTargetFlags(%v) = %+v, want %+v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderBootstrapStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		bs          *stream.BootstrapStatus
+		sourceLabel string
+		jsonMode    bool
+		wantHeader  string
+	}{
+		{
+			name:       "installing plain",
+			bs:         &stream.BootstrapStatus{Host: "100.64.0.1", Lines: []string{"step 1"}},
+			wantHeader: "Bootstrap status (100.64.0.1): INSTALLING",
+		},
+		{
+			name:        "installing with GCP source suffix",
+			bs:          &stream.BootstrapStatus{Host: "34.1.2.3", Lines: []string{"booting"}},
+			sourceLabel: "GCP Serial Console",
+			wantHeader:  "Bootstrap status (34.1.2.3): INSTALLING (GCP Serial Console)",
+		},
+		{
+			name:        "ready omits source suffix",
+			bs:          &stream.BootstrapStatus{Host: "34.1.2.3", Ready: true, Lines: []string{"done"}},
+			sourceLabel: "AWS EC2 Console",
+			wantHeader:  "Bootstrap status (34.1.2.3): READY",
+		},
+		{
+			name:        "failed takes precedence over ready with suffix",
+			bs:          &stream.BootstrapStatus{Host: "i-123", Ready: true, Failed: true, Lines: []string{"err"}},
+			sourceLabel: "AWS EC2 Console",
+			wantHeader:  "Bootstrap status (i-123): FAILED (AWS EC2 Console)",
+		},
+		{
+			name:       "failed on ssh fallback",
+			bs:         &stream.BootstrapStatus{Host: "100.64.0.1", Failed: true, Lines: []string{"boom"}},
+			wantHeader: "Bootstrap status (100.64.0.1): FAILED",
+		},
+		{
+			name:     "json mode",
+			bs:       &stream.BootstrapStatus{Host: "100.64.0.1", Ready: false, Failed: true, Lines: []string{"boom"}},
+			jsonMode: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: tc.jsonMode}
+			if rc := renderBootstrapStatus(out, tc.bs, tc.sourceLabel); rc != 0 {
+				t.Fatalf("renderBootstrapStatus() rc = %d, want 0", rc)
+			}
+			if tc.jsonMode {
+				var decoded stream.BootstrapStatus
+				if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+					t.Fatalf("unmarshal JSON: %v", err)
+				}
+				if decoded.Host != tc.bs.Host || decoded.Failed != tc.bs.Failed || decoded.Ready != tc.bs.Ready {
+					t.Fatalf("decoded = %+v, want %+v", decoded, *tc.bs)
+				}
+				return
+			}
+			got := stdout.String()
+			if !strings.HasPrefix(got, tc.wantHeader+"\n") {
+				t.Fatalf("stdout = %q, want prefix %q", got, tc.wantHeader)
+			}
+			for _, line := range tc.bs.Lines {
+				if !strings.Contains(got, line+"\n") {
+					t.Fatalf("stdout %q missing line %q", got, line)
+				}
 			}
 		})
 	}
@@ -120,6 +223,125 @@ func TestResolveLaunchDisplay(t *testing.T) {
 			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
 		}
 	})
+}
+
+func TestLaunchMoonlightForEnvSanitization(t *testing.T) {
+	cases := []struct {
+		name        string
+		values      map[string]string
+		waitForExit bool
+		wantOpts    stream.LaunchOptions
+	}{
+		{
+			name: "valid settings trimmed and forwarded",
+			values: map[string]string{
+				"GAME_RES":          "2560x1440",
+				"GAME_FPS":          "120",
+				"GAME_BITRATE_KBPS": " 50000 ",
+				"GAME_DISPLAY_MODE": " borderless ",
+				"GAME_VIDEO_CODEC":  " HEVC ",
+				"GAME_PERF_OVERLAY": "1",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "2560x1440",
+				FPS:         120,
+				BitrateKbps: 50000,
+				DisplayMode: "borderless",
+				VideoCodec:  "HEVC",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "bitrate above max falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "150001",
+				"GAME_DISPLAY_MODE": "  windowed  ",
+				"GAME_VIDEO_CODEC":  "  AV1  ",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "windowed",
+				VideoCodec:  "AV1",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+		{
+			name: "bitrate below min or malformed falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "499",
+				"GAME_DISPLAY_MODE": "\tfullscreen\t",
+				"GAME_VIDEO_CODEC":  "\tauto\t",
+				"GAME_PERF_OVERLAY": "true",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "fullscreen",
+				VideoCodec:  "auto",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "malformed bitrate string falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "not-a-number",
+				"GAME_DISPLAY_MODE": "borderless",
+				"GAME_VIDEO_CODEC":  "H.264",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "borderless",
+				VideoCodec:  "H.264",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got stream.LaunchOptions
+			deps := cliDeps{
+				LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+					got = opts
+					return nil
+				},
+			}
+
+			env := &config.Env{Values: tc.values}
+			if err := launchMoonlightForEnv(context.Background(), env, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
+				t.Fatalf("launchMoonlightForEnv failed: %v", err)
+			}
+			if got != tc.wantOpts {
+				t.Fatalf("launchMoonlightForEnv passed %+v, want %+v", got, tc.wantOpts)
+			}
+		})
+	}
 }
 
 func TestBuildFallbackGCPQuotaReport(t *testing.T) {
