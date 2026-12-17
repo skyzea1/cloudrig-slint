@@ -1135,6 +1135,12 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
     None
 }
 
+struct WingetInstallSpec {
+    winget_id: String,
+    tool_name: String,
+    force_reinstall: bool,
+}
+
 fn build_winget_install_args(winget_id: &str, force_reinstall: bool) -> Vec<&str> {
     let mut args: Vec<&str> = vec![
         "install",
@@ -1156,73 +1162,114 @@ pub fn run_winget_install(
     winget_id: String,
     tool_name: String,
     force_reinstall: bool,
-) {
+) -> Arc<ActiveProcess> {
     let args = build_winget_install_args(&winget_id, force_reinstall);
     let mut cmd = Command::new("winget");
     cmd.args(&args);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    run_winget_install_with_command(tx, action_id, cmd, winget_id, tool_name, force_reinstall);
+    run_winget_install_with_command(
+        tx,
+        action_id,
+        cmd,
+        WingetInstallSpec {
+            winget_id,
+            tool_name,
+            force_reinstall,
+        },
+        configured_action_timeout(),
+    )
 }
 
 fn run_winget_install_with_command(
     tx: Sender<BackendEvent>,
     action_id: u64,
-    mut cmd: Command,
-    winget_id: String,
-    tool_name: String,
-    force_reinstall: bool,
-) {
+    cmd: Command,
+    spec: WingetInstallSpec,
+    timeout: Duration,
+) -> Arc<ActiveProcess> {
+    let proc_handle = ActiveProcess::new();
+    let worker_handle = Arc::clone(&proc_handle);
     thread::spawn(move || {
-        let verb = if force_reinstall {
-            "Reinstalling"
-        } else {
-            "Installing"
-        };
-        let _ = tx.send(BackendEvent::LogLine(format!(
-            "[INFO] {verb} {tool_name} via winget ({winget_id})..."
-        )));
-        let _ = tx.send(BackendEvent::DepInstallProgress {
-            tool_name: tool_name.clone(),
-            percent: 5,
-            stage: format!("{verb} {tool_name} via winget..."),
+        run_winget_install_command_blocking(tx, action_id, cmd, spec, timeout, worker_handle);
+    });
+    proc_handle
+}
+
+fn run_winget_install_command_blocking(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
+    spec: WingetInstallSpec,
+    timeout: Duration,
+    worker_handle: Arc<ActiveProcess>,
+) {
+    let WingetInstallSpec {
+        winget_id,
+        tool_name,
+        force_reinstall,
+    } = spec;
+
+    if worker_handle.is_cancelled() {
+        let _ = tx.send(BackendEvent::ActionFinished {
+            action_id,
+            ok: false,
+            cancelled: true,
+            message: format!("Cancelled {tool_name} installation."),
+            error_hint: None,
+            error_recovery: None,
         });
+        return;
+    }
 
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let verb = if force_reinstall {
+        "Reinstalling"
+    } else {
+        "Installing"
+    };
+    let _ = tx.send(BackendEvent::LogLine(format!(
+        "[INFO] {verb} {tool_name} via winget ({winget_id})..."
+    )));
+    let _ = tx.send(BackendEvent::DepInstallProgress {
+        action_id,
+        tool_name: tool_name.clone(),
+        percent: 5,
+        stage: format!("{verb} {tool_name} via winget..."),
+    });
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: format!("Could not run winget: {e}"),
-                    error_hint: Some(
-                        "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
-                            .to_string(),
-                    ),
-                    error_recovery: None,
-                });
-                return;
-            }
-        };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        // Drain stderr on a helper thread so child never deadlocks
-        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-            thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = err_pipe.read_to_string(&mut buf);
-                buf
-            })
-        });
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!("Could not run winget: {e}"),
+                error_hint: Some(
+                    "Make sure Windows App Installer (winget) is installed from the Microsoft Store."
+                        .to_string(),
+                ),
+                error_recovery: None,
+            });
+            return;
+        }
+    };
 
-        let mut last_pct: u8 = 5;
-        let mut last_stage = String::new();
-        let mut logged_lines: Vec<String> = Vec::new();
-        let mut skipped_already_installed = false;
+    worker_handle.set_pid(child.id());
 
-        if let Some(mut out_pipe) = child.stdout.take() {
+    // Drain stdout and stderr concurrently on dedicated helper threads so
+    // large output on either pipe can never deadlock on OS pipe buffers.
+    let stdout_tx = tx.clone();
+    let stdout_tool_name = tool_name.clone();
+    let stdout_cancel = Arc::clone(&worker_handle);
+    let stdout_handle = child.stdout.take().map(|mut out_pipe| {
+        thread::spawn(move || {
+            let mut last_pct: u8 = 5;
+            let mut last_stage = String::new();
+            let mut logged_lines: Vec<String> = Vec::new();
+            let mut skipped_already_installed = false;
             let mut chunk = [0u8; 1024];
             let mut pending = String::new();
             loop {
@@ -1247,22 +1294,27 @@ fn run_winget_install_with_command(
                                 skipped_already_installed = true;
                             }
                             if let Some((pct, stage)) =
-                                parse_winget_progress(&clean, last_pct, &tool_name)
+                                parse_winget_progress(&clean, last_pct, &stdout_tool_name)
                             {
                                 if pct > last_pct || stage != last_stage {
                                     last_pct = pct;
                                     last_stage = stage.clone();
-                                    let _ = tx.send(BackendEvent::DepInstallProgress {
-                                        tool_name: tool_name.clone(),
-                                        percent: pct,
-                                        stage,
-                                    });
+                                    if !stdout_cancel.is_cancelled() {
+                                        let _ = stdout_tx.send(BackendEvent::DepInstallProgress {
+                                            action_id,
+                                            tool_name: stdout_tool_name.clone(),
+                                            percent: pct,
+                                            stage,
+                                        });
+                                    }
                                 }
                             } else if logged_lines.len() < 30
                                 && logged_lines.last().map(|s| s.as_str()) != Some(clean.as_str())
                             {
                                 logged_lines.push(clean.clone());
-                                let _ = tx.send(BackendEvent::LogLine(clean));
+                                if !stdout_cancel.is_cancelled() {
+                                    let _ = stdout_tx.send(BackendEvent::LogLine(clean));
+                                }
                             }
                         }
                     }
@@ -1272,18 +1324,83 @@ fn run_winget_install_with_command(
             let tail = strip_ansi_codes(&pending).trim().to_string();
             if !tail.is_empty() {
                 logged_lines.push(tail.clone());
-                let _ = tx.send(BackendEvent::LogLine(tail));
+                if !stdout_cancel.is_cancelled() {
+                    let _ = stdout_tx.send(BackendEvent::LogLine(tail));
+                }
             }
+            (logged_lines, skipped_already_installed)
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err_pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let force_flag = if force_reinstall { " --force" } else { "" };
+
+    match wait_child_with_timeout(&mut child, timeout, Some(&worker_handle)) {
+        WaitOutcome::Cancelled => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: true,
+                message: format!("Cancelled {tool_name} installation."),
+                error_hint: None,
+                error_recovery: None,
+            });
         }
+        WaitOutcome::TimedOut => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: false,
+                message: format!(
+                    "winget install for {tool_name} timed out after {}.",
+                    format_timeout(timeout)
+                ),
+                error_hint: Some(format!(
+                    "winget install exceeded the {} timeout and was terminated. Try running `winget install -e --id {winget_id}{force_flag}` in Windows Terminal (as Administrator if prompted).",
+                    format_timeout(timeout)
+                )),
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::WaitError(e) => {
+            let _ = tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: false,
+                cancelled: worker_handle.is_cancelled(),
+                message: format!("winget process wait error for {tool_name}: {e}"),
+                error_hint: None,
+                error_recovery: None,
+            });
+        }
+        WaitOutcome::Exited(st) => {
+            if worker_handle.is_cancelled() {
+                let _ = tx.send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: true,
+                    message: format!("Cancelled {tool_name} installation."),
+                    error_hint: None,
+                    error_recovery: None,
+                });
+                return;
+            }
+            let (logged_lines, skipped_already_installed) = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
 
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let status = child.wait();
-
-        match status {
-            Ok(st) if st.success() && !skipped_already_installed => {
+            if st.success() && !skipped_already_installed {
                 let _ = tx.send(BackendEvent::DepInstallProgress {
+                    action_id,
                     tool_name: tool_name.clone(),
                     percent: 100,
                     stage: format!("Installed {tool_name}."),
@@ -1296,8 +1413,7 @@ fn run_winget_install_with_command(
                     error_hint: None,
                     error_recovery: None,
                 });
-            }
-            Ok(st) if st.success() && skipped_already_installed => {
+            } else if st.success() && skipped_already_installed {
                 let _ = tx.send(BackendEvent::ActionFinished {
                     action_id,
                     ok: true,
@@ -1308,8 +1424,7 @@ fn run_winget_install_with_command(
                     error_hint: None,
                     error_recovery: None,
                 });
-            }
-            Ok(st) => {
+            } else {
                 let err_clean = strip_ansi_codes(&stderr_text).trim().to_string();
                 let detail = if !err_clean.is_empty() {
                     err_clean
@@ -1319,7 +1434,6 @@ fn run_winget_install_with_command(
                         .cloned()
                         .unwrap_or_else(|| format!("exit code {}", st.code().unwrap_or(-1)))
                 };
-                let force_flag = if force_reinstall { " --force" } else { "" };
                 let _ = tx.send(BackendEvent::ActionFinished {
                     action_id,
                     ok: false,
@@ -1331,18 +1445,8 @@ fn run_winget_install_with_command(
                     error_recovery: None,
                 });
             }
-            Err(e) => {
-                let _ = tx.send(BackendEvent::ActionFinished {
-                    action_id,
-                    ok: false,
-                    cancelled: false,
-                    message: format!("winget process wait error for {tool_name}: {e}"),
-                    error_hint: None,
-                    error_recovery: None,
-                });
-            }
         }
-    });
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -4665,13 +4769,16 @@ for ($i = 0; $i -lt 2048; $i++) {
         );
 
         let (tx, rx) = mpsc::channel();
-        run_winget_install_with_command(
+        let _handle = run_winget_install_with_command(
             tx,
             201,
             cmd,
-            "MoonlightGameStreamingProject.Moonlight".to_string(),
-            "Moonlight".to_string(),
-            false,
+            WingetInstallSpec {
+                winget_id: "MoonlightGameStreamingProject.Moonlight".to_string(),
+                tool_name: "Moonlight".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
         );
 
         let events = collect_winget_events(&rx);
@@ -4753,13 +4860,16 @@ for ($i = 0; $i -lt 2048; $i++) {
         );
 
         let (tx, rx) = mpsc::channel();
-        run_winget_install_with_command(
+        let _handle = run_winget_install_with_command(
             tx,
             202,
             cmd,
-            "Tailscale.Tailscale".to_string(),
-            "Tailscale".to_string(),
-            false,
+            WingetInstallSpec {
+                winget_id: "Tailscale.Tailscale".to_string(),
+                tool_name: "Tailscale".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
         );
 
         let events = collect_winget_events(&rx);
@@ -4797,13 +4907,16 @@ for ($i = 0; $i -lt 2048; $i++) {
             r#"$esc = [char]27; [Console]::Error.WriteLine("${esc}[31mInstaller failed with exit code 1603${esc}[0m"); exit 1"#,
         );
         let (tx, rx) = mpsc::channel();
-        run_winget_install_with_command(
+        let _handle = run_winget_install_with_command(
             tx,
             203,
             cmd_stderr,
-            "Amazon.AWSCLI".to_string(),
-            "AWS CLI".to_string(),
-            true,
+            WingetInstallSpec {
+                winget_id: "Amazon.AWSCLI".to_string(),
+                tool_name: "AWS CLI".to_string(),
+                force_reinstall: true,
+            },
+            Duration::from_secs(10),
         );
         let events = collect_winget_events(&rx);
         match events.last() {
@@ -4839,13 +4952,16 @@ for ($i = 0; $i -lt 2048; $i++) {
             r#"[Console]::Out.Write("Installer hash does not match.`n"); exit 1"#,
         );
         let (tx2, rx2) = mpsc::channel();
-        run_winget_install_with_command(
+        let _handle2 = run_winget_install_with_command(
             tx2,
             204,
             cmd_stdout,
-            "Unknown.Pkg".to_string(),
-            "Unknown".to_string(),
-            false,
+            WingetInstallSpec {
+                winget_id: "Unknown.Pkg".to_string(),
+                tool_name: "Unknown".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
         );
         let events2 = collect_winget_events(&rx2);
         match events2.last() {
@@ -4876,13 +4992,16 @@ for ($i = 0; $i -lt 2048; $i++) {
     fn run_winget_install_reports_spawn_failure() {
         let cmd = Command::new("/nonexistent-cloudrig-winget-binary-xyz");
         let (tx, rx) = mpsc::channel();
-        run_winget_install_with_command(
+        let _handle = run_winget_install_with_command(
             tx,
             205,
             cmd,
-            "Amazon.AWSCLI".to_string(),
-            "AWS CLI".to_string(),
-            false,
+            WingetInstallSpec {
+                winget_id: "Amazon.AWSCLI".to_string(),
+                tool_name: "AWS CLI".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
         );
 
         let events = collect_winget_events(&rx);
@@ -4904,6 +5023,178 @@ for ($i = 0; $i -lt 2048; $i++) {
             }
             other => panic!("expected ActionFinished spawn error, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_winget_install_terminates_stalled_subprocess_on_timeout() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let _handle = run_winget_install_with_command(
+            tx,
+            201,
+            cmd,
+            WingetInstallSpec {
+                winget_id: "MoonlightGameStreamingProject.Moonlight".to_string(),
+                tool_name: "Moonlight".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_millis(200),
+        );
+
+        let mut finished = None;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                error_hint,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(250))
+            {
+                finished = Some((action_id, ok, cancelled, message, error_hint));
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed-out winget install took too long"
+        );
+        let (action_id, ok, cancelled, message, error_hint) =
+            finished.expect("ActionFinished must be emitted on timeout");
+        assert_eq!(action_id, 201);
+        assert!(!ok, "timed-out winget install must report ok=false");
+        assert!(
+            !cancelled,
+            "timed-out winget install must not report cancelled=true"
+        );
+        assert!(
+            message.contains("timed out"),
+            "expected timeout message, got: {message}"
+        );
+        assert!(
+            error_hint.is_some(),
+            "expected timeout hint for stalled winget install"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_winget_install_terminates_subprocess_on_cancel() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let handle = run_winget_install_with_command(
+            tx,
+            202,
+            cmd,
+            WingetInstallSpec {
+                winget_id: "Tailscale.Tailscale".to_string(),
+                tool_name: "Tailscale".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
+        );
+
+        thread::sleep(Duration::from_millis(100));
+        handle.cancel();
+
+        let mut finished = None;
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                ..
+            }) = rx.recv_timeout(Duration::from_millis(250))
+            {
+                finished = Some((action_id, ok, cancelled, message));
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancelled winget install took too long"
+        );
+        let (action_id, ok, cancelled, message) =
+            finished.expect("ActionFinished must be emitted on cancel");
+        assert_eq!(action_id, 202);
+        assert!(!ok);
+        assert!(cancelled);
+        assert!(
+            message.contains("Cancelled"),
+            "expected cancelled message, got: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_winget_install_drains_large_stdout_and_stderr_concurrently() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo 'Found Moonlight'; yes 'stderr-noise-0123456789abcdef0123456789abcdef' | head -n 4000 >&2; echo 'Downloading 50%'; yes 'stdout-noise-0123456789abcdef0123456789abcdef' | head -n 6000; echo 'Successfully installed'",
+        ]);
+
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let _handle = run_winget_install_with_command(
+            tx,
+            203,
+            cmd,
+            WingetInstallSpec {
+                winget_id: "MoonlightGameStreamingProject.Moonlight".to_string(),
+                tool_name: "Moonlight".to_string(),
+                force_reinstall: false,
+            },
+            Duration::from_secs(10),
+        );
+
+        let mut progress_percents = Vec::new();
+        let mut finished = None;
+        while start.elapsed() < Duration::from_secs(10) {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+                match ev {
+                    BackendEvent::DepInstallProgress {
+                        action_id, percent, ..
+                    } => {
+                        assert_eq!(action_id, 203);
+                        progress_percents.push(percent);
+                    }
+                    BackendEvent::ActionFinished {
+                        action_id,
+                        ok,
+                        cancelled,
+                        message,
+                        ..
+                    } => {
+                        finished = Some((action_id, ok, cancelled, message));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "should finish quickly without pipe deadlock"
+        );
+        assert!(
+            progress_percents.contains(&100),
+            "expected 100% progress event, got: {progress_percents:?}"
+        );
+        let (action_id, ok, cancelled, message) = finished.expect("ActionFinished must be emitted");
+        assert_eq!(action_id, 203);
+        assert!(ok, "expected ok=true, got: {message}");
+        assert!(!cancelled);
+        assert!(message.contains("Installed Moonlight"));
     }
 
     #[test]

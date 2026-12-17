@@ -2293,13 +2293,24 @@ impl AppController {
                     state.set_dep_install_text(status.clone().into());
                     state.set_banner_ok(true);
                     state.set_banner_text(status.into());
-                    backend::run_winget_install(
+                    let proc_handle = backend::run_winget_install(
                         c.tx.clone(),
                         action_id,
                         winget_id.to_string(),
                         name.to_string(),
                         force_reinstall,
                     );
+                    c.active_process = Some(proc_handle);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_cancel_dep_install(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().cancel_dep_install(&ui);
                 }
             });
         }
@@ -3522,10 +3533,14 @@ impl AppController {
                 }
             }
             BackendEvent::DepInstallProgress {
+                action_id,
                 tool_name,
                 percent,
                 stage,
             } => {
+                if !self.is_active_action(action_id) {
+                    return logs_dirty;
+                }
                 self.dep_installing = true;
                 self.sync_busy_state(ui);
                 let state = ui.global::<AppState>();
@@ -4575,6 +4590,37 @@ impl AppController {
         state.set_banner_text("Boot wait cancelled — refreshing VM status...".into());
         self.push_ui_log(ui, "warn", "User cancelled Start & Play boot wait.");
         self.request_status_poll();
+    }
+
+    fn cancel_dep_install(&mut self, ui: &AppWindow) {
+        if !self.dep_installing {
+            return;
+        }
+        let state = ui.global::<AppState>();
+        let tool_name = state.get_dep_installing_name().to_string();
+        let label = if tool_name.is_empty() {
+            "dependency".to_string()
+        } else {
+            tool_name
+        };
+        // Disassociate the cancelled action immediately so late DepInstallProgress
+        // or ActionFinished events cannot re-lock `dep_installing` or overwrite UI state.
+        self.active_action_id = None;
+        if let Some(proc_handle) = self.active_process.take() {
+            proc_handle.cancel();
+        }
+        self.dep_installing = false;
+        self.sync_busy_state(ui);
+        state.set_dep_installing_name(SharedString::default());
+        state.set_dep_install_progress(0.0);
+        state.set_dep_install_percent(0);
+        state.set_dep_install_text(SharedString::default());
+        state.set_banner_ok(true);
+        state.set_banner_text(
+            format!("Cancelled {label} installation — refreshing tool check...").into(),
+        );
+        self.push_ui_log(ui, "warn", format!("User cancelled {label} installation."));
+        backend::fetch_deps(self.tx.clone());
     }
 
     fn config_key_section(key: &str) -> Option<ConfigSection> {
@@ -9184,6 +9230,91 @@ mod tests {
             let last_dep_log = c.logs.iter_texts().last().unwrap();
             assert!(last_dep_log.contains("[WARN]"));
             assert!(last_dep_log.contains("Ignored dependency install 'Moonlight'"));
+        });
+    }
+
+    #[test]
+    fn cancel_dep_install_clears_busy_state_and_drops_stale_events() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let action_id = ctrl.allocate_action_id();
+            let proc_handle = backend::ActiveProcess::new();
+            ctrl.active_action_id = Some(action_id);
+            ctrl.dep_installing = true;
+            ctrl.active_process = Some(std::sync::Arc::clone(&proc_handle));
+            ctrl.sync_busy_state(&ui);
+            {
+                let state = ui.global::<AppState>();
+                state.set_dep_installing_name("Moonlight".into());
+                state.set_dep_install_progress(0.35);
+                state.set_dep_install_percent(35);
+                state.set_dep_install_text("Downloading Moonlight (35%)...".into());
+                state.set_banner_text("Downloading Moonlight (35%)...".into());
+            }
+
+            let ctrl_rc = Rc::new(RefCell::new(ctrl));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let before_logs = ctrl_rc.borrow().logs.len();
+
+            ui.global::<AppLogic>().invoke_cancel_dep_install();
+
+            assert!(proc_handle.is_cancelled());
+            {
+                let c = ctrl_rc.borrow();
+                assert!(!c.dep_installing);
+                assert!(c.active_action_id.is_none());
+                assert!(c.active_process.is_none());
+                assert_eq!(c.logs.len(), before_logs + 1);
+                let last_log = c.logs.iter_texts().last().unwrap();
+                assert!(last_log.contains("[WARN]"));
+                assert!(last_log.contains("Cancelled") || last_log.contains("cancelled"));
+            }
+            {
+                let state = ui.global::<AppState>();
+                assert!(!state.get_dep_installing());
+                assert!(!state.get_busy());
+                assert_eq!(state.get_dep_installing_name().as_str(), "");
+                assert_eq!(state.get_dep_install_percent(), 0);
+                assert_eq!(state.get_dep_install_progress(), 0.0);
+                assert_eq!(state.get_dep_install_text().as_str(), "");
+                assert!(state
+                    .get_banner_text()
+                    .as_str()
+                    .contains("Cancelled Moonlight installation"));
+            }
+
+            // Late DepInstallProgress and ActionFinished events for the cancelled action
+            // must be ignored so they cannot re-lock `dep_installing` or clobber the banner.
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.tx.send(BackendEvent::DepInstallProgress {
+                    action_id,
+                    tool_name: "Moonlight".into(),
+                    percent: 80,
+                    stage: "Installing Moonlight...".into(),
+                })
+                .unwrap();
+                c.tx.send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: true,
+                    message: "Stale cancelled event".into(),
+                    error_hint: Some("Should be dropped".into()),
+                    error_recovery: None,
+                })
+                .unwrap();
+                c.poll_events(&ui);
+                assert!(!c.dep_installing);
+            }
+            let state = ui.global::<AppState>();
+            assert!(!state.get_dep_installing());
+            assert!(!state.get_busy());
+            assert_eq!(state.get_dep_install_percent(), 0);
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("Cancelled Moonlight installation"));
+            assert_eq!(state.get_error_hint().as_str(), "");
         });
     }
 
