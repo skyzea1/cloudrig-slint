@@ -644,28 +644,92 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		return fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userDataBytes), maxUserDataBytes)
 	}
 
+	// Run independent pre-launch read operations concurrently with shared cancellation.
+	gamesVolName := cloudutil.GamesStorageName(name)
+	preCtx, preCancel := context.WithCancel(ctx)
+	defer preCancel()
+
+	var (
+		preWG            sync.WaitGroup
+		dupErr           error
+		statusErr        error
+		resolvedAMI      string
+		amiErr           error
+		existingGamesVol *existingEBSVolume
+		volErr           error
+		preloadedAZs     []string
+		preloadedAZErr   error
+		hasPreloadedAZ   bool
+	)
+
 	// Guard against creating duplicate EC2 instances with the same Name tag.
-	st, err := GetStatus(ctx, env)
-	if err != nil {
-		return fmt.Errorf("check existing AWS instance before launch: %w", err)
-	}
-	if st.Exists {
-		return fmt.Errorf("AWS instance %q already exists (%s, status=%s) in %s; start or delete it before creating a new one",
-			st.Name, st.InstanceID, st.Status, st.Region)
-	}
+	preWG.Add(1)
+	go func() {
+		defer preWG.Done()
+		st, err := GetStatus(preCtx, env)
+		if err != nil {
+			statusErr = fmt.Errorf("check existing AWS instance before launch: %w", err)
+			preCancel()
+			return
+		}
+		if st.Exists {
+			dupErr = fmt.Errorf("AWS instance %q already exists (%s, status=%s) in %s; start or delete it before creating a new one",
+				st.Name, st.InstanceID, st.Status, st.Region)
+			preCancel()
+		}
+	}()
 
 	if amiID == "" {
 		// Boot free Ubuntu 22.04 (used for both Linux mode and Windows 11 Pro reinstall)
-		amiRaw, err := runAWS(ctx, region, "ssm", "get-parameter",
-			"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
-			"--query", "Parameter.Value", "--output", "text")
-		if err != nil {
-			if isWindows {
-				return fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			amiRaw, err := runAWS(preCtx, region, "ssm", "get-parameter",
+				"--name", "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id",
+				"--query", "Parameter.Value", "--output", "text")
+			if err != nil {
+				if isWindows {
+					amiErr = fmt.Errorf("resolve Ubuntu 22.04 base AMI for Windows 11 Pro reinstall: %w", err)
+				} else {
+					amiErr = fmt.Errorf("resolve Ubuntu AMI: %w", err)
+				}
+				preCancel()
+				return
 			}
-			return fmt.Errorf("resolve Ubuntu AMI: %w", err)
-		}
-		amiID = strings.TrimSpace(string(amiRaw))
+			resolvedAMI = strings.TrimSpace(string(amiRaw))
+		}()
+	}
+
+	if gamesDiskGB > 0 {
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			vol, err := findAvailableGamesVolume(preCtx, region, gamesVolName)
+			if err != nil {
+				volErr = fmt.Errorf("lookup persistent games volume %q: %w", gamesVolName, err)
+				preCancel()
+				return
+			}
+			existingGamesVol = vol
+		}()
+	} else {
+		// No games volume can pin the Availability Zone, so overlap AZ discovery with pre-launch reads.
+		hasPreloadedAZ = true
+		preWG.Add(1)
+		go func() {
+			defer preWG.Done()
+			preloadedAZs, preloadedAZErr = listEligibleAvailabilityZones(preCtx, region, instType)
+		}()
+	}
+
+	preWG.Wait()
+	preCancel()
+
+	if err := firstError(ctx, dupErr, statusErr, amiErr, volErr); err != nil {
+		return err
+	}
+	if amiID == "" {
+		amiID = resolvedAMI
 	}
 
 	if err := ValidateAMIID(amiID); err != nil {
@@ -693,15 +757,6 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close user-data temp file: %w", err)
-	}
-
-	var existingGamesVol *existingEBSVolume
-	gamesVolName := cloudutil.GamesStorageName(name)
-	if gamesDiskGB > 0 {
-		existingGamesVol, err = findAvailableGamesVolume(ctx, region, gamesVolName)
-		if err != nil {
-			return fmt.Errorf("lookup persistent games volume %q: %w", gamesVolName, err)
-		}
 	}
 
 	blockDevJSON, err := json.Marshal([]blockDeviceMapping{
@@ -766,7 +821,13 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			return err
 		}
 	} else {
-		azs, azErr := listEligibleAvailabilityZones(ctx, region, instType)
+		var azs []string
+		var azErr error
+		if hasPreloadedAZ {
+			azs, azErr = preloadedAZs, preloadedAZErr
+		} else {
+			azs, azErr = listEligibleAvailabilityZones(ctx, region, instType)
+		}
 		if azErr != nil || len(azs) == 0 {
 			// Fall back to a single unplaced launch if AZ offerings couldn't be enumerated.
 			runRaw, err = runAWS(ctx, region, baseArgs...)
@@ -818,40 +879,51 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		}
 	}
 
-	if gamesDiskGB > 0 {
-		var runResp struct {
-			Instances []struct {
-				InstanceId string `json:"InstanceId"`
-				Placement  struct {
-					AvailabilityZone string `json:"AvailabilityZone"`
-				} `json:"Placement"`
-			} `json:"Instances"`
-		}
+	needGamesVol := gamesDiskGB > 0
+	cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON"))
+	needWatchdog := cron != ""
+	if !needGamesVol && !needWatchdog {
+		return nil
+	}
+
+	var runResp struct {
+		Instances []struct {
+			InstanceId string `json:"InstanceId"`
+			Placement  struct {
+				AvailabilityZone string `json:"AvailabilityZone"`
+			} `json:"Placement"`
+		} `json:"Instances"`
+	}
+	if needGamesVol {
 		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 {
 			return fmt.Errorf("parse launched EC2 instance for games volume attachment: %w", err)
 		}
-		instID := strings.TrimSpace(runResp.Instances[0].InstanceId)
-		az := strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
+	} else {
+		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
+			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
+		}
+	}
+
+	instID := strings.TrimSpace(runResp.Instances[0].InstanceId)
+	az := strings.TrimSpace(runResp.Instances[0].Placement.AvailabilityZone)
+	var volID string
+	var gamesTagsJSON []byte
+
+	if needGamesVol {
 		if err := ValidateInstanceID(instID); err != nil {
 			return err
 		}
-
-		var volID string
 		if existingGamesVol != nil {
 			volID = strings.TrimSpace(existingGamesVol.VolumeID)
 			if err := ValidateVolumeID(volID); err != nil {
 				return err
 			}
-			if existingGamesVol.SizeGB > 0 && gamesDiskGB > existingGamesVol.SizeGB {
-				_, _ = runAWS(ctx, region, "ec2", "modify-volume",
-					"--volume-id", volID,
-					"--size", fmt.Sprintf("%d", gamesDiskGB))
-			}
 		} else {
 			if err := ValidateAvailabilityZone(az); err != nil {
 				return fmt.Errorf("launched EC2 instance %s did not report a valid AvailabilityZone for games volume creation: %w", instID, err)
 			}
-			gamesTagsJSON, err := json.Marshal([]tagSpecification{
+			var err error
+			gamesTagsJSON, err = json.Marshal([]tagSpecification{
 				{
 					ResourceType: "volume",
 					Tags: []ec2Tag{
@@ -863,40 +935,116 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			if err != nil {
 				return fmt.Errorf("encode games volume tag specifications: %w", err)
 			}
-			volRaw, err := runAWS(ctx, region, "ec2", "create-volume",
+		}
+	}
+
+	postCtx, postCancel := context.WithCancel(ctx)
+	defer postCancel()
+
+	var (
+		readyWG      sync.WaitGroup
+		watchdogWG   sync.WaitGroup
+		volReadyErr  error
+		instReadyErr error
+		watchdogErr  error
+	)
+
+	if needWatchdog {
+		watchdogWG.Add(1)
+		go func() {
+			defer watchdogWG.Done()
+			if err := EnsureDailyStopSchedule(postCtx, env, instID); err != nil {
+				watchdogErr = fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", instID, err)
+				postCancel()
+			}
+		}()
+	}
+
+	if needGamesVol {
+		// Volume readiness branch: create+wait for a new volume, or expand an existing volume.
+		readyWG.Add(1)
+		go func() {
+			defer readyWG.Done()
+			if existingGamesVol != nil {
+				if existingGamesVol.SizeGB > 0 && gamesDiskGB > existingGamesVol.SizeGB {
+					_, _ = runAWS(postCtx, region, "ec2", "modify-volume",
+						"--volume-id", volID,
+						"--size", fmt.Sprintf("%d", gamesDiskGB))
+				}
+				return
+			}
+			volRaw, err := runAWS(postCtx, region, "ec2", "create-volume",
 				"--availability-zone", az,
 				"--size", fmt.Sprintf("%d", gamesDiskGB),
 				"--volume-type", diskType,
 				"--tag-specifications", string(gamesTagsJSON),
 			)
 			if err != nil {
-				return fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err)
+				volReadyErr = fmt.Errorf("create persistent games volume %q: %w", gamesVolName, err)
+				postCancel()
+				return
 			}
 			var volResp struct {
 				VolumeId string `json:"VolumeId"`
 			}
 			if err := json.Unmarshal(volRaw, &volResp); err != nil || volResp.VolumeId == "" {
-				return fmt.Errorf("parse created games volume %q: %w", gamesVolName, err)
+				volReadyErr = fmt.Errorf("parse created games volume %q: %w", gamesVolName, err)
+				postCancel()
+				return
 			}
-			volID = strings.TrimSpace(volResp.VolumeId)
-			if err := ValidateVolumeID(volID); err != nil {
+			createdVolID := strings.TrimSpace(volResp.VolumeId)
+			if err := ValidateVolumeID(createdVolID); err != nil {
+				volReadyErr = err
+				postCancel()
+				return
+			}
+			volID = createdVolID
+			if _, err := runAWS(postCtx, region, "ec2", "wait", "volume-available", "--volume-ids", volID); err != nil {
+				volReadyErr = fmt.Errorf("wait for games volume %s to become available: %w", volID, err)
+				postCancel()
+			}
+		}()
+
+		// Instance readiness branch: wait for the launched instance to reach running state.
+		readyWG.Add(1)
+		go func() {
+			defer readyWG.Done()
+			if _, err := runAWS(postCtx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
+				instReadyErr = err
+				postCancel()
+			}
+		}()
+
+		// Gate volume attachment on both volume readiness and instance readiness succeeding.
+		readyWG.Wait()
+		if instReadyErr != nil {
+			if volID != "" {
+				instReadyErr = fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, instReadyErr)
+			} else {
+				instReadyErr = fmt.Errorf("wait for instance %s to run before attaching games volume: %w", instID, instReadyErr)
+			}
+		}
+		if volReadyErr != nil || instReadyErr != nil || postCtx.Err() != nil {
+			postCancel()
+			watchdogWG.Wait()
+			if err := firstError(ctx, volReadyErr, instReadyErr, watchdogErr); err != nil {
 				return err
 			}
-			if _, err := runAWS(ctx, region, "ec2", "wait", "volume-available", "--volume-ids", volID); err != nil {
-				return fmt.Errorf("wait for games volume %s to become available: %w", volID, err)
-			}
+			return postCtx.Err()
 		}
 
-		if _, err := runAWS(ctx, region, "ec2", "wait", "instance-running", "--instance-ids", instID); err != nil {
-			return fmt.Errorf("wait for instance %s to run before attaching games volume %s: %w", instID, volID, err)
-		}
-		if _, err := runAWS(ctx, region, "ec2", "attach-volume",
+		var attachErr error
+		if _, err := runAWS(postCtx, region, "ec2", "attach-volume",
 			"--volume-id", volID,
 			"--instance-id", instID,
 			"--device", "/dev/sdf",
 		); err != nil {
-			return fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
+			attachErr = fmt.Errorf("attach persistent games volume %s to %s: %w", volID, instID, err)
+			postCancel()
+			watchdogWG.Wait()
+			return firstError(ctx, attachErr, watchdogErr)
 		}
+
 		modifyBDMJSON, err := json.Marshal([]blockDeviceMapping{
 			{
 				DeviceName: "/dev/sdf",
@@ -906,27 +1054,44 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			},
 		})
 		if err != nil {
+			postCancel()
+			watchdogWG.Wait()
 			return fmt.Errorf("encode games volume block device mapping: %w", err)
 		}
-		if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
+
+		var modifyErr error
+		if _, err := runAWS(postCtx, region, "ec2", "modify-instance-attribute",
 			"--instance-id", instID,
 			"--block-device-mappings", string(modifyBDMJSON),
 		); err != nil {
-			return fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
+			modifyErr = fmt.Errorf("preserve persistent games volume %s on termination: %w", volID, err)
+			postCancel()
+			watchdogWG.Wait()
+			return firstError(ctx, modifyErr, watchdogErr)
 		}
 	}
 
-	if cron := strings.TrimSpace(env.Get("AWS_DAILY_STOP_CRON")); cron != "" {
-		var runResp struct {
-			Instances []struct {
-				InstanceId string `json:"InstanceId"`
-			} `json:"Instances"`
+	watchdogWG.Wait()
+	if watchdogErr != nil {
+		return watchdogErr
+	}
+	return nil
+}
+
+// firstError returns the highest-priority error from errs, preferring non-cancellation
+// errors when parentCtx itself has not been canceled so a sibling's cancellation does
+// not mask the root cause.
+func firstError(parentCtx context.Context, errs ...error) error {
+	if parentCtx.Err() == nil {
+		for _, err := range errs {
+			if err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
 		}
-		if err := json.Unmarshal(runRaw, &runResp); err != nil || len(runResp.Instances) == 0 || runResp.Instances[0].InstanceId == "" {
-			return fmt.Errorf("EC2 instance launched, but could not parse InstanceId to arm AWS daily stop schedule")
-		}
-		if err := EnsureDailyStopSchedule(ctx, env, runResp.Instances[0].InstanceId); err != nil {
-			return fmt.Errorf("EC2 instance %s launched, but failed to configure AWS daily stop schedule: %w", runResp.Instances[0].InstanceId, err)
+	}
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
 	return nil
