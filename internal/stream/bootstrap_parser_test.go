@@ -106,7 +106,7 @@ func TestParseBootstrapLogOutputWindowsSSHSubStepFailureAndRedaction(t *testing.
 		"__FAIL_META_BEGIN__",
 		"timestamp=2026-12-15T12:00:00Z",
 		"step=tailscale-auth",
-		"index=7",
+		"index=8",
 		"total=12",
 		"exit_code=1",
 		"error=tailscale up --authkey=tskey-auth-kSecret12345 failed",
@@ -118,8 +118,9 @@ func TestParseBootstrapLogOutputWindowsSSHSubStepFailureAndRedaction(t *testing.
 		"[cloudrig:stage] id=virtual-display-driver index=4 total=12 state=ok msg=Virtual Display Driver configured",
 		"[cloudrig:stage] id=gaming-runtimes index=5 total=12 state=ok msg=Gaming runtimes installed",
 		"[cloudrig:stage] id=vb-audio index=6 total=12 state=ok msg=VB-Audio Virtual Cable ready",
-		"[cloudrig:stage] id=tailscale index=7 total=12 state=running msg=Authenticating Tailscale VPN (tailscale-auth)",
-		"[cloudrig:stage] id=tailscale-auth index=7 total=12 state=failed msg=tailscale up --authkey=tskey-auth-kSecret12345 failed",
+		"[cloudrig:stage] id=cloudrig-boot-task index=7 total=12 state=ok msg=Boot task ready",
+		"[cloudrig:stage] id=tailscale index=8 total=12 state=running msg=Authenticating Tailscale VPN (tailscale-auth)",
+		"[cloudrig:stage] id=tailscale-auth index=8 total=12 state=failed msg=tailscale up --authkey=tskey-auth-kSecret12345 failed",
 		"__STAGES_END__",
 		"[cloudrig] Bootstrap failed: step=tailscale-auth exit_code=1 error=tailscale up --authkey=tskey-auth-kSecret12345 failed",
 	}, "\n")
@@ -131,14 +132,14 @@ func TestParseBootstrapLogOutputWindowsSSHSubStepFailureAndRedaction(t *testing.
 	if len(bs.Stages) != 12 {
 		t.Fatalf("len(Stages) = %d, want 12", len(bs.Stages))
 	}
-	if bs.Stages[6].ID != "tailscale" || bs.Stages[6].State != "failed" {
-		t.Fatalf("stage 7 = %+v, want tailscale failed", bs.Stages[6])
+	if bs.Stages[7].ID != "tailscale" || bs.Stages[7].State != "failed" {
+		t.Fatalf("stage 8 = %+v, want tailscale failed", bs.Stages[7])
 	}
-	if bs.Stages[7].State != "skipped" || bs.Stages[11].State != "skipped" {
-		t.Fatalf("expected stages 8..12 skipped, got stage8=%q stage12=%q", bs.Stages[7].State, bs.Stages[11].State)
+	if bs.Stages[8].State != "skipped" || bs.Stages[11].State != "skipped" {
+		t.Fatalf("expected stages 9..12 skipped, got stage9=%q stage12=%q", bs.Stages[8].State, bs.Stages[11].State)
 	}
-	if strings.Contains(bs.FailureReason, "tskey-auth-kSecret12345") || strings.Contains(bs.Stages[6].Message, "tskey-auth-kSecret12345") {
-		t.Fatalf("secret leaked in FailureReason=%q or Stage.Message=%q", bs.FailureReason, bs.Stages[6].Message)
+	if strings.Contains(bs.FailureReason, "tskey-auth-kSecret12345") || strings.Contains(bs.Stages[7].Message, "tskey-auth-kSecret12345") {
+		t.Fatalf("secret leaked in FailureReason=%q or Stage.Message=%q", bs.FailureReason, bs.Stages[7].Message)
 	}
 	if !strings.Contains(bs.RecoveryHint, "TAILSCALE_AUTH_KEY") {
 		t.Fatalf("expected Tailscale recovery hint, got %q", bs.RecoveryHint)
@@ -229,8 +230,8 @@ func TestParseLegacyMarkerlessLogsFallback(t *testing.T) {
 		if len(bs.Stages) != 12 {
 			t.Fatalf("len(Stages) = %d, want 12", len(bs.Stages))
 		}
-		if bs.Stages[7].ID != "sunshine" || bs.Stages[7].State != "failed" {
-			t.Fatalf("stage 8 = %+v, want sunshine failed", bs.Stages[7])
+		if bs.Stages[8].ID != "sunshine" || bs.Stages[8].State != "failed" {
+			t.Fatalf("stage 9 = %+v, want sunshine failed", bs.Stages[8])
 		}
 	})
 }

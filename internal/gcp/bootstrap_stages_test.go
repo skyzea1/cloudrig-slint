@@ -35,7 +35,7 @@ func TestLinuxBootstrapScriptStageMarkersAndNoDuplicateStage2(t *testing.T) {
 		`begin_stage "steam" 7 8`,
 		`begin_stage "watchdog" 8 8`,
 		`FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`,
-		`trap 'on_bootstrap_err $? $LINENO' ERR`,
+		`trap on_bootstrap_error ERR`,
 		`[cloudrig:stage] id=${id} index=${idx} total=${total} state=${state} msg=${msg}`,
 	} {
 		if !strings.Contains(script, want) {
@@ -56,12 +56,12 @@ func TestLinuxBootstrapScriptFailFastTrapBehavioral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildStartupScript failed: %v", err)
 	}
-	startIdx := strings.Index(script, `FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`)
-	endIdx := strings.Index(script, `trap 'on_bootstrap_err $? $LINENO' ERR`)
+	startIdx := strings.Index(script, `export DEBIAN_FRONTEND=noninteractive`)
+	endIdx := strings.Index(script, `trap on_bootstrap_error ERR`)
 	if startIdx < 0 || endIdx < 0 || endIdx <= startIdx {
 		t.Fatalf("could not locate fail-fast trap block in lib/bootstrap.sh")
 	}
-	trapBlock := script[startIdx : endIdx+len(`trap 'on_bootstrap_err $? $LINENO' ERR`)]
+	trapBlock := script[startIdx : endIdx+len(`trap on_bootstrap_error ERR`)]
 
 	cases := []struct {
 		name     string
@@ -95,7 +95,8 @@ func TestLinuxBootstrapScriptFailFastTrapBehavioral(t *testing.T) {
 			harness := strings.Join([]string{
 				"set -Eeuo pipefail",
 				"READY_FILE=" + shellSingleQuote(readyFile),
-				strings.Replace(trapBlock, `FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`, `FAILED_FILE=`+shellSingleQuote(failedFile), 1),
+				"FAILED_FILE=" + shellSingleQuote(failedFile),
+				trapBlock,
 				`begin_stage ` + shellSingleQuote(tc.step) + ` ` + tc.index + ` 8 "Starting"`,
 				`CURRENT_ERROR=` + shellSingleQuote(tc.errMsg),
 				`(exit ` + strings.TrimSpace(string(rune('0'+tc.failCode/10))) + string(rune('0'+tc.failCode%10)) + `)`,
@@ -154,14 +155,14 @@ func TestBuildWindowsBootstrapScriptStageMarkers(t *testing.T) {
 		"Write-CloudRigStage -Id 'virtual-display-driver' -Index 4",
 		"Write-CloudRigStage -Id 'gaming-runtimes' -Index 5",
 		"Write-CloudRigStage -Id 'vb-audio' -Index 6",
-		"Write-CloudRigStage -Id 'tailscale' -Index 7",
+		"Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 7",
+		"Write-CloudRigStage -Id 'tailscale' -Index 8",
 		"tailscale-auth",
-		"Write-CloudRigStage -Id 'sunshine' -Index 8",
+		"Write-CloudRigStage -Id 'sunshine' -Index 9",
 		"sunshine-config",
 		"sunshine-creds",
-		"Write-CloudRigStage -Id 'steam' -Index 9",
-		"Write-CloudRigStage -Id 'games-disk' -Index 10",
-		"Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 11",
+		"Write-CloudRigStage -Id 'steam' -Index 10",
+		"Write-CloudRigStage -Id 'games-disk' -Index 11",
 		"Write-CloudRigStage -Id 'cloudrig-watchdog' -Index 12",
 		"[cloudrig:stage] id=$Id index=$Index total=$($script:CurrentStepTotal) state=$State msg=$clean",
 	}
@@ -180,12 +181,13 @@ func TestBuildWindowsReinstallScriptStageMarkers(t *testing.T) {
 	}}
 	script := BuildWindowsReinstallScript(env, true, "")
 	for _, want := range []string{
-		"[cloudrig:stage] id=reinstall-stage index=1 total=3 state=running",
-		"[cloudrig:stage] id=reinstall-stage index=1 total=3 state=ok",
+		`s(){ echo "[cloudrig:stage] id=$1 index=$2 total=3 state=$3"; }`,
+		"s reinstall-stage 1 running",
+		"s reinstall-stage 1 ok",
 		"[cloudrig:stage] id=reinstall-convert index=2 total=3 state=running",
-		"[cloudrig:stage] id=reinstall-convert index=2 total=3 state=ok",
-		"[cloudrig:stage] id=reinstall-handoff index=3 total=3 state=running",
-		"[cloudrig:stage] id=reinstall-handoff index=3 total=3 state=ok",
+		"s reinstall-convert 2 ok",
+		"s reinstall-handoff 3 running",
+		"s reinstall-handoff 3 ok",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("BuildWindowsReinstallScript missing %q", want)

@@ -24,10 +24,12 @@ import (
 )
 
 const (
-	maxGCPResponseBytes    = 8 << 20 // 8 MiB
-	defaultOpTimeout       = 15 * time.Minute
-	managedByLabelValue    = "cloudrig-slint"
-	tailscaleRemoteAddress = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+	maxGCPResponseBytes      = 8 << 20 // 8 MiB
+	maxAggregatedLookupPages = 10
+	defaultOpTimeout         = 15 * time.Minute
+	rollbackDiskTimeout      = 30 * time.Second
+	managedByLabelValue      = "cloudrig-slint"
+	tailscaleRemoteAddress   = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 
 	// Explicit Compute Engine partial-response field projections matching the
 	// exact JSON fields decoded by each caller.
@@ -35,10 +37,15 @@ const (
 	fieldsItemsNameOnly              = "items(name)"
 	fieldsOperation                  = "name,status,error(errors(code,message))"
 	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsInstanceDisks              = "disks(boot,source,deviceName)"
+	fieldsAggregatedInstanceStatus   = "items/*/instances(" + fieldsInstanceStatus + "),nextPageToken"
+	fieldsAggregatedInstanceName     = "items/*/instances(name),nextPageToken"
 	fieldsSerialPortOutput           = "contents"
 	fieldsAggregatedInstances        = "items/*/instances(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsZoneInstances              = "items(name,status,machineType,networkInterfaces(accessConfigs(natIP)),guestAccelerators(acceleratorType),scheduling(provisioningModel,preemptible))"
 	fieldsAggregatedDisks            = "items/*/disks(name,sizeGb,type,status,users)"
+	fieldsAggregatedDiskResize       = "items/*/disks(name,sizeGb,status),nextPageToken"
+	fieldsAggregatedDiskName         = "items/*/disks(name),nextPageToken"
 	fieldsZoneDisks                  = "items(name,sizeGb,type,status,users)"
 	fieldsFirewallsList              = "items(name,network,allowed(IPProtocol,ports))"
 	fieldsAcceleratorType            = "name,description,maximumCardsPerInstance"
@@ -47,6 +54,12 @@ const (
 	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
 	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
 	fieldsDiskSize                   = "sizeGb"
+	fieldsDiskResize                 = "sizeGb,status"
+	fieldsDiskUsers                  = "users"
+	fieldsDiskSizeAndLabels          = "sizeGb,labels"
+	fieldsDiskStatus                 = "name,status"
+	fieldsSnapshot                   = "name,status,diskSizeGb"
+	fieldsDiskState                  = "sizeGb,status,users,labels"
 	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
 	fieldsQuotas                     = "quotas(metric,limit,usage)"
 	fieldsResourcePolicy             = "name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule))"
@@ -101,9 +114,15 @@ type Client struct {
 
 // CreateOptions customizes GCP VM creation (e.g. one-shot On-Demand override and progress logging).
 type CreateOptions struct {
-	ForceOnDemand bool
-	OnProgress    func(string)
-	OnWarn        func(string)
+	ForceOnDemand     bool
+	AllowNewGamesDisk bool
+	OnProgress        func(string)
+	OnWarn            func(string)
+}
+
+// CreateImageOptions customizes GCP custom image creation from a VM boot disk.
+type CreateImageOptions struct {
+	Force bool
 }
 
 // IsStockoutError returns true when a GCP Compute API error indicates zonal Spot/capacity exhaustion.
@@ -193,22 +212,186 @@ func selectSingleZone(resourceKind, name, region string, zones []string) (string
 	return "", false, fmt.Errorf("multiple GCP %ss named %q found across zones (%s); pass --zone or set GCP_ZONE to disambiguate", resourceKind, name, strings.Join(unique, ", "))
 }
 
+type aggregatedInstanceMatch struct {
+	zone     string
+	instance gceInstanceResp
+}
+
+type aggregatedDiskMatch struct {
+	zone string
+	disk gceDiskResp
+}
+
+func (c *Client) findAggregatedInstances(ctx context.Context, name, fields string) ([]aggregatedInstanceMatch, error) {
+	if err := validateGCPName("instance", name); err != nil {
+		return nil, err
+	}
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(name))
+	byZone := make(map[string]gceInstanceResp)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	for page := 0; page < maxAggregatedLookupPages; page++ {
+		q := url.Values{
+			"filter":     {filter},
+			"fields":     {fields},
+			"maxResults": {"500"},
+		}
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "instances")
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Items map[string]struct {
+				Instances []gceInstanceResp `json:"instances"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			return nil, err
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, it := range scoped.Instances {
+				if it.Name != name {
+					continue
+				}
+				if _, exists := byZone[zone]; !exists {
+					byZone[zone] = it
+				}
+			}
+		}
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+	matches := make([]aggregatedInstanceMatch, 0, len(byZone))
+	for zone, inst := range byZone {
+		matches = append(matches, aggregatedInstanceMatch{zone: zone, instance: inst})
+	}
+	slices.SortFunc(matches, func(a, b aggregatedInstanceMatch) int {
+		return cmp.Compare(a.zone, b.zone)
+	})
+	return matches, nil
+}
+
+func (c *Client) lookupAggregatedInstance(ctx context.Context, name, fields string) (gceInstanceResp, string, bool, error) {
+	matches, err := c.findAggregatedInstances(ctx, name, fields)
+	if err != nil {
+		return gceInstanceResp{}, "", false, err
+	}
+	zones := make([]string, 0, len(matches))
+	byZone := make(map[string]gceInstanceResp, len(matches))
+	for _, m := range matches {
+		zones = append(zones, m.zone)
+		byZone[m.zone] = m.instance
+	}
+	zone, found, err := selectSingleZone("instance", name, c.Region, zones)
+	if err != nil || !found {
+		return gceInstanceResp{}, "", found, err
+	}
+	return byZone[zone], zone, true, nil
+}
+
+func (c *Client) findAggregatedDisks(ctx context.Context, diskName, fields string) ([]aggregatedDiskMatch, error) {
+	if err := validateGCPName("disk", diskName); err != nil {
+		return nil, err
+	}
+	filter := fmt.Sprintf(`name="%s"`, escapeFilterValue(diskName))
+	byZone := make(map[string]gceDiskResp)
+	seenTokens := make(map[string]struct{})
+	pageToken := ""
+	for page := 0; page < maxAggregatedLookupPages; page++ {
+		q := url.Values{
+			"filter":     {filter},
+			"fields":     {fields},
+			"maxResults": {"500"},
+		}
+		if pageToken != "" {
+			q.Set("pageToken", pageToken)
+		}
+		endpoint, err := c.computeURLWithQuery(q, "projects", c.Project, "aggregated", "disks")
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Items map[string]struct {
+				Disks []gceDiskResp `json:"disks"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+			return nil, err
+		}
+		for scopeKey, scoped := range resp.Items {
+			zone, ok := strings.CutPrefix(scopeKey, "zones/")
+			if !ok || zone == "" {
+				continue
+			}
+			for _, d := range scoped.Disks {
+				if d.Name != diskName {
+					continue
+				}
+				if _, exists := byZone[zone]; !exists {
+					byZone[zone] = d
+				}
+			}
+		}
+		next := strings.TrimSpace(resp.NextPageToken)
+		if next == "" {
+			break
+		}
+		if _, seen := seenTokens[next]; seen {
+			break
+		}
+		seenTokens[next] = struct{}{}
+		pageToken = next
+	}
+	matches := make([]aggregatedDiskMatch, 0, len(byZone))
+	for zone, disk := range byZone {
+		matches = append(matches, aggregatedDiskMatch{zone: zone, disk: disk})
+	}
+	slices.SortFunc(matches, func(a, b aggregatedDiskMatch) int {
+		return cmp.Compare(a.zone, b.zone)
+	})
+	return matches, nil
+}
+
+func (c *Client) lookupAggregatedDisk(ctx context.Context, diskName, fields string) (gceDiskResp, string, bool, error) {
+	matches, err := c.findAggregatedDisks(ctx, diskName, fields)
+	if err != nil {
+		return gceDiskResp{}, "", false, err
+	}
+	zones := make([]string, 0, len(matches))
+	byZone := make(map[string]gceDiskResp, len(matches))
+	for _, m := range matches {
+		zones = append(zones, m.zone)
+		byZone[m.zone] = m.disk
+	}
+	zone, found, err := selectSingleZone("disk", diskName, c.Region, zones)
+	if err != nil || !found {
+		return gceDiskResp{}, "", found, err
+	}
+	return byZone[zone], zone, true, nil
+}
+
 func (c *Client) resolveInstanceZone(ctx context.Context, name string) (string, bool, error) {
 	if z := strings.TrimSpace(c.Zone); z != "" {
 		c.Zone = z
 		return z, true, nil
 	}
-	vms, err := c.listAllInstances(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	var matches []string
-	for _, vm := range vms {
-		if vm.Name == name {
-			matches = append(matches, vm.Zone)
-		}
-	}
-	zone, found, err := selectSingleZone("instance", name, c.Region, matches)
+	_, zone, found, err := c.lookupAggregatedInstance(ctx, name, fieldsAggregatedInstanceName)
 	if err != nil || !found {
 		return "", found, err
 	}
@@ -221,17 +404,7 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 		c.Zone = z
 		return z, true, nil
 	}
-	disks, err := c.listAllDisks(ctx)
-	if err != nil {
-		return "", false, err
-	}
-	var matches []string
-	for _, d := range disks {
-		if d.Name == diskName {
-			matches = append(matches, d.Zone)
-		}
-	}
-	zone, found, err := selectSingleZone("disk", diskName, c.Region, matches)
+	_, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskName)
 	if err != nil || !found {
 		return "", found, err
 	}
@@ -300,6 +473,11 @@ func (c *Client) setToken(tok string, exp time.Time) {
 	c.cachedToken = tok
 	c.tokenExpiry = exp
 	c.tokenMu.Unlock()
+}
+
+// SetToken pre-populates the client's cached OAuth bearer token (used by tests).
+func (c *Client) SetToken(tok string, exp time.Time) {
+	c.setToken(tok, exp)
 }
 
 func (c *Client) getToken(ctx context.Context) (string, error) {
@@ -593,12 +771,12 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 	}
 
 	var (
-		zones      []string
-		mtZones    map[string]bool
-		accelZones map[string]accelInfo
-		allDisks   []DiskInfo
-		disksErr   error
-		wg         sync.WaitGroup
+		zones        []string
+		mtZones      map[string]bool
+		accelZones   map[string]accelInfo
+		matchedDisks []aggregatedDiskMatch
+		disksErr     error
+		wg           sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
@@ -623,7 +801,7 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			allDisks, disksErr = c.listAllDisks(ctx)
+			matchedDisks, disksErr = c.findAggregatedDisks(ctx, diskName, fieldsAggregatedDiskName)
 		}()
 	}
 	wg.Wait()
@@ -664,9 +842,9 @@ func (c *Client) resolveCandidateZones(ctx context.Context, instanceName, machin
 
 	existingDiskZone := ""
 	if diskName != "" && disksErr == nil {
-		for _, d := range allDisks {
-			if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
-				existingDiskZone = d.Zone
+		for _, m := range matchedDisks {
+			if m.disk.Name == diskName && m.zone != "" && (region == "" || RegionFromZone(m.zone) == region) {
+				existingDiskZone = m.zone
 				break
 			}
 		}
@@ -722,23 +900,24 @@ func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType
 // ResolveInstanceZone resolves the concrete zone of an existing GCP instance
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, error) {
-	if c.Zone != "" {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
 		return c.Zone, nil
 	}
-	vms, err := c.listAllInstances(ctx)
+	matches, err := c.findAggregatedInstances(ctx, name, fieldsAggregatedInstanceName)
 	if err != nil {
 		return "", err
 	}
 	region := c.EffectiveRegion()
-	for _, vm := range vms {
-		if vm.Name == name && (region == "" || RegionFromZone(vm.Zone) == region) {
-			c.Zone = vm.Zone
+	for _, m := range matches {
+		if m.instance.Name == name && (region == "" || RegionFromZone(m.zone) == region) {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
-	for _, vm := range vms {
-		if vm.Name == name {
-			c.Zone = vm.Zone
+	for _, m := range matches {
+		if m.instance.Name == name {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
@@ -748,23 +927,24 @@ func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, 
 // ResolveDiskZone resolves the concrete zone of an existing GCP persistent disk
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveDiskZone(ctx context.Context, diskName string) (string, error) {
-	if c.Zone != "" {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
 		return c.Zone, nil
 	}
-	disks, err := c.listAllDisks(ctx)
+	matches, err := c.findAggregatedDisks(ctx, diskName, fieldsAggregatedDiskName)
 	if err != nil {
 		return "", err
 	}
 	region := c.EffectiveRegion()
-	for _, d := range disks {
-		if d.Name == diskName && d.Zone != "" && (region == "" || RegionFromZone(d.Zone) == region) {
-			c.Zone = d.Zone
+	for _, m := range matches {
+		if m.disk.Name == diskName && m.zone != "" && (region == "" || RegionFromZone(m.zone) == region) {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
-	for _, d := range disks {
-		if d.Name == diskName && d.Zone != "" {
-			c.Zone = d.Zone
+	for _, m := range matches {
+		if m.disk.Name == diskName && m.zone != "" {
+			c.Zone = m.zone
 			return c.Zone, nil
 		}
 	}
@@ -776,37 +956,43 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	if err := validateGCPName("instance", name); err != nil {
 		return nil, err
 	}
-	_, found, err := c.resolveInstanceZone(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return &InstanceStatus{
-			Provider: "gcp",
-			Exists:   false,
-			Name:     name,
-			Project:  c.Project,
-			Zone:     "",
-			Status:   "NOT_FOUND",
-		}, nil
-	}
-	reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
-	if err != nil {
-		return nil, err
-	}
 	var inst gceInstanceResp
-	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &inst); err != nil {
-		if IsNotFound(err) {
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
+		reqURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsInstanceStatus}}, "projects", c.Project, "zones", c.Zone, "instances", name)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &inst); err != nil {
+			if IsNotFound(err) {
+				return &InstanceStatus{
+					Provider: "gcp",
+					Exists:   false,
+					Name:     name,
+					Project:  c.Project,
+					Zone:     c.Zone,
+					Status:   "NOT_FOUND",
+				}, nil
+			}
+			return nil, err
+		}
+	} else {
+		resolved, zone, found, err := c.lookupAggregatedInstance(ctx, name, fieldsAggregatedInstanceStatus)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
 			return &InstanceStatus{
 				Provider: "gcp",
 				Exists:   false,
 				Name:     name,
 				Project:  c.Project,
-				Zone:     c.Zone,
+				Zone:     "",
 				Status:   "NOT_FOUND",
 			}, nil
 		}
-		return nil, err
+		c.Zone = zone
+		inst = resolved
 	}
 	mt := shortName(inst.MachineType)
 	gpu := ""
@@ -844,6 +1030,39 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	}, nil
 }
 
+func isAWSProvider(env *config.Env) bool {
+	if env == nil {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
+	if provider == "aws" {
+		return true
+	}
+	if provider == "gcp" {
+		return false
+	}
+	if env.Values != nil {
+		_, hasAWSGames := env.Values["AWS_GAMES_DISK_GB"]
+		_, hasAWSRegion := env.Values["AWS_REGION"]
+		_, hasGCPGames := env.Values["GCP_GAMES_DISK_GB"]
+		_, hasGCPProject := env.Values["GCP_PROJECT"]
+		if (hasAWSGames || hasAWSRegion) && !hasGCPGames && !hasGCPProject {
+			return true
+		}
+	}
+	return false
+}
+
+func expectGamesDisk(env *config.Env) bool {
+	if env == nil {
+		return false
+	}
+	if isAWSProvider(env) {
+		return env.GetInt("AWS_GAMES_DISK_GB", 100) > 0
+	}
+	return env.GetInt("GCP_GAMES_DISK_GB", 100) > 0
+}
+
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
 func BuildStartupScript(env *config.Env) (string, error) {
 	if err := env.EnsureProvisioningCredentials(false); err != nil {
@@ -856,6 +1075,10 @@ func BuildStartupScript(env *config.Env) (string, error) {
 	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	fallbackRes := config.SanitizeResolution(env.Get("GAME_RES"), "1920x1080")
 	fallbackFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 60)
+	expectGames := "0"
+	if expectGamesDisk(env) {
+		expectGames = "1"
+	}
 	header := fmt.Sprintf(`#!/usr/bin/env bash
 CLOUDRIG_TS_AUTH_KEY=%s
 export CLOUDRIG_TS_HOSTNAME=%s
@@ -865,6 +1088,7 @@ export CLOUDRIG_SUNSHINE_USER=%s
 CLOUDRIG_SUNSHINE_PASS=%s
 export CLOUDRIG_GAME_RES=%s
 export CLOUDRIG_GAME_FPS=%s
+export CLOUDRIG_EXPECT_GAMES_DISK=%s
 `,
 		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
 		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
@@ -874,6 +1098,7 @@ export CLOUDRIG_GAME_FPS=%s
 		shellSingleQuote(env.Get("SUNSHINE_PASS")),
 		shellSingleQuote(fallbackRes),
 		shellSingleQuote(strconv.Itoa(fallbackFPS)),
+		shellSingleQuote(expectGames),
 	)
 	body := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	return header + "\n" + body, nil
@@ -927,19 +1152,27 @@ func resolveNonDefaultPassword(env *config.Env, key string, needWin bool) string
 
 // BuildWindowsBootTaskScript returns the C:\ProgramData\CloudRig\boot.ps1 script
 // executed by the CloudRigBoot scheduled task on every Windows boot. It polls
-// GCP metadata or AWS EC2 user-data (IMDSv2 with IMDSv1 fallback) when available
-// and falls back to starting Tailscale and Sunshine services.
+// GCP metadata or AWS EC2 user-data (IMDSv2 with IMDSv1 fallback) when available,
+// skips rerunning full bootstrap payloads once C:\cloudrig-ready exists, resumes
+// local bootstrap.ps1 on AWS before readiness, and falls back to starting
+// Tailscale and Sunshine services.
 func BuildWindowsBootTaskScript() string {
 	var b strings.Builder
+	b.WriteString("$isReady = Test-Path 'C:\\cloudrig-ready'\n")
 	b.WriteString("$ranMeta = $false\n")
+	b.WriteString("$skippedBootstrap = $false\n")
 	b.WriteString("try {\n")
 	b.WriteString("  $meta = Invoke-RestMethod -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/windows-startup-script-ps1' -TimeoutSec 5 -ErrorAction Stop\n")
 	b.WriteString("  if ($meta) {\n")
-	b.WriteString("    Invoke-Expression $meta\n")
-	b.WriteString("    $ranMeta = $true\n")
+	b.WriteString("    if ($isReady -and ($meta -like '*Invoke-CloudRigInstaller*')) {\n")
+	b.WriteString("      $skippedBootstrap = $true\n")
+	b.WriteString("    } else {\n")
+	b.WriteString("      Invoke-Expression $meta\n")
+	b.WriteString("      $ranMeta = $true\n")
+	b.WriteString("    }\n")
 	b.WriteString("  }\n")
 	b.WriteString("} catch {}\n")
-	b.WriteString("if (-not $ranMeta) {\n")
+	b.WriteString("if (-not $ranMeta -and -not $skippedBootstrap) {\n")
 	b.WriteString("  try {\n")
 	b.WriteString("    $headers = @{}\n")
 	b.WriteString("    try {\n")
@@ -948,16 +1181,24 @@ func BuildWindowsBootTaskScript() string {
 	b.WriteString("    } catch {}\n")
 	b.WriteString("    $awsMeta = Invoke-RestMethod -Headers $headers -Uri 'http://169.254.169.254/latest/user-data' -TimeoutSec 5 -ErrorAction Stop\n")
 	b.WriteString("    if ($awsMeta -and $awsMeta -match '(?s)<powershell>(.*?)</powershell>') {\n")
-	b.WriteString("      Invoke-Expression $Matches[1]\n")
-	b.WriteString("      $ranMeta = $true\n")
+	b.WriteString("      if ($isReady -and ($Matches[1] -like '*Invoke-CloudRigInstaller*')) {\n")
+	b.WriteString("        $skippedBootstrap = $true\n")
+	b.WriteString("      } else {\n")
+	b.WriteString("        Invoke-Expression $Matches[1]\n")
+	b.WriteString("        $ranMeta = $true\n")
+	b.WriteString("      }\n")
 	b.WriteString("    }\n")
 	b.WriteString("  } catch {}\n")
+	b.WriteString("}\n")
+	b.WriteString("if (-not $ranMeta -and -not $isReady -and (Test-Path 'C:\\ProgramData\\CloudRig\\bootstrap.ps1')) {\n")
+	b.WriteString("  & 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'\n")
+	b.WriteString("  $ranMeta = $true\n")
 	b.WriteString("}\n")
 	b.WriteString("if (-not $ranMeta) {\n")
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
 	b.WriteString("}\n")
-	return b.String()
+	return compactWatchdogPowerShell(b.String())
 }
 
 // BuildWindowsSetupCompleteCmd returns the native Windows SetupComplete.cmd
@@ -987,15 +1228,33 @@ func BuildWindowsSetupCompleteCmd() string {
 	return b.String()
 }
 
-func compactPowerShell(s string) string {
-	lines := strings.Split(s, "\n")
+// compactWatchdogPowerShell strips blank lines, indentation, and full-line comments
+// from the embedded Layer-2 watchdog script so the gzipped reinstall.sh handoff
+// payload stays safely under the AWS EC2 16 KiB user-data limit.
+func compactWatchdogPowerShell(script string) string {
+	lines := strings.Split(script, "\n")
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
-		tr := strings.TrimSpace(line)
-		if tr == "" || strings.HasPrefix(tr, "#") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		out = append(out, strings.TrimRight(line, " \t\r"))
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+// stripPowerShellCommentsAndBlankLines removes blank lines and full-line `#` comments
+// while preserving leading indentation of code lines.
+func stripPowerShellCommentsAndBlankLines(script string) string {
+	lines := strings.Split(script, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out = append(out, strings.TrimRight(line, " \t"))
 	}
 	return strings.Join(out, "\n") + "\n"
 }
@@ -1037,50 +1296,53 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	if ddURL == "" {
 		winPass = resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
 	}
+	reinstallURL := cmp.Or(strings.TrimSpace(env.Get("REINSTALL_SCRIPT_URL")), reinstallScriptURL)
+	reinstallSHA256 := strings.ToLower(cmp.Or(strings.TrimSpace(env.Get("REINSTALL_SCRIPT_SHA256")), reinstallScriptSHA256))
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\numask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("[ -f /root/.cloudrig-reinstall-started ] && exit 0\n")
-	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
-	b.WriteString("echo '[cloudrig:stage] id=reinstall-stage index=1 total=3 state=running msg=Staging Windows 11 Pro handoff'\n")
-	b.WriteString("echo '[cloudrig] Starting Windows 11 Pro conversion via bin456789/reinstall...'\ncd /root\n")
+	b.WriteString("LOCK_DIR=/run/cloudrig-reinstall.lock\n")
+	b.WriteString("if ! mkdir \"$LOCK_DIR\" 2>/dev/null; then exit 0; fi\n")
+	b.WriteString("trap 'rmdir \"$LOCK_DIR\" 2>/dev/null || true' EXIT\n")
+	b.WriteString("s(){ echo \"[cloudrig:stage] id=$1 index=$2 total=3 state=$3\"; }\n")
+	b.WriteString("s reinstall-stage 1 running\ncd /root\n")
 
 	// Stage first-boot Windows handoff payloads before running reinstall.sh so both
 	// ISO ($OEM$/SetupComplete.cmd) and DD modes can inject them prior to reboot.
 	b.WriteString("H=/root/cloudrig-handoff\nO=\"$H/oem\"\n")
-	b.WriteString("mkdir -p \"$H\" \"$O\"'/$1/ProgramData/CloudRig' \"$O\"'/$$/Setup/Scripts'\n")
-	b.WriteString("chmod 700 \"$H\"\n")
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOTSTRAP_B64' | gzip -d > \"$H/bootstrap.ps1\"\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOT_B64' | gzip -d > \"$H/boot.ps1\"\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_SETUPCOMPLETE_B64' | gzip -d > \"$H/SetupComplete.cmd\"\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
+	b.WriteString("mkdir -p \"$H\" \"$O\"'/$1/ProgramData/CloudRig' \"$O\"'/$$/Setup/Scripts'\nchmod 700 \"$H\"\n")
+	b.WriteString("u(){ base64 -d|gzip -d>\"$1\"; }\n")
+	fmt.Fprintf(&b, "u \"$H/bootstrap.ps1\"<<'CLOUDRIG_BOOTSTRAP_B64'\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
+	fmt.Fprintf(&b, "u \"$H/boot.ps1\"<<'CLOUDRIG_BOOT_B64'\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
+	fmt.Fprintf(&b, "u \"$H/SetupComplete.cmd\"<<'CLOUDRIG_SETUPCOMPLETE_B64'\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
 	b.WriteString("cp -f \"$H/bootstrap.ps1\" \"$O\"'/$1/ProgramData/CloudRig/bootstrap.ps1'\n")
 	b.WriteString("cp -f \"$H/boot.ps1\" \"$O\"'/$1/ProgramData/CloudRig/boot.ps1'\n")
-	b.WriteString("cp -f \"$H\"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} \"$O\"'/$$/Setup/Scripts/'\n")
+	b.WriteString("cp -f \"$H/SetupComplete.cmd\" \"$O\"'/$$/Setup/Scripts/SetupComplete.cmd'\n")
+	b.WriteString("cp -f \"$H\"/{bootstrap.ps1,boot.ps1} \"$O\"'/$$/Setup/Scripts/'\n")
 
-	fmt.Fprintf(&b, "REINSTALL_URL=%s\n", shellSingleQuote(reinstallScriptURL))
-	b.WriteString("curl -fsSL \"$REINSTALL_URL\" -o /root/reinstall.sh || wget -O /root/reinstall.sh \"$REINSTALL_URL\"\n")
-	fmt.Fprintf(&b, "printf '%%s  /root/reinstall.sh\\n' %s | sha256sum -c - || { echo '[cloudrig] [ERROR] reinstall.sh SHA-256 verification failed' >&2; rm -f /root/reinstall.sh; exit 1; }\n", shellSingleQuote(reinstallScriptSHA256))
+	fmt.Fprintf(&b, "REINSTALL_URL=%s\n", shellSingleQuote(reinstallURL))
+	b.WriteString("curl -fsSL \"$REINSTALL_URL\" -o /root/reinstall.sh||wget -O /root/reinstall.sh \"$REINSTALL_URL\"\n")
+	fmt.Fprintf(&b, "printf '%%s  /root/reinstall.sh\\n' %s|sha256sum -c -||{ echo '[cloudrig] reinstall.sh SHA256 mismatch'>&2;rm -f /root/reinstall.sh;exit 1;}\n", shellSingleQuote(reinstallSHA256))
 	b.WriteString("chmod +x /root/reinstall.sh\n")
-	b.WriteString("echo '[cloudrig:stage] id=reinstall-stage index=1 total=3 state=ok msg=Staged handoff and reinstall.sh'\n")
+	b.WriteString("s reinstall-stage 1 ok\n")
 
 	b.WriteString(`redact_reinstall_output() {
-awk -v pf="${1:-}" 'BEGIN{pw="";if(pf!=""&&(getline pw<pf)>0){close(pf)}}{if(pw!=""){while((i=index($0,pw))>0){$0=substr($0,1,i-1)"[REDACTED]"substr($0,i+length(pw))}}gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/,"--password=[REDACTED]");print;fflush()}'
+awk -v p="${1:-}" 'BEGIN{w="";if(p!=""&&(getline w<p)>0)close(p)}{if(w!="")while((i=index($0,w))>0)$0=substr($0,1,i-1)"[REDACTED]"substr($0,i+length(w));gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/,"--password=[REDACTED]");print;fflush()}'
 }
 `)
 
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
-		b.WriteString("echo '[cloudrig:stage] id=reinstall-convert index=2 total=3 state=running msg=Running reinstall.sh dd mode'\n")
-		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
+		b.WriteString("echo '[cloudrig:stage] id=reinstall-convert index=2 total=3 state=running'\n")
 		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --allow-ping 2>&1 | redact_reinstall_output ''\n",
 			shellSingleQuote(ddURL),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
-		b.WriteString("echo '[cloudrig:stage] id=reinstall-convert index=2 total=3 state=running msg=Running reinstall.sh windows mode'\n")
-		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
+		b.WriteString("echo '[cloudrig:stage] id=reinstall-convert index=2 total=3 state=running'\n")
 		b.WriteString("WIN_PASS_FILE=\"$(mktemp /tmp/cloudrig-win-pass.XXXXXX)\"\nchmod 600 \"$WIN_PASS_FILE\"\n")
 		b.WriteString("trap 'rm -f \"${WIN_PASS_FILE:-}\"' EXIT INT TERM\n")
 		fmt.Fprintf(&b, "printf '%%s' %s > \"$WIN_PASS_FILE\"\n", shellSingleQuote(winPass))
@@ -1102,29 +1364,34 @@ awk -v pf="${1:-}" 'BEGIN{pw="";if(pf!=""&&(getline pw<pf)>0){close(pf)}}{if(pw!
 		fmt.Fprintf(&b, "bash /root/reinstall.sh %s 2>&1 | redact_reinstall_output \"$WIN_PASS_FILE\"\n", strings.Join(args, " "))
 		b.WriteString("unset WIN_PASS_VAL\nrm -f \"$WIN_PASS_FILE\"\n")
 	}
-	b.WriteString("echo '[cloudrig:stage] id=reinstall-convert index=2 total=3 state=ok msg=Conversion prepared'\n")
-	b.WriteString("echo '[cloudrig:stage] id=reinstall-handoff index=3 total=3 state=running msg=Injecting Windows handoff'\n")
 
 	b.WriteString(`stage_cloudrig_windows_handoff() {
-local t c d i=()
-for t in /os/sources /mnt/sources /boot/reinstall/sources /reinstall/sources; do
-[ -d "$t" ] && mkdir -p "$t"'/$OEM$/$1/ProgramData/CloudRig' "$t"'/$OEM$/$$/Setup/Scripts' && cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$1/ProgramData/CloudRig/' && cp -f "$H"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$$/Setup/Scripts/'
+local t c d i=() p=ProgramData/CloudRig s=Setup/Scripts a='$OEM$/$1/'$p b='$OEM$/$$/'$s
+for t in /os/sources /mnt/sources /boot/reinstall/sources /reinstall/sources;do
+[ -d "$t" ]||continue
+mkdir -p "$t/$a" "$t/$b"
+cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/$a/"
+cp -f "$H"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} "$t/$b/"
 done
-for t in /os /mnt /mnt/windows; do
-[ -d "$t/Windows/System32" ] && mkdir -p "$t/ProgramData/CloudRig" "$t/Windows/Setup/Scripts" && cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/ProgramData/CloudRig/" && cp -f "$H/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd"
+for t in /os /mnt /mnt/windows;do
+[ -d "$t/Windows/System32" ]||continue
+mkdir -p "$t/$p" "$t/Windows/$s"
+cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/$p/"
+cp -f "$H/SetupComplete.cmd" "$t/Windows/$s/"
 done
-if command -v cpio >/dev/null 2>&1; then
-for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall; do [ -f "$c" ] && i+=("$c"); done
-if [ "${#i[@]}" -gt 0 ]; then
-d="$(mktemp -d)"; mkdir -p "$d/cloudrig-handoff"; cp -f "$H"/{bootstrap.ps1,boot.ps1,SetupComplete.cmd} "$d/cloudrig-handoff/"
-for c in "${i[@]}"; do (cd "$d" && find cloudrig-handoff -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) >> "$c"; done
+command -v cpio &>/dev/null||return 0
+for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall;do [ -f "$c" ]&&i+=("$c");done
+[ "${#i[@]}" -gt 0 ]||return 0
+d="$(mktemp -d)";mkdir -p "$d/cloudrig-handoff"
+cp -f "$H"/{bootstrap.ps1,boot.ps1,SetupComplete.cmd} "$d/cloudrig-handoff/"
+for c in "${i[@]}";do (cd "$d"&&find cloudrig-handoff -print0|cpio --null -ov --format=newc 2>/dev/null|gzip -9)>>"$c";done
 rm -rf "$d"
-fi
-fi
 }
+s reinstall-convert 2 ok
+s reinstall-handoff 3 running
 stage_cloudrig_windows_handoff
-echo '[cloudrig:stage] id=reinstall-handoff index=3 total=3 state=ok msg=Staged handoff and rebooting'
-echo '[cloudrig] Staged Windows first-boot handoff; rebooting into Windows 11 Pro installer...'
+s reinstall-handoff 3 ok
+touch /root/.cloudrig-reinstall-started
 sync
 reboot
 `)
@@ -1154,105 +1421,72 @@ func BuildWindowsWatchdogScript() string {
 #   2. Downloading -> inbound bytes on default WAN NIC >= 10 MB/min
 #   3. Installing  -> Steam appmanifest StateFlags & 1024 with recent file writes
 $ErrorActionPreference = 'SilentlyContinue'
-
 $crDir = 'C:\ProgramData\CloudRig'
-$confPath = Join-Path $crDir 'watchdog.json'
-$stateDir = Join-Path $crDir 'watchdog'
-$logPath = Join-Path $crDir 'watchdog.log'
-New-Item -ItemType Directory -Force -Path $stateDir -ErrorAction SilentlyContinue | Out-Null
-
-$idleLimit = 15
-$maxSessionHours = 6
-$bootGrace = 20
+$confPath = "$crDir\watchdog.json"
+$stateDir = "$crDir\watchdog"
+$logPath = "$crDir\watchdog.log"
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+$idleLimit = 15; $maxSessionHours = 6; $bootGrace = 20; $steamQuiet = 10
 $txThreshold = [int64]204800
 $rxThreshold = [int64]10485760
-$steamQuiet = 10
-
 if (Test-Path $confPath) {
   try {
-    $cfg = Get-Content -Path $confPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $cfg = Get-Content -Path $confPath -Raw -EA Stop | ConvertFrom-Json
     if ($null -ne $cfg.IDLE_LIMIT) { $idleLimit = [int]$cfg.IDLE_LIMIT }
     if ($null -ne $cfg.MAX_SESSION_HOURS) { $maxSessionHours = [int]$cfg.MAX_SESSION_HOURS }
     if ($null -ne $cfg.BOOT_GRACE) { $bootGrace = [int]$cfg.BOOT_GRACE }
   } catch {}
 }
-
-function Write-WatchdogLog([string]$msg) {
+function WLog([string]$m) {
   $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-  Add-Content -Path $logPath -Value "$ts [cloudrig-watchdog] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+  Add-Content -Path $logPath -Value "$ts [cloudrig-watchdog] $m" -Encoding UTF8
 }
-
 $uptimeSec = [int64]0
 try {
-  $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+  $os = Get-CimInstance Win32_OperatingSystem -EA Stop
   $uptimeSec = [int64]((Get-Date) - $os.LastBootUpTime).TotalSeconds
-} catch {
-  $uptimeSec = [int64]([Environment]::TickCount64 / 1000)
-}
+} catch { $uptimeSec = [int64]([Environment]::TickCount64 / 1000) }
 if ($uptimeSec -lt 0) { $uptimeSec = 0 }
-$uptimeMin = [math]::Floor($uptimeSec / 60)
-
 if ($maxSessionHours -gt 0 -and $uptimeSec -ge ($maxSessionHours * 3600)) {
-  Write-WatchdogLog "Max session limit (${maxSessionHours}h) reached. Powering off."
+  WLog "Max session (${maxSessionHours}h) reached"
   & shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig max session cap"
   exit 0
 }
-
-if ($uptimeMin -lt $bootGrace) {
-  Set-Content -Path (Join-Path $stateDir 'idle') -Value '0' -Encoding Ascii -ErrorAction SilentlyContinue
+if ([math]::Floor($uptimeSec / 60) -lt $bootGrace) {
+  Set-Content -Path "$stateDir\idle" -Value '0' -Encoding Ascii
   exit 0
 }
-
-if ($idleLimit -le 0) {
-  exit 0
-}
-
-function Get-CounterDelta([string]$key, [int64]$nowVal) {
-  $p = Join-Path $stateDir $key
-  $prev = $nowVal
+if ($idleLimit -le 0) { exit 0 }
+function Get-Delta([string]$k, [int64]$v) {
+  $p = "$stateDir\$k"; $prev = $v
   if (Test-Path $p) {
-    $raw = Get-Content -Path $p -Raw -ErrorAction SilentlyContinue
-    if ($raw -and ($raw.Trim() -match '^\d+$')) { $prev = [int64]$raw.Trim() }
+    $r = Get-Content -Path $p -Raw
+    if ($r -and ($r.Trim() -match '^\d+$')) { $prev = [int64]$r.Trim() }
   }
-  Set-Content -Path $p -Value $nowVal.ToString() -Encoding Ascii -ErrorAction SilentlyContinue
-  $d = $nowVal - $prev
-  if ($d -lt 0) { $d = 0 }
-  return $d
+  Set-Content -Path $p -Value "$v" -Encoding Ascii
+  $d = $v - $prev; if ($d -lt 0) { $d = 0 }; return $d
 }
-
 $tsTx = [int64]0
-$tsAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-  $_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*')
-}
-foreach ($a in $tsAdapters) {
-  $st = Get-NetAdapterStatistics -Name $a.Name -ErrorAction SilentlyContinue
+foreach ($a in (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*') })) {
+  $st = Get-NetAdapterStatistics -Name $a.Name
   if ($st) { $tsTx += [int64]$st.SentBytes }
 }
-
 $wanRx = [int64]0
-$wanIf = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-  Sort-Object -Property @{Expression={ $_.RouteMetric + $_.InterfaceMetric }} |
-  ForEach-Object { Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue } |
-  Where-Object { $_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*' } |
-  Select-Object -First 1
-if (-not $wanIf) {
-  $wanIf = Get-NetAdapter -ErrorAction SilentlyContinue |
-    Where-Object { $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*' } |
-    Select-Object -First 1
-}
+$isWan = { $_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*' }
+$wanIf = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { Get-NetAdapter -InterfaceIndex $_.InterfaceIndex } | Where-Object $isWan | Select-Object -First 1
+if (-not $wanIf) { $wanIf = Get-NetAdapter | Where-Object $isWan | Select-Object -First 1 }
 if ($wanIf) {
-  $st = Get-NetAdapterStatistics -Name $wanIf.Name -ErrorAction SilentlyContinue
+  $st = Get-NetAdapterStatistics -Name $wanIf.Name
   if ($st) { $wanRx = [int64]$st.ReceivedBytes }
 }
-
-function Test-SteamWorking {
+function Test-Steam {
   $libs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($base in @('C:\Program Files (x86)\Steam', 'C:\Program Files\Steam')) {
-    if (Test-Path $base) { [void]$libs.Add($base) }
-    foreach ($vf in @((Join-Path $base 'steamapps\libraryfolders.vdf'), (Join-Path $base 'config\libraryfolders.vdf'))) {
+  foreach ($b in @('C:\Program Files (x86)\Steam', 'C:\Program Files\Steam')) {
+    if (Test-Path $b) { [void]$libs.Add($b) }
+    foreach ($vf in @("$b\steamapps\libraryfolders.vdf", "$b\config\libraryfolders.vdf")) {
       if (Test-Path $vf) {
-        foreach ($line in (Get-Content -Path $vf -ErrorAction SilentlyContinue)) {
-          if ($line -match '"path"\s*"([^"]+)"') {
+        foreach ($l in (Get-Content -Path $vf)) {
+          if ($l -match '"path"\s*"([^"]+)"') {
             $lp = $Matches[1] -replace '\\\\', '\'
             if (Test-Path $lp) { [void]$libs.Add($lp) }
           }
@@ -1260,58 +1494,39 @@ function Test-SteamWorking {
       }
     }
   }
-  foreach ($drv in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+  foreach ($drv in (Get-PSDrive -PSProvider FileSystem)) {
     foreach ($sub in @('SteamLibrary', 'Games')) {
-      $cand = Join-Path $drv.Root $sub
-      if (Test-Path (Join-Path $cand 'steamapps')) { [void]$libs.Add($cand) }
+      $c = Join-Path $drv.Root $sub
+      if (Test-Path "$c\steamapps") { [void]$libs.Add($c) }
     }
   }
-  $cutoff = (Get-Date).AddMinutes(-$steamQuiet)
+  $cut = (Get-Date).AddMinutes(-$steamQuiet)
   foreach ($lib in $libs) {
-    $sa = Join-Path $lib 'steamapps'
+    $sa = "$lib\steamapps"
     if (-not (Test-Path $sa)) { continue }
-    $manifests = Get-ChildItem -Path $sa -Filter 'appmanifest_*.acf' -File -ErrorAction SilentlyContinue
-    foreach ($mf in $manifests) {
-      $content = Get-Content -Path $mf.FullName -Raw -ErrorAction SilentlyContinue
-      if ($content -match '"StateFlags"\s*"(\d+)"') {
-        $flags = [int64]$Matches[1]
-        if (($flags -band 1024) -ne 0) {
-          foreach ($dirName in @('downloading', 'common')) {
-            $d = Join-Path $sa $dirName
-            if (Test-Path $d) {
-              $recent = Get-ChildItem -Path $d -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff } | Select-Object -First 1
-              if ($recent) { return $true }
-            }
-          }
+    foreach ($mf in (Get-ChildItem -Path $sa -Filter 'appmanifest_*.acf' -File)) {
+      if ((Get-Content -Path $mf.FullName -Raw) -match '"StateFlags"\s*"(\d+)"' -and (([int64]$Matches[1]) -band 1024) -ne 0) {
+        foreach ($dn in @('downloading', 'common')) {
+          $d = "$sa\$dn"
+          if ((Test-Path $d) -and (Get-ChildItem -Path $d -Recurse -File | Where-Object { $_.LastWriteTime -ge $cut } | Select-Object -First 1)) { return $true }
         }
       }
     }
   }
   return $false
 }
-
-$txDelta = Get-CounterDelta 'tx' $tsTx
-$rxDelta = Get-CounterDelta 'rx' $wanRx
-$streaming = if ($txDelta -ge $txThreshold) { 1 } else { 0 }
-$downloading = if ($rxDelta -ge $rxThreshold) { 1 } else { 0 }
-$installing = if (Test-SteamWorking) { 1 } else { 0 }
-
-$idleFile = Join-Path $stateDir 'idle'
-$idle = 0
+$txD = Get-Delta 'tx' $tsTx; $rxD = Get-Delta 'rx' $wanRx
+$s = [int]($txD -ge $txThreshold); $dl = [int]($rxD -ge $rxThreshold); $in = [int](Test-Steam)
+$idleFile = "$stateDir\idle"; $idle = 0
 if (Test-Path $idleFile) {
-  $rawIdle = Get-Content -Path $idleFile -Raw -ErrorAction SilentlyContinue
-  if ($rawIdle -and ($rawIdle.Trim() -match '^\d+$')) { $idle = [int]$rawIdle.Trim() }
+  $ri = Get-Content -Path $idleFile -Raw
+  if ($ri -and ($ri.Trim() -match '^\d+$')) { $idle = [int]$ri.Trim() }
 }
-if ($streaming -eq 1 -or $downloading -eq 1 -or $installing -eq 1) {
-  $idle = 0
-} else {
-  $idle += 1
-}
-Set-Content -Path $idleFile -Value $idle.ToString() -Encoding Ascii -ErrorAction SilentlyContinue
-Write-WatchdogLog "tx=${txDelta}B rx=${rxDelta}B streaming=${streaming} downloading=${downloading} installing=${installing} idle=${idle}/${idleLimit}"
-
+if ($s -or $dl -or $in) { $idle = 0 } else { $idle += 1 }
+Set-Content -Path $idleFile -Value "$idle" -Encoding Ascii
+WLog "tx=${txD}B rx=${rxD}B streaming=$s downloading=$dl installing=$in idle=$idle/$idleLimit"
 if ($idle -ge $idleLimit) {
-  Write-WatchdogLog "Idle limit (${idleLimit}m) reached with no stream, download, or Steam install. Powering off."
+  WLog "Idle limit (${idleLimit}m) reached"
   & shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig idle watchdog"
 }
 `
@@ -1345,9 +1560,105 @@ func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkE
 	b.WriteString("}\n")
 }
 
+// buildWindowsDiskSetupScript returns the shared PowerShell snippet that filters
+// secondary persistent games disks (skipping Disk 0 and ephemeral EC2 NVMe
+// Instance Storage, and requiring EBS on AWS), brings them online, refreshes
+// the Windows storage cache, safely initializes truly blank RAW disks (refusing
+// ext4 or any non-zero header), and expands Basic NTFS partitions after
+// GCP/AWS disk resizes while logging to C:\cloudrig-disk.log.
+// When strict is true (first-boot bootstrap), failures stop the games-disk step.
+func buildWindowsDiskSetupScript(indent string, env *config.Env, strict bool) string {
+	expectGamesPS := "$false"
+	if strict && expectGamesDisk(env) {
+		expectGamesPS = "$true"
+	}
+	isAwsPS := "$false"
+	if isAWSProvider(env) {
+		isAwsPS = "$true"
+	}
+	rethrow := ""
+	if strict {
+		rethrow = "; throw"
+	}
+	lines := []string{
+		"$diskLog = 'C:\\cloudrig-disk.log'",
+		"function Write-DiskLog([string]$m) { Add-Content -Path $diskLog -Value \"$(Get-Date -Format o) [cloudrig-disk] $m\" -Encoding UTF8 -ErrorAction SilentlyContinue }",
+		fmt.Sprintf("$expectGamesDisk = %s; $isAws = %s", expectGamesPS, isAwsPS),
+		"$isEbs = { param($d) $d -and (([string]$d.FriendlyName -like '*Elastic Block Store*') -or ([string]$d.Model -like '*Elastic Block Store*') -or (([string]$d.SerialNumber).Trim() -like 'vol*')) }",
+		"if (-not $isAws -and (& $isEbs (Get-Disk -Number 0 -ErrorAction SilentlyContinue))) { $isAws = $true }",
+		"$dl = (Get-Date).AddSeconds(90); $gd = @()",
+		"while ($true) {",
+		"  $gd = @(Get-Disk | Where-Object { $_.Number -gt 0 } | Where-Object {",
+		"    if ($_.Number -le 0) { return $false }",
+		"    $fn = [string]$_.FriendlyName; $md = [string]$_.Model",
+		"    if ($fn -like '*EC2 NVMe Instance Storage*' -or $md -like '*EC2 NVMe Instance Storage*' -or $fn -like '*Instance Storage*' -or $md -like '*Instance Storage*') { return $false }",
+		"    if ($isAws) { return (& $isEbs $_) }",
+		"    return $true",
+		"  })",
+		"  if ($gd.Count -gt 0 -or -not $expectGamesDisk -or (Get-Date) -ge $dl) { break }",
+		"  Start-Sleep -Seconds 2",
+		"}",
+	}
+	if strict {
+		lines = append(lines, "if ($expectGamesDisk -and $gd.Count -eq 0) { $script:LastExitCode = 1; throw 'Expected persistent Games disk was not detected before timeout' }")
+	}
+	lines = append(lines,
+		"$gd | ForEach-Object {",
+		"  $diskNum = $_.Number",
+		"  if ($_.OperationalStatus -eq 'Offline') {",
+		"    try { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction Stop } catch { Write-DiskLog \"disk=$diskNum online failed: $($_.Exception.Message)\""+rethrow+" }",
+		"  }",
+		"  if ($_.IsReadOnly) {",
+		"    try { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction Stop } catch { Write-DiskLog \"disk=$diskNum clear-readonly failed: $($_.Exception.Message)\""+rethrow+" }",
+		"  }",
+		"  Update-HostStorageCache -ErrorAction SilentlyContinue",
+		"  $disk = Get-Disk -Number $diskNum -ErrorAction SilentlyContinue",
+		"  if (-not $disk) { return }",
+		"  if ($disk.PartitionStyle -eq 'RAW') {",
+		"    $buf = New-Object byte[] 2048; $readOk = $false; $fs = $null",
+		"    try {",
+		"      $fs = [System.IO.FileStream]::new(\"\\\\.\\PhysicalDrive$diskNum\", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)",
+		"      $readOk = ($fs.Read($buf, 0, $buf.Length) -eq $buf.Length)",
+		"    } catch { Write-DiskLog \"WARNING: disk=$diskNum header read failed; refusing init: $($_.Exception.Message)\" } finally { if ($fs) { $fs.Dispose() } }",
+		"    if (-not $readOk) { return }",
+		"    if ($buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF) { Write-DiskLog \"WARNING: disk=$diskNum ext4 magic (0x53 0xEF at 0x438); refusing init\"; return }",
+		"    for ($i = 0; $i -lt $buf.Length; $i++) { if ($buf[$i] -ne 0) { Write-DiskLog \"WARNING: disk=$diskNum non-zero RAW header; refusing init\"; return } }",
+		"    try {",
+		"      $part = Initialize-Disk -Number $diskNum -PartitionStyle GPT -PassThru -ErrorAction Stop | New-Partition -AssignDriveLetter -UseMaximumSize -ErrorAction Stop",
+		"      $vol = $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -ErrorAction Stop",
+		"      if (-not $part.DriveLetter -and -not ($vol -and $vol.DriveLetter)) { throw \"Failed to mount Games disk $diskNum\" }",
+		"      Write-DiskLog \"disk=$diskNum initialized GPT/NTFS (Games)\"",
+		"    } catch { Write-DiskLog \"disk=$diskNum init/format failed: $($_.Exception.Message)\""+rethrow+" }",
+		"  } else {",
+		"    $part = Get-Partition -DiskNumber $diskNum -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
+		"    if ($part) {",
+		"      if (-not $part.DriveLetter -and (-not $part.AccessPaths -or $part.AccessPaths.Count -eq 0)) {",
+		"        try { Add-PartitionAccessPath -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -AssignDriveLetter -ErrorAction Stop; $part = Get-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -ErrorAction SilentlyContinue } catch { Write-DiskLog \"disk=$diskNum mount failed: $($_.Exception.Message)\""+rethrow+" }",
+		"      }",
+		"      $max = (Get-PartitionSupportedSize -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -ErrorAction SilentlyContinue).SizeMax",
+		"      if ($max -gt $part.Size) {",
+		"        try {",
+		"          Resize-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction Stop",
+		"          Write-DiskLog \"disk=$diskNum partition=$($part.PartitionNumber) resized to $max\"",
+		"        } catch { Write-DiskLog \"disk=$diskNum partition=$($part.PartitionNumber) resize failed: $($_.Exception.Message)\""+rethrow+" }",
+		"      }",
+		"    }",
+		"  }",
+		"}",
+	)
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(indent)
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
-// pre-baked Windows gaming images to ensure Tailscale, Sunshine, and updated
-// Layer 2 watchdog thresholds are active on every boot.
+// pre-baked Windows gaming images to ensure Tailscale, Sunshine, secondary
+// games disk setup/resize, and updated Layer 2 watchdog thresholds are active
+// on every boot.
 func BuildWindowsBootScript(env *config.Env) string {
 	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
 	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
@@ -1361,6 +1672,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString(buildWindowsDiskSetupScript("", env, false))
 	return b.String()
 }
 
@@ -1419,31 +1731,15 @@ func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
 	}
 
 	var xb strings.Builder
-	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
-	xb.WriteString("<vdd_settings>\n")
-	xb.WriteString("  <monitors><count>1</count></monitors>\n")
-	xb.WriteString("  <gpu><friendlyname>default</friendlyname></gpu>\n")
-	xb.WriteString("  <global>\n")
+	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?><vdd_settings><monitors><count>1</count></monitors><gpu><friendlyname>default</friendlyname></gpu><global>")
 	for _, hz := range rates {
-		fmt.Fprintf(&xb, "    <g_refresh_rate>%d</g_refresh_rate>\n", hz)
+		fmt.Fprintf(&xb, "<g_refresh_rate>%d</g_refresh_rate>", hz)
 	}
-	xb.WriteString("  </global>\n")
-	xb.WriteString("  <resolutions>\n")
+	xb.WriteString("</global><resolutions>")
 	for _, r := range resolutions {
-		fmt.Fprintf(&xb, "    <resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>\n", r.Width, r.Height)
+		fmt.Fprintf(&xb, "<resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>", r.Width, r.Height)
 	}
-	xb.WriteString("  </resolutions>\n")
-	xb.WriteString("  <options>\n")
-	xb.WriteString("    <CustomEdid>false</CustomEdid>\n")
-	xb.WriteString("    <PreventSpoof>false</PreventSpoof>\n")
-	xb.WriteString("    <EdidCeaOverride>false</EdidCeaOverride>\n")
-	xb.WriteString("    <HardwareCursor>true</HardwareCursor>\n")
-	xb.WriteString("    <SDR10bit>false</SDR10bit>\n")
-	xb.WriteString("    <HDRPlus>false</HDRPlus>\n")
-	xb.WriteString("    <logging>false</logging>\n")
-	xb.WriteString("    <debuglogging>false</debuglogging>\n")
-	xb.WriteString("  </options>\n")
-	xb.WriteString("</vdd_settings>\n")
+	xb.WriteString("</resolutions><options><CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride><HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>false</logging><debuglogging>false</debuglogging></options></vdd_settings>\n")
 
 	var ob strings.Builder
 	ob.WriteString("1\n")
@@ -1475,12 +1771,18 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
 	b.WriteString("$ProgressPreference = 'SilentlyContinue'\n")
+	b.WriteString("if (Test-Path 'C:\\cloudrig-ready') {\n")
+	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
+	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString("  return\n")
+	b.WriteString("}\n")
 	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue\n")
 	b.WriteString("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n")
 	b.WriteString("$script:CurrentStep = 'init'\n")
 	b.WriteString("$script:CurrentStepIndex = 0\n")
 	b.WriteString("$script:CurrentStepTotal = 12\n")
-	b.WriteString("$script:LastExitCode = 0\n\n")
+	b.WriteString("$script:LastExitCode = 0\n")
+	b.WriteString("$script:NeedsReboot = $false\n\n")
 
 	b.WriteString("function Write-CloudRigLog {\n")
 	b.WriteString("  param([Parameter(Mandatory=$true)][string]$Message)\n")
@@ -1494,7 +1796,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("}\n\n")
 
 	b.WriteString("function Write-CloudRigStage {\n")
-	b.WriteString("  param([string]$Id,[int]$Index,[string]$State,[string]$Message)\n")
+	b.WriteString("  param([string]$Id,[int]$Index,[string]$State='ok',[string]$Message='')\n")
 	b.WriteString("  $script:CurrentStep = $Id\n")
 	b.WriteString("  $script:CurrentStepIndex = $Index\n")
 	b.WriteString("  $clean = ($Message -replace '[\\r\\n]+',' ').Trim()\n")
@@ -1576,26 +1878,27 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    $script:LastExitCode = $code\n")
 	b.WriteString("    throw \"Installer failed for $Step with exit code $code\"\n")
 	b.WriteString("  }\n")
+	b.WriteString("  if ($code -eq 3010) {\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
+	b.WriteString("  }\n")
 	b.WriteString("  $script:LastExitCode = 0\n")
 	b.WriteString("}\n\n")
 
-	vddXML, vddOptionTxt := buildVDDSettingsPayload(env)
+	vddXML, _ := buildVDDSettingsPayload(env)
 
 	b.WriteString("try {\n")
 	b.WriteString("  Remove-Item -Path 'C:\\cloudrig-failed' -Force -ErrorAction SilentlyContinue\n")
 	b.WriteString("  $tmpDir = 'C:\\Windows\\Temp\\cloudrig'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null\n")
 
-	b.WriteString("  # 1. High Performance power plan & disable sleep/hibernation\n")
-	b.WriteString("  Write-CloudRigStage -Id 'power-plan' -Index 1 -State 'running' -Message 'Configuring power plan'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'power-plan' -Index 1 -State running\n")
 	b.WriteString("  powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null\n")
 	b.WriteString("  powercfg /change monitor-timeout-ac 0 2>$null\n")
 	b.WriteString("  powercfg /change standby-timeout-ac 0 2>$null\n")
 	b.WriteString("  powercfg /h off 2>$null\n")
-	b.WriteString("  Write-CloudRigStage -Id 'power-plan' -Index 1 -State 'ok' -Message 'Power plan ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'power-plan' -Index 1\n")
 
-	b.WriteString("  # 2. Open Windows Firewall for Sunshine/Moonlight & RDP (scoped to Tailscale CGNAT IPv4/IPv6)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'firewall' -Index 2 -State 'running' -Message 'Configuring firewall'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'firewall' -Index 2 -State running\n")
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -ErrorAction SilentlyContinue)) {\n")
 	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig Sunshine TCP' -Direction Inbound -Protocol TCP -LocalPort @('47984-47990','48010') -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
@@ -1605,23 +1908,23 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  if (-not (Get-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -ErrorAction SilentlyContinue)) {\n")
 	fmt.Fprintf(&b, "    New-NetFirewallRule -DisplayName 'CloudRig RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress %s -Action Allow | Out-Null\n", tailscaleRemoteAddress)
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'firewall' -Index 2 -State 'ok' -Message 'Firewall ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'firewall' -Index 2\n")
 
-	b.WriteString("  # 3. Install NVIDIA GPU / GRID Driver for Windows 11 if missing\n")
-	b.WriteString("  Write-CloudRigStage -Id 'nvidia-driver' -Index 3 -State 'running' -Message 'Checking NVIDIA driver'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'nvidia-driver' -Index 3 -State running\n")
 	b.WriteString("  if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {\n")
 	b.WriteString("    $nvExe = Join-Path $tmpDir 'nvidia-grid-win11.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'nvidia-driver' -Uri '%s' -OutFile $nvExe -ExpectedSha256 '%s'\n", winNvidiaDriverURL, winNvidiaDriverSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'nvidia-driver' -FilePath $nvExe -ArgumentList '-s -noreboot'\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'nvidia-driver' -Index 3 -State 'ok' -Message 'NVIDIA driver ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'nvidia-driver' -Index 3\n")
 
-	b.WriteString("  # 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine) & seed resolutions\n")
-	b.WriteString("  Write-CloudRigStage -Id 'virtual-display-driver' -Index 4 -State 'running' -Message 'Installing VDD'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'virtual-display-driver' -Index 4 -State running\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\VirtualDisplayDriver') -and -not (Test-Path 'C:\\IddSampleDriver')) {\n")
 	b.WriteString("    $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'virtual-display-driver' -Uri '%s' -OutFile $vddExe -ExpectedSha256 '%s'\n", winVDDURL, winVDDSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
 	b.WriteString("  }\n")
 	b.WriteString("  $script:CurrentStep = 'virtual-display-driver-config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver' | Out-Null\n")
@@ -1630,15 +1933,13 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("'@\n")
 	b.WriteString("  Set-Content -Path 'C:\\VirtualDisplayDriver\\vdd_settings.xml' -Value $vddXml -Encoding UTF8\n")
 	b.WriteString("  if (Test-Path 'C:\\IddSampleDriver') {\n")
-	b.WriteString("    $vddOpt = @'\n")
-	b.WriteString(vddOptionTxt)
-	b.WriteString("'@\n")
-	b.WriteString("    Set-Content -Path 'C:\\IddSampleDriver\\option.txt' -Value $vddOpt -Encoding Ascii\n")
+	b.WriteString("    $x=[xml]$vddXml;$hz=$x.vdd_settings.global.g_refresh_rate\n")
+	b.WriteString("    $o=@('1')+($x.vdd_settings.resolutions.resolution|ForEach-Object{$r=$_;$hz|ForEach-Object{\"$($r.width), $($r.height), $_\"}})\n")
+	b.WriteString("    Set-Content -Path 'C:\\IddSampleDriver\\option.txt' -Value $o -Encoding Ascii\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'virtual-display-driver' -Index 4 -State 'ok' -Message 'VDD ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'virtual-display-driver' -Index 4\n")
 
-	b.WriteString("  # 5. Install Gaming Runtimes (Visual C++ 2015-2022 x64 & DirectX)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'gaming-runtimes' -Index 5 -State 'running' -Message 'Installing runtimes'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'gaming-runtimes' -Index 5 -State running\n")
 	b.WriteString("  if (-not (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\X64')) {\n")
 	b.WriteString("    $vcExe = Join-Path $tmpDir 'vc_redist.x64.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'vc-redist' -Uri '%s' -OutFile $vcExe -ExpectedSha256 '%s' -RequireAuthenticode -ExpectedSignerSubject '*CN=*Microsoft Corporation*'\n", winVCRedistURL, winVCRedistSHA256)
@@ -1649,10 +1950,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'directx-runtime' -Uri '%s' -OutFile $dxExe -ExpectedSha256 '%s'\n", winDirectXURL, winDirectXSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'directx-runtime' -FilePath $dxExe -ArgumentList '/Q'\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'gaming-runtimes' -Index 5 -State 'ok' -Message 'Runtimes ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'gaming-runtimes' -Index 5\n")
 
-	b.WriteString("  # 6. Install VB-Audio Virtual Cable (headless game audio)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'vb-audio' -Index 6 -State 'running' -Message 'Installing VB-Audio'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'vb-audio' -Index 6 -State running\n")
 	b.WriteString("  $vbZip = Join-Path $tmpDir 'vbcable.zip'\n")
 	b.WriteString("  $vbDir = Join-Path $tmpDir 'vbcable'\n")
 	b.WriteString("  if (-not (Test-Path $vbDir)) {\n")
@@ -1666,10 +1966,31 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    }\n")
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'vb-audio' -FilePath $vbSetup -ArgumentList '-i -h'\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'vb-audio' -Index 6 -State 'ok' -Message 'VB-Audio ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'vb-audio' -Index 6\n")
 
-	b.WriteString("  # 7. Install Tailscale if missing\n")
-	b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 7 -State 'running' -Message 'Installing Tailscale'\n")
+	// 7. Ensure CloudRigBoot startup task and boot.ps1 are present before any driver reboot (idempotent with SetupComplete.cmd)
+	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 7 -State running\n")
+	b.WriteString("  $crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("  New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	b.WriteString("  icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null\n")
+	b.WriteString("  $bootScript = @'\n")
+	b.WriteString(compactWatchdogPowerShell(BuildWindowsBootTaskScript()))
+	b.WriteString("'@\n")
+	b.WriteString("  Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
+	b.WriteString("  schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
+
+	b.WriteString("  $rebootMarker = Join-Path $crDir 'driver-reboot-done'\n")
+	b.WriteString("  if ($script:NeedsReboot -and -not (Test-Path $rebootMarker)) {\n")
+	b.WriteString("    $script:CurrentStep = 'driver-reboot'\n")
+	b.WriteString("    Set-Content -Path $rebootMarker -Value (Get-Date -Format o) -Encoding UTF8\n")
+	b.WriteString("    Write-CloudRigLog '[cloudrig] Rebooting once to activate installed drivers...'\n")
+	b.WriteString("    Restart-Computer -Force\n")
+	b.WriteString("    return\n")
+	b.WriteString("  }\n")
+	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 7\n")
+
+	// 8. Install Tailscale if missing
+	b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 8 -State running\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\Program Files\\Tailscale\\tailscale.exe')) {\n")
 	b.WriteString("    $tsMsi = Join-Path $tmpDir 'tailscale.msi'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'tailscale' -Uri '%s' -OutFile $tsMsi -ExpectedSha256 '%s' -RequireAuthenticode -ExpectedSignerSubject '*CN=*Tailscale Inc.*'\n", winTailscaleURL, winTailscaleSHA256)
@@ -1682,24 +2003,23 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
 	if tsKey != "" {
-		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 7 -State 'running' -Message 'Authenticating Tailscale (tailscale-auth)'\n")
+		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 8 -State running -Message 'tailscale-auth'\n")
 		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n")
 		b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
 		b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
-		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 7 -State 'ok' -Message 'Tailscale connected'\n")
+		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 8\n")
 	} else {
-		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 7 -State 'warn' -Message 'TAILSCALE_AUTH_KEY not set -- skipped'\n")
+		b.WriteString("  Write-CloudRigStage -Id 'tailscale' -Index 8 -State warn -Message 'Skipped'\n")
 	}
 
-	b.WriteString("  # 8. Install Sunshine game streaming server\n")
-	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 8 -State 'running' -Message 'Installing Sunshine'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 9 -State running\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe')) {\n")
 	b.WriteString("    $sunMsi = Join-Path $tmpDir 'sunshine-installer.msi'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'sunshine' -Uri '%s' -OutFile $sunMsi -ExpectedSha256 '%s'\n", winSunshineURL, winSunshineSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'sunshine' -FilePath 'msiexec.exe' -ArgumentList \"/i `\"$sunMsi`\" /qn /norestart\"\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 8 -State 'running' -Message 'Configuring Sunshine (sunshine-config)'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 9 -State running -Message 'sunshine-config'\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-config'\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe')) {\n")
 	b.WriteString("    $script:LastExitCode = 1\n")
@@ -1707,8 +2027,10 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  $sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
-	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 8 -State 'running' -Message 'Setting Sunshine creds (sunshine-creds)'\n")
+	b.WriteString("  if (-not (Test-Path (Join-Path $sunConfDir 'sunshine.conf'))) {\n")
+	b.WriteString("    Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
+	b.WriteString("  }\n")
+	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 9 -State running -Message 'sunshine-creds'\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))
@@ -1721,55 +2043,29 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    throw \"Sunshine credential configuration failed with exit code $sunExitCode\"\n")
 	b.WriteString("  }\n")
 	b.WriteString("  Restart-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
-	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 8 -State 'ok' -Message 'Sunshine ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'sunshine' -Index 9\n")
 
-	b.WriteString("  # 9. Install Steam client\n")
-	b.WriteString("  Write-CloudRigStage -Id 'steam' -Index 9 -State 'running' -Message 'Installing Steam'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'steam' -Index 10 -State running\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\Program Files (x86)\\Steam\\steam.exe')) {\n")
 	b.WriteString("    $steamExe = Join-Path $tmpDir 'SteamSetup.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'steam' -Uri '%s' -OutFile $steamExe -RequireAuthenticode -ExpectedSignerSubject '*CN=*Valve Corp.*'\n", winSteamURL)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'steam' -FilePath $steamExe -ArgumentList '/S'\n")
 	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'steam' -Index 9 -State 'ok' -Message 'Steam ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'steam' -Index 10\n")
 
-	b.WriteString("  # 10. Initialize or extend persistent secondary Games disk (if attached)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'games-disk' -Index 10 -State 'running' -Message 'Checking Games disk'\n")
-	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {\n")
-	b.WriteString("    if ($_.OperationalStatus -eq 'Offline') { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue }\n")
-	b.WriteString("    if ($_.IsReadOnly) { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue }\n")
-	b.WriteString("    if ($_.PartitionStyle -eq 'RAW') {\n")
-	b.WriteString("      Initialize-Disk -Number $_.Number -PartitionStyle GPT -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false | Out-Null\n")
-	b.WriteString("    } else {\n")
-	b.WriteString("      $part = Get-Partition -DiskNumber $_.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1\n")
-	b.WriteString("      if ($part) {\n")
-	b.WriteString("        $max = (Get-PartitionSupportedSize -DiskNumber $_.Number -PartitionNumber $part.PartitionNumber).SizeMax\n")
-	b.WriteString("        if ($max -gt $part.Size) { Resize-Partition -DiskNumber $_.Number -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction SilentlyContinue }\n")
-	b.WriteString("      }\n")
-	b.WriteString("    }\n")
-	b.WriteString("  }\n")
-	b.WriteString("  Write-CloudRigStage -Id 'games-disk' -Index 10 -State 'ok' -Message 'Games disk ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'games-disk' -Index 11 -State running\n")
+	b.WriteString("  $script:CurrentStep = 'games-disk'\n")
+	b.WriteString(compactWatchdogPowerShell(buildWindowsDiskSetupScript("", env, true)))
+	b.WriteString("  Write-CloudRigStage -Id 'games-disk' -Index 11\n")
 
-	b.WriteString("  # 11. Ensure CloudRigBoot startup task and boot.ps1 are present (idempotent with SetupComplete.cmd)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 11 -State 'running' -Message 'Registering boot task'\n")
-	b.WriteString("  $crDir = 'C:\\ProgramData\\CloudRig'\n")
-	b.WriteString("  New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
-	b.WriteString("  icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null\n")
-	b.WriteString("  $bootScript = @'\n")
-	b.WriteString(BuildWindowsBootTaskScript())
-	b.WriteString("'@\n")
-	b.WriteString("  Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
-	b.WriteString("  schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
-	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-boot-task' -Index 11 -State 'ok' -Message 'Boot task ready'\n")
-
-	b.WriteString("  # 12. Install 3-signal Layer 2 idle & max-session watchdog Scheduled Task (runs every minute as SYSTEM)\n")
-	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-watchdog' -Index 12 -State 'running' -Message 'Installing watchdog'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-watchdog' -Index 12 -State running\n")
 	fmt.Fprintf(&b, "  Set-Content -Path (Join-Path $crDir 'watchdog.json') -Value '%s' -Encoding UTF8\n", escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env)))
 	b.WriteString("  $watchdogScript = @'\n")
-	b.WriteString(BuildWindowsWatchdogScript())
+	b.WriteString(compactWatchdogPowerShell(BuildWindowsWatchdogScript()))
 	b.WriteString("'@\n")
 	b.WriteString("  Set-Content -Path (Join-Path $crDir 'watchdog.ps1') -Value $watchdogScript -Encoding UTF8\n")
 	b.WriteString("  schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\watchdog.ps1' 2>$null | Out-Null\n")
-	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-watchdog' -Index 12 -State 'ok' -Message 'Watchdog ready'\n")
+	b.WriteString("  Write-CloudRigStage -Id 'cloudrig-watchdog' -Index 12\n")
 
 	b.WriteString("  Set-Content -Path 'C:\\cloudrig-ready' -Value (Get-Date -Format o) -Encoding UTF8\n")
 	b.WriteString("  Remove-Item -LiteralPath 'C:\\ProgramData\\CloudRig\\bootstrap.ps1' -Force -ErrorAction SilentlyContinue\n")
@@ -1789,7 +2085,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("} finally {\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue\n")
 	b.WriteString("}\n")
-	return compactPowerShell(b.String())
+	return stripPowerShellCommentsAndBlankLines(b.String())
 }
 
 // CreateInstance creates a new GCP Spot (or Standard) GPU VM, automatically
@@ -1861,12 +2157,19 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		candidatesResolved = true
 	}
 
+	pinnedToExistingDiskZone := gamesDiskGB > 0 && existingDiskZone != "" && !opts.AllowNewGamesDisk
+	if pinnedToExistingDiskZone {
+		candidates = []string{existingDiskZone}
+	}
+
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
+	isWindowsConversion := false
 
 	if isWindows {
 		customImg := strings.TrimSpace(env.Get("GCP_CUSTOM_IMAGE"))
 		if customImg == "" {
+			isWindowsConversion = true
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
 			sourceImage = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 			bootstrapScript := BuildWindowsBootstrapScript(env)
@@ -1902,38 +2205,71 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		})
 	}
 
-	// Attach cloud-side daily stop schedule if configured and surface any API failure.
-	var policyRef string
-	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
-		tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
-		ref, err := c.EnsureDailyStopSchedule(ctx, name, cron, tz)
-		if err != nil {
-			return fmt.Errorf("configure GCP daily stop schedule (%s %s): %w", cron, tz, err)
-		}
-		policyRef = ref
-	}
+	cronExpr := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON"))
+	tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
+	policyByRegion := make(map[string]string)
 
 	origZone := c.Zone
+	origRegion := c.Region
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			c.Zone = origZone
+			c.Region = origRegion
+		}
+	}()
 	var exhaustedZones []string
 	var lastStockoutErr error
+	var rollbackErrs []error
+
+	attachGamesDisk := gamesDiskGB > 0 && !isWindowsConversion
 
 	for idx := 0; idx < len(candidates); idx++ {
 		zone := candidates[idx]
 		if ctx.Err() != nil {
 			c.Zone = origZone
+			if len(rollbackErrs) > 0 {
+				return errors.Join(append([]error{ctx.Err()}, rollbackErrs...)...)
+			}
 			return ctx.Err()
 		}
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
-			opts.OnWarn(fmt.Sprintf(
-				"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
-				cloudutil.GamesStorageName(name), existingDiskZone, zone,
-			))
+			if attachGamesDisk {
+				opts.OnWarn(fmt.Sprintf(
+					"Existing persistent games disk %s remains in %s; falling back to %s creates a new empty games disk there (--allow-new-games-disk).",
+					cloudutil.GamesStorageName(name), existingDiskZone, zone,
+				))
+			} else {
+				opts.OnWarn(fmt.Sprintf(
+					"Existing persistent games disk %s is in %s; falling back to %s during Windows conversion.",
+					cloudutil.GamesStorageName(name), existingDiskZone, zone,
+				))
+			}
 		}
 		if idx > 0 && opts.OnProgress != nil {
 			opts.OnProgress(fmt.Sprintf("Zone %s out of capacity — retrying in %s (%d/%d)...", candidates[idx-1], zone, idx+1, len(candidates)))
 		}
 
 		c.Zone = zone
+		zoneRegion := RegionFromZone(zone)
+		if zoneRegion != "" {
+			c.Region = zoneRegion
+		}
+
+		// Attach cloud-side daily stop schedule if configured, ensuring once per region.
+		var policyRef string
+		if cronExpr != "" {
+			if cached, ok := policyByRegion[zoneRegion]; ok {
+				policyRef = cached
+			} else {
+				ref, err := c.EnsureDailyStopSchedule(ctx, name, cronExpr, tz)
+				if err != nil {
+					return fmt.Errorf("configure GCP daily stop schedule (%s %s): %w", cronExpr, tz, err)
+				}
+				policyByRegion[zoneRegion] = ref
+				policyRef = ref
+			}
+		}
 
 		disks := []map[string]any{
 			{
@@ -1948,11 +2284,15 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		}
 
 		createdGamesDisk := false
-		// Attach persistent secondary games disk (survives VM deletion)
-		if gamesDiskGB > 0 {
-			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType)
+		// Attach persistent secondary games disk (survives VM deletion).
+		// Deferred during Windows in-place reinstall conversion so reinstall.sh cannot touch game data.
+		if attachGamesDisk {
+			targetOS := "linux"
+			if isWindows {
+				targetOS = "windows"
+			}
+			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType, targetOS)
 			if err != nil {
-				c.Zone = origZone
 				return fmt.Errorf("ensure persistent games disk in %s: %w", zone, err)
 			}
 			createdGamesDisk = created
@@ -2037,24 +2377,37 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
 		if err != nil {
 			if createdGamesDisk {
-				_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
+				if rbErr := c.rollbackCreatedGamesDisk(ctx, cloudutil.GamesStorageName(name), zone); rbErr != nil {
+					err = errors.Join(err, rbErr)
+				}
 			}
-			c.Zone = origZone
 			return err
 		}
 		createErr := c.postAndWait(ctx, reqURL, payload, c.waitOp)
 		if createErr == nil {
+			succeeded = true
 			if env != nil && env.Path != "" {
-				if err := env.Set("GCP_ZONE", c.Zone); err != nil && opts.OnWarn != nil {
-					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE to %s: %v", c.Zone, env.Path, err))
+				entries := [][2]string{{"GCP_ZONE", c.Zone}}
+				if strings.TrimSpace(env.Get("GCP_REGION")) == "" && c.Region != "" {
+					entries = append(entries, [2]string{"GCP_REGION", c.Region})
 				}
+				if err := env.SetBatch(entries); err != nil && opts.OnWarn != nil {
+					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE/GCP_REGION to %s: %v", c.Zone, env.Path, err))
+				}
+			}
+			if isWindowsConversion && gamesDiskGB > 0 && opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf(
+					"Deferred persistent games disk %s (cloudrig-games) during Windows conversion; it will attach automatically on GCP_CUSTOM_IMAGE boots or via `cloudrig gcp disk attach`.",
+					cloudutil.GamesStorageName(name),
+				))
 			}
 			return nil
 		}
 
 		// Clean up newly created empty games disk in the failed zone before moving on.
+		var rollbackErr error
 		if createdGamesDisk {
-			_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
+			rollbackErr = c.rollbackCreatedGamesDisk(ctx, cloudutil.GamesStorageName(name), zone)
 		}
 
 		if IsStockoutError(createErr) {
@@ -2063,6 +2416,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			if !candidatesResolved {
 				candidatesResolved = true
 				c.Zone = origZone
+				c.Region = origRegion
 				if resolved, diskZone, accels, rErr := c.resolveCandidateZones(ctx, name, mt, gpuType, gamesDiskGB > 0); rErr == nil {
 					existingDiskZone = diskZone
 					accelByZone = accels
@@ -2073,14 +2427,22 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 					}
 				}
 			}
+			if rollbackErr != nil {
+				if idx+1 < len(candidates) && opts.OnWarn != nil {
+					opts.OnWarn(fmt.Sprintf("Failed to clean up newly created games disk after stockout in %s: %v", zone, rollbackErr))
+				}
+				rollbackErrs = append(rollbackErrs, rollbackErr)
+			}
 			continue
 		}
 
 		c.Zone = origZone
+		if rollbackErr != nil {
+			return errors.Join(createErr, rollbackErr)
+		}
 		return createErr
 	}
 
-	c.Zone = origZone
 	shape := mt
 	if !BuiltInGPUMachine(mt) && gpuType != "" {
 		shape = fmt.Sprintf("%s + %s", mt, gpuType)
@@ -2089,8 +2451,29 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	if !useSpot {
 		mode = "On-Demand"
 	}
-	return fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
-		mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
+	var exhaustedErr error
+	if pinnedToExistingDiskZone {
+		exhaustedErr = fmt.Errorf(
+			"%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk %q in %s. Recovery options: (1) retry with --on-demand in %s, (2) migrate via snapshot (see docs/VM_TRANSITIONS_AND_STORAGE.md), or (3) rerun with --allow-new-games-disk to create a new empty games disk in another zone: %w",
+			mode, cloudutil.FormatList(exhaustedZones), shape, cloudutil.GamesStorageName(name), existingDiskZone, existingDiskZone, lastStockoutErr,
+		)
+	} else {
+		exhaustedErr = fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
+			mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
+	}
+	if len(rollbackErrs) > 0 {
+		return errors.Join(append([]error{exhaustedErr}, rollbackErrs...)...)
+	}
+	return exhaustedErr
+}
+
+func (c *Client) rollbackCreatedGamesDisk(ctx context.Context, diskName, zone string) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackDiskTimeout)
+	defer cancel()
+	if err := c.DeleteDisk(rollbackCtx, diskName); err != nil {
+		return fmt.Errorf("rollback newly created games disk %q in zone %s: %w", diskName, zone, err)
+	}
+	return nil
 }
 
 // StartInstance boots a stopped GCP VM.
@@ -2202,20 +2585,44 @@ func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, 
 	return resp.Contents, nil
 }
 
+type gceInstanceDisk struct {
+	Boot       bool   `json:"boot"`
+	Source     string `json:"source"`
+	DeviceName string `json:"deviceName"`
+}
+
+func (c *Client) getInstanceDisks(ctx context.Context, instanceName string) ([]gceInstanceDisk, error) {
+	reqURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsInstanceDisks}},
+		"projects", c.Project, "zones", c.Zone, "instances", instanceName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Disks []gceInstanceDisk `json:"disks"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &resp); err != nil {
+		if IsNotFound(err) {
+			return nil, fmt.Errorf("GCP instance %q not found in zone %s", instanceName, c.Zone)
+		}
+		return nil, err
+	}
+	return resp.Disks, nil
+}
+
 // CreateImageFromBootDisk stops the VM (if running) and creates a reusable
 // global GCP Custom Image directly from its boot disk (zero local upload).
 func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imageName string) (string, error) {
-	st, err := c.GetStatus(ctx, instanceName)
-	if err != nil {
+	return c.CreateImageFromBootDiskWithOptions(ctx, instanceName, imageName, CreateImageOptions{})
+}
+
+// CreateImageFromBootDiskWithOptions validates image naming, collision, boot disk
+// metadata, and (unless opts.Force is true) Serial Port 1 bootstrap readiness
+// before stopping the VM and creating a reusable global GCP Custom Image.
+func (c *Client) CreateImageFromBootDiskWithOptions(ctx context.Context, instanceName, imageName string, opts CreateImageOptions) (string, error) {
+	if err := validateGCPName("instance", instanceName); err != nil {
 		return "", err
-	}
-	if !st.Exists {
-		return "", fmt.Errorf("GCP instance %q does not exist in zone %s", instanceName, c.Zone)
-	}
-	if st.Status != "TERMINATED" && st.Status != "STOPPED" {
-		if err := c.StopInstance(ctx, instanceName); err != nil {
-			return "", fmt.Errorf("stop VM before creating custom image: %w", err)
-		}
 	}
 	imageName = strings.TrimSpace(imageName)
 	if imageName == "" {
@@ -2225,9 +2632,73 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 	if err := validateGCPName("image", imageName); err != nil {
 		return "", err
 	}
+
+	// Check for existing image name collision before stopping the VM.
+	imgCheckURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "global", "images", imageName)
+	if err != nil {
+		return "", err
+	}
+	var existingImg struct {
+		Name string `json:"name"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, imgCheckURL, nil, &existingImg); err == nil {
+		return "", fmt.Errorf("GCP custom image %q already exists in project %s; choose a different --image-name", imageName, c.Project)
+	} else if !IsNotFound(err) {
+		return "", fmt.Errorf("check existing GCP image %q: %w", imageName, err)
+	}
+
+	st, err := c.GetStatus(ctx, instanceName)
+	if err != nil {
+		return "", err
+	}
+	if !st.Exists {
+		return "", fmt.Errorf("GCP instance %q does not exist in zone %s", instanceName, c.Zone)
+	}
+
+	// Fetch actual boot disk metadata before stopping the VM.
+	disks, err := c.getInstanceDisks(ctx, instanceName)
+	if err != nil {
+		return "", fmt.Errorf("fetch boot disk metadata for %q: %w", instanceName, err)
+	}
+	var bootDiskSource string
+	for _, d := range disks {
+		if d.Boot && strings.TrimSpace(d.Source) != "" {
+			bootDiskSource = strings.TrimSpace(d.Source)
+			break
+		}
+	}
+	if bootDiskSource == "" {
+		return "", fmt.Errorf("GCP instance %q in zone %s has no boot disk metadata", instanceName, c.Zone)
+	}
+
+	// Verify bootstrap readiness from Serial Port 1 unless --force is set.
+	if !opts.Force {
+		serialOut, err := c.GetSerialPortOutput(ctx, instanceName)
+		if err != nil {
+			return "", fmt.Errorf("read serial port output for %q before imaging (verify C:\\cloudrig-ready or pass --force): %w", instanceName, err)
+		}
+		if strings.TrimSpace(serialOut) == "" {
+			return "", fmt.Errorf("serial port output for %q is empty (stopped VMs may clear serial logs over time); verify C:\\cloudrig-ready on the VM or pass --force to bypass this check", instanceName)
+		}
+		completeIdx := strings.LastIndex(serialOut, "[cloudrig] Bootstrap complete")
+		failedIdx := strings.LastIndex(serialOut, "[cloudrig] Bootstrap failed")
+		if failedIdx >= 0 && failedIdx > completeIdx {
+			return "", fmt.Errorf("serial port output for %q shows `[cloudrig] Bootstrap failed` after any completion marker; inspect bootstrap logs, verify C:\\cloudrig-ready, or pass --force", instanceName)
+		}
+		if completeIdx < 0 {
+			return "", fmt.Errorf("serial port output for %q does not contain `[cloudrig] Bootstrap complete` yet; wait for bootstrap to finish, verify C:\\cloudrig-ready, or pass --force", instanceName)
+		}
+	}
+
+	if st.Status != "TERMINATED" && st.Status != "STOPPED" {
+		if err := c.StopInstance(ctx, instanceName); err != nil {
+			return "", fmt.Errorf("stop VM before creating custom image: %w", err)
+		}
+	}
+
 	payload := map[string]any{
 		"name":        imageName,
-		"sourceDisk":  fmt.Sprintf("zones/%s/disks/%s", c.Zone, instanceName),
+		"sourceDisk":  bootDiskSource,
 		"description": "CloudRig baked custom OS image (Windows/Linux + NVIDIA + Tailscale + Sunshine)",
 		"labels": map[string]string{
 			"managed-by": managedByLabelValue,

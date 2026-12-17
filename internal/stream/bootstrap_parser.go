@@ -43,11 +43,11 @@ var windowsStageDefs = []stageDef{
 	{ID: "virtual-display-driver", Name: "Virtual Display Driver", Index: 4, Total: 12},
 	{ID: "gaming-runtimes", Name: "Visual C++ & DirectX Runtimes", Index: 5, Total: 12},
 	{ID: "vb-audio", Name: "VB-Audio Virtual Cable", Index: 6, Total: 12},
-	{ID: "tailscale", Name: "Tailscale VPN", Index: 7, Total: 12},
-	{ID: "sunshine", Name: "Sunshine Streaming Server", Index: 8, Total: 12},
-	{ID: "steam", Name: "Steam Client", Index: 9, Total: 12},
-	{ID: "games-disk", Name: "Persistent Games Disk", Index: 10, Total: 12},
-	{ID: "cloudrig-boot-task", Name: "CloudRig Boot Task", Index: 11, Total: 12},
+	{ID: "cloudrig-boot-task", Name: "CloudRig Boot Task", Index: 7, Total: 12},
+	{ID: "tailscale", Name: "Tailscale VPN", Index: 8, Total: 12},
+	{ID: "sunshine", Name: "Sunshine Streaming Server", Index: 9, Total: 12},
+	{ID: "steam", Name: "Steam Client", Index: 10, Total: 12},
+	{ID: "games-disk", Name: "Persistent Games Disk", Index: 11, Total: 12},
 	{ID: "cloudrig-watchdog", Name: "Idle & Session Watchdog", Index: 12, Total: 12},
 }
 
@@ -58,9 +58,12 @@ var reinstallStageDefs = []stageDef{
 }
 
 var stageSubStepAliases = map[string]string{
+	"driver-reboot":                 "cloudrig-boot-task",
 	"tailscale-auth":                "tailscale",
+	"sunshine-install":              "sunshine",
 	"sunshine-config":               "sunshine",
 	"sunshine-creds":                "sunshine",
+	"verify-sunshine":               "sunshine",
 	"virtual-display-driver-config": "virtual-display-driver",
 	"vc-redist":                     "gaming-runtimes",
 	"directx-runtime":               "gaming-runtimes",

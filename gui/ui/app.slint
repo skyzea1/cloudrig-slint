@@ -735,8 +735,10 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: AppState.destroy-include-resources
-                                    ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
-                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+                                    ? (AppState.provider-index == 0
+                                        ? "This permanently deletes your \{AppState.provider-short} cloud VM AND related CloudRig resources (persistent games disk and daily stop schedule). Global snapshots are kept. This cannot be undone."
+                                        : "This permanently deletes your \{AppState.provider-short} cloud VM AND detached CloudRig EBS volumes and related resources. This cannot be undone.")
+                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below (global snapshots are always kept).";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-body;
                                 wrap: word-wrap;
@@ -753,7 +755,7 @@ export component AppWindow inherits Window {
                                     padding: 10px;
                                     confirm-destroy-checkbox := CheckBox {
                                         text: AppState.provider-index == 0
-                                            ? "Include disks and related resources (games disk, snapshots, daily schedule)"
+                                            ? "Include disks and related resources (games disk, daily schedule; keeps snapshots)"
                                             : "Include detached CloudRig EBS volumes and related resources";
                                         checked <=> AppState.destroy-include-resources;
                                     }
