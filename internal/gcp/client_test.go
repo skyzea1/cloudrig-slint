@@ -4224,6 +4224,139 @@ func TestCreateInstanceWindowsCustomImageDiskWiring(t *testing.T) {
 	assertWindowsDiskSetupScript(t, "CreateInstance(custom Windows image)", gotWinScript)
 }
 
+func TestBuildWindowsBootstrapScriptReadyGuardAndSunshinePreservation(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-single-use",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "Str0ng!Pass#123456",
+		},
+	}
+
+	script := BuildWindowsBootstrapScript(env)
+
+	readyGuard := strings.Join([]string{
+		"if (Test-Path 'C:\\cloudrig-ready') {",
+		"  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue",
+		"  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue",
+		"  return",
+		"}",
+	}, "\n")
+	guardIdx := strings.Index(script, readyGuard)
+	if guardIdx < 0 {
+		t.Fatalf("expected early C:\\cloudrig-ready return guard in BuildWindowsBootstrapScript")
+	}
+	transcriptIdx := strings.Index(script, "Start-Transcript -Path 'C:\\cloudrig-bootstrap.log'")
+	tryIdx := strings.Index(script, "\ntry {\n")
+	tsUpIdx := strings.Index(script, "tailscale.exe' up")
+	if transcriptIdx < 0 || tryIdx < 0 || tsUpIdx < 0 {
+		t.Fatalf("expected Start-Transcript (%d), try (%d), and tailscale.exe up (%d) in bootstrap script", transcriptIdx, tryIdx, tsUpIdx)
+	}
+	if guardIdx >= transcriptIdx || guardIdx >= tryIdx || guardIdx >= tsUpIdx {
+		t.Fatalf("expected C:\\cloudrig-ready guard (idx %d) before Start-Transcript (%d), try (%d), and tailscale.exe up (%d)",
+			guardIdx, transcriptIdx, tryIdx, tsUpIdx)
+	}
+
+	// Ensure sunshine.conf is only written when not already present.
+	wantSunGuard := "  if (-not (Test-Path (Join-Path $sunConfDir 'sunshine.conf'))) {\n    Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf')"
+	if !strings.Contains(script, wantSunGuard) {
+		t.Fatalf("expected sunshine.conf Set-Content to be guarded by Test-Path check")
+	}
+}
+
+func TestBuildWindowsBootstrapScriptOneTimeDriverRebootOrdering(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-single-use",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "Str0ng!Pass#123456",
+		},
+	}
+
+	script := BuildWindowsBootstrapScript(env)
+
+	// Verify $script:NeedsReboot tracking on exit code 3010, NVIDIA GRID, and Virtual Display Driver.
+	for _, want := range []string{
+		"$script:NeedsReboot = $false",
+		"  if ($code -eq 3010) {\n    $script:NeedsReboot = $true\n  }",
+		"Invoke-CloudRigInstaller -Step 'nvidia-driver' -FilePath $nvExe -ArgumentList '-s -noreboot'\n    $script:NeedsReboot = $true",
+		"Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n    $script:NeedsReboot = $true",
+		"$rebootMarker = Join-Path $crDir 'driver-reboot-done'",
+		"if ($script:NeedsReboot -and -not (Test-Path $rebootMarker)) {",
+		"Set-Content -Path $rebootMarker -Value (Get-Date -Format o) -Encoding UTF8",
+		"Restart-Computer -Force\n    return",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("BuildWindowsBootstrapScript missing driver reboot snippet %q", want)
+		}
+	}
+
+	// Verify ordering: CloudRigBoot registration -> driver-reboot-done + Restart-Computer -> Tailscale auth -> Sunshine -> C:\cloudrig-ready.
+	bootTaskIdx := strings.Index(script, "schtasks /Create /TN 'CloudRigBoot'")
+	rebootMarkerIdx := strings.Index(script, "Set-Content -Path $rebootMarker")
+	restartIdx := strings.Index(script, "Restart-Computer -Force")
+	tailscaleAuthIdx := strings.Index(script, "$script:CurrentStep = 'tailscale-auth'")
+	sunshineSetupIdx := strings.Index(script, "$script:CurrentStep = 'sunshine-config'")
+	readyWriteIdx := strings.Index(script, "Set-Content -Path 'C:\\cloudrig-ready'")
+
+	if bootTaskIdx < 0 || rebootMarkerIdx < 0 || restartIdx < 0 || tailscaleAuthIdx < 0 || sunshineSetupIdx < 0 || readyWriteIdx < 0 {
+		t.Fatalf("missing expected lifecycle stages: bootTask=%d rebootMarker=%d restart=%d tailscaleAuth=%d sunshineSetup=%d ready=%d",
+			bootTaskIdx, rebootMarkerIdx, restartIdx, tailscaleAuthIdx, sunshineSetupIdx, readyWriteIdx)
+	}
+	if !(bootTaskIdx < rebootMarkerIdx && rebootMarkerIdx < restartIdx && restartIdx < tailscaleAuthIdx && tailscaleAuthIdx < sunshineSetupIdx && sunshineSetupIdx < readyWriteIdx) {
+		t.Fatalf("unexpected stage ordering: bootTask=%d rebootMarker=%d restart=%d tailscaleAuth=%d sunshineSetup=%d ready=%d",
+			bootTaskIdx, rebootMarkerIdx, restartIdx, tailscaleAuthIdx, sunshineSetupIdx, readyWriteIdx)
+	}
+
+	// Keep full reinstall script under EC2 16384-byte user-data limit.
+	reinstall := BuildWindowsReinstallScript(env, false, script)
+	if len(reinstall) > 16384 {
+		t.Fatalf("BuildWindowsReinstallScript size %d exceeds 16384-byte EC2 user-data limit", len(reinstall))
+	}
+}
+
+func TestBuildWindowsBootTaskScriptReadyAwareAndAWSResume(t *testing.T) {
+	bootTask := BuildWindowsBootTaskScript()
+
+	for _, want := range []string{
+		"$isReady = Test-Path 'C:\\cloudrig-ready'",
+		"if ($isReady -and ($meta -like '*Invoke-CloudRigInstaller*'))",
+		"if ($isReady -and ($Matches[1] -like '*Invoke-CloudRigInstaller*'))",
+		"if (-not $ranMeta -and -not $isReady -and (Test-Path 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'))",
+		"& 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'",
+		"Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue",
+		"Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue",
+	} {
+		if !strings.Contains(bootTask, want) {
+			t.Fatalf("BuildWindowsBootTaskScript missing %q:\n%s", want, bootTask)
+		}
+	}
+
+	// Verify the discriminator holds: full bootstrap contains Invoke-CloudRigInstaller,
+	// while custom-image BuildWindowsBootScript does not (so custom images still run on every boot).
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+			"TAILSCALE_HOSTNAME":     "cloudrig-custom",
+			"GAME_IDLE_MIN":          "20",
+			"GAME_MAX_SESSION_HOURS": "6",
+		},
+	}
+	fullBootstrap := BuildWindowsBootstrapScript(env)
+	customBoot := BuildWindowsBootScript(env)
+	if !strings.Contains(fullBootstrap, "Invoke-CloudRigInstaller") {
+		t.Fatalf("expected BuildWindowsBootstrapScript to contain Invoke-CloudRigInstaller marker")
+	}
+	if strings.Contains(customBoot, "Invoke-CloudRigInstaller") {
+		t.Fatalf("custom-image BuildWindowsBootScript must not contain Invoke-CloudRigInstaller marker")
+	}
+	if !strings.Contains(customBoot, "watchdog.json") {
+		t.Fatalf("expected custom-image BuildWindowsBootScript to refresh watchdog.json")
+	}
+}
+
 func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
 	t.Run("SetupComplete_restricts_ACLs_and_deletes_bootstrap_when_ready", func(t *testing.T) {
 		cmd := BuildWindowsSetupCompleteCmd()

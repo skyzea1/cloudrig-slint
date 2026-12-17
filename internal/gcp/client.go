@@ -1095,19 +1095,27 @@ func resolveNonDefaultPassword(env *config.Env, key string, needWin bool) string
 
 // BuildWindowsBootTaskScript returns the C:\ProgramData\CloudRig\boot.ps1 script
 // executed by the CloudRigBoot scheduled task on every Windows boot. It polls
-// GCP metadata or AWS EC2 user-data (IMDSv2 with IMDSv1 fallback) when available
-// and falls back to starting Tailscale and Sunshine services.
+// GCP metadata or AWS EC2 user-data (IMDSv2 with IMDSv1 fallback) when available,
+// skips rerunning full bootstrap payloads once C:\cloudrig-ready exists, resumes
+// local bootstrap.ps1 on AWS before readiness, and falls back to starting
+// Tailscale and Sunshine services.
 func BuildWindowsBootTaskScript() string {
 	var b strings.Builder
+	b.WriteString("$isReady = Test-Path 'C:\\cloudrig-ready'\n")
 	b.WriteString("$ranMeta = $false\n")
+	b.WriteString("$skippedBootstrap = $false\n")
 	b.WriteString("try {\n")
 	b.WriteString("  $meta = Invoke-RestMethod -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/windows-startup-script-ps1' -TimeoutSec 5 -ErrorAction Stop\n")
 	b.WriteString("  if ($meta) {\n")
-	b.WriteString("    Invoke-Expression $meta\n")
-	b.WriteString("    $ranMeta = $true\n")
+	b.WriteString("    if ($isReady -and ($meta -like '*Invoke-CloudRigInstaller*')) {\n")
+	b.WriteString("      $skippedBootstrap = $true\n")
+	b.WriteString("    } else {\n")
+	b.WriteString("      Invoke-Expression $meta\n")
+	b.WriteString("      $ranMeta = $true\n")
+	b.WriteString("    }\n")
 	b.WriteString("  }\n")
 	b.WriteString("} catch {}\n")
-	b.WriteString("if (-not $ranMeta) {\n")
+	b.WriteString("if (-not $ranMeta -and -not $skippedBootstrap) {\n")
 	b.WriteString("  try {\n")
 	b.WriteString("    $headers = @{}\n")
 	b.WriteString("    try {\n")
@@ -1116,10 +1124,18 @@ func BuildWindowsBootTaskScript() string {
 	b.WriteString("    } catch {}\n")
 	b.WriteString("    $awsMeta = Invoke-RestMethod -Headers $headers -Uri 'http://169.254.169.254/latest/user-data' -TimeoutSec 5 -ErrorAction Stop\n")
 	b.WriteString("    if ($awsMeta -and $awsMeta -match '(?s)<powershell>(.*?)</powershell>') {\n")
-	b.WriteString("      Invoke-Expression $Matches[1]\n")
-	b.WriteString("      $ranMeta = $true\n")
+	b.WriteString("      if ($isReady -and ($Matches[1] -like '*Invoke-CloudRigInstaller*')) {\n")
+	b.WriteString("        $skippedBootstrap = $true\n")
+	b.WriteString("      } else {\n")
+	b.WriteString("        Invoke-Expression $Matches[1]\n")
+	b.WriteString("        $ranMeta = $true\n")
+	b.WriteString("      }\n")
 	b.WriteString("    }\n")
 	b.WriteString("  } catch {}\n")
+	b.WriteString("}\n")
+	b.WriteString("if (-not $ranMeta -and -not $isReady -and (Test-Path 'C:\\ProgramData\\CloudRig\\bootstrap.ps1')) {\n")
+	b.WriteString("  & 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'\n")
+	b.WriteString("  $ranMeta = $true\n")
 	b.WriteString("}\n")
 	b.WriteString("if (-not $ranMeta) {\n")
 	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
@@ -1284,7 +1300,7 @@ fi
 fi
 }
 stage_cloudrig_windows_handoff
-echo '[cloudrig] Staged Windows first-boot handoff; rebooting into Windows 11 Pro installer...'
+echo '[cloudrig] Staged Windows first-boot handoff; rebooting...'
 sync
 reboot
 `)
@@ -1694,10 +1710,16 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
 	b.WriteString("$ProgressPreference = 'SilentlyContinue'\n")
+	b.WriteString("if (Test-Path 'C:\\cloudrig-ready') {\n")
+	b.WriteString("  Start-Service -Name 'Tailscale' -ErrorAction SilentlyContinue\n")
+	b.WriteString("  Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString("  return\n")
+	b.WriteString("}\n")
 	b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue\n")
 	b.WriteString("[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n")
 	b.WriteString("$script:CurrentStep = 'init'\n")
-	b.WriteString("$script:LastExitCode = 0\n\n")
+	b.WriteString("$script:LastExitCode = 0\n")
+	b.WriteString("$script:NeedsReboot = $false\n\n")
 
 	b.WriteString("function Write-CloudRigLog {\n")
 	b.WriteString("  param([Parameter(Mandatory=$true)][string]$Message)\n")
@@ -1785,6 +1807,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    $script:LastExitCode = $code\n")
 	b.WriteString("    throw \"Installer failed for $Step with exit code $code\"\n")
 	b.WriteString("  }\n")
+	b.WriteString("  if ($code -eq 3010) {\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
+	b.WriteString("  }\n")
 	b.WriteString("  $script:LastExitCode = 0\n")
 	b.WriteString("}\n\n")
 
@@ -1819,6 +1844,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    $nvExe = Join-Path $tmpDir 'nvidia-grid-win11.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'nvidia-driver' -Uri '%s' -OutFile $nvExe -ExpectedSha256 '%s'\n", winNvidiaDriverURL, winNvidiaDriverSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'nvidia-driver' -FilePath $nvExe -ArgumentList '-s -noreboot'\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
 	b.WriteString("  }\n")
 
 	b.WriteString("  # 4. Install Virtual Display Driver (headless monitor for Moonlight/Sunshine) & seed resolutions\n")
@@ -1826,6 +1852,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    $vddExe = Join-Path $tmpDir 'vdd-setup.exe'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'virtual-display-driver' -Uri '%s' -OutFile $vddExe -ExpectedSha256 '%s'\n", winVDDURL, winVDDSHA256)
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n")
+	b.WriteString("    $script:NeedsReboot = $true\n")
 	b.WriteString("  }\n")
 	b.WriteString("  $script:CurrentStep = 'virtual-display-driver-config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver' | Out-Null\n")
@@ -1867,7 +1894,27 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'vb-audio' -FilePath $vbSetup -ArgumentList '-i -h'\n")
 	b.WriteString("  }\n")
 
-	b.WriteString("  # 7. Install Tailscale if missing\n")
+	b.WriteString("  # 7. Ensure CloudRigBoot startup task and boot.ps1 are present before any driver reboot (idempotent with SetupComplete.cmd)\n")
+	b.WriteString("  $script:CurrentStep = 'cloudrig-boot-task'\n")
+	b.WriteString("  $crDir = 'C:\\ProgramData\\CloudRig'\n")
+	b.WriteString("  New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
+	b.WriteString("  icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null\n")
+	b.WriteString("  $bootScript = @'\n")
+	b.WriteString(BuildWindowsBootTaskScript())
+	b.WriteString("'@\n")
+	b.WriteString("  Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
+	b.WriteString("  schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
+
+	b.WriteString("  $rebootMarker = Join-Path $crDir 'driver-reboot-done'\n")
+	b.WriteString("  if ($script:NeedsReboot -and -not (Test-Path $rebootMarker)) {\n")
+	b.WriteString("    $script:CurrentStep = 'driver-reboot'\n")
+	b.WriteString("    Set-Content -Path $rebootMarker -Value (Get-Date -Format o) -Encoding UTF8\n")
+	b.WriteString("    Write-CloudRigLog '[cloudrig] Rebooting once to activate installed drivers...'\n")
+	b.WriteString("    Restart-Computer -Force\n")
+	b.WriteString("    return\n")
+	b.WriteString("  }\n")
+
+	b.WriteString("  # 8. Install Tailscale if missing\n")
 	b.WriteString("  if (-not (Test-Path 'C:\\Program Files\\Tailscale\\tailscale.exe')) {\n")
 	b.WriteString("    $tsMsi = Join-Path $tmpDir 'tailscale.msi'\n")
 	fmt.Fprintf(&b, "    Invoke-CloudRigDownload -Step 'tailscale' -Uri '%s' -OutFile $tsMsi -ExpectedSha256 '%s' -RequireAuthenticode -ExpectedSignerSubject '*CN=*Tailscale Inc.*'\n", winTailscaleURL, winTailscaleSHA256)
@@ -1899,7 +1946,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  }\n")
 	b.WriteString("  $sunConfDir = 'C:\\Program Files\\Sunshine\\config'\n")
 	b.WriteString("  New-Item -ItemType Directory -Force -Path $sunConfDir | Out-Null\n")
-	b.WriteString("  Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
+	b.WriteString("  if (-not (Test-Path (Join-Path $sunConfDir 'sunshine.conf'))) {\n")
+	b.WriteString("    Set-Content -Path (Join-Path $sunConfDir 'sunshine.conf') -Value @('origin_web_ui_allowed = lan','packet_size = 1024','adapter_name = NVIDIA','dd_configuration_option = ensure_only_display','dd_resolution_option = auto','dd_refresh_rate_option = auto') -Encoding Ascii\n")
+	b.WriteString("  }\n")
 	b.WriteString("  $script:CurrentStep = 'sunshine-creds'\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
 	fmt.Fprintf(&b, "  $sunUser = %s\n", powerShellBase64Expr(sunUser))
@@ -1924,18 +1973,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  $script:CurrentStep = 'games-disk'\n")
 	b.WriteString(buildWindowsDiskSetupScript("  "))
 
-	b.WriteString("  # 11. Ensure CloudRigBoot startup task and boot.ps1 are present (idempotent with SetupComplete.cmd)\n")
-	b.WriteString("  $script:CurrentStep = 'cloudrig-boot-task'\n")
-	b.WriteString("  $crDir = 'C:\\ProgramData\\CloudRig'\n")
-	b.WriteString("  New-Item -ItemType Directory -Force -Path $crDir | Out-Null\n")
-	b.WriteString("  icacls $crDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null\n")
-	b.WriteString("  $bootScript = @'\n")
-	b.WriteString(BuildWindowsBootTaskScript())
-	b.WriteString("'@\n")
-	b.WriteString("  Set-Content -Path (Join-Path $crDir 'boot.ps1') -Value $bootScript -Encoding UTF8\n")
-	b.WriteString("  schtasks /Create /TN 'CloudRigBoot' /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\boot.ps1' 2>$null | Out-Null\n")
-
-	b.WriteString("  # 12. Install 3-signal Layer 2 idle & max-session watchdog Scheduled Task (runs every minute as SYSTEM)\n")
+	b.WriteString("  # 11. Install 3-signal Layer 2 idle & max-session watchdog Scheduled Task (runs every minute as SYSTEM)\n")
 	b.WriteString("  $script:CurrentStep = 'cloudrig-watchdog'\n")
 	fmt.Fprintf(&b, "  Set-Content -Path (Join-Path $crDir 'watchdog.json') -Value '%s' -Encoding UTF8\n", escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env)))
 	b.WriteString("  $watchdogScript = @'\n")
