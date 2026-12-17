@@ -96,9 +96,9 @@ DP-1 connected primary 3440x1440+1920+0
    3440x1440    144.00*+ 120.00   60.00
    2560x1440     60.00
 `
-	mode, ok := parseXrandrOutput(sample)
-	if !ok {
-		t.Fatalf("expected primary display detected")
+	mode, err := parseXrandrOutput(sample)
+	if err != nil {
+		t.Fatalf("expected primary display detected, got error: %v", err)
 	}
 	if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
 		t.Fatalf("got %+v, want 3440x1440@144", mode)
@@ -109,9 +109,9 @@ DP-1 connected primary 3440x1440+1920+0
 eDP-1 connected 1920x1200+0+0
    1920x1200     59.95*+
 `
-	mode, ok = parseXrandrOutput(noPrimary)
-	if !ok {
-		t.Fatalf("expected fallback connected display detected")
+	mode, err = parseXrandrOutput(noPrimary)
+	if err != nil {
+		t.Fatalf("expected fallback connected display detected, got error: %v", err)
 	}
 	if mode.Width != 1920 || mode.Height != 1200 || mode.RefreshHz != 60 {
 		t.Fatalf("got %+v, want 1920x1200@60", mode)

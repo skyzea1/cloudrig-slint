@@ -19,7 +19,7 @@ import (
 type cliDeps struct {
 	ResolveTailscaleIP     func(ctx context.Context, hostname string) string
 	ProbeTCP               func(ctx context.Context, host, port string, timeout time.Duration) bool
-	DetectPrimaryDisplay   func() (stream.DisplayMode, bool)
+	DetectPrimaryDisplay   func() (stream.DisplayMode, error)
 	LaunchMoonlight        func(ctx context.Context, opts stream.LaunchOptions) error
 	LaunchMoonlightGUI     func() error
 	PairSunshine           func(ctx context.Context, host, user, pass, pin string) error

@@ -444,27 +444,30 @@ set -u
 export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
 [[ -r /etc/cloudrig-display.conf ]] && . /etc/cloudrig-display.conf
 FW="${FALLBACK_WIDTH:-1920}" FH="${FALLBACK_HEIGHT:-1080}" FF="${FALLBACK_FPS:-60}" OUT="${DISPLAY_OUTPUT:-DFP-0}"
-log(){ echo "[cloudrig-display] [$1] ${*:2}" >&2; logger -t cloudrig-display "[cloudrig-display] [$1] ${*:2}" 2>/dev/null || true; }
-get_out(){ xrandr --query 2>/dev/null | grep -q "^${OUT} connected" && { echo "$OUT"; return; }; local f; f=$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}'); echo "${f:-$OUT}"; }
+LOG="/tmp/cloudrig-display.log"
+log(){ local m="[cloudrig-display] [$1] ${*:2}"; echo "$m" >&2; printf '%s %s\n' "$(date -u +%FT%TZ)" "$m" >> "$LOG" 2>/dev/null || true; logger -t cloudrig-display "$m" 2>/dev/null || true; }
+get_out(){ local q; q=$(xrandr --query 2>&1) || { log WARN "xrandr --query failed: $q"; echo "$OUT"; return; }; grep -q "^${OUT} connected" <<< "$q" && { echo "$OUT"; return; }; local f; f=$(awk '/ connected/{print $1; exit}' <<< "$q"); echo "${f:-$OUT}"; }
 chk(){ local r="${1%%.*}"; [[ "$r" =~ ^[1-9][0-9]*$ ]] && (( r >= $2 && r <= $3 )) && echo "$r"; }
 apply(){
-  local w h f o ml tm m
+  local w h f o co ml tm m e
   o=$(get_out)
   w=$(chk "$1" 640 7680) || { log WARN "Invalid width: ${1:-}"; return 1; }
   h=$(chk "$2" 480 4320) || { log WARN "Invalid height: ${2:-}"; return 1; }
   f=$(chk "$3" 24 240) || { log WARN "Invalid FPS: ${3:-}"; return 1; }
-  ml=$(cvt "$w" "$h" "$f" 2>/dev/null | sed -n 's/^[[:space:]]*Modeline[[:space:]]\+//p' | head -n1)
-  [[ -z "$ml" ]] && { log WARN "cvt failed for ${w}x${h}@${f}"; return 1; }
+  co=$(cvt "$w" "$h" "$f" 2>&1) || { log WARN "cvt failed for ${w}x${h}@${f}: $co"; return 1; }
+  ml=$(sed -n 's/^[[:space:]]*Modeline[[:space:]]\+//p' <<< "$co" | head -n1)
+  [[ -z "$ml" ]] && { log WARN "cvt produced no modeline for ${w}x${h}@${f}: $co"; return 1; }
   read -r _ tm <<< "$ml"
   [[ -z "$tm" || ! "$tm" =~ ^[0-9.[:space:]+a-zA-Z-]+$ ]] && { log WARN "Bad cvt timings"; return 1; }
   m="cloudrig_${w}x${h}_${f}"
-  xrandr --newmode "$m" $tm 2>/dev/null || true
-  xrandr --addmode "$o" "$m" 2>/dev/null || true
-  xrandr --output "$o" --mode "$m" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
-  xrandr --output "$o" --mode "${w}x${h}" --rate "$f" 2>/dev/null && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
-  log WARN "xrandr rejected ${w}x${h}@${f}Hz on $o"; return 1
+  e=$(xrandr --newmode "$m" $tm 2>&1) || [[ "$e" == *"BadName"* || "$e" == *"already exists"* ]] || log WARN "xrandr --newmode $m failed: $e"
+  e=$(xrandr --addmode "$o" "$m" 2>&1) || log WARN "xrandr --addmode $o $m failed: $e"
+  e=$(xrandr --output "$o" --mode "$m" 2>&1) && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  log WARN "xrandr --output $o --mode $m failed: $e"
+  e=$(xrandr --output "$o" --mode "${w}x${h}" --rate "$f" 2>&1) && { log INFO "Switched $o to ${w}x${h}@${f}Hz"; return 0; }
+  log WARN "xrandr rejected ${w}x${h}@${f}Hz on $o: $e"; return 1
 }
-fallback(){ apply "$FW" "$FH" "$FF" && return 0; local o; o=$(get_out); xrandr --output "$o" --mode 1920x1080 2>/dev/null || true; log WARN "Restored 1920x1080 on $o"; }
+fallback(){ apply "$FW" "$FH" "$FF" && return 0; local o e; o=$(get_out); e=$(xrandr --output "$o" --mode 1920x1080 2>&1) && log WARN "Restored 1920x1080 on $o" || log WARN "xrandr fallback 1920x1080 on $o failed: $e"; }
 case "${1:-start}" in
   start) apply "${SUNSHINE_CLIENT_WIDTH:-}" "${SUNSHINE_CLIENT_HEIGHT:-}" "${SUNSHINE_CLIENT_FPS:-$FF}" || fallback ;;
   stop) fallback ;;

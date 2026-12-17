@@ -82,7 +82,7 @@ func defaultOwnDeps() ownDeps {
 		ProbeTCP:         probeTCPContext,
 		SendWakeOnLAN:    stream.SendWakeOnLAN,
 		LaunchMoonlight: func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-			return launchMoonlightForEnv(ctx, env, target, waitForExit, cliDeps{})
+			return launchMoonlightForEnv(ctx, env, nil, target, waitForExit, cliDeps{})
 		},
 		PairSunshine:       stream.PairSunshine,
 		StatusProbeTimeout: ownStatusProbeBudget,
