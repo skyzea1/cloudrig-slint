@@ -51,8 +51,9 @@ GCP persistent disks are **zonal** resources—a disk in `asia-southeast1-b` can
 2. **Delete the old VM (and optionally the old zonal disk once the snapshot is `READY`):**
    ```powershell
    cloudrig gcp destroy
-   # Optional: delete the old zonal disk after verifying the snapshot is READY
-   # cloudrig gcp destroy --include-disks  (NOTE: also deletes snapshots matching the disk prefix — prefer deleting only the old disk in GCP Console or keeping the snapshot first!)
+   # Optional: delete the old zonal disk and daily stop schedule after verifying the snapshot is READY
+   # (keeps global snapshots intact; add --include-snapshots only if you also want to delete snapshots from that exact zonal disk)
+   cloudrig gcp destroy --include-disks
    ```
 3. **Switch to the new Region & Zone** in the **Machine** tab (or via `cloudrig config set GCP_ZONE <target-zone>`).
 4. **Restore the games disk in the new zone** (optionally growing its size at the same time):

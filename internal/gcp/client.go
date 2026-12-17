@@ -55,6 +55,7 @@ const (
 	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
 	fieldsDiskSize                   = "sizeGb"
 	fieldsDiskResize                 = "sizeGb,status"
+	fieldsDiskUsers                  = "users"
 	fieldsDiskSizeAndLabels          = "sizeGb,labels"
 	fieldsDiskStatus                 = "name,status"
 	fieldsSnapshot                   = "name,status,diskSizeGb"
@@ -471,6 +472,11 @@ func (c *Client) setToken(tok string, exp time.Time) {
 	c.cachedToken = tok
 	c.tokenExpiry = exp
 	c.tokenMu.Unlock()
+}
+
+// SetToken pre-populates the client's cached OAuth bearer token (used by tests).
+func (c *Client) SetToken(tok string, exp time.Time) {
+	c.setToken(tok, exp)
 }
 
 func (c *Client) getToken(ctx context.Context) (string, error) {

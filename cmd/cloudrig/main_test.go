@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -1665,6 +1669,294 @@ func TestHandleGCPDiskResize(t *testing.T) {
 		}, env, "cloudrig-box", []string{"400", "--name", "custom-disk"}, out)
 		if rc != 0 {
 			t.Fatalf("custom --name rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
+func stubMockGCPDestroyClient(t *testing.T, zone string, handler http.HandlerFunc) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	origNewClient := newGCPClient
+	newGCPClient = func(env *config.Env) (*gcp.Client, error) {
+		c := &gcp.Client{
+			Project:      "test-proj",
+			Zone:         zone,
+			Region:       gcp.RegionFromZone(zone),
+			HTTP:         srv.Client(),
+			BaseURL:      srv.URL,
+			PollInterval: time.Millisecond,
+		}
+		c.SetToken("test-token", time.Now().Add(time.Hour))
+		return c, nil
+	}
+	t.Cleanup(func() {
+		newGCPClient = origNewClient
+	})
+}
+
+func TestHandleGCPDestroySnapshotPolicyAndStrictErrors(t *testing.T) {
+	ctx := context.Background()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+
+	t.Run("include-disks preserves snapshots and succeeds when disk and schedule delete cleanly", func(t *testing.T) {
+		var mu sync.Mutex
+		var sawSnapshotList, sawSnapshotDelete, sawDiskDelete, sawScheduleDelete bool
+
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				sawDiskDelete = true
+				writeJSON(w, map[string]any{"name": "op-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-disk":
+				writeJSON(w, map[string]any{"name": "op-disk", "status": "DONE"})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				sawScheduleDelete = true
+				writeJSON(w, map[string]any{"name": "op-sched"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/us-central1/operations/op-sched":
+				writeJSON(w, map[string]any{"name": "op-sched", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				sawSnapshotList = true
+				writeJSON(w, map[string]any{"items": []any{}})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				sawSnapshotDelete = true
+				writeJSON(w, map[string]any{"name": "op-snap"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (output=%s)", rc, buf.String())
+		}
+		if !sawDiskDelete || !sawScheduleDelete {
+			t.Fatalf("expected disk and schedule delete, got disk=%v schedule=%v", sawDiskDelete, sawScheduleDelete)
+		}
+		if sawSnapshotList || sawSnapshotDelete {
+			t.Fatalf("expected snapshots to be preserved without --include-snapshots, got list=%v delete=%v", sawSnapshotList, sawSnapshotDelete)
+		}
+	})
+
+	t.Run("include-disks exits non-zero when disk is still attached", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{"projects/test-proj/zones/us-central1-a/instances/other-vm"}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 when disk deletion fails, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "still attached") {
+			t.Fatalf("expected fail event mentioning attachment, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-disks exits non-zero when schedule deletion fails", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "schedule delete permission denied", http.StatusForbidden)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 when schedule deletion fails, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "daily stop schedule") {
+			t.Fatalf("expected fail event mentioning schedule, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-snapshots deletes only snapshots matching exact zone and disk URL", func(t *testing.T) {
+		var mu sync.Mutex
+		var deletedSnaps []string
+
+		stubMockGCPDestroyClient(t, "asia-southeast1-b", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"name": "op-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/operations/op-disk":
+				writeJSON(w, map[string]any{"name": "op-disk", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				writeJSON(w, map[string]any{
+					"items": []map[string]any{
+						{
+							"name":       "gaming-vm-games-match",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games",
+						},
+						{
+							"name":       "gaming-vm-games-other-zone",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games",
+						},
+						{
+							"name":       "gaming-vm-games-prefix-only",
+							"status":     "READY",
+							"sourceDisk": "",
+						},
+						{
+							"name":       "gaming-vm-games-other-disk",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games-extra",
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				snapName := strings.TrimPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/")
+				deletedSnaps = append(deletedSnaps, snapName)
+				writeJSON(w, map[string]any{"name": "gop-" + snapName})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/operations/"):
+				writeJSON(w, map[string]any{"name": "gop", "status": "DONE"})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/asia-southeast1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (output=%s)", rc, buf.String())
+		}
+		want := []string{"gaming-vm-games-match"}
+		if !slices.Equal(deletedSnaps, want) {
+			t.Fatalf("deleted snapshots = %v, want %v", deletedSnaps, want)
+		}
+	})
+
+	t.Run("include-snapshots exits non-zero on ListSnapshots error", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				http.Error(w, "snapshots list failed", http.StatusInternalServerError)
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on ListSnapshots failure, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "list snapshots") {
+			t.Fatalf("expected fail event mentioning list snapshots, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-snapshots exits non-zero on DeleteSnapshot error", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				writeJSON(w, map[string]any{
+					"items": []map[string]any{
+						{
+							"name":       "gaming-vm-games-fail",
+							"status":     "READY",
+							"sourceDisk": "projects/test-proj/zones/us-central1-a/disks/gaming-vm-games",
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/gaming-vm-games-fail":
+				writeJSON(w, map[string]any{"name": "gop-fail"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/operations/gop-fail":
+				writeJSON(w, map[string]any{
+					"name":   "gop-fail",
+					"status": "DONE",
+					"error": map[string]any{
+						"errors": []map[string]any{
+							{"code": "INTERNAL_ERROR", "message": "snapshot delete failed"},
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on DeleteSnapshot failure, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "delete snapshot gaming-vm-games-fail") {
+			t.Fatalf("expected fail event mentioning delete snapshot, got %s", buf.String())
 		}
 	})
 }
