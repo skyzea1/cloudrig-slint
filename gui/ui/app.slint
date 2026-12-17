@@ -732,7 +732,7 @@ export component AppWindow inherits Window {
                             }
 
                             if !AppState.destroy-include-resources : Text {
-                                text: "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+                                text: "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below (global snapshots are always kept).";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-body;
                                 wrap: word-wrap;
@@ -748,7 +748,9 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     padding: 10px;
                                     confirm-destroy-checkbox := CheckBox {
-                                        text: "Include disks and related resources for this VM only";
+                                        text: AppState.provider-index == 0
+                                            ? "Include disks and related resources for this VM only (keeps snapshots)"
+                                            : "Include disks and related resources for this VM only";
                                         checked <=> AppState.destroy-include-resources;
                                     }
                                 }

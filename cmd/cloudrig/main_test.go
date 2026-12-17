@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -34,8 +38,29 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "gcp name and zone",
 			args: []string{"--name", "cloudrig-dev-l4", "--zone", "asia-southeast1-b"},
 			want: targetFlags{
-				Name: "cloudrig-dev-l4",
-				Zone: "asia-southeast1-b",
+				Name:    "cloudrig-dev-l4",
+				Zone:    "asia-southeast1-b",
+				HasZone: true,
+			},
+		},
+		{
+			name: "gcp zone any normalizes to empty with HasZone",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "Any"},
+			want: targetFlags{
+				Name:    "cloudrig-dev-l4",
+				Zone:    "",
+				HasZone: true,
+			},
+		},
+		{
+			name: "gcp image create with name zone image-name and force",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked", "--force"},
+			want: targetFlags{
+				Name:      "cloudrig-dev-l4",
+				Zone:      "us-central1-a",
+				HasZone:   true,
+				ImageName: "win11-baked",
+				Force:     true,
 			},
 		},
 		{
@@ -44,6 +69,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:      "cloudrig-dev-l4",
 				Zone:      "us-central1-a",
+				HasZone:   true,
 				ImageName: "win11-baked",
 			},
 		},
@@ -51,17 +77,36 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "aws instance id and include disks",
 			args: []string{"--include-disks", "--instance-id", "i-0123456789abcdef0"},
 			want: targetFlags{
-				InstanceID: "i-0123456789abcdef0",
-				IncludeAll: true,
+				InstanceID:    "i-0123456789abcdef0",
+				HasInstanceID: true,
+				IncludeAll:    true,
+			},
+		},
+		{
+			name: "aws instance-id equals syntax",
+			args: []string{"--instance-id=i-0123456789abcdef0"},
+			want: targetFlags{
+				InstanceID:    "i-0123456789abcdef0",
+				HasInstanceID: true,
+			},
+		},
+		{
+			name: "aws missing instance-id value",
+			args: []string{"--instance-id"},
+			want: targetFlags{
+				HasInstanceID:     true,
+				MissingInstanceID: true,
 			},
 		},
 		{
 			name: "trims surrounding whitespace",
 			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-abc  "},
 			want: targetFlags{
-				Name:       "vm-2",
-				Zone:       "asia-east1-a",
-				InstanceID: "i-abc",
+				Name:          "vm-2",
+				Zone:          "asia-east1-a",
+				HasZone:       true,
+				InstanceID:    "i-abc",
+				HasInstanceID: true,
 			},
 		},
 	}
@@ -71,6 +116,123 @@ func TestParseTargetFlags(t *testing.T) {
 			got := parseTargetFlags(tc.args)
 			if got != tc.want {
 				t.Fatalf("parseTargetFlags(%v) = %+v, want %+v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseGCPCreateFlags(t *testing.T) {
+	tests := []struct {
+		name             string
+		args             []string
+		wantOnDemand     bool
+		wantAllowNewDisk bool
+	}{
+		{
+			name:             "defaults false",
+			args:             nil,
+			wantOnDemand:     false,
+			wantAllowNewDisk: false,
+		},
+		{
+			name:             "on-demand only",
+			args:             []string{"--on-demand"},
+			wantOnDemand:     true,
+			wantAllowNewDisk: false,
+		},
+		{
+			name:             "allow-new-games-disk only",
+			args:             []string{"--allow-new-games-disk"},
+			wantOnDemand:     false,
+			wantAllowNewDisk: true,
+		},
+		{
+			name:             "both flags",
+			args:             []string{"--allow-new-games-disk", "--on-demand"},
+			wantOnDemand:     true,
+			wantAllowNewDisk: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOnDemand, gotAllowNewDisk := parseGCPCreateFlags(tc.args)
+			if gotOnDemand != tc.wantOnDemand || gotAllowNewDisk != tc.wantAllowNewDisk {
+				t.Fatalf("parseGCPCreateFlags(%v) = (%v, %v), want (%v, %v)",
+					tc.args, gotOnDemand, gotAllowNewDisk, tc.wantOnDemand, tc.wantAllowNewDisk)
+			}
+		})
+	}
+}
+
+func TestRenderBootstrapStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		bs          *stream.BootstrapStatus
+		sourceLabel string
+		jsonMode    bool
+		wantHeader  string
+	}{
+		{
+			name:       "installing plain",
+			bs:         &stream.BootstrapStatus{Host: "100.64.0.1", Lines: []string{"step 1"}},
+			wantHeader: "Bootstrap status (100.64.0.1): INSTALLING",
+		},
+		{
+			name:        "installing with GCP source suffix",
+			bs:          &stream.BootstrapStatus{Host: "34.1.2.3", Lines: []string{"booting"}},
+			sourceLabel: "GCP Serial Console",
+			wantHeader:  "Bootstrap status (34.1.2.3): INSTALLING (GCP Serial Console)",
+		},
+		{
+			name:        "ready omits source suffix",
+			bs:          &stream.BootstrapStatus{Host: "34.1.2.3", Ready: true, Lines: []string{"done"}},
+			sourceLabel: "AWS EC2 Console",
+			wantHeader:  "Bootstrap status (34.1.2.3): READY",
+		},
+		{
+			name:        "failed takes precedence over ready with suffix",
+			bs:          &stream.BootstrapStatus{Host: "i-123", Ready: true, Failed: true, Lines: []string{"err"}},
+			sourceLabel: "AWS EC2 Console",
+			wantHeader:  "Bootstrap status (i-123): FAILED (AWS EC2 Console)",
+		},
+		{
+			name:       "failed on ssh fallback",
+			bs:         &stream.BootstrapStatus{Host: "100.64.0.1", Failed: true, Lines: []string{"boom"}},
+			wantHeader: "Bootstrap status (100.64.0.1): FAILED",
+		},
+		{
+			name:     "json mode",
+			bs:       &stream.BootstrapStatus{Host: "100.64.0.1", Ready: false, Failed: true, Lines: []string{"boom"}},
+			jsonMode: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: tc.jsonMode}
+			if rc := renderBootstrapStatus(out, tc.bs, tc.sourceLabel); rc != 0 {
+				t.Fatalf("renderBootstrapStatus() rc = %d, want 0", rc)
+			}
+			if tc.jsonMode {
+				var decoded stream.BootstrapStatus
+				if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+					t.Fatalf("unmarshal JSON: %v", err)
+				}
+				if decoded.Host != tc.bs.Host || decoded.Failed != tc.bs.Failed || decoded.Ready != tc.bs.Ready {
+					t.Fatalf("decoded = %+v, want %+v", decoded, *tc.bs)
+				}
+				return
+			}
+			got := stdout.String()
+			if !strings.HasPrefix(got, tc.wantHeader+"\n") {
+				t.Fatalf("stdout = %q, want prefix %q", got, tc.wantHeader)
+			}
+			for _, line := range tc.bs.Lines {
+				if !strings.Contains(got, line+"\n") {
+					t.Fatalf("stdout %q missing line %q", got, line)
+				}
 			}
 		})
 	}
@@ -120,6 +282,125 @@ func TestResolveLaunchDisplay(t *testing.T) {
 			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
 		}
 	})
+}
+
+func TestLaunchMoonlightForEnvSanitization(t *testing.T) {
+	cases := []struct {
+		name        string
+		values      map[string]string
+		waitForExit bool
+		wantOpts    stream.LaunchOptions
+	}{
+		{
+			name: "valid settings trimmed and forwarded",
+			values: map[string]string{
+				"GAME_RES":          "2560x1440",
+				"GAME_FPS":          "120",
+				"GAME_BITRATE_KBPS": " 50000 ",
+				"GAME_DISPLAY_MODE": " borderless ",
+				"GAME_VIDEO_CODEC":  " HEVC ",
+				"GAME_PERF_OVERLAY": "1",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "2560x1440",
+				FPS:         120,
+				BitrateKbps: 50000,
+				DisplayMode: "borderless",
+				VideoCodec:  "HEVC",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "bitrate above max falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "150001",
+				"GAME_DISPLAY_MODE": "  windowed  ",
+				"GAME_VIDEO_CODEC":  "  AV1  ",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "windowed",
+				VideoCodec:  "AV1",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+		{
+			name: "bitrate below min or malformed falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "499",
+				"GAME_DISPLAY_MODE": "\tfullscreen\t",
+				"GAME_VIDEO_CODEC":  "\tauto\t",
+				"GAME_PERF_OVERLAY": "true",
+			},
+			waitForExit: true,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "fullscreen",
+				VideoCodec:  "auto",
+				PerfOverlay: true,
+				WaitForExit: true,
+			},
+		},
+		{
+			name: "malformed bitrate string falls back to default",
+			values: map[string]string{
+				"GAME_RES":          "1920x1080",
+				"GAME_FPS":          "60",
+				"GAME_BITRATE_KBPS": "not-a-number",
+				"GAME_DISPLAY_MODE": "borderless",
+				"GAME_VIDEO_CODEC":  "H.264",
+				"GAME_PERF_OVERLAY": "0",
+			},
+			waitForExit: false,
+			wantOpts: stream.LaunchOptions{
+				Host:        "100.64.0.10",
+				Resolution:  "1920x1080",
+				FPS:         60,
+				BitrateKbps: config.DefaultGameBitrateKbps,
+				DisplayMode: "borderless",
+				VideoCodec:  "H.264",
+				PerfOverlay: false,
+				WaitForExit: false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got stream.LaunchOptions
+			deps := cliDeps{
+				LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+					got = opts
+					return nil
+				},
+			}
+
+			env := &config.Env{Values: tc.values}
+			if err := launchMoonlightForEnv(context.Background(), env, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
+				t.Fatalf("launchMoonlightForEnv failed: %v", err)
+			}
+			if got != tc.wantOpts {
+				t.Fatalf("launchMoonlightForEnv passed %+v, want %+v", got, tc.wantOpts)
+			}
+		})
+	}
 }
 
 func TestBuildFallbackGCPQuotaReport(t *testing.T) {
@@ -1034,12 +1315,16 @@ func (f *fakeGCPDestroyer) DeleteDailyStopSchedule(_ context.Context, _ string) 
 }
 
 func TestDestroyGCPWithClientSnapshotErrors(t *testing.T) {
+	const (
+		proj = "demo-proj"
+		zone = "asia-southeast1-b"
+	)
 	t.Run("ListSnapshots failure warns and exits non-zero", func(t *testing.T) {
 		fake := &fakeGCPDestroyer{
 			listSnapsErr: errors.New("403 forbidden"),
 		}
 		out := &output.Out{JSON: false}
-		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		code := destroyGCPWithClient(context.Background(), fake, proj, zone, "cloudrig-box", true, true, out)
 		if code == 0 {
 			t.Fatalf("expected non-zero exit code when ListSnapshots fails, got 0")
 		}
@@ -1048,16 +1333,16 @@ func TestDestroyGCPWithClientSnapshotErrors(t *testing.T) {
 	t.Run("DeleteSnapshot failure warns for failed snapshot and exits non-zero", func(t *testing.T) {
 		fake := &fakeGCPDestroyer{
 			snaps: []gcp.SnapshotInfo{
-				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games"},
-				{Name: "cloudrig-box-games-20260102", SourceDisk: "cloudrig-box-games"},
-				{Name: "other-vm-games-20260101", SourceDisk: "other-vm-games"},
+				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games", SourceDiskURL: "projects/demo-proj/zones/asia-southeast1-b/disks/cloudrig-box-games"},
+				{Name: "cloudrig-box-games-20260102", SourceDisk: "cloudrig-box-games", SourceDiskURL: "projects/demo-proj/zones/asia-southeast1-b/disks/cloudrig-box-games"},
+				{Name: "other-vm-games-20260101", SourceDisk: "other-vm-games", SourceDiskURL: "projects/demo-proj/zones/asia-southeast1-b/disks/other-vm-games"},
 			},
 			deleteSnapErrs: map[string]error{
 				"cloudrig-box-games-20260102": errors.New("snapshot in use"),
 			},
 		}
 		out := &output.Out{JSON: false}
-		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		code := destroyGCPWithClient(context.Background(), fake, proj, zone, "cloudrig-box", true, true, out)
 		if code == 0 {
 			t.Fatalf("expected non-zero exit code when DeleteSnapshot fails, got 0")
 		}
@@ -1069,16 +1354,176 @@ func TestDestroyGCPWithClientSnapshotErrors(t *testing.T) {
 	t.Run("clean snapshot deletion exits zero", func(t *testing.T) {
 		fake := &fakeGCPDestroyer{
 			snaps: []gcp.SnapshotInfo{
-				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games"},
+				{Name: "cloudrig-box-games-20260101", SourceDisk: "cloudrig-box-games", SourceDiskURL: "projects/demo-proj/zones/asia-southeast1-b/disks/cloudrig-box-games"},
 			},
 		}
 		out := &output.Out{JSON: false}
-		code := destroyGCPWithClient(context.Background(), fake, "asia-southeast1-b", "cloudrig-box", true, out)
+		code := destroyGCPWithClient(context.Background(), fake, proj, zone, "cloudrig-box", true, true, out)
 		if code != 0 {
 			t.Fatalf("expected exit code 0 on clean snapshot deletion, got %d", code)
 		}
 		if !slices.Equal(fake.deletedSnaps, []string{"cloudrig-box-games-20260101"}) {
 			t.Fatalf("deleted snapshots = %v, want [cloudrig-box-games-20260101]", fake.deletedSnaps)
+		}
+	})
+}
+
+func TestParseDiskRestoreSizeFlag(t *testing.T) {
+	valid := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "omitted", args: nil, want: 0},
+		{name: "separate arg", args: []string{"--size", "250"}, want: 250},
+		{name: "equals syntax", args: []string{"--size=300"}, want: 300},
+		{name: "trimmed whitespace", args: []string{"--size", "  400  "}, want: 400},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDiskRestoreSizeFlag(tc.args)
+			if err != nil {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v) unexpected error: %v", tc.args, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing value", args: []string{"--size"}},
+		{name: "non-numeric", args: []string{"--size", "abc"}},
+		{name: "equals non-numeric", args: []string{"--size=abc"}},
+		{name: "zero", args: []string{"--size", "0"}},
+		{name: "negative", args: []string{"--size", "-50"}},
+		{name: "equals empty", args: []string{"--size="}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseDiskRestoreSizeFlag(tc.args); err == nil {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v): expected error, got nil", tc.args)
+			}
+		})
+	}
+}
+
+func TestRunGCPDiskRestoreValidationAndEnvSync(t *testing.T) {
+	loadTempEnv := func(t *testing.T, initial string) (*config.Env, string) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), ".env")
+		if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
+			t.Fatalf("write temp .env: %v", err)
+		}
+		return config.Load(p), p
+	}
+
+	t.Run("rejects invalid --size without modifying .env", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		called := false
+		restoreFn := func(context.Context, string, string, int, string) (string, int, error) {
+			called = true
+			return "", 0, nil
+		}
+
+		for _, badArgs := range [][]string{
+			{"disk", "restore", "snap-1", "--size"},
+			{"disk", "restore", "snap-1", "--size", "notanint"},
+			{"disk", "restore", "snap-1", "--size", "0"},
+			{"disk", "restore", "snap-1", "--size", "-20"},
+		} {
+			stderr.Reset()
+			rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", badArgs, restoreFn)
+			if rc != 1 {
+				t.Fatalf("args %v: got rc=%d, want 1", badArgs, rc)
+			}
+			if !strings.Contains(stderr.String(), "--size") {
+				t.Fatalf("args %v: expected --size error in stderr, got %q", badArgs, stderr.String())
+			}
+		}
+		if called {
+			t.Fatalf("expected restoreFn not to be called for invalid --size")
+		}
+
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 100", got)
+		}
+	})
+
+	t.Run("syncs GCP_GAMES_DISK_GB from snapshot size when --size is omitted", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		var gotSizeArg int
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			gotSizeArg = sizeGB
+			return "zones/asia-southeast1-a/disks/cloudrig-box-games", 250, nil
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1"}, restoreFn)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr: %s)", rc, stderr.String())
+		}
+		if gotSizeArg != 0 {
+			t.Fatalf("got sizeGB arg %d, want 0 when --size omitted", gotSizeArg)
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "250" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 250", got)
+		}
+	})
+
+	t.Run("syncs GCP_GAMES_DISK_GB to explicit --size when larger than snapshot", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		var gotSizeArg int
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			gotSizeArg = sizeGB
+			return "zones/asia-southeast1-a/disks/cloudrig-box-games", sizeGB, nil
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1", "--size", "400"}, restoreFn)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr: %s)", rc, stderr.String())
+		}
+		if gotSizeArg != 400 {
+			t.Fatalf("got sizeGB arg %d, want 400", gotSizeArg)
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "400" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 400", got)
+		}
+	})
+
+	t.Run("does not mutate .env when restore pre-flight fails", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			return "", 0, fmt.Errorf("requested disk size %d GB is smaller than snapshot %q size (250 GB)", sizeGB, snapName)
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1", "--size", "200"}, restoreFn)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on shrink error, got %d", rc)
+		}
+		if !strings.Contains(stderr.String(), "smaller than snapshot") {
+			t.Fatalf("expected shrink error in stderr, got %q", stderr.String())
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 100", got)
 		}
 	})
 }
@@ -1102,6 +1547,574 @@ func TestHandleAWSDiskValidation(t *testing.T) {
 	if code := handleAWSDisk(context.Background(), env, []string{"delete", "--volume-id", "bad-id"}, out); code == 0 {
 		t.Fatal("expected non-zero exit code for invalid volume ID on delete")
 	}
+}
+
+func TestRunScopedValidationEmergencyAndReadOnlyCommands(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("gcp stop destroy and status succeed with malformed unrelated AWS and Own PC keys", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_INSTANCE_NAME=cloudrig-box",
+			"AWS_REGION=INVALID_REGION",
+			"AWS_DAILY_STOP_CRON=not-a-cron",
+			"OWN_HOST=--invalid-host",
+			"GCP_DAILY_STOP_CRON=",
+			"GCP_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		for _, args := range [][]string{
+			{"stop"},
+			{"destroy"},
+			{"status"},
+			{"gcp", "stop"},
+			{"gcp", "destroy"},
+			{"gcp", "status"},
+			{"gcp", "discover"},
+			{"gcp", "init"},
+		} {
+			if rc := run(ctx, args); rc != 0 {
+				t.Fatalf("run(%v) = %d, want 0", args, rc)
+			}
+		}
+		if len(*gcpCalls) != 8 {
+			t.Fatalf("expected 8 GCP calls, got %d (%v)", len(*gcpCalls), *gcpCalls)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected 0 AWS calls, got %v", *awsCalls)
+		}
+	})
+
+	t.Run("aws stop and destroy succeed with malformed unrelated GCP and Own PC keys", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=aws",
+			"AWS_REGION=ap-southeast-1",
+			"AWS_INSTANCE_NAME=cloudrig-box",
+			"GCP_PROJECT=../../evil",
+			"GCP_DAILY_STOP_CRON=bad",
+			"OWN_HOST=host with spaces",
+			"AWS_DAILY_STOP_CRON=",
+			"AWS_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		for _, args := range [][]string{
+			{"stop"},
+			{"destroy"},
+			{"status"},
+			{"aws", "stop"},
+			{"aws", "destroy"},
+			{"aws", "init"},
+		} {
+			if rc := run(ctx, args); rc != 0 {
+				t.Fatalf("run(%v) = %d, want 0", args, rc)
+			}
+		}
+		if len(*awsCalls) != 6 {
+			t.Fatalf("expected 6 AWS calls, got %d (%v)", len(*awsCalls), *awsCalls)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected 0 GCP calls, got %v", *gcpCalls)
+		}
+	})
+
+	t.Run("malformed non-empty cron and timezone fail on config set and provisioning", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_DAILY_STOP_CRON=0 4 * *",
+			"GCP_TIMEZONE=Not/A_Zone",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, _ := stubCloudHandlers(t)
+
+		// Emergency stop still works even when cron/timezone are malformed.
+		if rc := run(ctx, []string{"stop"}); rc != 0 {
+			t.Fatalf("expected emergency stop to succeed, got rc=%d", rc)
+		}
+		// Provisioning command must fail on malformed non-empty cron/timezone.
+		if rc := run(ctx, []string{"gcp", "init"}); rc != 1 {
+			t.Fatalf("expected gcp init to fail on malformed cron/timezone, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 1 {
+			t.Fatalf("expected only stop to reach gcpHandler, got %v", *gcpCalls)
+		}
+
+		// config set must also reject malformed non-empty cron and timezone.
+		env := config.Load(envPath)
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		if rc := handleConfigWithInput(env, []string{"set", "GCP_DAILY_STOP_CRON", "0 4 * *"}, strings.NewReader(""), out); rc != 1 {
+			t.Fatalf("expected config set to reject malformed cron, got rc=%d", rc)
+		}
+		if rc := handleConfigWithInput(env, []string{"set", "GCP_TIMEZONE", "Not/A_Zone"}, strings.NewReader(""), out); rc != 1 {
+			t.Fatalf("expected config set to reject invalid timezone, got rc=%d", rc)
+		}
+	})
+
+	t.Run("explicit watchdog commands keep cron and timezone strict", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_DAILY_STOP_CRON=",
+			"GCP_TIMEZONE=",
+			"AWS_REGION=ap-southeast-1",
+			"AWS_DAILY_STOP_CRON=",
+			"AWS_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		if rc := run(ctx, []string{"gcp", "watchdog"}); rc != 1 {
+			t.Fatalf("expected gcp watchdog with empty cron/tz to fail, got rc=%d", rc)
+		}
+		if rc := run(ctx, []string{"aws", "watchdog"}); rc != 1 {
+			t.Fatalf("expected aws watchdog with empty cron/tz to fail, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 0 || len(*awsCalls) != 0 {
+			t.Fatalf("expected handlers not to run when watchdog validation fails")
+		}
+	})
+
+	t.Run("provisioning emits non-blocking warning for unrelated LoadErrors without leaking secrets", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"AWS_REGION=BAD_REGION",
+			"OWN_HOST=--evil",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		env := config.Load(envPath)
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		if err := validateCommandConfig(env, "gcp", []string{"init"}, out); err != nil {
+			t.Fatalf("expected validateCommandConfig(gcp init) to pass, got: %v", err)
+		}
+		warnOut := stderr.String()
+		if !strings.Contains(warnOut, `"t":"warn"`) || !strings.Contains(warnOut, "AWS_REGION") || !strings.Contains(warnOut, "OWN_HOST") {
+			t.Fatalf("expected non-blocking warning mentioning AWS_REGION and OWN_HOST, got: %s", warnOut)
+		}
+	})
+
+	t.Run("security checks still reject bad target keys used by invoked command", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_INSTANCE_NAME=../../zones/us-central1-a/instances/target-vm",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, _ := stubCloudHandlers(t)
+		if rc := run(ctx, []string{"gcp", "stop"}); rc != 1 {
+			t.Fatalf("expected gcp stop to reject path traversal in GCP_INSTANCE_NAME, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected gcpHandler not to run on invalid GCP_INSTANCE_NAME")
+		}
+	})
+}
+
+func TestHandleGCPDiskResize(t *testing.T) {
+	t.Run("env.Set failure returns exit 1 and reports disk resized but .env persistence failed", func(t *testing.T) {
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := config.Load(filepath.Join(blockingFile, ".env"))
+		zone := "asia-southeast1-b"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		var gotDisk string
+		var gotSize int
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			gotDisk = disk
+			gotSize = size
+			return nil
+		}, env, "cloudrig-box", []string{"250"}, out)
+
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1; stdout=%s stderr=%s", rc, stdout.String(), stderr.String())
+		}
+		if gotDisk != "cloudrig-box-games" || gotSize != 250 {
+			t.Fatalf("resize called with (%q, %d), want (cloudrig-box-games, 250)", gotDisk, gotSize)
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "resized") || !strings.Contains(combined, ".env") {
+			t.Fatalf("expected error explaining GCP disk resized but .env persistence failed, got:\n%s", combined)
+		}
+		if strings.Contains(combined, "auto-expanded on next boot") {
+			t.Fatalf("should not report success when .env write fails, got:\n%s", combined)
+		}
+	})
+
+	t.Run("persists GCP_GAMES_DISK_GB and GCP_DISK_GB on success", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), ".env")
+		env := config.Load(envPath)
+		zone := "us-central1-a"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "cloudrig-box-games" || size != 300 {
+				t.Fatalf("unexpected games resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"300"}, out)
+		if rc != 0 {
+			t.Fatalf("games resize rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if got := config.Load(envPath).Get("GCP_GAMES_DISK_GB"); got != "300" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 300", got)
+		}
+
+		rc = handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "cloudrig-box" || size != 100 {
+				t.Fatalf("unexpected boot resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"100", "--boot"}, out)
+		if rc != 0 {
+			t.Fatalf("boot resize rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if got := config.Load(envPath).Get("GCP_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_DISK_GB = %q, want 100", got)
+		}
+	})
+
+	t.Run("custom --name skips .env write", func(t *testing.T) {
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := config.Load(filepath.Join(blockingFile, ".env"))
+		zone := "us-central1-a"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "custom-disk" || size != 400 {
+				t.Fatalf("unexpected custom resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"400", "--name", "custom-disk"}, out)
+		if rc != 0 {
+			t.Fatalf("custom --name rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
+func stubMockGCPDestroyClient(t *testing.T, zone string, handler http.HandlerFunc) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	origNewClient := newGCPClient
+	newGCPClient = func(env *config.Env) (*gcp.Client, error) {
+		c := &gcp.Client{
+			Project:      "test-proj",
+			Zone:         zone,
+			Region:       gcp.RegionFromZone(zone),
+			HTTP:         srv.Client(),
+			BaseURL:      srv.URL,
+			PollInterval: time.Millisecond,
+		}
+		c.SetToken("test-token", time.Now().Add(time.Hour))
+		return c, nil
+	}
+	t.Cleanup(func() {
+		newGCPClient = origNewClient
+	})
+}
+
+func TestHandleGCPDestroySnapshotPolicyAndStrictErrors(t *testing.T) {
+	ctx := context.Background()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+
+	t.Run("include-disks preserves snapshots and succeeds when disk and schedule delete cleanly", func(t *testing.T) {
+		var mu sync.Mutex
+		var sawSnapshotList, sawSnapshotDelete, sawDiskDelete, sawScheduleDelete bool
+
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				sawDiskDelete = true
+				writeJSON(w, map[string]any{"name": "op-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-disk":
+				writeJSON(w, map[string]any{"name": "op-disk", "status": "DONE"})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				sawScheduleDelete = true
+				writeJSON(w, map[string]any{"name": "op-sched"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/us-central1/operations/op-sched":
+				writeJSON(w, map[string]any{"name": "op-sched", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				sawSnapshotList = true
+				writeJSON(w, map[string]any{"items": []any{}})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				sawSnapshotDelete = true
+				writeJSON(w, map[string]any{"name": "op-snap"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (output=%s)", rc, buf.String())
+		}
+		if !sawDiskDelete || !sawScheduleDelete {
+			t.Fatalf("expected disk and schedule delete, got disk=%v schedule=%v", sawDiskDelete, sawScheduleDelete)
+		}
+		if sawSnapshotList || sawSnapshotDelete {
+			t.Fatalf("expected snapshots to be preserved without --include-snapshots, got list=%v delete=%v", sawSnapshotList, sawSnapshotDelete)
+		}
+	})
+
+	t.Run("include-disks exits non-zero when disk is still attached", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{"projects/test-proj/zones/us-central1-a/instances/other-vm"}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 when disk deletion fails, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "still attached") {
+			t.Fatalf("expected fail event mentioning attachment, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-disks exits non-zero when schedule deletion fails", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "schedule delete permission denied", http.StatusForbidden)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 when schedule deletion fails, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "daily stop schedule") {
+			t.Fatalf("expected fail event mentioning schedule, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-snapshots deletes only snapshots matching exact zone and disk URL", func(t *testing.T) {
+		var mu sync.Mutex
+		var deletedSnaps []string
+
+		stubMockGCPDestroyClient(t, "asia-southeast1-b", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/gaming-vm":
+				writeJSON(w, map[string]any{"name": "op-vm"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/operations/op-vm":
+				writeJSON(w, map[string]any{"name": "op-vm", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"users": []string{}})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games":
+				writeJSON(w, map[string]any{"name": "op-disk"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/operations/op-disk":
+				writeJSON(w, map[string]any{"name": "op-disk", "status": "DONE"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				writeJSON(w, map[string]any{
+					"items": []map[string]any{
+						{
+							"name":       "gaming-vm-games-match",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games",
+						},
+						{
+							"name":       "gaming-vm-games-other-zone",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games",
+						},
+						{
+							"name":       "gaming-vm-games-prefix-only",
+							"status":     "READY",
+							"sourceDisk": "",
+						},
+						{
+							"name":       "gaming-vm-games-other-disk",
+							"status":     "READY",
+							"sourceDisk": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b/disks/gaming-vm-games-extra",
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				snapName := strings.TrimPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/")
+				deletedSnaps = append(deletedSnaps, snapName)
+				writeJSON(w, map[string]any{"name": "gop-" + snapName})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/operations/"):
+				writeJSON(w, map[string]any{"name": "gop", "status": "DONE"})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/asia-southeast1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (output=%s)", rc, buf.String())
+		}
+		want := []string{"gaming-vm-games-match"}
+		if !slices.Equal(deletedSnaps, want) {
+			t.Fatalf("deleted snapshots = %v, want %v", deletedSnaps, want)
+		}
+	})
+
+	t.Run("include-snapshots exits non-zero on ListSnapshots error", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				http.Error(w, "snapshots list failed", http.StatusInternalServerError)
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on ListSnapshots failure, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "list snapshots") {
+			t.Fatalf("expected fail event mentioning list snapshots, got %s", buf.String())
+		}
+	})
+
+	t.Run("include-snapshots exits non-zero on DeleteSnapshot error", func(t *testing.T) {
+		stubMockGCPDestroyClient(t, "us-central1-a", func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/gaming-vm":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/gaming-vm-games":
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots":
+				writeJSON(w, map[string]any{
+					"items": []map[string]any{
+						{
+							"name":       "gaming-vm-games-fail",
+							"status":     "READY",
+							"sourceDisk": "projects/test-proj/zones/us-central1-a/disks/gaming-vm-games",
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/global/snapshots/gaming-vm-games-fail":
+				writeJSON(w, map[string]any{"name": "gop-fail"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/operations/gop-fail":
+				writeJSON(w, map[string]any{
+					"name":   "gop-fail",
+					"status": "DONE",
+					"error": map[string]any{
+						"errors": []map[string]any{
+							{"code": "INTERNAL_ERROR", "message": "snapshot delete failed"},
+						},
+					},
+				})
+			case r.Method == http.MethodDelete && r.URL.Path == "/projects/test-proj/regions/us-central1/resourcePolicies/gaming-vm-daily-stop":
+				http.Error(w, "not found", http.StatusNotFound)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusInternalServerError)
+			}
+		})
+
+		env := &config.Env{Values: map[string]string{"GCP_INSTANCE_NAME": "gaming-vm"}}
+		var buf bytes.Buffer
+		out := &output.Out{JSON: true, Stderr: &buf}
+
+		rc := handleGCP(ctx, env, []string{"destroy", "--include-disks", "--include-snapshots"}, out)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on DeleteSnapshot failure, got %d (output=%s)", rc, buf.String())
+		}
+		if !strings.Contains(buf.String(), `"t":"error"`) || !strings.Contains(buf.String(), "delete snapshot gaming-vm-games-fail") {
+			t.Fatalf("expected fail event mentioning delete snapshot, got %s", buf.String())
+		}
+	})
 }
 
 func TestLaunchMoonlightForEnv(t *testing.T) {

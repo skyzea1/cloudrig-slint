@@ -2792,6 +2792,14 @@ impl AppController {
             BackendEvent::LogLine(line) => {
                 logs_dirty |= self.append_log(line);
             }
+            BackendEvent::WarnEvent { action_id, message } => {
+                if self.is_active_action(action_id) {
+                    let state = ui.global::<AppState>();
+                    state.set_banner_ok(false);
+                    state.set_banner_text(message.clone().into());
+                    self.show_toast(ui, false, message);
+                }
+            }
             BackendEvent::ActionFinished {
                 action_id,
                 ok,
@@ -3563,6 +3571,12 @@ impl AppController {
                 .unwrap_or("selected GPU instance")
                 .to_string(),
         };
+
+        if let Some(ref h) = fallback_hint {
+            if h.to_ascii_lowercase().contains("existing games disk") {
+                return h.clone();
+            }
+        }
 
         if !exhausted_zones.is_empty() {
             let zones_str = match exhausted_zones.len() {
@@ -6400,31 +6414,24 @@ impl AppController {
                         .map(|dk| dk.name.clone())
                         .collect();
                     reassurance = match other_disks.len() {
-                        0 => "Other VMs' persistent disks, snapshots, and schedules will not be affected.".to_string(),
+                        0 => "Global snapshots and other VMs' persistent disks and schedules will not be affected.".to_string(),
                         1 => format!(
-                            "1 other persistent disk ({}) will not be affected.",
+                            "Global snapshots and 1 other persistent disk ({}) will not be affected.",
                             other_disks[0]
                         ),
                         n => format!(
-                            "{n} other persistent disks ({}) will not be affected.",
+                            "Global snapshots and {n} other persistent disks ({}) will not be affected.",
                             other_disks.join(", ")
                         ),
                     };
                 } else {
                     reassurance =
-                        "Other VMs' persistent disks, snapshots, and schedules will not be affected."
+                        "Global snapshots and other VMs' persistent disks and schedules will not be affected."
                             .to_string();
                 }
                 if !matched_disk {
                     items.push(format!("Games disk: {games_name} (if present)").into());
                 }
-                let snap_prefix = format!("{games_name}-");
-                let matching_snaps = self
-                    .snapshots
-                    .iter()
-                    .filter(|s| s.source_disk == games_name || s.name.starts_with(&snap_prefix))
-                    .count();
-                items.push(format!("Matching snapshots: {matching_snaps} snapshot(s)").into());
                 items.push(format!("Daily stop schedule: {target_name}-daily-stop").into());
             }
         }
@@ -10510,15 +10517,18 @@ exit /b 0\r\n",
                 },
             ];
             ctrl.sync_storage_models(&ui);
-            assert_eq!(state.get_destroy_preview_count(), 3);
+            assert_eq!(state.get_destroy_preview_count(), 2);
             let gcp_items: Vec<String> = state
                 .get_destroy_preview_items()
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
             assert!(gcp_items[0].contains("cloudrig-box-games"));
-            assert!(gcp_items[1].contains("1 snapshot(s)"));
-            assert!(gcp_items[2].contains("cloudrig-box-daily-stop"));
+            assert!(gcp_items[1].contains("cloudrig-box-daily-stop"));
+            assert!(state
+                .get_destroy_reassurance_text()
+                .as_str()
+                .contains("Global snapshots"));
             assert!(state
                 .get_destroy_reassurance_text()
                 .as_str()
@@ -10637,6 +10647,95 @@ exit /b 0\r\n",
                     label: "Delete Snapshot cloudrig-box-games-20260101".into(),
                 })
             );
+        });
+    }
+
+    #[test]
+    fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(42);
+
+            let state = ui.global::<AppState>();
+            state.set_toast_visible(false);
+
+            // Stale action ID must be ignored
+            tx.send(BackendEvent::WarnEvent {
+                action_id: 99,
+                message: "Stale warning".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_toast_visible());
+
+            // Active action ID surfaces visible warning toast and banner
+            let warn_msg = "Existing persistent games disk cloudrig-box-games remains in asia-southeast1-c; falling back to asia-southeast1-b creates a new empty games disk there (--allow-new-games-disk).";
+            tx.send(BackendEvent::WarnEvent {
+                action_id: 42,
+                message: warn_msg.into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(state.get_toast_text().as_str(), warn_msg);
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_banner_text().as_str(), warn_msg);
+
+            // Completing the action keeps the persistent warning toast visible
+            tx.send(BackendEvent::ActionFinished {
+                action_id: 42,
+                ok: true,
+                cancelled: false,
+                message: "Create Box completed.".into(),
+                error_hint: None,
+                error_recovery: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_toast_visible());
+            assert_eq!(state.get_toast_text().as_str(), warn_msg);
+        });
+    }
+
+    #[test]
+    fn existing_games_disk_stockout_activates_recovery_banner_with_disk_details() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.action_in_flight = true;
+            ctrl.active_action_id = Some(7);
+
+            let raw_hint = r#"Spot capacity exhausted across asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk "cloudrig-box-games" in asia-southeast1-c. Recovery options: (1) retry with --on-demand in asia-southeast1-c, (2) migrate via snapshot (see docs/VM_TRANSITIONS_AND_STORAGE.md), or (3) rerun with --allow-new-games-disk to create a new empty games disk in another zone"#;
+            tx.send(BackendEvent::ActionFinished {
+                action_id: 7,
+                ok: false,
+                cancelled: false,
+                message: format!("Create Box failed: {raw_hint}"),
+                error_hint: Some(raw_hint.into()),
+                error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                    exhausted_zones: vec!["asia-southeast1-c".into()],
+                }),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(state.get_error_hint_is_stockout());
+            assert!(state
+                .get_error_hint_ondemand_label()
+                .as_str()
+                .contains("Launch On-Demand"));
+            let hint_text = state.get_error_hint().to_string();
+            assert!(hint_text.contains("cloudrig-box-games"));
+            assert!(hint_text.contains("asia-southeast1-c"));
+            assert!(hint_text.contains("--on-demand"));
         });
     }
 

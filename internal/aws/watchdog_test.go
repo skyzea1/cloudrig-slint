@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,6 +64,7 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		schedulerRetryDelay = origDelay
 	})
 
+	var mu sync.Mutex
 	var calls []string
 	var capturedPolicyDoc string
 	var capturedTarget string
@@ -70,14 +72,19 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 
 	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
+		mu.Lock()
 		calls = append(calls, joined)
+		created := instanceCreated
+		mu.Unlock()
 		switch {
 		case strings.HasPrefix(joined, "ssm get-parameter"):
 			return []byte("ami-12345678"), nil
 		case strings.HasPrefix(joined, "ec2 describe-instance-type-offerings"):
 			return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
 		case strings.HasPrefix(joined, "ec2 run-instances"):
+			mu.Lock()
 			instanceCreated = true
+			mu.Unlock()
 			return []byte(`{"Instances":[{"InstanceId":"i-0abcdef1234567890"}]}`), nil
 		case strings.HasPrefix(joined, "sts get-caller-identity"):
 			return []byte(`{"Account":"123456789012"}`), nil
@@ -88,7 +95,9 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		case strings.HasPrefix(joined, "iam put-role-policy"):
 			for i := 0; i < len(args)-1; i++ {
 				if args[i] == "--policy-document" {
+					mu.Lock()
 					capturedPolicyDoc = args[i+1]
+					mu.Unlock()
 				}
 			}
 			return []byte(`{}`), nil
@@ -97,12 +106,14 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 		case strings.HasPrefix(joined, "scheduler create-schedule"):
 			for i := 0; i < len(args)-1; i++ {
 				if args[i] == "--target" {
+					mu.Lock()
 					capturedTarget = args[i+1]
+					mu.Unlock()
 				}
 			}
 			return []byte(`{"ScheduleArn":"arn:aws:scheduler:ap-southeast-1:123456789012:schedule/default/cloudrig-box-daily-stop"}`), nil
 		case strings.HasPrefix(joined, "ec2 describe-instances"):
-			if !instanceCreated {
+			if !created {
 				return []byte(`{"Reservations":[]}`), nil
 			}
 			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0abcdef1234567890","InstanceType":"g4dn.xlarge","State":{"Name":"running"}}]}]}`), nil
@@ -170,5 +181,141 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 	}
 	if !foundDelete {
 		t.Fatalf("expected DeleteInstance(true) to remove EventBridge schedule, calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestEnsureDailyStopScheduleRunsLookupsConcurrentlyAndRetriesPropagation(t *testing.T) {
+	origRun := runAWSFunc
+	origDelay := schedulerRetryDelay
+	schedulerRetryDelay = time.Millisecond
+	t.Cleanup(func() {
+		runAWSFunc = origRun
+		schedulerRetryDelay = origDelay
+	})
+
+	const delay = 45 * time.Millisecond
+	var (
+		mu             sync.Mutex
+		inFlight       int
+		maxInFlight    int
+		createAttempts int
+		putPolicySeen  bool
+	)
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+
+		time.Sleep(delay)
+
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+
+		switch {
+		case strings.HasPrefix(joined, "sts get-caller-identity"):
+			return []byte(`{"Account":"123456789012"}`), nil
+		case strings.HasPrefix(joined, "iam get-role"):
+			return nil, fmt.Errorf("NoSuchEntity")
+		case strings.HasPrefix(joined, "iam create-role"):
+			return []byte(`{"Role":{"Arn":"arn:aws:iam::123456789012:role/CloudRigEventBridgeStopRole"}}`), nil
+		case strings.HasPrefix(joined, "iam put-role-policy"):
+			mu.Lock()
+			putPolicySeen = true
+			mu.Unlock()
+			return []byte(`{}`), nil
+		case strings.HasPrefix(joined, "scheduler get-schedule"):
+			return nil, fmt.Errorf("ResourceNotFoundException: Schedule does not exist")
+		case strings.HasPrefix(joined, "scheduler create-schedule"):
+			mu.Lock()
+			createAttempts++
+			attempt := createAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				return nil, fmt.Errorf("ValidationException: The execution role you provide must allow AWS EventBridge Scheduler to assume the role")
+			}
+			return []byte(`{"ScheduleArn":"arn:aws:scheduler:ap-southeast-1:123456789012:schedule/default/cloudrig-box-daily-stop"}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %s", joined)
+		}
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_INSTANCE_NAME":   "cloudrig-box",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "UTC",
+	}}
+
+	if err := EnsureDailyStopSchedule(context.Background(), env, "i-0123456789abcdef0"); err != nil {
+		t.Fatalf("EnsureDailyStopSchedule failed: %v", err)
+	}
+	if maxInFlight < 3 {
+		t.Fatalf("expected sts get-caller-identity, iam get-role, and scheduler get-schedule to run concurrently, got max in-flight %d", maxInFlight)
+	}
+	if !putPolicySeen {
+		t.Fatalf("expected iam put-role-policy to be invoked")
+	}
+	if createAttempts != 2 {
+		t.Fatalf("expected scheduler create-schedule propagation retry (2 attempts), got %d", createAttempts)
+	}
+}
+
+func TestEnsureDailyStopScheduleCancelsSiblingsOnError(t *testing.T) {
+	origRun := runAWSFunc
+	t.Cleanup(func() { runAWSFunc = origRun })
+
+	var (
+		mu            sync.Mutex
+		createRoleRan bool
+		canceledCalls int
+	)
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(joined, "sts get-caller-identity"):
+			return nil, fmt.Errorf("ExpiredToken")
+		case strings.HasPrefix(joined, "iam get-role"), strings.HasPrefix(joined, "scheduler get-schedule"):
+			select {
+			case <-ctx.Done():
+				mu.Lock()
+				canceledCalls++
+				mu.Unlock()
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("expected sibling %s to be canceled", joined)
+			}
+		case strings.HasPrefix(joined, "iam create-role"):
+			mu.Lock()
+			createRoleRan = true
+			mu.Unlock()
+			return nil, fmt.Errorf("should not create role after sibling cancellation")
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %s", joined)
+		}
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_INSTANCE_NAME":   "cloudrig-box",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "UTC",
+	}}
+
+	err := EnsureDailyStopSchedule(context.Background(), env, "i-0123456789abcdef0")
+	if err == nil || !strings.Contains(err.Error(), "ExpiredToken") {
+		t.Fatalf("expected ExpiredToken root-cause error, got: %v", err)
+	}
+	if createRoleRan {
+		t.Fatalf("iam create-role must not run when iam get-role was canceled by sibling error")
+	}
+	if canceledCalls < 2 {
+		t.Fatalf("expected both iam get-role and scheduler get-schedule to observe cancellation, got %d", canceledCalls)
 	}
 }
