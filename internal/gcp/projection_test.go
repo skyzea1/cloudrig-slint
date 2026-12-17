@@ -488,7 +488,7 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
 			diskGetFields = r.URL.Query().Get("fields")
-			_, _ = w.Write([]byte(`{"sizeGb":"200"}`))
+			_, _ = w.Write([]byte(`{"sizeGb":"200","status":"READY"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/missing-disk":
 			diskGetFields = r.URL.Query().Get("fields")
 			w.WriteHeader(http.StatusNotFound)
@@ -523,8 +523,11 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 	ctx := context.Background()
 
 	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced", "linux")
-	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskSizeAndLabels {
-		t.Fatalf("EnsureGamesDisk: ref=%q err=%v fields=%q", ref, err, diskGetFields)
+	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskState {
+		t.Fatalf("EnsureGamesDisk: ref=%q err=%v fields=%q (want %q)", ref, err, diskGetFields, fieldsDiskState)
+	}
+	if fieldsDiskState != "sizeGb,status,users,labels" {
+		t.Fatalf("fieldsDiskState = %q, want %q", fieldsDiskState, "sizeGb,status,users,labels")
 	}
 
 	if err := c.ResizeDisk(ctx, "missing-disk", 300); err == nil || !strings.Contains(err.Error(), "not found") {

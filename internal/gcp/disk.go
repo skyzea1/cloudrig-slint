@@ -50,12 +50,32 @@ func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeG
 func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType, osMode string) (string, bool, error) {
 	diskName := cloudutil.GamesStorageName(instanceName)
 	targetOS := strings.ToLower(strings.TrimSpace(osMode))
-	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSizeAndLabels}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskState}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return "", false, err
 	}
 	var existing gceDiskResp
 	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err == nil {
+		status := strings.TrimSpace(existing.Status)
+		if !strings.EqualFold(status, "READY") {
+			if status == "" {
+				status = "UNKNOWN"
+			}
+			return "", false, fmt.Errorf("games disk %q in zone %s is not READY (status: %s)", diskName, c.Zone, status)
+		}
+		if len(existing.Users) > 0 {
+			attached := make([]string, 0, len(existing.Users))
+			for _, u := range existing.Users {
+				if userName := shortName(strings.TrimRight(strings.TrimSpace(u), "/")); userName != "" {
+					attached = append(attached, userName)
+				}
+			}
+			attachedList := strings.Join(attached, ", ")
+			if attachedList == "" {
+				attachedList = "unknown instance"
+			}
+			return "", false, fmt.Errorf("games disk %q in zone %s is already attached to %s", diskName, c.Zone, attachedList)
+		}
 		existingOS := strings.ToLower(strings.TrimSpace(existing.Labels["os-mode"]))
 		if targetOS != "" && existingOS != "" && existingOS != targetOS {
 			return "", false, fmt.Errorf(
@@ -64,6 +84,9 @@ func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName st
 			)
 		}
 		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
+		if sizeGB > 0 && curGB > 0 && sizeGB < curGB {
+			return "", false, fmt.Errorf("games disk %q in zone %s is already %d GB; GCP persistent disks can only be increased in size (requested %d GB)", diskName, c.Zone, curGB, sizeGB)
+		}
 		if sizeGB > curGB && curGB > 0 {
 			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
 				return "", false, fmt.Errorf("auto-resize existing games disk %s (%d -> %d GB): %w", diskName, curGB, sizeGB, err)

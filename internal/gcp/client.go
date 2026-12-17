@@ -27,6 +27,7 @@ const (
 	maxGCPResponseBytes      = 8 << 20 // 8 MiB
 	maxAggregatedLookupPages = 10
 	defaultOpTimeout         = 15 * time.Minute
+	rollbackDiskTimeout      = 30 * time.Second
 	managedByLabelValue      = "cloudrig-slint"
 	tailscaleRemoteAddress   = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 
@@ -55,6 +56,7 @@ const (
 	fieldsDiskSizeAndLabels          = "sizeGb,labels"
 	fieldsDiskStatus                 = "name,status"
 	fieldsSnapshot                   = "name,status,diskSizeGb"
+	fieldsDiskState                  = "sizeGb,status,users,labels"
 	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
 	fieldsQuotas                     = "quotas(metric,limit,usage)"
 	fieldsResourcePolicy             = "name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule))"
@@ -2159,10 +2161,15 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	}()
 	var exhaustedZones []string
 	var lastStockoutErr error
+	var rollbackErrs []error
 
 	for idx := 0; idx < len(candidates); idx++ {
 		zone := candidates[idx]
 		if ctx.Err() != nil {
+			c.Zone = origZone
+			if len(rollbackErrs) > 0 {
+				return errors.Join(append([]error{ctx.Err()}, rollbackErrs...)...)
+			}
 			return ctx.Err()
 		}
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
@@ -2301,7 +2308,9 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances")
 		if err != nil {
 			if createdGamesDisk {
-				_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
+				if rbErr := c.rollbackCreatedGamesDisk(ctx, cloudutil.GamesStorageName(name), zone); rbErr != nil {
+					err = errors.Join(err, rbErr)
+				}
 			}
 			return err
 		}
@@ -2321,8 +2330,9 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		}
 
 		// Clean up newly created empty games disk in the failed zone before moving on.
+		var rollbackErr error
 		if createdGamesDisk {
-			_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
+			rollbackErr = c.rollbackCreatedGamesDisk(ctx, cloudutil.GamesStorageName(name), zone)
 		}
 
 		if IsStockoutError(createErr) {
@@ -2342,9 +2352,19 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 					}
 				}
 			}
+			if rollbackErr != nil {
+				if idx+1 < len(candidates) && opts.OnWarn != nil {
+					opts.OnWarn(fmt.Sprintf("Failed to clean up newly created games disk after stockout in %s: %v", zone, rollbackErr))
+				}
+				rollbackErrs = append(rollbackErrs, rollbackErr)
+			}
 			continue
 		}
 
+		c.Zone = origZone
+		if rollbackErr != nil {
+			return errors.Join(createErr, rollbackErr)
+		}
 		return createErr
 	}
 
@@ -2356,8 +2376,21 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	if !useSpot {
 		mode = "On-Demand"
 	}
-	return fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
+	exhaustedErr := fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
 		mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
+	if len(rollbackErrs) > 0 {
+		return errors.Join(append([]error{exhaustedErr}, rollbackErrs...)...)
+	}
+	return exhaustedErr
+}
+
+func (c *Client) rollbackCreatedGamesDisk(ctx context.Context, diskName, zone string) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackDiskTimeout)
+	defer cancel()
+	if err := c.DeleteDisk(rollbackCtx, diskName); err != nil {
+		return fmt.Errorf("rollback newly created games disk %q in zone %s: %w", diskName, zone, err)
+	}
+	return nil
 }
 
 // StartInstance boots a stopped GCP VM.
