@@ -46,6 +46,14 @@ impl Provider {
             Provider::Aws => 1,
         }
     }
+
+    pub fn from_env(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("aws") {
+            Provider::Aws
+        } else {
+            Provider::Gcp
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +754,17 @@ mod tests {
         assert_eq!(report.quotas.len(), 1);
         assert_eq!(report.quotas[0].metric, "NVIDIA_L4_GPUS");
         assert!(report.quotas[0].ok);
+    }
+
+    #[test]
+    fn provider_from_env_parses_aws_case_insensitively_and_defaults_to_gcp() {
+        assert_eq!(Provider::from_env("aws"), Provider::Aws);
+        assert_eq!(Provider::from_env("AWS"), Provider::Aws);
+        assert_eq!(Provider::from_env("  AwS  "), Provider::Aws);
+        assert_eq!(Provider::from_env("gcp"), Provider::Gcp);
+        assert_eq!(Provider::from_env("GCP"), Provider::Gcp);
+        assert_eq!(Provider::from_env(""), Provider::Gcp);
+        assert_eq!(Provider::from_env("azure"), Provider::Gcp);
     }
 
     #[test]

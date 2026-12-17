@@ -550,6 +550,7 @@ pub struct AppController {
     provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
+    config_loaded: bool,
     checking_backend: bool,
     backend_bin_path: String,
     copying_logs: bool,
@@ -628,6 +629,7 @@ impl AppController {
             provider_generation: 1,
             currency: Currency::Myr,
             backend_ok: false,
+            config_loaded: false,
             checking_backend: true,
             backend_bin_path: String::new(),
             copying_logs: false,
@@ -1188,9 +1190,10 @@ impl AppController {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
                     if trimmed.len() == 4 {
+                        let provider = c.provider.as_str().to_string();
                         c.start_action(
                             &ui,
-                            vec!["pair".into(), trimmed],
+                            vec!["pair".into(), "--provider".into(), provider, trimmed],
                             "Moonlight PIN Pairing",
                         );
                     } else {
@@ -1224,7 +1227,7 @@ impl AppController {
                         "ui",
                         format!("Checking live VM bootstrap status for {}...", target.name),
                     );
-                    backend::fetch_bootstrap(c.tx.clone(), target_args);
+                    backend::fetch_bootstrap(c.tx.clone(), c.provider, target_args);
                 }
             });
         }
@@ -2134,17 +2137,6 @@ impl AppController {
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
                     backend::fetch_deps(self.tx.clone());
-                    let gen = self.provider_generation;
-                    self.request_status_poll();
-                    self.schedule_status_poll_timer();
-                    match self.provider {
-                        Provider::Gcp => {
-                            backend::fetch_gcp_discover(self.tx.clone(), gen);
-                        }
-                        Provider::Aws => {
-                            backend::fetch_aws_discover(self.tx.clone(), gen);
-                        }
-                    }
                 }
                 let startup_level = if self.backend_ok { "ui" } else { "error" };
                 let startup_msg = if let Some(ref err) = extract_error {
@@ -2195,9 +2187,25 @@ impl AppController {
                 ui.global::<AppState>().set_env_path(path.into());
             }
             BackendEvent::ConfigLoaded(map) => {
+                let first_load = !self.config_loaded;
+                self.config_loaded = true;
                 let key_count = map.len();
                 let dirty = DirtySections::from_state(&ui.global::<AppState>());
                 Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                let configured_provider = self
+                    .config
+                    .get("CLOUD_PROVIDER")
+                    .map(|s| Provider::from_env(s))
+                    .unwrap_or(Provider::Gcp);
+                let provider_changed = self.switch_provider_state(configured_provider);
+                if provider_changed {
+                    let state = ui.global::<AppState>();
+                    state.set_cloud_synced(false);
+                    state.set_cloud_syncing(self.backend_ok);
+                    state.set_has_quota_report(false);
+                    state.set_checking_quota(false);
+                    self.clear_error_hint(ui);
+                }
                 let toast_secs = parse_toast_timeout_secs(
                     self.config
                         .get("UI_TOAST_TIMEOUT_SEC")
@@ -2221,6 +2229,12 @@ impl AppController {
                 self.sync_hero_metrics(ui);
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
+                if provider_changed {
+                    self.sync_disk_type_options(ui);
+                    self.sync_storage_models(ui);
+                    self.sync_multi_vm_and_inventory(ui);
+                    self.sync_safety_schedule_controls(ui);
+                }
                 let skipped = dirty.dirty_labels();
                 if !skipped.is_empty() {
                     logs_dirty |= self.append_ui_log(
@@ -2236,6 +2250,10 @@ impl AppController {
                     "ui",
                     format!("Configuration loaded ({key_count} keys from {env_path})."),
                 );
+                if first_load || provider_changed {
+                    self.refresh_all(ui);
+                    self.schedule_status_poll_timer();
+                }
             }
             BackendEvent::SettingsSaved {
                 section,
@@ -3029,6 +3047,8 @@ impl AppController {
         if !self.switch_provider_state(provider) {
             return;
         }
+        self.config
+            .insert("CLOUD_PROVIDER".into(), provider.as_str().into());
         self.push_ui_log(
             ui,
             "ui",
@@ -3055,7 +3075,13 @@ impl AppController {
         self.sync_storage_models(ui);
         self.sync_multi_vm_and_inventory(ui);
         self.sync_safety_schedule_controls(ui);
-        self.refresh_all(ui);
+        self.save_entries(
+            ui,
+            "provider",
+            "Cloud Provider",
+            vec![("CLOUD_PROVIDER".into(), provider.as_str().into())],
+            true,
+        );
         self.schedule_status_poll_timer();
     }
 
@@ -3341,8 +3367,8 @@ impl AppController {
             | "GCP_GAMES_DISK_GB"
             | "GCP_DISK_TYPE"
             | "GCP_SPOT" => Some(ConfigSection::Gcp),
-            "AWS_INSTANCE_NAME" | "AWS_CUSTOM_AMI" | "AWS_DISK_GB" | "AWS_DISK_TYPE"
-            | "AWS_SPOT" => Some(ConfigSection::Aws),
+            "AWS_INSTANCE_NAME" | "AWS_CUSTOM_AMI" | "AWS_DISK_GB" | "AWS_GAMES_DISK_GB"
+            | "AWS_DISK_TYPE" | "AWS_SPOT" => Some(ConfigSection::Aws),
             "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
             "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
             "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "GAME_RES" | "GAME_FPS"
@@ -4341,6 +4367,8 @@ impl AppController {
 
     fn push_config_to_ui(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        state.set_provider_index(self.provider.to_index());
+        state.set_provider_short(self.provider.short_label().into());
         let dirty = DirtySections::from_state(&state);
         let get = |k: &str, default: &str| -> String {
             self.config
@@ -10413,5 +10441,111 @@ exit /b 0\r\n",
         ctrl.config.remove("AWS_REGION");
         let (_, _, _, fallback_rows) = ctrl.build_active_vm_rows(&aws_vms, "g4dn.xlarge");
         assert_eq!(fallback_rows[0].location.as_str(), "ap-southeast-1");
+    }
+
+    fn backend_checked_defers_probes_and_config_loaded_restores_aws_provider() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            let state = ui.global::<AppState>();
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::BackendChecked {
+                available: true,
+                bin_path: "/tmp/cloudrig".into(),
+                source: crate::state::BackendSource::PathLookup,
+                extract_error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            // BackendChecked must NOT fire GCP status or discovery probes before ConfigLoaded
+            assert!(ctrl.backend_ok);
+            assert!(!ctrl.config_loaded);
+            assert_eq!(ctrl.status_in_flight_gen, [None, None]);
+            assert_eq!(ctrl.provider_generation, 1);
+
+            // First ConfigLoaded with CLOUD_PROVIDER=aws restores AWS mode and clears setup_incomplete
+            let mut incoming = BTreeMap::new();
+            incoming.insert("CLOUD_PROVIDER".into(), "AWS".into());
+            incoming.insert("AWS_ACCESS_KEY_ID".into(), "AKIA_TEST_KEY".into());
+            incoming.insert("AWS_SECRET_ACCESS_KEY".into(), "secret_test_key".into());
+            tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.config_loaded);
+            assert_eq!(ctrl.provider, Provider::Aws);
+            assert_eq!(state.get_provider_index(), Provider::Aws.to_index());
+            assert_eq!(state.get_provider_short().as_str(), "AWS");
+            assert!(!state.get_setup_incomplete());
+            // GCP probe slot remains untouched; AWS status probe was fired once
+            assert_eq!(ctrl.status_in_flight_gen[0], None);
+            assert_eq!(ctrl.status_in_flight_gen[1], Some(ctrl.provider_generation));
+        });
+    }
+
+    fn select_provider_persists_cloud_provider_and_refreshes_after_save() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            ctrl.select_provider(&ui, Provider::Aws);
+
+            assert_eq!(ctrl.provider, Provider::Aws);
+            assert_eq!(
+                ctrl.config.get("CLOUD_PROVIDER").map(String::as_str),
+                Some("aws")
+            );
+            assert_eq!(state.get_provider_index(), Provider::Aws.to_index());
+            assert_eq!(state.get_provider_short().as_str(), "AWS");
+            // save_entries was invoked and direct refresh_all was deferred until SettingsSaved
+            assert_eq!(ctrl.saving_config_count, 1);
+            assert_eq!(ctrl.status_in_flight_gen[1], None);
+
+            // Mark an unrelated section dirty before SettingsSaved completes
+            state.set_streaming_dirty(true);
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "provider".into(),
+                ok: true,
+                message: "Cloud Provider saved to .env".into(),
+                detail: "Saved 1 key(s) [CLOUD_PROVIDER=aws]".into(),
+                refresh_cloud: true,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(state.get_streaming_dirty());
+            assert_eq!(ctrl.status_in_flight_gen[1], Some(ctrl.provider_generation));
+        });
+    }
+
+    fn merge_config_respecting_dirty_preserves_aws_games_disk_gb_when_aws_dirty() {
+        let mut current = BTreeMap::new();
+        current.insert("AWS_GAMES_DISK_GB".into(), "250".into());
+        current.insert("AWS_DISK_GB".into(), "120".into());
+        current.insert("GCP_DISK_GB".into(), "60".into());
+
+        let mut incoming = BTreeMap::new();
+        incoming.insert("AWS_GAMES_DISK_GB".into(), "100".into());
+        incoming.insert("AWS_DISK_GB".into(), "80".into());
+        incoming.insert("GCP_DISK_GB".into(), "90".into());
+
+        let dirty = DirtySections {
+            aws: true,
+            ..Default::default()
+        };
+        AppController::merge_config_respecting_dirty(&mut current, incoming, dirty);
+
+        assert_eq!(
+            current.get("AWS_GAMES_DISK_GB").map(String::as_str),
+            Some("250")
+        );
+        assert_eq!(current.get("AWS_DISK_GB").map(String::as_str), Some("120"));
+        assert_eq!(current.get("GCP_DISK_GB").map(String::as_str), Some("90"));
     }
 }

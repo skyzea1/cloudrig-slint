@@ -1889,10 +1889,20 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     );
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
+fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String> {
+    let mut owned_args: Vec<String> = vec![
+        "bootstrap-log".into(),
+        "--provider".into(),
+        provider.as_str().into(),
+        "--json".into(),
+    ];
+    owned_args.extend(target_args.iter().cloned());
+    owned_args
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, provider: Provider, target_args: Vec<String>) {
     thread::spawn(move || {
-        let mut owned_args: Vec<String> = vec!["bootstrap-log".into(), "--json".into()];
-        owned_args.extend(target_args);
+        let owned_args = bootstrap_cmd_args(provider, &target_args);
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
         let result = run_json_cmd(&arg_refs);
         dispatch_json_result(
@@ -3423,6 +3433,39 @@ for ($i = 0; $i -lt 2048; $i++) {
         assert!(
             err.contains("timed out"),
             "expected timeout error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_cmd_args_passes_provider_and_target_flags() {
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Aws, &[]),
+            vec!["bootstrap-log", "--provider", "aws", "--json"]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(
+                Provider::Aws,
+                &["--instance-id".into(), "i-0123456789abcdef0".into()]
+            ),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "aws",
+                "--json",
+                "--instance-id",
+                "i-0123456789abcdef0"
+            ]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Gcp, &["--name".into(), "rig-1".into()]),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "gcp",
+                "--json",
+                "--name",
+                "rig-1"
+            ]
         );
     }
 

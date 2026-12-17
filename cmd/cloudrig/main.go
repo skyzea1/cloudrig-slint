@@ -342,7 +342,7 @@ func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bo
 
 func handleSSH(ctx context.Context, env *config.Env, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	host := resolveActiveHost(ctx, env, deps)
+	host := resolveActiveHost(ctx, env, "", deps)
 	if err := deps.OpenSSH(ctx, host); err != nil {
 		out.Fail(err)
 		return 1
@@ -389,12 +389,52 @@ func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, 
 	})
 }
 
-func resolveActiveHost(ctx context.Context, env *config.Env, deps cliDeps) string {
+// parseProviderFlag extracts an optional --provider / -p <gcp|aws> (or --provider=<gcp|aws>)
+// flag from args, falling back to env.Get("CLOUD_PROVIDER") when omitted.
+func parseProviderFlag(env *config.Env, args []string) (provider string, explicit bool, rest []string, err error) {
+	provider = strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
+	if provider != "aws" {
+		provider = "gcp"
+	}
+
+	rest = make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--provider" || arg == "-p":
+			if i+1 >= len(args) {
+				return "", false, nil, fmt.Errorf("missing value for %s (expected gcp or aws)", arg)
+			}
+			i++
+			provider = strings.ToLower(strings.TrimSpace(args[i]))
+			explicit = true
+		case strings.HasPrefix(arg, "--provider="):
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--provider=")))
+			explicit = true
+		case strings.HasPrefix(arg, "-p="):
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "-p=")))
+			explicit = true
+		default:
+			rest = append(rest, arg)
+		}
+	}
+
+	if explicit && provider != "gcp" && provider != "aws" {
+		return "", false, nil, fmt.Errorf("unsupported provider %q (expected gcp or aws)", provider)
+	}
+	return provider, explicit, rest, nil
+}
+
+func resolveActiveHost(ctx context.Context, env *config.Env, provider string, deps cliDeps) string {
 	deps = deps.withDefaults()
 	if ip := deps.ResolveTailscaleIP(ctx, env.Get("TAILSCALE_HOSTNAME")); ip != "" {
 		return ip
 	}
-	if env.Get("CLOUD_PROVIDER") == "aws" {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		p = strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
+	}
+	if p == "aws" {
 		if st, err := deps.GetAWSStatus(ctx, env); err == nil && st != nil && st.ExternalIP != "" {
 			return st.ExternalIP
 		}
@@ -461,13 +501,18 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	if len(args) < 1 {
-		out.Die("usage: cloudrig pair <4-digit-PIN>")
+	provider, _, rest, err := parseProviderFlag(env, args)
+	if err != nil {
+		out.Die(err.Error())
 		return 1
 	}
-	host := resolveActiveHost(ctx, env, deps)
+	if len(rest) < 1 {
+		out.Die("usage: cloudrig pair [--provider <gcp|aws>] <4-digit-PIN>")
+		return 1
+	}
+	host := resolveActiveHost(ctx, env, provider, deps)
 	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := deps.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), args[0]); err != nil {
+	if err := deps.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), rest[0]); err != nil {
 		out.Fail(err)
 		return 1
 	}
@@ -759,7 +804,12 @@ func renderBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, sourceLa
 
 func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	flags, err := parseTargetFlags(args)
+	provider, _, rest, err := parseProviderFlag(env, args)
+	if err != nil {
+		out.Die(err.Error())
+		return 1
+	}
+	flags, err := parseTargetFlags(rest)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -817,7 +867,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 	}
 
 	// Fallback (or explicit GCP target) to GCP Serial Port 1 console output (works immediately without SSH keys or Tailscale)
-	if explicitGCP || env.Get("CLOUD_PROVIDER") != "aws" {
+	if explicitGCP || provider != "aws" {
 		name := env.Get("GCP_INSTANCE_NAME")
 		if flags.Name != "" {
 			name = flags.Name
@@ -875,7 +925,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		return renderBootstrapStatus(out, bs, "AWS EC2 Console")
 	}
 
-	host := resolveActiveHost(ctx, env, deps)
+	host := resolveActiveHost(ctx, env, provider, deps)
 	bs, err := deps.FetchBootstrapLog(ctx, host, osMode)
 	if err != nil {
 		out.Fail(err)
@@ -2018,31 +2068,23 @@ func handleConfigWithInput(env *config.Env, args []string, stdin io.Reader, out 
 }
 
 func handleLatency(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
-	provider := strings.ToLower(strings.TrimSpace(env.Get("CLOUD_PROVIDER")))
-	if provider != "aws" {
-		provider = "gcp"
+	provider, _, rest, err := parseProviderFlag(env, args)
+	if err != nil {
+		out.Die(err.Error())
+		return 1
 	}
 	var customRegions []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
 		switch {
-		case arg == "--provider" || arg == "-p":
-			if i+1 >= len(args) {
-				out.Die("usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json]")
-				return 1
-			}
-			i++
-			provider = strings.ToLower(strings.TrimSpace(args[i]))
-		case strings.HasPrefix(arg, "--provider="):
-			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--provider=")))
 		case arg == "--regions":
-			if i+1 >= len(args) {
+			if i+1 >= len(rest) {
 				out.Die("usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json]")
 				return 1
 			}
 			i++
-			for _, r := range strings.Split(args[i], ",") {
+			for _, r := range strings.Split(rest[i], ",") {
 				if trimmed := strings.TrimSpace(r); trimmed != "" {
 					customRegions = append(customRegions, trimmed)
 				}
@@ -2060,11 +2102,6 @@ func handleLatency(ctx context.Context, env *config.Env, args []string, out *out
 			out.Die(fmt.Sprintf("unknown latency flag %q (usage: cloudrig latency --provider <gcp|aws> [--regions r1,r2,...] [--json])", arg))
 			return 1
 		}
-	}
-
-	if provider != "gcp" && provider != "aws" {
-		out.Die(fmt.Sprintf("unsupported provider %q (expected gcp or aws)", provider))
-		return 1
 	}
 
 	rep, err := latency.Measure(ctx, latency.Options{
