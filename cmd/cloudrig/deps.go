@@ -23,7 +23,7 @@ type cliDeps struct {
 	LaunchMoonlight        func(ctx context.Context, opts stream.LaunchOptions) error
 	PairSunshine           func(ctx context.Context, host, user, pass, pin string) error
 	FetchBootstrapLog      func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error)
-	OpenSSH                func(ctx context.Context, host string) error
+	OpenSSH                func(ctx context.Context, host, osMode string) error
 	CheckDeps              func(ctx context.Context) []stream.DepStatus
 	GetGCPStatus           func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error)
 	GetGCPSerialPortOutput func(ctx context.Context, env *config.Env, name, zone string) (string, error)

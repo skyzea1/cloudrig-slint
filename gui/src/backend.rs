@@ -667,20 +667,339 @@ mod win_shell {
     }
 }
 
-pub fn open_url(url: &str) {
-    let Some(valid_url) = validate_https_url(url) else {
-        return;
-    };
+pub(crate) fn open_url_checked(url: &str) -> Result<(), String> {
+    let valid_url =
+        validate_https_url(url).ok_or_else(|| "refusing to open invalid HTTPS URL".to_string())?;
     #[cfg(windows)]
     {
-        let _ = win_shell::open_https_url(valid_url);
+        if win_shell::open_https_url(valid_url) {
+            Ok(())
+        } else {
+            Err("Windows ShellExecuteW failed to open the default browser".into())
+        }
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
-            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        let xdg_open = crate::sysbin::resolve_system_binary("xdg-open")
+            .map_err(|e| format!("failed to locate trusted xdg-open: {e}"))?;
+        Command::new(xdg_open)
+            .arg(valid_url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch browser via xdg-open: {e}"))
+    }
+}
+
+pub fn open_url(url: &str) {
+    let _ = open_url_checked(url);
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return false;
+    }
+    label
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    }
+    false
+}
+
+fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_tailscale_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_tailscale_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_unique_local = (seg[0] & 0xFE00) == 0xFC00; // includes Tailscale fd7a:115c:a1e0::/48
+            let is_link_local = (seg[0] & 0xFFC0) == 0xFE80;
+            v6.is_loopback() || is_unique_local || is_link_local
         }
     }
+}
+
+/// Strictly validates a remote host (IPv4, IPv6, or DNS hostname) before passing
+/// it to `mstsc.exe`, `ssh`, or `ShellExecuteW`, rejecting whitespace, control
+/// characters, shell metacharacters, and leading dashes.
+pub fn validate_remote_host(host: &str) -> Result<String, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("host address is empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("invalid host '{trimmed}': must not start with '-'"));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '&'
+                    | '|'
+                    | '^'
+                    | '%'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | ';'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '!'
+                    | '\\'
+                    | '/'
+                    | '?'
+                    | '#'
+                    | '@'
+                    | '*'
+                    | '~'
+            )
+    }) {
+        return Err(format!(
+            "invalid host '{trimmed}': contains disallowed characters"
+        ));
+    }
+
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(format!("invalid IPv6 host '{trimmed}'"));
+        };
+        let ip: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| format!("invalid IPv6 host '{trimmed}'"))?;
+        return Ok(ip.to_string());
+    }
+    if trimmed.contains(['[', ']']) {
+        return Err(format!("invalid host '{trimmed}'"));
+    }
+
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+
+    if trimmed.contains(':') || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() > 253 {
+        return Err(format!("hostname '{trimmed}' is too long"));
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.iter().any(|l| !is_valid_dns_label(l)) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    if labels.len() == 1 && is_numeric_or_hex_label(labels[0]) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    Ok(lower)
+}
+
+/// Validates that `host` is a strict Tailscale, private LAN, or loopback address
+/// (mirroring `internal/stream/pair.go:parsePrivateOrTailscaleHost`).
+pub fn validate_private_or_tailscale_host(host: &str) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if is_private_or_tailscale_ip(ip) {
+            return Ok(clean);
+        }
+        return Err(format!(
+            "refusing to connect over public IP '{clean}'; wait for Tailscale IP (100.x) or connect over private LAN"
+        ));
+    }
+    let is_private_name = clean == "localhost"
+        || clean.ends_with(".ts.net")
+        || clean.ends_with(".local")
+        || clean.ends_with(".lan")
+        || !clean.contains('.');
+    if is_private_name {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "refusing to connect to public host '{clean}'; use a Tailscale IP/MagicDNS name or private LAN host"
+        ))
+    }
+}
+
+fn format_host_for_endpoint(clean_host: &str) -> String {
+    if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_string()
+    }
+}
+
+pub(crate) fn build_rdp_args(host: &str) -> Result<Vec<String>, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    Ok(vec![format!("/v:{}", format_host_for_endpoint(&clean))])
+}
+
+pub fn launch_rdp(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let args = build_rdp_args(&clean)?;
+    #[cfg(windows)]
+    {
+        let mstsc_path = crate::sysbin::resolve_system_binary("mstsc.exe")
+            .map_err(|e| format!("failed to locate trusted mstsc.exe: {e}"))?;
+        Command::new(&mstsc_path)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("failed to launch mstsc.exe: {e}"))?;
+        Ok(clean)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("Remote Desktop (mstsc.exe) launch is only supported on Windows".into())
+    }
+}
+
+pub(crate) fn build_ssh_target(host: &str, windows_mode: bool) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    let user = if windows_mode {
+        "Administrator"
+    } else {
+        "gamer"
+    };
+    Ok(format!("{user}@{clean}"))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_ssh_terminal_specs(target: &str) -> [(&'static str, Vec<String>); 2] {
+    [
+        (
+            "wt.exe",
+            vec![
+                "new-tab".into(),
+                "--".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+        (
+            "cmd.exe",
+            vec![
+                "/K".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+    ]
+}
+
+pub fn launch_ssh_terminal(host: &str, windows_mode: bool) -> Result<String, String> {
+    let target = build_ssh_target(host, windows_mode)?;
+    #[cfg(windows)]
+    {
+        let specs = build_windows_ssh_terminal_specs(&target);
+        if Command::new(specs[0].0).args(&specs[0].1).spawn().is_ok() {
+            return Ok(target);
+        }
+        let cmd_path = crate::sysbin::resolve_system_binary(specs[1].0)
+            .map_err(|e| format!("failed to locate trusted cmd.exe: {e}"))?;
+        let mut fallback = Command::new(&cmd_path);
+        fallback.args(&specs[1].1);
+        fallback.creation_flags(CREATE_NEW_CONSOLE);
+        fallback
+            .spawn()
+            .map_err(|e| format!("failed to launch SSH terminal (wt.exe / cmd.exe): {e}"))?;
+        Ok(target)
+    }
+    #[cfg(not(windows))]
+    {
+        for (term, args) in [
+            (
+                "x-terminal-emulator",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "gnome-terminal",
+                vec![
+                    "--",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "konsole",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "xterm",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+        ] {
+            let Ok(term_path) = crate::sysbin::resolve_system_binary(term) else {
+                continue;
+            };
+            if Command::new(&term_path).args(&args).spawn().is_ok() {
+                return Ok(target.clone());
+            }
+        }
+        Err(format!(
+            "no interactive terminal emulator found to run `ssh {target}`"
+        ))
+    }
+}
+
+pub(crate) fn build_sunshine_web_ui_url(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let url = format!("https://{}:47990", format_host_for_endpoint(&clean));
+    if validate_https_url(&url).is_none() {
+        return Err(format!("invalid Sunshine web UI URL for host '{clean}'"));
+    }
+    Ok(url)
+}
+
+pub fn open_sunshine_web_ui(host: &str) -> Result<String, String> {
+    let url = build_sunshine_web_ui_url(host)?;
+    open_url_checked(&url)?;
+    Ok(url)
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -4017,5 +4336,112 @@ for ($i = 0; $i -lt 2048; $i++) {
             config_list_args(),
             &["config", "list", "--json", "--reveal-secrets"]
         );
+    }
+
+    fn validate_remote_host_accepts_safe_hosts_and_rejects_injection() {
+        assert_eq!(validate_remote_host("100.64.0.10").unwrap(), "100.64.0.10");
+        assert_eq!(validate_remote_host(" 34.126.1.5 ").unwrap(), "34.126.1.5");
+        assert_eq!(
+            validate_remote_host("cloudrig-box.tail1234.ts.net").unwrap(),
+            "cloudrig-box.tail1234.ts.net"
+        );
+        assert_eq!(
+            validate_remote_host("[fd7a:115c:a1e0::1]").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "-oProxyCommand=calc",
+            "100.64.0.10; calc.exe",
+            "100.64.0.10 && calc.exe",
+            "100.64.0.10 | whoami",
+            "100.64.0.10\ncalc",
+            "100.64.0.10 /admin",
+            "user@100.64.0.10",
+            "100.64.0.10:3389",
+            "bad..host",
+            "12345",
+        ] {
+            assert!(
+                validate_remote_host(bad).is_err(),
+                "expected validate_remote_host to reject {bad:?}"
+            );
+        }
+    }
+
+    fn validate_private_or_tailscale_host_enforces_private_boundary() {
+        for ok in [
+            "100.64.0.10",
+            "100.127.255.254",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.1.50",
+            "127.0.0.1",
+            "fd7a:115c:a1e0::1",
+            "[fd7a:115c:a1e0::1]",
+            "cloudrig-box.tail1234.ts.net",
+            "my-pc.local",
+            "localhost",
+        ] {
+            assert!(
+                validate_private_or_tailscale_host(ok).is_ok(),
+                "expected private/Tailscale host {ok:?} to be accepted"
+            );
+        }
+
+        for public_host in ["34.126.1.5", "8.8.8.8", "100.128.0.1", "example.com"] {
+            let err = validate_private_or_tailscale_host(public_host).expect_err(&format!(
+                "expected public host {public_host:?} to be blocked"
+            ));
+            assert!(
+                err.contains("Tailscale") || err.contains("private"),
+                "expected actionable Tailscale/private error for {public_host}, got: {err}"
+            );
+        }
+    }
+
+    fn remote_launcher_builders_produce_safe_targets_and_urls() {
+        assert_eq!(
+            build_rdp_args("100.64.0.10").unwrap(),
+            vec!["/v:100.64.0.10"]
+        );
+        assert_eq!(
+            build_rdp_args("fd7a:115c:a1e0::1").unwrap(),
+            vec!["/v:[fd7a:115c:a1e0::1]"]
+        );
+        assert!(build_rdp_args("34.126.1.5").is_err());
+
+        assert_eq!(
+            build_ssh_target("100.64.0.10", true).unwrap(),
+            "Administrator@100.64.0.10"
+        );
+        assert_eq!(
+            build_ssh_target("100.64.0.10", false).unwrap(),
+            "gamer@100.64.0.10"
+        );
+        assert!(build_ssh_target("100.64.0.10;whoami", true).is_err());
+
+        let specs = build_windows_ssh_terminal_specs("Administrator@100.64.0.10");
+        assert_eq!(specs[0].0, "wt.exe");
+        assert!(specs[0]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+        assert_eq!(specs[1].0, "cmd.exe");
+        assert_eq!(specs[1].1[0], "/K");
+        assert!(specs[1]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+
+        assert_eq!(
+            build_sunshine_web_ui_url("100.64.0.10").unwrap(),
+            "https://100.64.0.10:47990"
+        );
+        assert_eq!(
+            build_sunshine_web_ui_url("fd7a:115c:a1e0::1").unwrap(),
+            "https://[fd7a:115c:a1e0::1]:47990"
+        );
+        assert!(build_sunshine_web_ui_url("34.126.1.5").is_err());
     }
 }

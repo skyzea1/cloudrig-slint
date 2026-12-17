@@ -1235,6 +1235,76 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_vm_public_ip(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_vm_public_ip(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_vm_tailscale_ip(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_vm_tailscale_ip(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_sunshine_password(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_sunshine_password(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_win_password(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().copy_win_password(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_open_vm_rdp(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().open_vm_rdp(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_open_vm_ssh(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().open_vm_ssh(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_open_sunshine_ui(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().open_sunshine_ui(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_bake_gcp_image(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
@@ -3371,9 +3441,9 @@ impl AppController {
             | "AWS_DISK_TYPE" | "AWS_SPOT" => Some(ConfigSection::Aws),
             "VM_OS_MODE" | "WIN_DD_IMAGE_URL" | "WIN_PASSWORD" => Some(ConfigSection::Windows),
             "OWN_HOST" | "OWN_MAC" => Some(ConfigSection::Own),
-            "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "GAME_RES" | "GAME_FPS"
-            | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE" | "GAME_VIDEO_CODEC"
-            | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
+            "TAILSCALE_AUTH_KEY" | "TAILSCALE_HOSTNAME" | "SUNSHINE_USER" | "SUNSHINE_PASS"
+            | "GAME_RES" | "GAME_FPS" | "GAME_BITRATE_KBPS" | "GAME_DISPLAY_MODE"
+            | "GAME_VIDEO_CODEC" | "GAME_PERF_OVERLAY" => Some(ConfigSection::Streaming),
             "GAME_AUTO_STOP_ON_EXIT"
             | "GAME_IDLE_MIN"
             | "GAME_MAX_SESSION_HOURS"
@@ -4213,6 +4283,8 @@ impl AppController {
         settings::StreamingSettings {
             tailscale_auth_key: state.get_tailscale_auth_key().to_string(),
             tailscale_hostname: state.get_tailscale_hostname().to_string(),
+            sunshine_user: state.get_sunshine_user().to_string(),
+            sunshine_pass: state.get_sunshine_pass().to_string(),
             game_res: state.get_game_res().to_string(),
             game_fps: state.get_game_fps().to_string(),
             game_bitrate_kbps: state.get_game_bitrate_kbps().to_string(),
@@ -4443,6 +4515,8 @@ impl AppController {
         if !dirty.streaming {
             state.set_tailscale_auth_key(saved_ts_key.into());
             state.set_tailscale_hostname(get("TAILSCALE_HOSTNAME", "cloudrig-box").into());
+            state.set_sunshine_user(get("SUNSHINE_USER", "cloudrig").into());
+            state.set_sunshine_pass(get("SUNSHINE_PASS", "").into());
             let res_val = get("GAME_RES", "1920x1080");
             state.set_game_res(res_val.clone().into());
             state.set_game_res_index(Self::res_index_from_value(&res_val));
@@ -6452,6 +6526,204 @@ impl AppController {
                 state.set_banner_ok(false);
                 state.set_banner_text(format!("Failed to copy log entry: {err}").into());
                 self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
+    fn copy_ip_value(&mut self, ui: &AppWindow, label: &str, value: &str) {
+        let trimmed = value.trim();
+        let state = ui.global::<AppState>();
+        if trimmed.is_empty() {
+            let msg = format!("{label} is not available yet.");
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.clone().into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        match backend::copy_text_to_clipboard(trimmed) {
+            Ok(()) => {
+                let msg = format!("Copied {label} ({trimmed}) to clipboard.");
+                state.set_banner_ok(true);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, true, msg);
+                self.push_ui_log(
+                    ui,
+                    "ui",
+                    format!("Copied {label} ({trimmed}) to clipboard."),
+                );
+            }
+            Err(err) => {
+                let msg = format!("Failed to copy {label}: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.into());
+                self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
+    fn copy_vm_public_ip(&mut self, ui: &AppWindow) {
+        let ip = ui.global::<AppState>().get_vm_public_ip().to_string();
+        self.copy_ip_value(ui, "Public IP", &ip);
+    }
+
+    fn copy_vm_tailscale_ip(&mut self, ui: &AppWindow) {
+        let ip = ui.global::<AppState>().get_vm_tailscale_ip().to_string();
+        self.copy_ip_value(ui, "Tailscale IP", &ip);
+    }
+
+    fn copy_secret_value(&mut self, ui: &AppWindow, label: &str, value: &str, empty_hint: &str) {
+        let trimmed = value.trim();
+        let state = ui.global::<AppState>();
+        if trimmed.is_empty() {
+            state.set_banner_ok(false);
+            state.set_banner_text(empty_hint.into());
+            self.show_toast(ui, false, empty_hint);
+            return;
+        }
+        match backend::copy_text_to_clipboard(trimmed) {
+            Ok(()) => {
+                let msg = format!("Copied {label} to clipboard.");
+                state.set_banner_ok(true);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, true, msg);
+                self.push_ui_log(ui, "ui", format!("Copied {label} to clipboard."));
+            }
+            Err(err) => {
+                let msg = format!("Failed to copy {label}: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.into());
+                self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+            }
+        }
+    }
+
+    fn copy_sunshine_password(&mut self, ui: &AppWindow) {
+        let pass = ui.global::<AppState>().get_sunshine_pass().to_string();
+        self.copy_secret_value(
+            ui,
+            "Sunshine password",
+            &pass,
+            "Sunshine password is empty — set one in Config or create a VM to auto-generate it.",
+        );
+    }
+
+    fn copy_win_password(&mut self, ui: &AppWindow) {
+        let pass = ui.global::<AppState>().get_win_password().to_string();
+        self.copy_secret_value(
+            ui,
+            "Windows Admin password",
+            &pass,
+            "Windows Admin password is empty — set one in Config or create a Windows VM to auto-generate it.",
+        );
+    }
+
+    fn open_vm_rdp(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        if state.get_vm_os_mode_index() != 1 {
+            let msg = "Remote Desktop (RDP) is only available for Windows VMs.";
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        let ts_ip = state.get_vm_tailscale_ip().to_string();
+        let pub_ip = state.get_vm_public_ip().to_string();
+        let target = if !ts_ip.trim().is_empty() {
+            ts_ip
+        } else if !pub_ip.trim().is_empty() {
+            pub_ip
+        } else {
+            let msg = "Tailscale IP is not ready yet — wait for Tailscale to come online before opening RDP.";
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        };
+        match backend::launch_rdp(&target) {
+            Ok(host) => {
+                let msg = format!("Launched Remote Desktop (mstsc.exe) to {host}.");
+                state.set_banner_ok(true);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, true, msg);
+                self.push_ui_log(ui, "ui", format!("Launched RDP to {host}."));
+            }
+            Err(err) => {
+                let msg = format!("Cannot open RDP: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, false, msg);
+                self.push_ui_log(ui, "warn", format!("Blocked or failed RDP launch: {err}"));
+            }
+        }
+    }
+
+    fn open_vm_ssh(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let ts_ip = state.get_vm_tailscale_ip().to_string();
+        let pub_ip = state.get_vm_public_ip().to_string();
+        let host = if !ts_ip.trim().is_empty() {
+            ts_ip
+        } else if !pub_ip.trim().is_empty() {
+            pub_ip
+        } else {
+            let msg = "No VM IP is available yet — wait for the VM to start before opening SSH.";
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        };
+        let windows_mode = state.get_vm_os_mode_index() == 1;
+        match backend::launch_ssh_terminal(&host, windows_mode) {
+            Ok(target) => {
+                let msg = format!("Opened SSH terminal for {target}.");
+                state.set_banner_ok(true);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, true, msg);
+                self.push_ui_log(ui, "ui", format!("Opened SSH terminal for {target}."));
+            }
+            Err(err) => {
+                let msg = format!("Cannot open SSH terminal: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, false, msg);
+                self.push_ui_log(ui, "warn", format!("Failed to open SSH terminal: {err}"));
+            }
+        }
+    }
+
+    fn open_sunshine_ui(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let ts_ip = state.get_vm_tailscale_ip().to_string();
+        let pub_ip = state.get_vm_public_ip().to_string();
+        let host = if !ts_ip.trim().is_empty() {
+            ts_ip
+        } else if !pub_ip.trim().is_empty() {
+            pub_ip
+        } else {
+            let msg = "Tailscale IP is not ready yet — wait for Tailscale to come online before opening Sunshine UI.";
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        };
+        match backend::open_sunshine_web_ui(&host) {
+            Ok(url) => {
+                let msg = format!("Opened Sunshine web UI ({url}) in default browser.");
+                state.set_banner_ok(true);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, true, msg);
+                self.push_ui_log(ui, "ui", format!("Opened Sunshine web UI: {url}"));
+            }
+            Err(err) => {
+                let msg = format!("Cannot open Sunshine UI: {err}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
+                self.show_toast(ui, false, msg);
+                self.push_ui_log(
+                    ui,
+                    "warn",
+                    format!("Blocked or failed Sunshine UI launch: {err}"),
+                );
             }
         }
     }
@@ -10547,5 +10819,76 @@ exit /b 0\r\n",
         );
         assert_eq!(current.get("AWS_DISK_GB").map(String::as_str), Some("120"));
         assert_eq!(current.get("GCP_DISK_GB").map(String::as_str), Some("90"));
+    }
+
+    fn sunshine_credentials_hydrate_and_respect_streaming_dirty() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.config
+                .insert("SUNSHINE_USER".into(), "custom-user".into());
+            ctrl.config
+                .insert("SUNSHINE_PASS".into(), "GenSunPass#2026!".into());
+            ctrl.config
+                .insert("WIN_PASSWORD".into(), "GenWinPass#2026!".into());
+
+            ctrl.push_config_to_ui(&ui);
+            let state = ui.global::<AppState>();
+            assert_eq!(state.get_sunshine_user().as_str(), "custom-user");
+            assert_eq!(state.get_sunshine_pass().as_str(), "GenSunPass#2026!");
+            assert_eq!(state.get_win_password().as_str(), "GenWinPass#2026!");
+
+            // Dirty streaming section must not be clobbered on background refresh
+            state.set_sunshine_user("edited-user".into());
+            state.set_sunshine_pass("EditedPass!99".into());
+            state.set_streaming_dirty(true);
+            ctrl.push_config_to_ui(&ui);
+            assert_eq!(state.get_sunshine_user().as_str(), "edited-user");
+            assert_eq!(state.get_sunshine_pass().as_str(), "EditedPass!99");
+
+            let serialized = settings::serialize_streaming_settings(
+                &AppController::streaming_settings_from_state(&state),
+            );
+            assert!(serialized.contains(&("SUNSHINE_USER".into(), "edited-user".into())));
+            assert!(serialized.contains(&("SUNSHINE_PASS".into(), "EditedPass!99".into())));
+        });
+    }
+
+    fn remote_access_guards_block_public_ips_and_linux_rdp_without_leaking_secrets() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Linux mode blocks RDP
+            state.set_vm_os_mode_index(0);
+            state.set_vm_tailscale_ip("100.64.0.10".into());
+            ctrl.open_vm_rdp(&ui);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("only available for Windows"));
+
+            // Public IP only blocks Sunshine Web UI with an actionable message
+            state.set_vm_os_mode_index(1);
+            state.set_vm_tailscale_ip(SharedString::default());
+            state.set_vm_public_ip("34.126.1.5".into());
+            ctrl.open_sunshine_ui(&ui);
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("Tailscale"));
+
+            // Password copy never leaks the secret in banner, toast, or UI logs
+            let secret = "UltraSecretPass#998877";
+            state.set_sunshine_pass(secret.into());
+            ctrl.copy_sunshine_password(&ui);
+            assert!(!state.get_banner_text().as_str().contains(secret));
+            assert!(!state.get_toast_text().as_str().contains(secret));
+            for entry in &ctrl.logs.entries {
+                assert!(
+                    !entry.text.contains(secret),
+                    "log leaked secret: {}",
+                    entry.text
+                );
+            }
+        });
     }
 }

@@ -295,6 +295,9 @@ export global AppState {
     in-out property <string> tailscale-auth-key: "";
     in-out property <bool> show-tailscale-key: false;
     in-out property <string> tailscale-hostname: "cloudrig-box";
+    in-out property <string> sunshine-user: "cloudrig";
+    in-out property <string> sunshine-pass: "";
+    in-out property <bool> show-sunshine-pass: false;
     in-out property <string> game-res: "1920x1080";
     in-out property <int> game-res-index: 2; // 0=Auto, 1=720p, 2=1080p, 3=1440p, 4=4K, 5=2560x1080, 6=3440x1440, 7=Custom
     in-out property <string> game-fps: "60";
@@ -351,6 +354,13 @@ export global AppLogic {
     callback pair-sunshine(string);
     callback check-bootstrap();
     callback bake-gcp-image();
+    callback copy-vm-public-ip();
+    callback copy-vm-tailscale-ip();
+    callback copy-sunshine-password();
+    callback copy-win-password();
+    callback open-vm-rdp();
+    callback open-vm-ssh();
+    callback open-sunshine-ui();
 
     // Machine actions
     callback test-latency();

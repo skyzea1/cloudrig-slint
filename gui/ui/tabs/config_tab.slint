@@ -276,18 +276,26 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 LabeledLineEdit {
                     label: "Windows Admin Password";
-                    hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                    hint: "Windows Administrator login password (CloudRig auto-generates an independent password when empty).";
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "Defaults to your Sunshine password if empty";
+                    placeholder-text: "Auto-generated independently if empty";
                     input-type: AppState.show-win-password ? InputType.text : InputType.password;
                     text <=> AppState.win-password;
                     edited => { AppState.windows-dirty = true; }
 
                     ActionButton {
                         text: AppState.show-win-password ? "Hide" : "Show";
+                        accessible-name: AppState.show-win-password ? "Hide Windows Admin Password" : "Show Windows Admin Password";
                         compact: true;
                         clicked => { AppState.show-win-password = !AppState.show-win-password; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Windows Admin Password";
+                        compact: true;
+                        enabled: AppState.win-password != "";
+                        clicked => { AppLogic.copy-win-password(); }
                     }
                 }
             }
@@ -411,6 +419,39 @@ export component ConfigTab inherits VerticalLayout {
                     label-color: Theme.text-primary;
                     text <=> AppState.tailscale-hostname;
                     edited => { AppState.streaming-dirty = true; }
+                }
+                LabeledLineEdit {
+                    label: "Sunshine Username";
+                    hint: "Username for the Sunshine web UI (port 47990) and Moonlight pairing (default: cloudrig).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "cloudrig";
+                    text <=> AppState.sunshine-user;
+                    edited => { AppState.streaming-dirty = true; }
+                }
+                LabeledLineEdit {
+                    label: "Sunshine Password";
+                    hint: "Password for the Sunshine web UI and Moonlight pairing (CloudRig auto-generates one when empty).";
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Auto-generated on VM creation if empty";
+                    input-type: AppState.show-sunshine-pass ? InputType.text : InputType.password;
+                    text <=> AppState.sunshine-pass;
+                    edited => { AppState.streaming-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-sunshine-pass ? "Hide" : "Show";
+                        accessible-name: AppState.show-sunshine-pass ? "Hide Sunshine Password" : "Show Sunshine Password";
+                        compact: true;
+                        clicked => { AppState.show-sunshine-pass = !AppState.show-sunshine-pass; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Sunshine Password";
+                        compact: true;
+                        enabled: AppState.sunshine-pass != "";
+                        clicked => { AppLogic.copy-sunshine-password(); }
+                    }
                 }
                 LabeledComboBox {
                     label: "Resolution";

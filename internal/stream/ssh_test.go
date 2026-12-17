@@ -305,7 +305,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 func TestOpenSSH(t *testing.T) {
 	t.Parallel()
 
-	t.Run("rejects empty host without executing ssh", func(t *testing.T) {
+	t.Run("rejects empty and invalid hosts without executing ssh", func(t *testing.T) {
 		t.Parallel()
 		called := false
 		rt := streamRuntime{
@@ -314,14 +314,49 @@ func TestOpenSSH(t *testing.T) {
 				return nil
 			},
 		}
-		if err := rt.openSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+		if err := rt.openSSH(context.Background(), "", "linux"); err == nil || !strings.Contains(err.Error(), "no host IP found") {
 			t.Fatalf("expected empty host error, got %v", err)
 		}
-		if called {
-			t.Fatal("expected runInteractive not to be called for empty host")
+		for _, bad := range []string{"   ", "-oProxyCommand=calc", "100.64.0.1;whoami", "100.64.0.1 calc"} {
+			if err := rt.openSSH(context.Background(), bad, "windows"); err == nil {
+				t.Errorf("expected error for invalid host %q", bad)
+			}
 		}
-		if err := OpenSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+		if called {
+			t.Fatal("expected runInteractive not to be called for empty or invalid hosts")
+		}
+		if err := OpenSSH(context.Background(), "", "linux"); err == nil || !strings.Contains(err.Error(), "no host IP found") {
 			t.Fatalf("expected exported OpenSSH empty host error, got %v", err)
+		}
+	})
+
+	t.Run("selects ssh user by osMode", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			osMode string
+			want   string
+		}{
+			{osMode: "windows", want: "Administrator@100.64.0.25"},
+			{osMode: "Windows", want: "Administrator@100.64.0.25"},
+			{osMode: "linux", want: "gamer@100.64.0.25"},
+			{osMode: "", want: "gamer@100.64.0.25"},
+		}
+		for _, tc := range cases {
+			var gotArgs []string
+			rt := streamRuntime{
+				commandName: func(name string) string { return "ssh" },
+				runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+					gotArgs = slices.Clone(args)
+					return nil
+				},
+			}
+			if err := rt.openSSH(context.Background(), "100.64.0.25", tc.osMode); err != nil {
+				t.Fatalf("openSSH(%q) returned unexpected error: %v", tc.osMode, err)
+			}
+			wantArgs := []string{"-o", "StrictHostKeyChecking=accept-new", tc.want}
+			if !slices.Equal(gotArgs, wantArgs) {
+				t.Fatalf("openSSH(%q) args = %v, want %v", tc.osMode, gotArgs, wantArgs)
+			}
 		}
 	})
 
@@ -355,7 +390,7 @@ func TestOpenSSH(t *testing.T) {
 			},
 		}
 
-		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+		if err := rt.openSSH(context.Background(), "100.64.0.10", "linux"); err != nil {
 			t.Fatalf("openSSH returned unexpected error: %v", err)
 		}
 		if gotBin != "/mock/ssh" {
@@ -383,7 +418,7 @@ func TestOpenSSH(t *testing.T) {
 				return nil
 			},
 		}
-		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+		if err := rt.openSSH(context.Background(), "100.64.0.10", "linux"); err != nil {
 			t.Fatalf("openSSH returned unexpected error: %v", err)
 		}
 		if gotIn != os.Stdin || gotOut != os.Stdout || gotErr != os.Stderr {
@@ -400,7 +435,7 @@ func TestOpenSSH(t *testing.T) {
 				return wantErr
 			},
 		}
-		err := rt.openSSH(context.Background(), "100.64.0.10")
+		err := rt.openSSH(context.Background(), "100.64.0.10", "linux")
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("got %v, want %v", err, wantErr)
 		}

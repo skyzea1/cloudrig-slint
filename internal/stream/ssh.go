@@ -30,14 +30,22 @@ var runSSHOutput = func(ctx context.Context, target, remoteCmd string) ([]byte, 
 	return cmd.CombinedOutput()
 }
 
+// sshTarget returns the user@host SSH target for the given VM OS mode.
+func sshTarget(host, osMode string) string {
+	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
+		return "Administrator@" + host
+	}
+	return "gamer@" + host
+}
+
 // buildBootstrapLogSSHSpec returns the SSH target user and remote command for
 // inspecting bootstrap readiness and recent log lines on Linux or Windows VMs.
 func buildBootstrapLogSSHSpec(host, osMode string) (target, remoteCmd string) {
 	if strings.EqualFold(strings.TrimSpace(osMode), "windows") {
 		remoteCmd = `powershell -NoProfile -NonInteractive -Command "if (Test-Path 'C:\cloudrig-failed') { Write-Output '__FAILED__' } elseif (Test-Path 'C:\cloudrig-ready') { Write-Output '__READY__' } else { Write-Output '__INSTALLING__' }; if (Test-Path 'C:\cloudrig-bootstrap.log') { Get-Content -Path 'C:\cloudrig-bootstrap.log' -Tail 40 } else { Write-Output 'Waiting for bootstrap log...' }"`
-		return "Administrator@" + host, remoteCmd
+		return sshTarget(host, osMode), remoteCmd
 	}
-	return "gamer@" + host, bootstrapLogRemoteCmd
+	return sshTarget(host, osMode), bootstrapLogRemoteCmd
 }
 
 func parseBootstrapLogOutput(host, raw string) *BootstrapStatus {
@@ -84,20 +92,25 @@ func FetchBootstrapLog(ctx context.Context, host, osMode string) (*BootstrapStat
 	return parseBootstrapLogOutput(host, string(out)), nil
 }
 
-// OpenSSH launches an interactive SSH session to the cloud VM.
-func OpenSSH(ctx context.Context, host string) error {
-	return defaultStreamRuntime().openSSH(ctx, host)
+// OpenSSH launches an interactive SSH session to the cloud VM, using
+// Administrator@<host> when osMode is "windows" and gamer@<host> otherwise.
+func OpenSSH(ctx context.Context, host, osMode string) error {
+	return defaultStreamRuntime().openSSH(ctx, host, osMode)
 }
 
-func (r streamRuntime) openSSH(ctx context.Context, host string) error {
+func (r streamRuntime) openSSH(ctx context.Context, host, osMode string) error {
+	host = strings.TrimSpace(host)
 	if host == "" {
 		return fmt.Errorf("no host IP found")
+	}
+	if strings.HasPrefix(host, "-") || strings.ContainsAny(host, " \t\r\n\"'&|^%<>`;$") {
+		return fmt.Errorf("invalid SSH host %q", host)
 	}
 	rt := r.withDefaults()
 	return rt.runInteractive(
 		ctx,
 		rt.commandName("ssh"),
-		[]string{"-o", "StrictHostKeyChecking=accept-new", "gamer@" + host},
+		[]string{"-o", "StrictHostKeyChecking=accept-new", sshTarget(host, osMode)},
 		rt.stdin,
 		rt.stdout,
 		rt.stderr,
