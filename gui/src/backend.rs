@@ -1803,8 +1803,8 @@ pub fn run_action(
     let timeout = configured_action_timeout();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
@@ -2077,11 +2077,6 @@ fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
-}
-
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    run_json_cmd_with_bin(&bin, args)
 }
 
 enum JsonFetchErrorPolicy {
@@ -2360,10 +2355,11 @@ fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String>
 }
 
 pub fn fetch_bootstrap(tx: Sender<BackendEvent>, provider: Provider, target_args: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
         let owned_args = bootstrap_cmd_args(provider, &target_args);
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -2374,6 +2370,7 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>, provider: Provider, target_args
 }
 
 pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Measuring TCP latency across {} regions...",
@@ -2392,7 +2389,7 @@ pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<
         }
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
 
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -2522,14 +2519,15 @@ fn config_list_args() -> &'static [&'static str] {
 }
 
 pub fn fetch_config(tx: Sender<BackendEvent>) {
+    let bin = find_backend();
     thread::spawn(move || {
-        if let Ok(path) = run_json_cmd(&["config", "path"]) {
+        if let Ok(path) = run_json_cmd_with_bin(&bin, &["config", "path"]) {
             let trimmed = path.trim().to_string();
             if !trimmed.is_empty() {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(config_list_args());
+        let result = run_json_cmd_with_bin(&bin, config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -2598,8 +2596,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -2675,8 +2673,8 @@ pub fn sync_watchdog_limits(
     vm_name: String,
     vm_running: bool,
 ) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let mut owned_args: Vec<String> = vec![
             provider.as_str().to_string(),
             "watchdog".to_string(),
