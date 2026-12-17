@@ -3880,3 +3880,62 @@ func TestDeleteInstanceByIDDeletesScheduleAndScopedVolumesOnly(t *testing.T) {
 		t.Fatalf("expected tag:Name=%s filter in describe-volumes, got %+v", expectedGamesTagNm, capturedFilters)
 	}
 }
+
+func TestTestConnection(t *testing.T) {
+	origRunner := runAWSFunc
+	t.Cleanup(func() { runAWSFunc = origRunner })
+
+	t.Run("succeeds with caller identity", func(t *testing.T) {
+		var gotRegion string
+		var gotArgs []string
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			gotRegion = region
+			gotArgs = append([]string(nil), args...)
+			return []byte(`{"UserId":"AIDAEXAMPLE","Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/cloudrig"}`), nil
+		}
+
+		env := testStartAWSEnv(t)
+		id, err := TestConnection(context.Background(), env)
+		if err != nil {
+			t.Fatalf("TestConnection() error: %v", err)
+		}
+		if gotRegion != "ap-southeast-1" {
+			t.Fatalf("region = %q, want ap-southeast-1", gotRegion)
+		}
+		if !slices.Equal(gotArgs, []string{"sts", "get-caller-identity"}) {
+			t.Fatalf("args = %v, want [sts get-caller-identity]", gotArgs)
+		}
+		if id.Account != "123456789012" || id.ARN != "arn:aws:iam::123456789012:user/cloudrig" {
+			t.Fatalf("unexpected identity: %+v", id)
+		}
+	})
+
+	t.Run("falls back to us-east-1 when AWS_REGION is empty", func(t *testing.T) {
+		var gotRegion string
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			gotRegion = region
+			return []byte(`{"Account":"123456789012","Arn":"arn:aws:iam::123456789012:root"}`), nil
+		}
+		env := &config.Env{Values: map[string]string{}}
+		if _, err := TestConnection(context.Background(), env); err != nil {
+			t.Fatalf("TestConnection() error: %v", err)
+		}
+		if gotRegion != "us-east-1" {
+			t.Fatalf("region = %q, want us-east-1", gotRegion)
+		}
+	})
+
+	t.Run("redacts secret values on error", func(t *testing.T) {
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return nil, errors.New("InvalidClientTokenId AWS_SECRET_ACCESS_KEY=SuperSecretKey999")
+		}
+		env := testStartAWSEnv(t)
+		_, err := TestConnection(context.Background(), env)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SuperSecretKey999") {
+			t.Fatalf("error leaked secret: %v", err)
+		}
+	})
+}

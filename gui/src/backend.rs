@@ -1,4 +1,6 @@
-use crate::state::{BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{
+    BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, PreflightReport, Provider,
+};
 #[cfg(any(all(windows, has_bundled_backend), test))]
 use sha2::{Digest, Sha256};
 #[cfg(any(windows, test))]
@@ -2342,6 +2344,111 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
         BackendEvent::DepsLoaded,
         JsonFetchErrorPolicy::Silent,
     );
+}
+
+const CRED_TEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn extract_ndjson_status_message(stderr: &str, ok: bool) -> String {
+    let mut last_ok = String::new();
+    let mut last_err = String::new();
+    for line in stderr.lines() {
+        if let Some(ev) = parse_ndjson_line(line) {
+            match ev.t.as_str() {
+                "step" if ev.state == "ok" && !ev.text.trim().is_empty() => {
+                    last_ok = ev.text.trim().to_string();
+                }
+                "error" if !ev.text.trim().is_empty() => {
+                    last_err = ev.text.trim().to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    if ok {
+        if !last_ok.is_empty() {
+            return clean_log_message(&last_ok);
+        }
+    } else if !last_err.is_empty() {
+        return clean_log_message(&last_err);
+    }
+    let fallback = extract_clean_stderr(stderr);
+    if !fallback.is_empty() {
+        return clean_log_message(&fallback);
+    }
+    String::new()
+}
+
+pub fn test_credentials(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args([provider.as_str(), "test", "--json"]);
+        match run_command_with_timeout(cmd, CRED_TEST_TIMEOUT) {
+            Ok(out) => {
+                let ok = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut msg = extract_ndjson_status_message(&stderr, ok);
+                if msg.is_empty() {
+                    let trimmed_out = stdout.trim();
+                    if !trimmed_out.is_empty() {
+                        msg = clean_log_message(trimmed_out);
+                    }
+                }
+                if msg.is_empty() {
+                    msg = if ok {
+                        format!("{} credentials verified.", provider.short_label())
+                    } else {
+                        format!(
+                            "{} credential test failed (exit {}).",
+                            provider.short_label(),
+                            out.status
+                        )
+                    };
+                }
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok,
+                    message: msg,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok: false,
+                    message: clean_log_message(&e),
+                });
+            }
+        }
+    });
+}
+
+pub fn run_preflight(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args(["preflight", "--provider", provider.as_str(), "--json"]);
+        let result = match run_command_with_timeout(cmd, PREFLIGHT_TIMEOUT) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !stdout.is_empty() {
+                    serde_json::from_str::<PreflightReport>(&stdout)
+                        .map_err(|e| format!("Could not parse preflight JSON: {e}"))
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let clean = extract_clean_stderr(&stderr);
+                    Err(if clean.is_empty() {
+                        format!("preflight exited with {}", out.status)
+                    } else {
+                        clean_log_message(&clean)
+                    })
+                }
+            }
+            Err(e) => Err(clean_log_message(&e)),
+        };
+        let _ = tx.send(BackendEvent::PreflightCompleted { provider, result });
+    });
 }
 
 fn config_list_args() -> &'static [&'static str] {

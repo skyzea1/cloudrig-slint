@@ -153,6 +153,10 @@ func TestMain(m *testing.M) {
 		tool := strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe")
 		switch tool {
 		case "tailscale":
+			if len(os.Args) >= 2 && os.Args[1] == "status" {
+				fmt.Fprintln(os.Stdout, `{"BackendState":"Running"}`)
+				os.Exit(0)
+			}
 			fmt.Fprintln(os.Stdout, "1.82.0")
 			os.Exit(0)
 		case "gcloud":
@@ -1572,6 +1576,9 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 			case "/opt/moonlight/Moonlight":
 				return nil, nil
 			case "/usr/bin/tailscale":
+				if len(args) > 0 && args[0] == "status" {
+					return []byte(`{"BackendState":"Running"}`), nil
+				}
 				return []byte("1.80.0"), nil
 			case "/usr/bin/aws":
 				return []byte("ModuleNotFoundError: No module named 'awscli'"), errors.New("exit status 1")
@@ -1610,5 +1617,86 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 	}
 	if !deps[4].Installed || deps[4].Broken {
 		t.Errorf("unexpected ssh status: %+v", deps[4])
+	}
+}
+func TestCheckDepsTailscaleLoginState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock used in Linux/macOS test environment")
+	}
+
+	cases := []struct {
+		name          string
+		statusScript  string
+		wantInstalled bool
+		wantBroken    bool
+		wantErrSubstr string
+	}{
+		{
+			name:          "running marks tailscale healthy",
+			statusScript:  `echo '{"BackendState":"Running"}'`,
+			wantInstalled: true,
+			wantBroken:    false,
+		},
+		{
+			name:          "NeedsLogin exit 0 marks tailscale broken with sign-in hint",
+			statusScript:  `echo '{"BackendState":"NeedsLogin"}'`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "sign in",
+		},
+		{
+			name:          "NeedsLogin exit 1 still parses JSON and marks broken",
+			statusScript:  `echo '{"BackendState":"NeedsLogin"}'; exit 1`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "NeedsLogin",
+		},
+		{
+			name:          "Stopped marks tailscale broken",
+			statusScript:  `echo '{"BackendState":"Stopped"}'`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "stopped",
+		},
+		{
+			name:          "daemon unreachable marks tailscale broken",
+			statusScript:  `echo 'failed to connect to local tailscaled' >&2; exit 1`,
+			wantInstalled: true,
+			wantBroken:    true,
+			wantErrSubstr: "sign in",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mockBin := filepath.Join(dir, "tailscale")
+			script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"1.78.0\"\n  exit 0\nfi\nif [ \"$1\" = \"status\" ] && [ \"$2\" = \"--json\" ]; then\n  " + tc.statusScript + "\n  exit $?\nfi\nexit 1\n"
+			if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+				t.Fatalf("write mock tailscale: %v", err)
+			}
+			t.Setenv("PATH", dir)
+
+			deps := CheckDeps(context.Background())
+			var tsDep *DepStatus
+			for i := range deps {
+				if deps[i].Name == "tailscale" {
+					tsDep = &deps[i]
+					break
+				}
+			}
+			if tsDep == nil {
+				t.Fatal("tailscale entry missing from CheckDeps result")
+			}
+			if tsDep.Installed != tc.wantInstalled {
+				t.Fatalf("Installed = %v, want %v (dep=%+v)", tsDep.Installed, tc.wantInstalled, *tsDep)
+			}
+			if tsDep.Broken != tc.wantBroken {
+				t.Fatalf("Broken = %v, want %v (dep=%+v)", tsDep.Broken, tc.wantBroken, *tsDep)
+			}
+			if tc.wantErrSubstr != "" && !strings.Contains(strings.ToLower(tsDep.Error), strings.ToLower(tc.wantErrSubstr)) {
+				t.Fatalf("Error = %q, want substring %q", tsDep.Error, tc.wantErrSubstr)
+			}
+		})
 	}
 }

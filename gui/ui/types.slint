@@ -120,6 +120,13 @@ export global AppState {
     in-out property <string> saved-tailscale-auth-key: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
+    in-out property <bool> testing-credentials: false;
+    in-out property <string> cred-test-status: ""; // "" | "ok" | "error"
+    in-out property <string> cred-test-message: "";
+
+    // Home preflight gate state
+    in-out property <bool> preflight-running: false;
+    in-out property <string> preflight-error: "";
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
@@ -371,6 +378,7 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback dismiss-preflight-error();
     callback retry-spot-create();
     callback launch-on-demand();
     callback dismiss-toast();
@@ -446,7 +454,9 @@ export global AppLogic {
 
     // Config & Wizard actions
     callback browse-gcp-credentials();
+    callback test-gcp-connection();
     callback run-aws-configure();
+    callback test-aws-credentials();
     callback open-tailscale-keys();
     callback save-and-check-updates();
     callback save-and-sync-cloud();

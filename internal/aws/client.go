@@ -4,6 +4,7 @@ package aws
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
+	"github.com/skyzea1/cloudrig-slint/internal/stream"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -312,6 +314,36 @@ func wrapEC2PowerShellUserData(script string) (string, error) {
 		script += "\n"
 	}
 	return "<powershell>\n" + script + "</powershell>\n", nil
+}
+
+// CallerIdentity holds the authenticated AWS principal returned by STS.
+type CallerIdentity struct {
+	UserID  string `json:"UserId"`
+	Account string `json:"Account"`
+	ARN     string `json:"Arn"`
+}
+
+// TestConnection verifies AWS CLI credentials via `aws sts get-caller-identity`.
+func TestConnection(ctx context.Context, env *config.Env) (*CallerIdentity, error) {
+	region := "us-east-1"
+	if env != nil {
+		region = cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "us-east-1")
+	}
+	if err := ValidateRegion(region); err != nil {
+		return nil, err
+	}
+	raw, err := runAWS(ctx, region, "sts", "get-caller-identity")
+	if err != nil {
+		return nil, errors.New(stream.RedactSecrets(err.Error()))
+	}
+	var id CallerIdentity
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return nil, fmt.Errorf("parse aws sts get-caller-identity response: %w", err)
+	}
+	if strings.TrimSpace(id.Account) == "" && strings.TrimSpace(id.ARN) == "" {
+		return nil, fmt.Errorf("aws sts get-caller-identity returned empty caller identity")
+	}
+	return &id, nil
 }
 
 // GetStatus looks up the CloudRig EC2 instance by its Name tag, including hourly cost estimation.

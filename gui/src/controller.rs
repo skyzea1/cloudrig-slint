@@ -607,6 +607,9 @@ pub struct AppController {
     pending_action_boot_wait: bool,
     updating: bool,
     testing_latency: bool,
+    testing_credentials: bool,
+    preflight_in_flight: bool,
+    pending_start_and_play: Option<(Vec<String>, String)>,
     update_check_manual: bool,
     gpu_filter_index: i32,
     selected_gpu_type_index: i32,
@@ -694,6 +697,9 @@ impl AppController {
             pending_action_boot_wait: false,
             updating: false,
             testing_latency: false,
+            testing_credentials: false,
+            preflight_in_flight: false,
+            pending_start_and_play: None,
             update_check_manual: false,
             gpu_filter_index: 0,
             selected_gpu_type_index: 0,
@@ -1032,6 +1038,16 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
+            logic.on_dismiss_preflight_error(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<AppState>()
+                        .set_preflight_error(SharedString::default());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_retry_spot_create(move || {
                 if let Some(ui) = weak.upgrade() {
@@ -1103,13 +1119,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_start_and_play(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let p = c.provider.as_str().to_string();
-                    let target = c.active_vm_target();
-                    let mut args = vec![p, "open".into()];
-                    c.append_target_flags(&mut args, &target);
-                    let label = format!("Start & Play ({})", target.name);
-                    c.start_boot_wait_action(&ui, args, &label);
+                    ctrl.borrow_mut().begin_start_and_play(&ui);
                 }
             });
         }
@@ -2069,9 +2079,29 @@ impl AppController {
         }
 
         {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_test_gcp_connection(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_credential_test(&ui, Provider::Gcp);
+                }
+            });
+        }
+
+        {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_run_aws_configure(move || {
                 backend::run_aws_configure(ctrl.borrow().tx.clone());
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_test_aws_credentials(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().start_credential_test(&ui, Provider::Aws);
+                }
             });
         }
 
@@ -3107,6 +3137,74 @@ impl AppController {
                 self.show_toast(ui, false, msg.clone());
                 logs_dirty |= self.append_ui_log("warn", msg);
             }
+            BackendEvent::CredentialsTested {
+                provider,
+                ok,
+                message,
+            } => {
+                self.testing_credentials = false;
+                let state = ui.global::<AppState>();
+                state.set_testing_credentials(false);
+                if provider == self.provider {
+                    let mut display_msg = message.clone();
+                    if !ok && provider == Provider::Gcp && state.get_gcp_dirty() {
+                        display_msg.push_str(
+                            " (Click Save & Sync Cloud to persist your newly selected JSON key first.)",
+                        );
+                    }
+                    state.set_cred_test_status(if ok { "ok" } else { "error" }.into());
+                    state.set_cred_test_message(display_msg.clone().into());
+                    if !self.is_action_busy() {
+                        state.set_banner_ok(ok);
+                        state.set_banner_text(display_msg.clone().into());
+                    }
+                    self.show_toast(ui, ok, display_msg.clone());
+                }
+                logs_dirty |= self.append_ui_log(
+                    if ok { "ok" } else { "error" },
+                    format!("{} credential test: {message}", provider.short_label()),
+                );
+            }
+            BackendEvent::PreflightCompleted { provider, result } => {
+                self.preflight_in_flight = false;
+                let state = ui.global::<AppState>();
+                state.set_preflight_running(false);
+                let pending = self.pending_start_and_play.take();
+                if provider != self.provider {
+                    return logs_dirty;
+                }
+                match result {
+                    Ok(report) if report.ok => {
+                        state.set_preflight_error(SharedString::default());
+                        logs_dirty |= self.append_ui_log(
+                            "ok",
+                            format!(
+                                "{} preflight checks passed — launching VM.",
+                                provider.short_label()
+                            ),
+                        );
+                        if let Some((args, label)) = pending {
+                            self.start_boot_wait_action(ui, args, &label);
+                        }
+                    }
+                    Ok(report) => {
+                        let summary = Self::format_preflight_banner(&report);
+                        state.set_preflight_error(summary.clone().into());
+                        state.set_banner_ok(false);
+                        state.set_banner_text(
+                            "Preflight failed — VM was not started. Open Setup to fix.".into(),
+                        );
+                        logs_dirty |= self.append_ui_log("error", summary);
+                    }
+                    Err(err) => {
+                        let summary = format!("Preflight check failed — VM was not started: {err}");
+                        state.set_preflight_error(summary.clone().into());
+                        state.set_banner_ok(false);
+                        state.set_banner_text(summary.clone().into());
+                        logs_dirty |= self.append_ui_log("error", summary);
+                    }
+                }
+            }
             BackendEvent::UpdateChecked(info) => {
                 self.update_info = Some(info);
                 self.sync_update_ui(ui);
@@ -3586,6 +3684,12 @@ impl AppController {
         state.set_watchdog_syncing(false);
         state.set_watchdog_sync_state(SharedString::default());
         state.set_watchdog_sync_message(SharedString::default());
+        state.set_cred_test_status(SharedString::default());
+        state.set_cred_test_message(SharedString::default());
+        state.set_preflight_running(false);
+        state.set_preflight_error(SharedString::default());
+        self.preflight_in_flight = false;
+        self.pending_start_and_play = None;
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -3998,6 +4102,84 @@ impl AppController {
                 state.set_sunshine_ready(true);
             }
             _ => {}
+        }
+    }
+
+    fn begin_start_and_play(&mut self, ui: &AppWindow) {
+        if !self.backend_ok
+            || self.effective_busy()
+            || self.pending_action.is_some()
+            || self.preflight_in_flight
+        {
+            return;
+        }
+        let p = self.provider.as_str().to_string();
+        let target = self.active_vm_target();
+        let mut args = vec![p, "open".into()];
+        self.append_target_flags(&mut args, &target);
+        let label = format!("Start & Play ({})", target.name);
+
+        self.clear_error_hint(ui);
+        let state = ui.global::<AppState>();
+        state.set_preflight_error(SharedString::default());
+        state.set_preflight_running(true);
+        state.set_banner_ok(true);
+        state.set_banner_text(
+            format!(
+                "Running {} preflight checks before booting VM...",
+                self.provider.short_label()
+            )
+            .into(),
+        );
+        self.preflight_in_flight = true;
+        self.pending_start_and_play = Some((args, label));
+        backend::run_preflight(self.tx.clone(), self.provider);
+    }
+
+    fn start_credential_test(&mut self, ui: &AppWindow, provider: Provider) {
+        if !self.backend_ok || self.testing_credentials {
+            return;
+        }
+        self.testing_credentials = true;
+        let state = ui.global::<AppState>();
+        state.set_testing_credentials(true);
+        state.set_cred_test_status(SharedString::default());
+        state.set_cred_test_message(
+            format!("Testing {} credentials...", provider.short_label()).into(),
+        );
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Testing {} credentials...", provider.short_label()),
+        );
+        backend::test_credentials(self.tx.clone(), provider);
+    }
+
+    fn format_preflight_banner(report: &crate::state::PreflightReport) -> String {
+        let failed: Vec<String> = report
+            .checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| {
+                let mut part = if c.label.is_empty() {
+                    c.detail.clone()
+                } else {
+                    format!("{}: {}", c.label, c.detail)
+                };
+                if !c.hint.is_empty() {
+                    part.push_str(&format!(" ({})", c.hint));
+                }
+                part
+            })
+            .collect();
+        if failed.is_empty() {
+            "Preflight checks failed — VM was not started. Open Setup to review your configuration."
+                .to_string()
+        } else {
+            format!(
+                "Preflight failed — VM was not started: {}",
+                failed.join(" • ")
+            )
         }
     }
 
@@ -7363,7 +7545,12 @@ impl AppController {
     }
 
     fn update_setup_incomplete(&self, ui: &AppWindow) {
-        let incomplete = match self.provider {
+        let missing_tailscale_key = self
+            .config
+            .get("TAILSCALE_AUTH_KEY")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        let missing_cloud_creds = match self.provider {
             Provider::Gcp => {
                 self.config
                     .get("GCP_PROJECT")
@@ -7377,7 +7564,8 @@ impl AppController {
             }
             Provider::Aws => !self.has_aws_credentials(),
         };
-        ui.global::<AppState>().set_setup_incomplete(incomplete);
+        ui.global::<AppState>()
+            .set_setup_incomplete(missing_cloud_creds || missing_tailscale_key);
     }
 
     fn has_aws_credentials(&self) -> bool {
@@ -11847,6 +12035,154 @@ exit /b 0\r\n",
                 "startup log should include structured extraction error details, got: {}",
                 last_log.text
             );
+        });
+    }
+
+    #[test]
+    fn update_setup_incomplete_requires_tailscale_auth_key_for_gcp_and_aws() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // GCP with credentials but no TAILSCALE_AUTH_KEY -> incomplete
+            ctrl.provider = Provider::Gcp;
+            ctrl.config.insert("GCP_PROJECT".into(), "demo-proj".into());
+            ctrl.config
+                .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/sa.json".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_setup_incomplete());
+
+            // Adding TAILSCALE_AUTH_KEY -> complete
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-123".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(!state.get_setup_incomplete());
+
+            // AWS with credentials (via status.exists) but empty TAILSCALE_AUTH_KEY -> incomplete
+            ctrl.provider = Provider::Aws;
+            ctrl.status.exists = true;
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "   ".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_setup_incomplete());
+
+            // AWS with credentials + TAILSCALE_AUTH_KEY -> complete
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-456".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(!state.get_setup_incomplete());
+        });
+    }
+
+    #[test]
+    fn credential_test_updates_inline_status_and_message() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.testing_credentials = true;
+            state.set_testing_credentials(true);
+
+            ctrl.tx
+                .send(BackendEvent::CredentialsTested {
+                    provider: Provider::Gcp,
+                    ok: true,
+                    message: "GCP connection OK (project=demo)".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.testing_credentials);
+            assert!(!state.get_testing_credentials());
+            assert_eq!(state.get_cred_test_status().as_str(), "ok");
+            assert_eq!(
+                state.get_cred_test_message().as_str(),
+                "GCP connection OK (project=demo)"
+            );
+
+            ctrl.tx
+                .send(BackendEvent::CredentialsTested {
+                    provider: Provider::Gcp,
+                    ok: false,
+                    message: "Invalid service account key".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_cred_test_status().as_str(), "error");
+            assert!(state
+                .get_cred_test_message()
+                .as_str()
+                .contains("Invalid service account key"));
+        });
+    }
+
+    #[test]
+    fn start_and_play_preflight_blocks_on_failure_and_launches_on_pass() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+
+            // Simulate pending Start & Play waiting on preflight
+            ctrl.preflight_in_flight = true;
+            state.set_preflight_running(true);
+            ctrl.pending_start_and_play = Some((
+                vec!["gcp".into(), "open".into()],
+                "Start & Play (cloudrig-box)".into(),
+            ));
+
+            ctrl.tx
+                .send(BackendEvent::PreflightCompleted {
+                    provider: Provider::Gcp,
+                    result: Ok(crate::state::PreflightReport {
+                        provider: "gcp".into(),
+                        ok: false,
+                        checks: vec![crate::state::PreflightCheck {
+                            id: "moonlight".into(),
+                            label: "Moonlight Client".into(),
+                            ok: false,
+                            detail: "Moonlight client not found".into(),
+                            hint: "Install Moonlight in Setup tab Step 1.".into(),
+                        }],
+                    }),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.preflight_in_flight);
+            assert!(!state.get_preflight_running());
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_boot_wait_active());
+            assert!(state
+                .get_preflight_error()
+                .as_str()
+                .contains("Moonlight client not found"));
+
+            // Now simulate preflight passing -> starts boot wait action
+            ctrl.preflight_in_flight = true;
+            state.set_preflight_running(true);
+            ctrl.pending_start_and_play = Some((
+                vec!["gcp".into(), "open".into()],
+                "Start & Play (cloudrig-box)".into(),
+            ));
+
+            ctrl.tx
+                .send(BackendEvent::PreflightCompleted {
+                    provider: Provider::Gcp,
+                    result: Ok(crate::state::PreflightReport {
+                        provider: "gcp".into(),
+                        ok: true,
+                        checks: vec![],
+                    }),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.preflight_in_flight);
+            assert!(!state.get_preflight_running());
+            assert!(state.get_preflight_error().is_empty());
+            assert!(ctrl.action_in_flight);
+            assert!(state.get_boot_wait_active());
         });
     }
 

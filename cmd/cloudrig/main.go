@@ -99,6 +99,8 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		return gcpHandler(ctx, env, rest, out)
 	case "aws":
 		return awsHandler(ctx, env, rest, out)
+	case "preflight":
+		return handlePreflight(ctx, env, rest, out)
 	case "latency":
 		return handleLatency(ctx, env, rest, out)
 	case "own":
@@ -695,6 +697,7 @@ type targetFlags struct {
 	Force            bool
 	IncludeSnapshots bool
 	SyncLimits       bool
+	SkipPreflight    bool
 }
 
 func normalizeZoneFlag(raw string) string {
@@ -802,6 +805,11 @@ func parseTargetFlags(args []string) (targetFlags, error) {
 				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
 			}
 			f.IncludeSnapshots = true
+		case "--skip-preflight":
+			if hasEq {
+				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
+			}
+			f.SkipPreflight = true
 		default:
 			return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
 		}
@@ -1190,6 +1198,19 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 		fmt.Println("  - GPUS_ALL_REGIONS (limit >= 1)")
 		fmt.Println("  - PREEMPTIBLE_NVIDIA_T4_GPUS or PREEMPTIBLE_NVIDIA_L4_GPUS")
 		return 0
+	}
+
+	if sub == "open" {
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if !flags.SkipPreflight {
+			if !checkOpenPreflight(ctx, env, "gcp", out) {
+				return 1
+			}
+		}
 	}
 
 	c, err := deps.NewGCPClient(env)
@@ -1798,6 +1819,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			fmt.Println(rep.Note)
 		}
 		return 0
+	case "test":
+		region := cmp.Or(strings.TrimSpace(env.Get("AWS_REGION")), "us-east-1")
+		out.Step("aws-test", fmt.Sprintf("Testing AWS credentials via STS (region=%s)...", region))
+		id, err := aws.TestConnection(ctx, env)
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		out.OK("aws-test", fmt.Sprintf("AWS credentials OK (account=%s, arn=%s)", id.Account, id.ARN))
+		return 0
 	case "status":
 		flags, err := parseTargetFlags(args[1:])
 		if err != nil {
@@ -1860,6 +1891,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		if err != nil {
 			out.Fail(err)
 			return 1
+		}
+		if sub == "open" && !flags.SkipPreflight {
+			if !checkOpenPreflight(ctx, env, "aws", out) {
+				return 1
+			}
 		}
 		region := env.Get("AWS_REGION")
 		vmLabel := "AWS EC2 VM"

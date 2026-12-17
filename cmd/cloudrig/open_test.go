@@ -213,35 +213,93 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 	}
 }
 
-func TestOpenSessionPreLaunchMoonlightErrorSkipsAutoStop(t *testing.T) {
-	out, stderr := newTestOut()
-	stopCalled := false
+func TestOpenSessionPreLaunchMoonlightErrorAutoStopsNewlyStartedVM(t *testing.T) {
+	t.Run("stops VM when StartedVM and AutoStop are true", func(t *testing.T) {
+		out, stderr := newTestOut()
+		stopCalled := false
 
-	rc := runOpenSession(context.Background(), out, openSessionConfig{
-		VMLabel:            "AWS EC2 VM",
-		FallbackIP:         "54.169.10.20",
-		StartedVM:          true,
-		AutoStop:           true,
-		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
-		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
-		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
-			return errors.New("moonlight client not found; install it from https://moonlight-stream.org")
-		},
-		StopVM: func(ctx context.Context) error {
-			stopCalled = true
-			return nil
-		},
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "AWS EC2 VM",
+			FallbackIP:         "54.169.10.20",
+			StartedVM:          true,
+			AutoStop:           true,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found; install it from https://moonlight-stream.org")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if !stopCalled {
+			t.Fatal("auto-stop MUST run on pre-launch error when StartedVM and AutoStop are true")
+		}
+		if !strings.Contains(stderr.String(), "not found") {
+			t.Fatalf("expected error message in stderr, got %s", stderr.String())
+		}
 	})
 
-	if rc != 1 {
-		t.Fatalf("expected rc=1, got %d", rc)
-	}
-	if stopCalled {
-		t.Fatal("auto-stop must NOT run on pre-launch error (missing Moonlight binary)")
-	}
-	if !strings.Contains(stderr.String(), "not found") {
-		t.Fatalf("expected error message in stderr, got %s", stderr.String())
-	}
+	t.Run("skips auto-stop when VM was already running (StartedVM=false)", func(t *testing.T) {
+		out, _ := newTestOut()
+		stopCalled := false
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "AWS EC2 VM",
+			FallbackIP:         "54.169.10.20",
+			StartedVM:          false,
+			AutoStop:           true,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if stopCalled {
+			t.Fatal("auto-stop must NOT run when StartedVM is false")
+		}
+	})
+
+	t.Run("skips auto-stop when AutoStop is false", func(t *testing.T) {
+		out, _ := newTestOut()
+		stopCalled := false
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          true,
+			AutoStop:           false,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if stopCalled {
+			t.Fatal("auto-stop must NOT run when AutoStop is false")
+		}
+	})
 }
 
 func TestOpenSessionAbnormalMoonlightExitAfter5sTriggersAutoStop(t *testing.T) {
