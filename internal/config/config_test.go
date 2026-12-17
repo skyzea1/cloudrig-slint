@@ -193,6 +193,58 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 }
 
+func TestValidateAndSanitizeBitrateKbps(t *testing.T) {
+	validBitrates := []string{"500", "5000", "20000", "100000", "150000"}
+	for _, b := range validBitrates {
+		if msg := Validate("GAME_BITRATE_KBPS", b); msg != "" {
+			t.Errorf("expected GAME_BITRATE_KBPS=%q valid, got %q", b, msg)
+		}
+	}
+
+	invalidBitrates := []string{
+		"",
+		"0",
+		"-500",
+		"499",
+		"150001",
+		"500000",
+		"20000.5",
+		"abc",
+		"20000; id",
+		"20000\nEVIL=1",
+	}
+	for _, b := range invalidBitrates {
+		if msg := Validate("GAME_BITRATE_KBPS", b); msg == "" {
+			t.Errorf("expected GAME_BITRATE_KBPS=%q rejected, got empty message", b)
+		}
+	}
+
+	sanitizeCases := []struct {
+		raw      string
+		fallback int
+		want     int
+	}{
+		{raw: "500", fallback: DefaultGameBitrateKbps, want: 500},
+		{raw: "20000", fallback: 10000, want: 20000},
+		{raw: " 150000 ", fallback: DefaultGameBitrateKbps, want: 150000},
+		{raw: "499", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "150001", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "0", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "-1000", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "0500", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "   ", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "abc", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "20000; id", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+		{raw: "99999999999999999999999", fallback: DefaultGameBitrateKbps, want: DefaultGameBitrateKbps},
+	}
+	for _, tc := range sanitizeCases {
+		if got := SanitizeBitrateKbps(tc.raw, tc.fallback); got != tc.want {
+			t.Errorf("SanitizeBitrateKbps(%q, %d) = %d, want %d", tc.raw, tc.fallback, got, tc.want)
+		}
+	}
+}
+
 func TestValidateCronAndTimezone(t *testing.T) {
 	validCrons := []string{
 		"0 4 * * *",
