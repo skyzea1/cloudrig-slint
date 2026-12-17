@@ -603,6 +603,12 @@ pub struct NdjsonEvent {
     pub state: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

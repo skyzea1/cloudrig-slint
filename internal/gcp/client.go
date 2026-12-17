@@ -21,6 +21,7 @@ import (
 	cloudrig "github.com/skyzea1/cloudrig-slint"
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/diag"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
 
@@ -138,6 +139,9 @@ type CreateImageOptions struct {
 func IsStockoutError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if d, ok := diag.As(err); ok && d.Code == diag.CodeGCPZoneStockout {
+		return true
 	}
 	upper := strings.ToUpper(err.Error())
 	return strings.Contains(upper, "ZONE_RESOURCE_POOL_EXHAUSTED") ||
@@ -586,11 +590,12 @@ type gceAPIErrorResp struct {
 }
 
 func formatGCEAPIError(method, url string, statusCode int, raw []byte) error {
+	boundedDetail := diag.SanitizeDetail(string(raw), diag.MaxDetailBytes)
 	apiErr := &APIError{
 		Method:     method,
 		URL:        url,
 		StatusCode: statusCode,
-		Body:       strings.TrimSpace(string(raw)),
+		Body:       boundedDetail,
 	}
 	var parsed gceAPIErrorResp
 	if len(raw) > 0 && json.Unmarshal(raw, &parsed) == nil && parsed.Error != nil {
@@ -598,14 +603,17 @@ func formatGCEAPIError(method, url string, statusCode int, raw []byte) error {
 		if code == 0 {
 			code = statusCode
 		}
-		var tags []string
-		if s := strings.TrimSpace(parsed.Error.Status); s != "" {
-			tags = append(tags, s)
-		}
+		status := strings.TrimSpace(parsed.Error.Status)
+		reason := ""
 		if len(parsed.Error.Errors) > 0 {
-			if r := strings.TrimSpace(parsed.Error.Errors[0].Reason); r != "" && !strings.EqualFold(r, parsed.Error.Status) {
-				tags = append(tags, r)
-			}
+			reason = strings.TrimSpace(parsed.Error.Errors[0].Reason)
+		}
+		var tags []string
+		if status != "" {
+			tags = append(tags, status)
+		}
+		if reason != "" && !strings.EqualFold(reason, status) {
+			tags = append(tags, reason)
 		}
 		msg := strings.TrimSpace(parsed.Error.Message)
 		if msg == "" && len(parsed.Error.Errors) > 0 {
@@ -614,29 +622,85 @@ func formatGCEAPIError(method, url string, statusCode int, raw []byte) error {
 		msg = strings.Join(strings.Fields(msg), " ")
 		if len(tags) > 0 && msg != "" {
 			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s): %s", method, url, code, strings.Join(tags, "/"), msg)
-			return apiErr
-		}
-		if len(tags) > 0 {
+		} else if len(tags) > 0 {
 			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d %s)", method, url, code, strings.Join(tags, "/"))
-			return apiErr
-		}
-		if msg != "" {
+		} else if msg != "" {
 			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, code, msg)
-			return apiErr
+		} else {
+			apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d)", method, url, code)
 		}
+		return classifyGCEError(code, status, reason, msg, apiErr.formatted, apiErr)
 	}
 
-	condensed := strings.Join(strings.Fields(string(raw)), " ")
-	const maxLen = 400
-	if len(condensed) > maxLen {
-		condensed = condensed[:maxLen] + "..."
-	}
+	condensed := diag.SanitizeDetail(string(raw), 400)
 	if condensed == "" {
 		apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d)", method, url, statusCode)
-		return apiErr
+	} else {
+		apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, statusCode, condensed)
 	}
-	apiErr.formatted = fmt.Sprintf("gcp API %s %s failed (%d): %s", method, url, statusCode, condensed)
-	return apiErr
+	return classifyGCEError(statusCode, "", "", condensed, apiErr.formatted, apiErr)
+}
+
+func classifyGCEError(statusCode int, status, reason, msg, summary string, cause error) *diag.DiagnosticError {
+	upper := strings.ToUpper(strings.Join([]string{status, reason, msg}, " "))
+	detail := summary
+
+	switch {
+	case strings.Contains(upper, "QUOTA_EXCEEDED") || strings.Contains(upper, "QUOTA"):
+		return diag.New(
+			diag.CodeGCPQuotaExceeded,
+			summary,
+			"Open Safety -> Check Live GPU Quotas to see which GCP quota needs a limit increase.",
+			detail,
+			cause,
+		)
+	case strings.Contains(upper, "ZONE_RESOURCE_POOL_EXHAUSTED") || strings.Contains(upper, "RESOURCE_EXHAUSTED") || strings.Contains(upper, "STOCKOUT"):
+		return diag.New(
+			diag.CodeGCPZoneStockout,
+			summary,
+			"GCP Spot GPU capacity is temporarily exhausted in this zone. Retry Spot or launch On-Demand.",
+			detail,
+			cause,
+		)
+	case strings.Contains(upper, "PERMISSION_DENIED") || statusCode == http.StatusForbidden:
+		return diag.New(
+			diag.CodeGCPPermissionDenied,
+			summary,
+			"Verify your GCP Service Account or gcloud user has Compute Admin (roles/compute.admin) on this project.",
+			detail,
+			cause,
+		)
+	case strings.Contains(upper, "UNAUTHENTICATED") || statusCode == http.StatusUnauthorized:
+		return diag.New(
+			diag.CodeGCPUnauthenticated,
+			summary,
+			"Refresh your GCP credentials: run `gcloud auth login` or re-select a valid Service Account JSON key in Config.",
+			detail,
+			cause,
+		)
+	default:
+		return diag.New(
+			diag.CodeGCPAPIError,
+			summary,
+			"",
+			detail,
+			cause,
+		)
+	}
+}
+
+func classifyGCEOperationError(errPrefix, opName, opCode, opMessage string) *diag.DiagnosticError {
+	code := strings.TrimSpace(opCode)
+	cleanMsg := diag.SanitizeDetail(opMessage, 240)
+	summary := fmt.Sprintf("%s %s failed (%s): %s", errPrefix, opName, code, cleanMsg)
+	if cleanMsg == "" {
+		summary = fmt.Sprintf("%s %s failed (%s)", errPrefix, opName, code)
+	}
+	d := classifyGCEError(0, code, "", opMessage, summary, nil)
+	if d.Code == diag.CodeGCPAPIError {
+		return diag.New(diag.CodeGCPOpError, summary, "", summary, nil)
+	}
+	return d
 }
 
 type gceOperation struct {
@@ -671,7 +735,7 @@ func (c *Client) pollOp(ctx context.Context, opURL, opName string, interval time
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				e := op.Error.Errors[0]
-				return fmt.Errorf("%s %s failed (%s): %s", errPrefix, opName, e.Code, e.Message)
+				return classifyGCEOperationError(errPrefix, opName, e.Code, e.Message)
 			}
 			return nil
 		}
