@@ -2017,6 +2017,17 @@ func newFakeGCPServer(t *testing.T, opts fakeGCPOpts) (*httptest.Server, *fakeGC
 			}
 		}
 
+		// Global snapshots GET
+		if r.Method == http.MethodGet && strings.HasPrefix(p, "/projects/test-proj/global/snapshots/") {
+			snapName := strings.TrimPrefix(p, "/projects/test-proj/global/snapshots/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       snapName,
+				"status":     "READY",
+				"diskSizeGb": "100",
+			})
+			return
+		}
+
 		// Resource policies (regional)
 		if strings.Contains(p, "/resourcePolicies") {
 			if r.Method == http.MethodGet {
@@ -2961,11 +2972,14 @@ func TestEmptyZoneResolutionAcrossLifecycleMethods(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/serialPort":
 			writeJSON(w, http.StatusOK, map[string]any{"contents": "boot log line"})
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games":
-			writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "sizeGb": "100"})
+			writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "sizeGb": "100", "status": "READY"})
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games/resize":
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games/createSnapshot":
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+			snapName := strings.TrimPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/")
+			writeJSON(w, http.StatusOK, map[string]any{"name": snapName, "status": "READY", "diskSizeGb": "100"})
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-a/disks":
 			writeJSON(w, http.StatusOK, map[string]any{"name": "op-restore"})
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop":
@@ -3011,9 +3025,9 @@ func TestEmptyZoneResolutionAcrossLifecycleMethods(t *testing.T) {
 
 	c.Zone = ""
 	c.Region = "asia-southeast1"
-	ref, err := c.RestoreGamesDiskFromSnapshot(ctx, "cloudrig-box", "snap-1", 150, "pd-balanced")
-	if err != nil || ref != "zones/asia-southeast1-a/disks/cloudrig-box-games" || c.Zone != "asia-southeast1-a" {
-		t.Fatalf("RestoreGamesDiskFromSnapshot: err=%v ref=%q zone=%q", err, ref, c.Zone)
+	ref, restoredSize, err := c.RestoreGamesDiskFromSnapshot(ctx, "cloudrig-box", "snap-1", 150, "pd-balanced")
+	if err != nil || ref != "zones/asia-southeast1-a/disks/cloudrig-box-games" || restoredSize != 150 || c.Zone != "asia-southeast1-a" {
+		t.Fatalf("RestoreGamesDiskFromSnapshot: err=%v ref=%q size=%d zone=%q", err, ref, restoredSize, c.Zone)
 	}
 
 	c.Zone = ""
@@ -3198,7 +3212,7 @@ func TestPathTraversalRejectedBeforeHTTP(t *testing.T) {
 		if _, err := c.CreateGamesSnapshot(ctx, bad); err == nil {
 			t.Errorf("CreateGamesSnapshot(%q): expected error", bad)
 		}
-		if _, err := c.RestoreGamesDiskFromSnapshot(ctx, "cloudrig-box", bad, 100, "pd-balanced"); err == nil {
+		if _, _, err := c.RestoreGamesDiskFromSnapshot(ctx, "cloudrig-box", bad, 100, "pd-balanced"); err == nil {
 			t.Errorf("RestoreGamesDiskFromSnapshot(snap=%q): expected error", bad)
 		}
 		if err := c.DeleteSnapshot(ctx, bad); err == nil {
@@ -3885,6 +3899,198 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 	}
 }
 
+func TestRestoreGamesDiskFromSnapshotPreflight(t *testing.T) {
+	t.Run("missing snapshot fails before disk creation", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/missing-snap":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "missing-snap", 200, "pd-balanced")
+		if err == nil || !strings.Contains(err.Error(), `snapshot "missing-snap" not found`) {
+			t.Fatalf("expected missing snapshot error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no POST disks.insert when snapshot is missing")
+		}
+	})
+
+	t.Run("preserves non-404 snapshot GET API error", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "backend unavailable", http.StatusInternalServerError)
+		})
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-1", 200, "pd-balanced")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected 500 APIError, got %v", err)
+		}
+	})
+
+	t.Run("rejects non-READY snapshot before disk creation", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/snap-creating":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":       "snap-creating",
+					"status":     "CREATING",
+					"diskSizeGb": "150",
+				})
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-creating", 200, "pd-balanced")
+		if err == nil || !strings.Contains(err.Error(), "not READY") || !strings.Contains(err.Error(), "CREATING") {
+			t.Fatalf("expected non-READY snapshot error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no POST disks.insert when snapshot is not READY")
+		}
+	})
+
+	t.Run("rejects requested size smaller than snapshot size", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/snap-200":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":       "snap-200",
+					"status":     "READY",
+					"diskSizeGb": "200",
+				})
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-200", 150, "pd-balanced")
+		if err == nil || !strings.Contains(err.Error(), "smaller than snapshot") || !strings.Contains(err.Error(), "200 GB") {
+			t.Fatalf("expected shrink error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no POST disks.insert on shrink attempt")
+		}
+	})
+
+	t.Run("rejects target disk collision", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/snap-ready":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":       "snap-ready",
+					"status":     "READY",
+					"diskSizeGb": "150",
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games"})
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-ready", 200, "pd-balanced")
+		if err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Fatalf("expected disk collision error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no POST disks.insert on disk collision")
+		}
+	})
+
+	t.Run("preserves non-404 target disk GET error", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/snap-ready":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":       "snap-ready",
+					"status":     "READY",
+					"diskSizeGb": "150",
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				http.Error(w, "forbidden", http.StatusForbidden)
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		_, _, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-ready", 200, "pd-balanced")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 APIError, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no POST disks.insert when target disk GET fails with 403")
+		}
+	})
+
+	t.Run("resolves effective size from snapshot when sizeGB is omitted", func(t *testing.T) {
+		var (
+			snapFields string
+			diskFields string
+			gotPayload map[string]any
+		)
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/global/snapshots/snap-250":
+				snapFields = r.URL.Query().Get("fields")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":       "snap-250",
+					"status":     "READY",
+					"diskSizeGb": "250",
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				diskFields = r.URL.Query().Get("fields")
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks":
+				_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-restore"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-restore":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-restore", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		ref, effectiveSize, err := c.RestoreGamesDiskFromSnapshot(context.Background(), "cloudrig-box", "snap-250", 0, "pd-balanced")
+		if err != nil {
+			t.Fatalf("RestoreGamesDiskFromSnapshot failed: %v", err)
+		}
+		if ref != "zones/us-central1-a/disks/cloudrig-box-games" || effectiveSize != 250 {
+			t.Fatalf("got ref=%q size=%d, want zones/us-central1-a/disks/cloudrig-box-games and 250", ref, effectiveSize)
+		}
+		if snapFields != fieldsSnapshot {
+			t.Fatalf("snapshot GET fields = %q, want %q", snapFields, fieldsSnapshot)
+		}
+		if diskFields != fieldsNameOnly {
+			t.Fatalf("disk GET fields = %q, want %q", diskFields, fieldsNameOnly)
+		}
+		if _, hasSize := gotPayload["sizeGb"]; hasSize {
+			t.Fatalf("expected sizeGb omitted from payload when sizeGB=0, got %+v", gotPayload)
+		}
+	})
+}
+
 func TestAggregatedLookupPaginationAndDisambiguation(t *testing.T) {
 	ctx := context.Background()
 
@@ -4465,6 +4671,165 @@ func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
 		if !strings.Contains(setupComplete, `del /F /Q "%CLOUDRIG_DIR%\bootstrap.ps1"`) ||
 			!strings.Contains(setupComplete, `del /F /Q "%~dp0bootstrap.ps1"`) {
 			t.Fatalf("CLOUDRIG_SETUPCOMPLETE_B64 must delete bootstrap.ps1 from both staged locations when ready")
+		}
+	})
+}
+
+func TestCreateGamesSnapshotPreflightAndPolling(t *testing.T) {
+	t.Run("missing source disk fails even when Zone is already set", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		if _, err := c.CreateGamesSnapshot(context.Background(), "cloudrig-box"); err == nil || !strings.Contains(err.Error(), `disk "cloudrig-box-games" not found`) {
+			t.Fatalf("expected missing disk error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no createSnapshot POST when source disk is missing")
+		}
+	})
+
+	t.Run("preserves non-404 source disk GET error", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		})
+		c.Zone = "us-central1-a"
+		_, err := c.CreateGamesSnapshot(context.Background(), "cloudrig-box")
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected 500 APIError, got %v", err)
+		}
+	})
+
+	t.Run("rejects non-READY source disk", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "status": "CREATING"})
+			case r.Method == http.MethodPost:
+				postCalled = true
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		if _, err := c.CreateGamesSnapshot(context.Background(), "cloudrig-box"); err == nil || !strings.Contains(err.Error(), "not READY") || !strings.Contains(err.Error(), "CREATING") {
+			t.Fatalf("expected non-READY disk error, got %v", err)
+		}
+		if postCalled {
+			t.Fatalf("expected no createSnapshot POST when source disk is not READY")
+		}
+	})
+
+	t.Run("polls global snapshot until READY", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			pollCount  int
+			diskFields string
+			snapFields string
+		)
+		statuses := []string{"CREATING", "UPLOADING", "READY"}
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				diskFields = r.URL.Query().Get("fields")
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "status": "READY"})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games/createSnapshot":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-snap":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/cloudrig-box-games-"):
+				mu.Lock()
+				idx := pollCount
+				if idx >= len(statuses) {
+					idx = len(statuses) - 1
+				}
+				pollCount++
+				snapFields = r.URL.Query().Get("fields")
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, map[string]any{"name": "snap", "status": statuses[idx], "diskSizeGb": "100"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		c.PollInterval = time.Millisecond
+
+		snapName, err := c.CreateGamesSnapshot(context.Background(), "cloudrig-box")
+		if err != nil {
+			t.Fatalf("CreateGamesSnapshot failed: %v", err)
+		}
+		if !strings.HasPrefix(snapName, "cloudrig-box-games-") {
+			t.Fatalf("unexpected snapshot name: %q", snapName)
+		}
+		if pollCount != 3 {
+			t.Fatalf("expected 3 snapshot status polls, got %d", pollCount)
+		}
+		if diskFields != fieldsDiskStatus {
+			t.Fatalf("disk GET fields = %q, want %q", diskFields, fieldsDiskStatus)
+		}
+		if snapFields != fieldsSnapshot {
+			t.Fatalf("snapshot GET fields = %q, want %q", snapFields, fieldsSnapshot)
+		}
+	})
+
+	t.Run("fails when global snapshot transitions to FAILED", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "status": "READY"})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games/createSnapshot":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-snap":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "snap", "status": "FAILED"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		c.PollInterval = time.Millisecond
+
+		if _, err := c.CreateGamesSnapshot(context.Background(), "cloudrig-box"); err == nil || !strings.Contains(err.Error(), "FAILED") {
+			t.Fatalf("expected FAILED snapshot error, got %v", err)
+		}
+	})
+
+	t.Run("respects context deadline while polling snapshot readiness", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "cloudrig-box-games", "status": "READY"})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games/createSnapshot":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap"})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/operations/op-snap":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-snap", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/snapshots/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "snap", "status": "CREATING"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusBadRequest)
+			}
+		})
+		c.Zone = "us-central1-a"
+		c.PollInterval = 5 * time.Millisecond
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		_, err := c.CreateGamesSnapshot(ctx, "cloudrig-box")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded error, got %v", err)
 		}
 	})
 }

@@ -961,6 +961,10 @@ func TestZoneOnlyCallersFilteredMinimalProjections(t *testing.T) {
 			_, _ = w.Write([]byte(`{"contents":"serial ok"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/regions/us-central1/resourcePolicies/rig-1-daily-stop":
 			_, _ = w.Write([]byte(`{"name":"rig-1-daily-stop","instanceSchedulePolicy":{"timeZone":"UTC","vmStopSchedule":{"schedule":"0 4 * * *"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/demo-proj/zones/us-central1-a/disks/rig-1-games":
+			_, _ = w.Write([]byte(`{"name":"rig-1-games","status":"READY"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/demo-proj/global/snapshots/"):
+			_, _ = w.Write([]byte(`{"name":"rig-1-games-snap","status":"READY","diskSizeGb":"100"}`))
 		case r.Method == http.MethodPost || r.Method == http.MethodDelete:
 			_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE"}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):

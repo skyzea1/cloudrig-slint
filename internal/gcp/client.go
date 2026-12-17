@@ -53,6 +53,8 @@ const (
 	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
 	fieldsDiskSize                   = "sizeGb"
 	fieldsDiskSizeAndLabels          = "sizeGb,labels"
+	fieldsDiskStatus                 = "name,status"
+	fieldsSnapshot                   = "name,status,diskSizeGb"
 	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
 	fieldsQuotas                     = "quotas(metric,limit,usage)"
 	fieldsResourcePolicy             = "name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule))"

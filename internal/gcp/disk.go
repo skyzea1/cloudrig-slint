@@ -31,6 +31,12 @@ type gceDiskResp struct {
 	Labels map[string]string `json:"labels"`
 }
 
+type gceSnapshotResp struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	DiskSizeGb string `json:"diskSizeGb"`
+}
+
 // EnsureGamesDisk creates the persistent secondary games disk if it does not
 // already exist in the zone. It survives VM deletion (autoDelete: false).
 // If the disk already exists and carries a conflicting os-mode label, an error
@@ -145,30 +151,79 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 
 // RestoreGamesDiskFromSnapshot creates the persistent games disk in the client's
 // current zone from a global GCP snapshot (enabling cross-zone / cross-region VM
-// transitions and optional size upgrades during restore).
-func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, error) {
+// transitions and optional size upgrades during restore). It returns the zonal
+// disk reference and the effective restored disk size in GB.
+func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
 	diskName := cloudutil.GamesStorageName(instanceName)
 	if err := validateGCPName("disk", diskName); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	snapName = strings.TrimSpace(snapName)
 	if snapName == "" {
-		return "", fmt.Errorf("snapshot name is required")
+		return "", 0, fmt.Errorf("snapshot name is required")
 	}
 	if err := validateGCPName("snapshot", snapName); err != nil {
-		return "", err
+		return "", 0, err
 	}
+	if sizeGB < 0 {
+		return "", 0, fmt.Errorf("disk size must be positive (got %d GB)", sizeGB)
+	}
+
+	snapURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsSnapshot}},
+		"projects", c.Project, "global", "snapshots", snapName,
+	)
+	if err != nil {
+		return "", 0, err
+	}
+	var snap gceSnapshotResp
+	if _, err := c.doJSON(ctx, http.MethodGet, snapURL, nil, &snap); err != nil {
+		if IsNotFound(err) {
+			return "", 0, fmt.Errorf("snapshot %q not found in project %s", snapName, c.Project)
+		}
+		return "", 0, err
+	}
+	if status := strings.ToUpper(strings.TrimSpace(snap.Status)); status != "READY" {
+		if status == "" {
+			status = "UNKNOWN"
+		}
+		return "", 0, fmt.Errorf("snapshot %q is not READY (status: %s); wait for snapshot creation to finish before restoring", snapName, status)
+	}
+	snapSizeGB, _ := strconv.Atoi(strings.TrimSpace(snap.DiskSizeGb))
+	if sizeGB > 0 && snapSizeGB > 0 && sizeGB < snapSizeGB {
+		return "", 0, fmt.Errorf("requested disk size %d GB is smaller than snapshot %q size (%d GB); GCP disks restored from snapshots cannot be shrunk", sizeGB, snapName, snapSizeGB)
+	}
+	effectiveSizeGB := sizeGB
+	if effectiveSizeGB <= 0 {
+		effectiveSizeGB = snapSizeGB
+	}
+
 	if strings.TrimSpace(c.Zone) == "" {
 		if _, err := c.ResolveZoneForMachine(ctx, "", ""); err != nil {
-			return "", err
+			return "", 0, err
 		}
 	}
+
+	diskURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsNameOnly}},
+		"projects", c.Project, "zones", c.Zone, "disks", diskName,
+	)
+	if err != nil {
+		return "", 0, err
+	}
+	var existingDisk gceDiskResp
+	if _, err := c.doJSON(ctx, http.MethodGet, diskURL, nil, &existingDisk); err == nil {
+		return "", 0, fmt.Errorf("disk %q already exists in zone %s; delete or rename it before restoring from snapshot %q", diskName, c.Zone, snapName)
+	} else if !IsNotFound(err) {
+		return "", 0, err
+	}
+
 	if strings.TrimSpace(diskType) == "" {
 		diskType = "pd-balanced"
 	}
 	createURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	payload := map[string]any{
 		"name":           diskName,
@@ -183,9 +238,9 @@ func (c *Client) RestoreGamesDiskFromSnapshot(ctx context.Context, instanceName,
 		payload["sizeGb"] = strconv.Itoa(sizeGB)
 	}
 	if err := c.postAndWait(ctx, createURL, payload, c.waitOp); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), nil
+	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), effectiveSizeGB, nil
 }
 
 // DeleteDisk permanently removes a persistent disk in the client's zone.
@@ -232,6 +287,27 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 	if !found {
 		return "", fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
 	}
+	diskURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsDiskStatus}},
+		"projects", c.Project, "zones", c.Zone, "disks", diskName,
+	)
+	if err != nil {
+		return "", err
+	}
+	var disk gceDiskResp
+	if _, err := c.doJSON(ctx, http.MethodGet, diskURL, nil, &disk); err != nil {
+		if IsNotFound(err) {
+			return "", fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
+		}
+		return "", err
+	}
+	if status := strings.ToUpper(strings.TrimSpace(disk.Status)); status != "READY" {
+		if status == "" {
+			status = "UNKNOWN"
+		}
+		return "", fmt.Errorf("disk %q in zone %s is not READY (status: %s); wait for disk operations to complete before creating a snapshot", diskName, c.Zone, status)
+	}
+
 	snapName := fmt.Sprintf("%s-%s", diskName, time.Now().UTC().Format("20060102-150405"))
 	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "createSnapshot")
 	if err != nil {
@@ -247,7 +323,49 @@ func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (
 	if err := c.postAndWait(ctx, reqURL, payload, c.waitOp); err != nil {
 		return "", err
 	}
+	if err := c.waitSnapshotReady(ctx, snapName); err != nil {
+		return "", err
+	}
 	return snapName, nil
+}
+
+func (c *Client) waitSnapshotReady(ctx context.Context, snapName string) error {
+	snapName = strings.TrimSpace(snapName)
+	if snapName == "" {
+		return fmt.Errorf("gcp snapshot name is empty")
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultOpTimeout)
+		defer cancel()
+	}
+	reqURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsSnapshot}},
+		"projects", c.Project, "global", "snapshots", snapName,
+	)
+	if err != nil {
+		return err
+	}
+	ticker := time.NewTicker(c.opPollInterval(3 * time.Second))
+	defer ticker.Stop()
+
+	for {
+		var snap gceSnapshotResp
+		if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &snap); err != nil {
+			return err
+		}
+		switch status := strings.ToUpper(strings.TrimSpace(snap.Status)); status {
+		case "READY":
+			return nil
+		case "FAILED", "DELETING":
+			return fmt.Errorf("gcp snapshot %q failed to become READY (status: %s)", snapName, status)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for gcp snapshot %q to become READY: %w", snapName, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // ListSnapshots returns all CloudRig-managed disk snapshots in the project.

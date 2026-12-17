@@ -1015,44 +1015,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s in %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, c.Zone, newSize))
 			return 0
 		case "restore":
-			if len(args) < 3 {
-				out.Die("usage: cloudrig gcp disk restore <snapshot-name> [--size <gb>]")
-				return 1
-			}
-			snapName := strings.TrimSpace(args[2])
-			sizeGB := 0
-			for i := 3; i < len(args); i++ {
-				if args[i] == "--size" && i+1 < len(args) {
-					sizeGB, _ = strconv.Atoi(strings.TrimSpace(args[i+1]))
-					i++
-				}
-			}
-			if c.Zone == "" {
-				if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
-					if _, zoneErr := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); zoneErr != nil {
-						out.Fail(zoneErr)
-						return 1
-					}
-				}
-			}
-			diskType := env.Get("GCP_DISK_TYPE")
-			if c.Zone == "" {
-				if _, err := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); err != nil {
-					out.Fail(err)
-					return 1
-				}
-			}
-			out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", cloudutil.GamesStorageName(name), c.Zone, snapName))
-			ref, err := c.RestoreGamesDiskFromSnapshot(ctx, name, snapName, sizeGB, diskType)
-			if err != nil {
-				out.Fail(err)
-				return 1
-			}
-			if sizeGB > 0 {
-				_ = env.Set("GCP_GAMES_DISK_GB", strconv.Itoa(sizeGB))
-			}
-			out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
-			return 0
+			return runGCPDiskRestore(ctx, c, env, out, name, args, c.RestoreGamesDiskFromSnapshot)
 		default:
 			out.Die("usage: cloudrig gcp disk [resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
 			return 1
@@ -1127,6 +1090,78 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
 		return 1
 	}
+}
+
+func parseDiskRestoreSizeFlag(args []string) (int, error) {
+	sizeGB := 0
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--size" {
+			if i+1 >= len(args) {
+				return 0, fmt.Errorf("--size requires a positive integer GB value")
+			}
+			v, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || v <= 0 {
+				return 0, fmt.Errorf("invalid --size %q (expected positive integer GB)", args[i+1])
+			}
+			sizeGB = v
+			i++
+		} else if val, ok := strings.CutPrefix(arg, "--size="); ok {
+			v, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || v <= 0 {
+				return 0, fmt.Errorf("invalid --size %q (expected positive integer GB)", val)
+			}
+			sizeGB = v
+		}
+	}
+	return sizeGB, nil
+}
+
+func runGCPDiskRestore(
+	ctx context.Context,
+	c *gcp.Client,
+	env *config.Env,
+	out *output.Out,
+	name string,
+	args []string,
+	restoreFn func(ctx context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error),
+) int {
+	if len(args) < 3 {
+		out.Die("usage: cloudrig gcp disk restore <snapshot-name> [--size <gb>]")
+		return 1
+	}
+	snapName := strings.TrimSpace(args[2])
+	sizeGB, err := parseDiskRestoreSizeFlag(args[3:])
+	if err != nil {
+		out.Die(err.Error())
+		return 1
+	}
+	if c.Zone == "" {
+		if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+			if _, zoneErr := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); zoneErr != nil {
+				out.Fail(zoneErr)
+				return 1
+			}
+		}
+	}
+	diskType := env.Get("GCP_DISK_TYPE")
+	if c.Zone == "" {
+		if _, err := c.ResolveZoneForMachine(ctx, env.Get("GCP_MACHINE_TYPE"), env.Get("GCP_GPU_TYPE")); err != nil {
+			out.Fail(err)
+			return 1
+		}
+	}
+	out.Step("gcp-disk-restore", fmt.Sprintf("Restoring %s in %s from snapshot %s...", cloudutil.GamesStorageName(name), c.Zone, snapName))
+	ref, restoredSizeGB, err := restoreFn(ctx, name, snapName, sizeGB, diskType)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if restoredSizeGB > 0 {
+		_ = env.Set("GCP_GAMES_DISK_GB", strconv.Itoa(restoredSizeGB))
+	}
+	out.OK("gcp-disk-restore", fmt.Sprintf("Restored persistent games disk %s in %s", ref, c.Zone))
+	return 0
 }
 
 func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.Out) int {

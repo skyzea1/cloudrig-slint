@@ -1218,6 +1218,166 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	}
 }
 
+func TestParseDiskRestoreSizeFlag(t *testing.T) {
+	valid := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "omitted", args: nil, want: 0},
+		{name: "separate arg", args: []string{"--size", "250"}, want: 250},
+		{name: "equals syntax", args: []string{"--size=300"}, want: 300},
+		{name: "trimmed whitespace", args: []string{"--size", "  400  "}, want: 400},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDiskRestoreSizeFlag(tc.args)
+			if err != nil {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v) unexpected error: %v", tc.args, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing value", args: []string{"--size"}},
+		{name: "non-numeric", args: []string{"--size", "abc"}},
+		{name: "equals non-numeric", args: []string{"--size=abc"}},
+		{name: "zero", args: []string{"--size", "0"}},
+		{name: "negative", args: []string{"--size", "-50"}},
+		{name: "equals empty", args: []string{"--size="}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseDiskRestoreSizeFlag(tc.args); err == nil {
+				t.Fatalf("parseDiskRestoreSizeFlag(%v): expected error, got nil", tc.args)
+			}
+		})
+	}
+}
+
+func TestRunGCPDiskRestoreValidationAndEnvSync(t *testing.T) {
+	loadTempEnv := func(t *testing.T, initial string) (*config.Env, string) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), ".env")
+		if err := os.WriteFile(p, []byte(initial), 0o600); err != nil {
+			t.Fatalf("write temp .env: %v", err)
+		}
+		return config.Load(p), p
+	}
+
+	t.Run("rejects invalid --size without modifying .env", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		called := false
+		restoreFn := func(context.Context, string, string, int, string) (string, int, error) {
+			called = true
+			return "", 0, nil
+		}
+
+		for _, badArgs := range [][]string{
+			{"disk", "restore", "snap-1", "--size"},
+			{"disk", "restore", "snap-1", "--size", "notanint"},
+			{"disk", "restore", "snap-1", "--size", "0"},
+			{"disk", "restore", "snap-1", "--size", "-20"},
+		} {
+			stderr.Reset()
+			rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", badArgs, restoreFn)
+			if rc != 1 {
+				t.Fatalf("args %v: got rc=%d, want 1", badArgs, rc)
+			}
+			if !strings.Contains(stderr.String(), "--size") {
+				t.Fatalf("args %v: expected --size error in stderr, got %q", badArgs, stderr.String())
+			}
+		}
+		if called {
+			t.Fatalf("expected restoreFn not to be called for invalid --size")
+		}
+
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 100", got)
+		}
+	})
+
+	t.Run("syncs GCP_GAMES_DISK_GB from snapshot size when --size is omitted", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		var gotSizeArg int
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			gotSizeArg = sizeGB
+			return "zones/asia-southeast1-a/disks/cloudrig-box-games", 250, nil
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1"}, restoreFn)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr: %s)", rc, stderr.String())
+		}
+		if gotSizeArg != 0 {
+			t.Fatalf("got sizeGB arg %d, want 0 when --size omitted", gotSizeArg)
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "250" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 250", got)
+		}
+	})
+
+	t.Run("syncs GCP_GAMES_DISK_GB to explicit --size when larger than snapshot", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		var gotSizeArg int
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			gotSizeArg = sizeGB
+			return "zones/asia-southeast1-a/disks/cloudrig-box-games", sizeGB, nil
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1", "--size", "400"}, restoreFn)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr: %s)", rc, stderr.String())
+		}
+		if gotSizeArg != 400 {
+			t.Fatalf("got sizeGB arg %d, want 400", gotSizeArg)
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "400" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 400", got)
+		}
+	})
+
+	t.Run("does not mutate .env when restore pre-flight fails", func(t *testing.T) {
+		env, envPath := loadTempEnv(t, "GCP_GAMES_DISK_GB=100\nGCP_DISK_TYPE=pd-balanced\n")
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		c := &gcp.Client{Project: "demo-proj", Zone: "asia-southeast1-a"}
+		restoreFn := func(_ context.Context, instanceName, snapName string, sizeGB int, diskType string) (string, int, error) {
+			return "", 0, fmt.Errorf("requested disk size %d GB is smaller than snapshot %q size (250 GB)", sizeGB, snapName)
+		}
+
+		rc := runGCPDiskRestore(context.Background(), c, env, out, "cloudrig-box", []string{"disk", "restore", "snap-1", "--size", "200"}, restoreFn)
+		if rc != 1 {
+			t.Fatalf("expected rc=1 on shrink error, got %d", rc)
+		}
+		if !strings.Contains(stderr.String(), "smaller than snapshot") {
+			t.Fatalf("expected shrink error in stderr, got %q", stderr.String())
+		}
+		reloaded := config.Load(envPath)
+		if got := reloaded.Get("GCP_GAMES_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 100", got)
+		}
+	})
+}
+
 func TestLaunchMoonlightForEnv(t *testing.T) {
 	t.Parallel()
 
