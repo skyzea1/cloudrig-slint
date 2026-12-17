@@ -99,13 +99,14 @@ var computeBaseURL = "https://compute.googleapis.com/compute/v1"
 
 // Client talks directly to Google Compute Engine v1 REST API.
 type Client struct {
-	Project      string
-	Zone         string
-	Region       string
-	CredFile     string
-	HTTP         *http.Client
-	BaseURL      string        // optional override for tests (defaults to computeBaseURL)
-	PollInterval time.Duration // optional override for tests (defaults to 3s)
+	Project       string
+	Zone          string
+	Region        string
+	CredFile      string
+	HTTP          *http.Client
+	BaseURL       string                                // optional override for tests (defaults to computeBaseURL)
+	PollInterval  time.Duration                         // optional override for tests (defaults to 3s)
+	TokenProvider func(context.Context) (string, error) // optional override for tests
 
 	tokenMu     sync.Mutex
 	cachedToken string
@@ -386,6 +387,14 @@ func (c *Client) lookupAggregatedDisk(ctx context.Context, diskName, fields stri
 	return byZone[zone], zone, true, nil
 }
 
+func normalizeZone(z string) string {
+	z = strings.TrimSpace(z)
+	if strings.EqualFold(z, "any") {
+		return ""
+	}
+	return z
+}
+
 func (c *Client) resolveInstanceZone(ctx context.Context, name string) (string, bool, error) {
 	if z := strings.TrimSpace(c.Zone); z != "" {
 		c.Zone = z
@@ -400,9 +409,9 @@ func (c *Client) resolveInstanceZone(ctx context.Context, name string) (string, 
 }
 
 func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, bool, error) {
-	if z := strings.TrimSpace(c.Zone); z != "" {
-		c.Zone = z
-		return z, true, nil
+	c.Zone = normalizeZone(c.Zone)
+	if c.Zone != "" {
+		return c.Zone, true, nil
 	}
 	_, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskName)
 	if err != nil || !found {
@@ -481,6 +490,9 @@ func (c *Client) SetToken(tok string, exp time.Time) {
 }
 
 func (c *Client) getToken(ctx context.Context) (string, error) {
+	if c.TokenProvider != nil {
+		return c.TokenProvider(ctx)
+	}
 	c.tokenMu.Lock()
 	if c.cachedToken != "" && time.Now().Add(2*time.Minute).Before(c.tokenExpiry) {
 		tok := c.cachedToken
@@ -900,8 +912,8 @@ func (c *Client) resolveZoneForMachine(ctx context.Context, machineType, gpuType
 // ResolveInstanceZone resolves the concrete zone of an existing GCP instance
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, error) {
-	if z := strings.TrimSpace(c.Zone); z != "" {
-		c.Zone = z
+	c.Zone = normalizeZone(c.Zone)
+	if c.Zone != "" {
 		return c.Zone, nil
 	}
 	matches, err := c.findAggregatedInstances(ctx, name, fieldsAggregatedInstanceName)
@@ -927,8 +939,8 @@ func (c *Client) ResolveInstanceZone(ctx context.Context, name string) (string, 
 // ResolveDiskZone resolves the concrete zone of an existing GCP persistent disk
 // via aggregated list when c.Zone is empty (e.g. GCP_ZONE=Any).
 func (c *Client) ResolveDiskZone(ctx context.Context, diskName string) (string, error) {
-	if z := strings.TrimSpace(c.Zone); z != "" {
-		c.Zone = z
+	c.Zone = normalizeZone(c.Zone)
+	if c.Zone != "" {
 		return c.Zone, nil
 	}
 	matches, err := c.findAggregatedDisks(ctx, diskName, fieldsAggregatedDiskName)
@@ -953,6 +965,7 @@ func (c *Client) ResolveDiskZone(ctx context.Context, diskName string) (string, 
 
 // GetStatus returns the live Compute Engine instance status.
 func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, error) {
+	c.Zone = normalizeZone(c.Zone)
 	if err := validateGCPName("instance", name); err != nil {
 		return nil, err
 	}

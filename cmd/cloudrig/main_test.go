@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,9 +26,10 @@ import (
 
 func TestParseTargetFlags(t *testing.T) {
 	tests := []struct {
-		name string
-		args []string
-		want targetFlags
+		name    string
+		args    []string
+		want    targetFlags
+		wantErr string
 	}{
 		{
 			name: "empty args preserve default behavior",
@@ -40,27 +42,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:    "cloudrig-dev-l4",
 				Zone:    "asia-southeast1-b",
-				HasZone: true,
-			},
-		},
-		{
-			name: "gcp zone any normalizes to empty with HasZone",
-			args: []string{"--name", "cloudrig-dev-l4", "--zone", "Any"},
-			want: targetFlags{
-				Name:    "cloudrig-dev-l4",
-				Zone:    "",
-				HasZone: true,
-			},
-		},
-		{
-			name: "gcp image create with name zone image-name and force",
-			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked", "--force"},
-			want: targetFlags{
-				Name:      "cloudrig-dev-l4",
-				Zone:      "us-central1-a",
-				HasZone:   true,
-				ImageName: "win11-baked",
-				Force:     true,
+				ZoneSet: true,
 			},
 		},
 		{
@@ -69,7 +51,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:      "cloudrig-dev-l4",
 				Zone:      "us-central1-a",
-				HasZone:   true,
+				ZoneSet:   true,
 				ImageName: "win11-baked",
 			},
 		},
@@ -77,43 +59,106 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "aws instance id and include disks",
 			args: []string{"--include-disks", "--instance-id", "i-0123456789abcdef0"},
 			want: targetFlags{
+				InstanceID: "i-0123456789abcdef0",
+				IncludeAll: true,
+			},
+		},
+		{
+			name: "supports equals-delimited flags and tailscale-host",
+			args: []string{
+				"--name=vm-secondary",
+				"--zone=us-central1-b",
+				"--instance-id=i-0123456789abcdef0",
+				"--image-name=img-v2",
+				"--tailscale-host=secondary-rig.tailnet.ts.net",
+				"--purge",
+			},
+			want: targetFlags{
+				Name:          "vm-secondary",
+				Zone:          "us-central1-b",
+				ZoneSet:       true,
 				InstanceID:    "i-0123456789abcdef0",
-				HasInstanceID: true,
+				ImageName:     "img-v2",
+				TailscaleHost: "secondary-rig.tailnet.ts.net",
 				IncludeAll:    true,
 			},
 		},
 		{
-			name: "aws instance-id equals syntax",
-			args: []string{"--instance-id=i-0123456789abcdef0"},
+			name: "normalizes case-insensitive zone any to empty string",
+			args: []string{"--name", "vm-2", "--zone", "AnY"},
 			want: targetFlags{
-				InstanceID:    "i-0123456789abcdef0",
-				HasInstanceID: true,
+				Name:    "vm-2",
+				Zone:    "",
+				ZoneSet: true,
 			},
 		},
 		{
-			name: "aws missing instance-id value",
-			args: []string{"--instance-id"},
+			name: "normalizes equals-delimited zone any",
+			args: []string{"--zone=ANY"},
 			want: targetFlags{
-				HasInstanceID:     true,
-				MissingInstanceID: true,
+				Zone:    "",
+				ZoneSet: true,
 			},
 		},
 		{
 			name: "trims surrounding whitespace",
-			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-abc  "},
+			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-0123456789abcdef0  "},
 			want: targetFlags{
-				Name:          "vm-2",
-				Zone:          "asia-east1-a",
-				HasZone:       true,
-				InstanceID:    "i-abc",
-				HasInstanceID: true,
+				Name:       "vm-2",
+				Zone:       "asia-east1-a",
+				ZoneSet:    true,
+				InstanceID: "i-0123456789abcdef0",
 			},
+		},
+		{
+			name:    "rejects missing instance-id value",
+			args:    []string{"--instance-id"},
+			wantErr: "--instance-id requires a valid EC2 instance ID",
+		},
+		{
+			name:    "rejects dangling instance-id followed by another flag",
+			args:    []string{"--instance-id", "--include-disks"},
+			wantErr: "--instance-id requires a valid EC2 instance ID",
+		},
+		{
+			name:    "rejects invalid instance-id value",
+			args:    []string{"--instance-id=i-abc"},
+			wantErr: "invalid EC2 instance ID",
+		},
+		{
+			name:    "rejects empty equals value",
+			args:    []string{"--name="},
+			wantErr: "--name requires a non-empty value",
+		},
+		{
+			name:    "rejects missing zone value",
+			args:    []string{"--zone"},
+			wantErr: "--zone requires a value",
+		},
+		{
+			name:    "rejects unknown flag",
+			args:    []string{"--bogus"},
+			wantErr: "unknown flag",
+		},
+		{
+			name:    "rejects invalid tailscale-host",
+			args:    []string{"--tailscale-host", "bad host!"},
+			wantErr: "invalid --tailscale-host",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseTargetFlags(tc.args)
+			got, err := parseTargetFlags(tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseTargetFlags(%v) err = %v, want substring %q", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseTargetFlags(%v) unexpected error: %v", tc.args, err)
+			}
 			if got != tc.want {
 				t.Fatalf("parseTargetFlags(%v) = %+v, want %+v", tc.args, got, tc.want)
 			}
@@ -2381,7 +2426,7 @@ func TestHandleLogs(t *testing.T) {
 				return "[cloudrig] Bootstrap complete\n", nil
 			},
 		}
-		rc := handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		rc := handleLogs(context.Background(), env, []string{"--instance-id", "i-0123456789abcdef0"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
 		if rc != 0 || !strings.Contains(stdout.String(), `"ready": true`) {
 			t.Fatalf("explicit AWS console rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
 		}
@@ -2395,7 +2440,7 @@ func TestHandleLogs(t *testing.T) {
 		deps.FetchBootstrapLog = func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error) {
 			return &stream.BootstrapStatus{Host: host, Failed: true, Lines: []string{"[cloudrig] Bootstrap failed"}}, nil
 		}
-		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-0123456789abcdef0"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
 		if rc != 0 || !strings.Contains(stdout.String(), "Bootstrap status (54.1.2.3): FAILED") {
 			t.Fatalf("explicit AWS SSH fallback rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
 		}
@@ -2405,7 +2450,7 @@ func TestHandleLogs(t *testing.T) {
 		deps.GetAWSStatusByID = func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error) {
 			return &aws.InstanceStatus{Exists: false}, nil
 		}
-		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-missing"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-00000000000000000"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
 		if rc != 1 || !strings.Contains(stderr.String(), "does not exist") {
 			t.Fatalf("missing AWS instance rc=%d stderr=%q", rc, stderr.String())
 		}
@@ -2532,4 +2577,239 @@ func TestHandleSSHAndHandleDeps(t *testing.T) {
 			t.Fatalf("unexpected text output:\n%s", txt)
 		}
 	})
+}
+
+func TestRunTopLevelStatusAndOpenForwardFlags(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("gcp status forwards targeting flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--name", "vm-sec", "--zone", "any", "--tailscale-host", "vm-sec-ts"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected no AWS calls, got %v", *awsCalls)
+		}
+		want := []string{"status", "--name", "vm-sec", "--zone", "any", "--tailscale-host", "vm-sec-ts"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp status args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws status forwards instance-id and tailscale-host", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--instance-id=i-0123456789abcdef0", "--tailscale-host=sec-aws"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected no GCP calls, got %v", *gcpCalls)
+		}
+		want := []string{"status", "--instance-id=i-0123456789abcdef0", "--tailscale-host=sec-aws"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws status args = %v, want %v", *awsCalls, want)
+		}
+	})
+
+	t.Run("gcp open forwards targeting flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, _ := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--name", "vm-sec", "--zone", "us-central1-a", "--tailscale-host", "vm-sec-ts"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--name", "vm-sec", "--zone", "us-central1-a", "--tailscale-host", "vm-sec-ts"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp open args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws open forwards instance-id and tailscale-host", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		_, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--instance-id", "i-0123456789abcdef0", "--tailscale-host", "sec-aws"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--instance-id", "i-0123456789abcdef0", "--tailscale-host", "sec-aws"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws open args = %v, want %v", *awsCalls, want)
+		}
+	})
+}
+
+func TestHandleAWSDestroyRejectsMalformedInstanceIDWithoutCallingDelete(t *testing.T) {
+	origDel := awsDeleteInstanceFunc
+	origDelByID := awsDeleteInstanceByIDFn
+	t.Cleanup(func() {
+		awsDeleteInstanceFunc = origDel
+		awsDeleteInstanceByIDFn = origDelByID
+	})
+
+	calledDefault := false
+	calledByID := false
+	awsDeleteInstanceFunc = func(_ context.Context, _ *config.Env, _ bool) error {
+		calledDefault = true
+		return nil
+	}
+	awsDeleteInstanceByIDFn = func(_ context.Context, _, _ string, _ bool) error {
+		calledByID = true
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+
+	for _, args := range [][]string{
+		{"destroy", "--instance-id=bad"},
+		{"destroy", "--instance-id"},
+		{"destroy", "--instance-id", "--include-disks"},
+		{"destroy", "--unknown-flag"},
+	} {
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handleAWS(context.Background(), env, args, out)
+		if rc == 0 {
+			t.Fatalf("handleAWS(%v) returned 0, want non-zero", args)
+		}
+		if calledDefault || calledByID {
+			t.Fatalf("handleAWS(%v) must not call aws delete (default=%v, byID=%v)", args, calledDefault, calledByID)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGCPCommandsAndLogsNormalizeZoneAnyBeforeAPI(t *testing.T) {
+	t.Parallel()
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":         "gcp",
+		"GCP_PROJECT":            "demo-proj",
+		"GCP_ZONE":               "us-central1-a",
+		"GCP_INSTANCE_NAME":      "primary-vm",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+
+	makeMockGCPClient := func(t *testing.T, onReq func(req *http.Request) (*http.Response, error)) *gcp.Client {
+		t.Helper()
+		return &gcp.Client{
+			Project:       "demo-proj",
+			Zone:          "us-central1-a",
+			Region:        "us-central1",
+			PollInterval:  time.Millisecond,
+			TokenProvider: func(context.Context) (string, error) { return "test-token", nil },
+			HTTP: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(strings.ToLower(req.URL.Path), "/zones/any") {
+					t.Fatalf("literal 'any' zone leaked into GCE API request: %s %s", req.Method, req.URL.Path)
+				}
+				return onReq(req)
+			})},
+		}
+	}
+
+	jsonResp := func(body string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+	}
+
+	aggregatedResp := `{"items":{"zones/asia-southeast1-b":{"instances":[{"name":"secondary-vm","status":"RUNNING","machineType":"zones/asia-southeast1-b/machineTypes/g2-standard-4","networkInterfaces":[{"accessConfigs":[{"natIP":"34.124.10.20"}]}],"zone":"https://www.googleapis.com/compute/v1/projects/demo-proj/zones/asia-southeast1-b"}]}}}`
+	instanceResp := `{"name":"secondary-vm","status":"RUNNING","machineType":"zones/asia-southeast1-b/machineTypes/g2-standard-4","disks":[{"boot":true,"source":"zones/asia-southeast1-b/disks/secondary-vm"}],"networkInterfaces":[{"accessConfigs":[{"natIP":"34.124.10.20"}]}]}`
+
+	cases := []struct {
+		name string
+		run  func(out *output.Out, deps cliDeps) int
+	}{
+		{
+			name: "gcp status --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"status", "--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+		{
+			name: "gcp start --zone=ANY",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"start", "--name", "secondary-vm", "--zone=ANY"}, out, deps)
+			},
+		},
+		{
+			name: "gcp open --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"open", "--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+		{
+			name: "gcp image create --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"image", "create", "--name", "secondary-vm", "--zone", "any", "--image-name", "sec-img"}, out, deps)
+			},
+		},
+		{
+			name: "logs --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleLogs(context.Background(), env, []string{"--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sawAggregated := false
+			deps := cliDeps{
+				ResolveTailscaleIP: func(_ context.Context, _ string) string { return "" },
+				ProbeTCP:           func(_ context.Context, _, _ string, _ time.Duration) bool { return true },
+				LaunchMoonlight:    func(_ context.Context, _ stream.LaunchOptions) error { return nil },
+				NewGCPClient: func(_ *config.Env) (*gcp.Client, error) {
+					return makeMockGCPClient(t, func(req *http.Request) (*http.Response, error) {
+						switch {
+						case strings.HasSuffix(req.URL.Path, "/aggregated/instances"):
+							sawAggregated = true
+							return jsonResp(aggregatedResp), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm"):
+							return jsonResp(instanceResp), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm/serialPort"):
+							return jsonResp(`{"contents":"[cloudrig] Bootstrap complete\n"}`), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm/stop"):
+							return jsonResp(`{"name":"op-stop","status":"DONE"}`), nil
+						case strings.HasSuffix(req.URL.Path, "/global/images") && req.Method == http.MethodPost:
+							return jsonResp(`{"name":"op-img","status":"DONE"}`), nil
+						default:
+							if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/global/images/") {
+								return &http.Response{
+									StatusCode: http.StatusNotFound,
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       io.NopCloser(strings.NewReader(`{"error":{"code":404,"message":"not found"}}`)),
+								}, nil
+							}
+							return jsonResp(`{"name":"op-1","status":"DONE"}`), nil
+						}
+					}), nil
+				},
+			}
+
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+			rc := tc.run(out, deps)
+			if rc != 0 {
+				t.Fatalf("%s returned rc=%d, stderr=%s", tc.name, rc, stderr.String())
+			}
+			if !sawAggregated {
+				t.Fatalf("%s did not query /aggregated/instances after normalizing --zone any", tc.name)
+			}
+		})
+	}
 }

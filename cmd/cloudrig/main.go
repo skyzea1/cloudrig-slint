@@ -34,9 +34,11 @@ import (
 var version = "v0.5.0"
 
 var (
-	gcpHandler   = handleGCP
-	awsHandler   = handleAWS
-	newGCPClient = gcp.NewClient
+	gcpHandler              = handleGCP
+	awsHandler              = handleAWS
+	newGCPClient            = gcp.NewClient
+	awsDeleteInstanceFunc   = aws.DeleteInstance
+	awsDeleteInstanceByIDFn = aws.DeleteInstanceByID
 )
 
 func main() {
@@ -102,15 +104,17 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	case "own":
 		return handleOwn(ctx, env, rest, out, deps)
 	case "status":
+		subArgs := append([]string{"status"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return awsHandler(ctx, env, []string{"status"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return gcpHandler(ctx, env, []string{"status"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "open":
+		subArgs := append([]string{"open"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
-			return awsHandler(ctx, env, []string{"open"}, out)
+			return awsHandler(ctx, env, subArgs, out)
 		}
-		return gcpHandler(ctx, env, []string{"open"}, out)
+		return gcpHandler(ctx, env, subArgs, out)
 	case "stop":
 		subArgs := append([]string{"stop"}, rest...)
 		if env.Get("CLOUD_PROVIDER") == "aws" {
@@ -228,11 +232,14 @@ func commandValidationScope(env *config.Env, cmd string, rest []string) (keys []
 		keys := append(config.KeysForGroups("GCP", "General", "Streaming"), gcpGuardKeys...)
 		return keys, "", "", true
 	case "logs", "bootstrap-log":
-		flags := parseTargetFlags(rest)
+		flags, err := parseTargetFlags(rest)
+		if err != nil {
+			return nil, "", "", false
+		}
 		if flags.InstanceID != "" {
 			return []string{"AWS_REGION", "VM_OS_MODE"}, "", "", false
 		}
-		if flags.Name != "" || flags.Zone != "" {
+		if flags.Name != "" || flags.ZoneSet {
 			return append(slices.Clone(gcpTargetIdentityKeys), "VM_OS_MODE"), "", "", false
 		}
 		keys := []string{"CLOUD_PROVIDER", "VM_OS_MODE", "TAILSCALE_HOSTNAME"}
@@ -599,65 +606,134 @@ func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []st
 }
 
 type targetFlags struct {
-	Name              string
-	Zone              string
-	HasZone           bool
-	InstanceID        string
-	HasInstanceID     bool
-	MissingInstanceID bool
-	ImageName         string
-	IncludeAll        bool
-	Force             bool
-	IncludeSnapshots  bool
+	Name             string
+	Zone             string
+	ZoneSet          bool
+	InstanceID       string
+	ImageName        string
+	TailscaleHost    string
+	IncludeAll       bool
+	Force            bool
+	IncludeSnapshots bool
 }
 
-func parseTargetFlags(args []string) targetFlags {
+func normalizeZoneFlag(raw string) string {
+	z := strings.TrimSpace(raw)
+	if strings.EqualFold(z, "any") {
+		return ""
+	}
+	return z
+}
+
+func parseTargetFlags(args []string) (targetFlags, error) {
 	var f targetFlags
+	readValue := func(flagName string, idx *int, hasEq bool, eqVal string) (string, error) {
+		var raw string
+		if hasEq {
+			raw = eqVal
+		} else {
+			if *idx+1 >= len(args) {
+				return "", fmt.Errorf("%s requires a value", flagName)
+			}
+			*idx++
+			raw = args[*idx]
+		}
+		val := strings.TrimSpace(raw)
+		if val == "" || strings.HasPrefix(val, "-") {
+			return "", fmt.Errorf("%s requires a non-empty value", flagName)
+		}
+		return val, nil
+	}
+
 	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--name":
-			if i+1 < len(args) {
-				f.Name = strings.TrimSpace(args[i+1])
-				i++
+		arg := args[i]
+		name, eqVal, hasEq := strings.Cut(arg, "=")
+		switch name {
+		case "--name":
+			val, err := readValue("--name", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
 			}
-		case args[i] == "--zone":
-			if i+1 < len(args) {
-				z := strings.TrimSpace(args[i+1])
-				if strings.EqualFold(z, "any") {
-					z = ""
-				}
-				f.Zone = z
-				f.HasZone = true
-				i++
+			f.Name = val
+		case "--zone":
+			val, err := readValue("--zone", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
 			}
-		case args[i] == "--instance-id":
-			f.HasInstanceID = true
-			if i+1 >= len(args) {
-				f.MissingInstanceID = true
-				f.InstanceID = ""
-			} else {
-				f.MissingInstanceID = false
-				f.InstanceID = strings.TrimSpace(args[i+1])
-				i++
+			f.Zone = normalizeZoneFlag(val)
+			f.ZoneSet = true
+		case "--instance-id":
+			val, err := readValue("--instance-id", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, fmt.Errorf("--instance-id requires a valid EC2 instance ID (e.g. i-0123456789abcdef0)")
 			}
-		case strings.HasPrefix(args[i], "--instance-id="):
-			f.HasInstanceID = true
-			f.MissingInstanceID = false
-			f.InstanceID = strings.TrimSpace(strings.TrimPrefix(args[i], "--instance-id="))
-		case args[i] == "--image-name":
-			if i+1 < len(args) {
-				f.ImageName = strings.TrimSpace(args[i+1])
-				i++
+			if err := aws.ValidateInstanceID(val); err != nil {
+				return targetFlags{}, err
 			}
-		case args[i] == "--include-disks" || args[i] == "--all" || args[i] == "--purge":
+			f.InstanceID = val
+		case "--image-name":
+			val, err := readValue("--image-name", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
+			}
+			f.ImageName = val
+		case "--tailscale-host":
+			val, err := readValue("--tailscale-host", &i, hasEq, eqVal)
+			if err != nil {
+				return targetFlags{}, err
+			}
+			if err := stream.ValidateHost(val); err != nil {
+				return targetFlags{}, fmt.Errorf("invalid --tailscale-host: %w", err)
+			}
+			f.TailscaleHost = val
+		case "--include-disks", "--all", "--purge":
+			if hasEq {
+				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
+			}
 			f.IncludeAll = true
-		case args[i] == "--force":
+		case "--force":
+			if hasEq {
+				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
+			}
 			f.Force = true
-		case args[i] == "--include-snapshots":
+		case "--include-snapshots":
+			if hasEq {
+				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
+			}
 			f.IncludeSnapshots = true
+		default:
+			return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
 		}
 	}
-	return f
+	return f, nil
+}
+
+func isDefaultGCPTarget(env *config.Env, targetName, resolvedZone string, flags targetFlags) bool {
+	defaultName := strings.TrimSpace(env.Get("GCP_INSTANCE_NAME"))
+	if !strings.EqualFold(strings.TrimSpace(targetName), defaultName) {
+		return false
+	}
+	defaultZone := normalizeZoneFlag(env.Get("GCP_ZONE"))
+	if defaultZone != "" {
+		if flags.ZoneSet && flags.Zone != "" && !strings.EqualFold(flags.Zone, defaultZone) {
+			return false
+		}
+		if z := normalizeZoneFlag(resolvedZone); z != "" && !strings.EqualFold(z, defaultZone) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDefaultAWSTarget(env *config.Env, flags targetFlags, st *aws.InstanceStatus) bool {
+	if flags.InstanceID == "" {
+		return true
+	}
+	defaultName := strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	if st == nil || strings.TrimSpace(st.Name) == "" || defaultName == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(st.Name), defaultName)
 }
 
 func renderBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, sourceLabel string) int {
@@ -683,13 +759,18 @@ func renderBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, sourceLa
 
 func handleLogs(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	flags := parseTargetFlags(args)
+	flags, err := parseTargetFlags(args)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
 	osMode := env.Get("VM_OS_MODE")
-	explicitGCP := flags.Name != "" || flags.Zone != ""
+	explicitGCP := flags.Name != "" || flags.ZoneSet
 	explicitAWS := flags.InstanceID != ""
 
 	if !explicitGCP && !explicitAWS {
-		tsIP := deps.ResolveTailscaleIP(ctx, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		tsHost := cmp.Or(flags.TailscaleHost, strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")))
+		tsIP := deps.ResolveTailscaleIP(ctx, tsHost)
 		if tsIP != "" {
 			if bs, err := deps.FetchBootstrapLog(ctx, tsIP, osMode); err == nil {
 				return renderBootstrapStatus(out, bs, "")
@@ -741,7 +822,11 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		if flags.Name != "" {
 			name = flags.Name
 		}
-		st, err := deps.GetGCPStatus(ctx, env, name, flags.Zone)
+		zoneArg := flags.Zone
+		if flags.ZoneSet && zoneArg == "" {
+			zoneArg = "any"
+		}
+		st, err := deps.GetGCPStatus(ctx, env, name, zoneArg)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -750,7 +835,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Die(fmt.Sprintf("GCP VM %q does not exist yet — create a VM first", name))
 			return 1
 		}
-		serialRaw, err := deps.GetGCPSerialPortOutput(ctx, env, name, flags.Zone)
+		serialRaw, err := deps.GetGCPSerialPortOutput(ctx, env, name, zoneArg)
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -925,6 +1010,11 @@ func handleGCPDiskResize(
 }
 
 func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
+	return handleGCPWithDeps(ctx, env, args, out, defaultCLIDeps())
+}
+
+func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
@@ -991,7 +1081,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		return 0
 	}
 
-	c, err := newGCPClient(env)
+	c, err := deps.NewGCPClient(env)
 	if err != nil {
 		out.Fail(err)
 		return 1
@@ -1009,12 +1099,16 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-test", fmt.Sprintf("GCP connection OK (project=%s, location=%s)", c.Project, loc))
 		return 0
 	case "status":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.HasZone {
+		if flags.ZoneSet {
 			c.Zone = flags.Zone
 		}
 		st, err := c.GetStatus(ctx, targetName)
@@ -1023,7 +1117,12 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, defaultCLIDeps())
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, streamingTarget{
+				IsDefault:     isDefaultGCPTarget(env, targetName, st.Zone, flags),
+				VMName:        cmp.Or(st.Name, targetName),
+				TailscaleHost: flags.TailscaleHost,
+				ExternalIP:    st.ExternalIP,
+			}, deps)
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1063,12 +1162,16 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-create", fmt.Sprintf("GCP GPU VM created in %s! First-boot NVIDIA + Tailscale + Sunshine + Steam setup takes ~4-6 min.", c.Zone))
 		return 0
 	case "start", "open":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.HasZone {
+		if flags.ZoneSet {
 			c.Zone = flags.Zone
 		}
 		return runStartOrOpenVM(ctx, env, out, startOrOpenVMConfig{
@@ -1085,19 +1188,32 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					Status:     cur.Status,
 					ExternalIP: cur.ExternalIP,
 					Zone:       cmp.Or(c.Zone, cur.Zone),
+					VMName:     cmp.Or(cur.Name, targetName),
 				}, nil
 			},
 			StartVM: func(startCtx context.Context) error { return c.StartInstance(startCtx, targetName) },
 			StopVM:  func(stopCtx context.Context) error { return c.StopInstance(stopCtx, targetName) },
-			Deps:    defaultCLIDeps(),
+			BuildTarget: func(snap vmStatusSnapshot, externalIP string) streamingTarget {
+				return streamingTarget{
+					IsDefault:     isDefaultGCPTarget(env, targetName, cmp.Or(c.Zone, snap.Zone), flags),
+					VMName:        cmp.Or(snap.VMName, targetName),
+					TailscaleHost: flags.TailscaleHost,
+					ExternalIP:    externalIP,
+				}
+			},
+			Deps: deps,
 		})
 	case "stop":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.HasZone {
+		if flags.ZoneSet {
 			c.Zone = flags.Zone
 		}
 		if c.Zone != "" {
@@ -1112,14 +1228,18 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped in %s", targetName, c.Zone))
 		return 0
 	case "destroy", "delete":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		includeResources := flags.IncludeAll
 		includeSnapshots := flags.IncludeSnapshots
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.HasZone {
+		if flags.ZoneSet {
 			c.Zone = flags.Zone
 		}
 		if c.Zone == "" {
@@ -1211,12 +1331,16 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Die("usage: cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>] [--force]")
 			return 1
 		}
-		flags := parseTargetFlags(args[2:])
+		flags, err := parseTargetFlags(args[2:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		targetName := name
 		if flags.Name != "" {
 			targetName = flags.Name
 		}
-		if flags.HasZone {
+		if flags.ZoneSet {
 			c.Zone = flags.Zone
 		}
 		imgName := flags.ImageName
@@ -1242,19 +1366,8 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		case "restore":
 			return runGCPDiskRestore(ctx, c, env, out, name, args, c.RestoreGamesDiskFromSnapshot)
 		case "attach":
-			flags := parseTargetFlags(args[2:])
-			targetName := name
-			if flags.Name != "" {
-				targetName = flags.Name
-			}
-			if flags.Zone != "" {
-				if strings.EqualFold(flags.Zone, "any") {
-					c.Zone = ""
-				} else {
-					c.Zone = flags.Zone
-				}
-			}
 			sizeGB := env.GetInt("GCP_GAMES_DISK_GB", 100)
+			targetArgs := make([]string, 0, len(args)-2)
 			for i := 2; i < len(args); i++ {
 				if args[i] == "--size" && i+1 < len(args) {
 					parsed, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
@@ -1264,7 +1377,29 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 					}
 					sizeGB = parsed
 					i++
+				} else if strings.HasPrefix(args[i], "--size=") {
+					raw := strings.TrimSpace(strings.TrimPrefix(args[i], "--size="))
+					parsed, err := strconv.Atoi(raw)
+					if err != nil || parsed <= 0 {
+						out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", raw))
+						return 1
+					}
+					sizeGB = parsed
+				} else {
+					targetArgs = append(targetArgs, args[i])
 				}
+			}
+			flags, err := parseTargetFlags(targetArgs)
+			if err != nil {
+				out.Fail(err)
+				return 1
+			}
+			targetName := name
+			if flags.Name != "" {
+				targetName = flags.Name
+			}
+			if flags.ZoneSet {
+				c.Zone = flags.Zone
 			}
 			if c.Zone != "" {
 				out.Step("gcp-disk-attach", fmt.Sprintf("Attaching persistent games disk %s to %s in %s...", cloudutil.GamesStorageName(targetName), targetName, c.Zone))
@@ -1467,11 +1602,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		return 0
 	case "status":
-		flags := parseTargetFlags(args[1:])
-		var (
-			st  *aws.InstanceStatus
-			err error
-		)
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		var st *aws.InstanceStatus
 		if flags.InstanceID != "" {
 			st, err = aws.GetStatusByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
 		} else {
@@ -1482,7 +1618,16 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 		if st.Exists && strings.EqualFold(st.Status, "RUNNING") {
-			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, st.ExternalIP, defaultCLIDeps())
+			vmName := strings.TrimSpace(st.Name)
+			if vmName == strings.TrimSpace(st.InstanceID) {
+				vmName = ""
+			}
+			st.TailscaleIP, st.SunshineReady = populateStreamingReadiness(ctx, env, streamingTarget{
+				IsDefault:     isDefaultAWSTarget(env, flags, st),
+				VMName:        vmName,
+				TailscaleHost: flags.TailscaleHost,
+				ExternalIP:    st.ExternalIP,
+			}, defaultCLIDeps())
 		}
 		if out.JSON {
 			return printJSONOrFail(out, st)
@@ -1514,7 +1659,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-create", "AWS EC2 GPU VM launched")
 		return 0
 	case "start", "open":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		region := env.Get("AWS_REGION")
 		vmLabel := "AWS EC2 VM"
 		notExistsMsg := "AWS instance does not exist yet — run `cloudrig aws init` first"
@@ -1522,6 +1671,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			vmLabel = "AWS EC2 VM " + flags.InstanceID
 			notExistsMsg = fmt.Sprintf("AWS instance %q does not exist", flags.InstanceID)
 		}
+		var lastAWSCur *aws.InstanceStatus
 		return runStartOrOpenVM(ctx, env, out, startOrOpenVMConfig{
 			Open:         sub == "open",
 			VMLabel:      vmLabel,
@@ -1539,6 +1689,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				if err != nil {
 					return vmStatusSnapshot{}, err
 				}
+				lastAWSCur = cur
 				label := vmLabel
 				if cur.Name != "" {
 					label = "AWS EC2 VM " + cur.Name
@@ -1548,6 +1699,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 					Status:     cur.Status,
 					ExternalIP: cur.ExternalIP,
 					VMLabel:    label,
+					VMName:     cur.Name,
 				}, nil
 			},
 			StartVM: func(startCtx context.Context) error {
@@ -1562,23 +1714,29 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 				}
 				return aws.StopInstance(stopCtx, env)
 			},
+			BuildTarget: func(snap vmStatusSnapshot, externalIP string) streamingTarget {
+				vmName := strings.TrimSpace(snap.VMName)
+				if lastAWSCur != nil && vmName == strings.TrimSpace(lastAWSCur.InstanceID) {
+					vmName = ""
+				}
+				return streamingTarget{
+					IsDefault:     isDefaultAWSTarget(env, flags, lastAWSCur),
+					VMName:        vmName,
+					TailscaleHost: flags.TailscaleHost,
+					ExternalIP:    externalIP,
+				}
+			},
 			Deps: defaultCLIDeps(),
 		})
 	case "stop":
-		flags := parseTargetFlags(args[1:])
-		if flags.MissingInstanceID {
-			out.Die("--instance-id requires a valid EC2 instance ID (e.g. i-0123456789abcdef0)")
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
 			return 1
-		}
-		if flags.HasInstanceID {
-			if err := aws.ValidateInstanceID(flags.InstanceID); err != nil {
-				out.Fail(err)
-				return 1
-			}
 		}
 		out.Step("aws-stop", "Stopping AWS EC2 VM...")
 		var stopErr error
-		if flags.HasInstanceID {
+		if flags.InstanceID != "" {
 			stopErr = aws.StopInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID)
 		} else {
 			stopErr = aws.StopInstance(ctx, env)
@@ -1590,7 +1748,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":
-		flags := parseTargetFlags(args[1:])
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
 		if flags.IncludeAll {
 			out.Step("aws-destroy", "Terminating AWS EC2 VM and waiting for volumes to detach...")
 		} else {
@@ -1598,9 +1760,9 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		var delErr error
 		if flags.InstanceID != "" {
-			delErr = aws.DeleteInstanceByID(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
+			delErr = awsDeleteInstanceByIDFn(ctx, env.Get("AWS_REGION"), flags.InstanceID, flags.IncludeAll)
 		} else {
-			delErr = aws.DeleteInstance(ctx, env, flags.IncludeAll)
+			delErr = awsDeleteInstanceFunc(ctx, env, flags.IncludeAll)
 		}
 		if delErr != nil {
 			out.Fail(delErr)

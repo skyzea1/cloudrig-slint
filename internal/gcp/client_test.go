@@ -7033,3 +7033,116 @@ func TestBuildWindowsBootstrapScriptGamesDiskFiltering(t *testing.T) {
 		t.Fatalf("expected GCP Windows bootstrap to still guard against ephemeral Instance Storage")
 	}
 }
+
+func TestResolveInstanceAndDiskZoneNormalizeAny(t *testing.T) {
+	t.Run("ResolveInstanceZone normalizes case-insensitive any", func(t *testing.T) {
+		for _, rawZone := range []string{"any", "ANY", "  Any  "} {
+			var seenPaths []string
+			c := newTestClient(func(req *http.Request) (*http.Response, error) {
+				seenPaths = append(seenPaths, req.URL.Path)
+				if strings.Contains(req.URL.Path, "/zones/any") || strings.Contains(req.URL.Path, "/zones/ANY") {
+					t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+				}
+				if strings.HasSuffix(req.URL.Path, "/aggregated/instances") {
+					return jsonResponse(http.StatusOK, `{
+						"items": {
+							"zones/asia-southeast1-b": {
+								"instances": [{"name": "secondary-vm", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-b"}]
+							}
+						}
+					}`), nil
+				}
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			c.Zone = rawZone
+			c.Region = ""
+
+			gotZone, err := c.ResolveInstanceZone(context.Background(), "secondary-vm")
+			if err != nil {
+				t.Fatalf("ResolveInstanceZone(%q) error: %v", rawZone, err)
+			}
+			if gotZone != "asia-southeast1-b" || c.Zone != "asia-southeast1-b" {
+				t.Fatalf("ResolveInstanceZone(%q) = %q (c.Zone=%q), want asia-southeast1-b", rawZone, gotZone, c.Zone)
+			}
+			if len(seenPaths) != 1 || !strings.HasSuffix(seenPaths[0], "/aggregated/instances") {
+				t.Fatalf("expected aggregated instances lookup, got paths %v", seenPaths)
+			}
+		}
+	})
+
+	t.Run("ResolveDiskZone normalizes case-insensitive any", func(t *testing.T) {
+		for _, rawZone := range []string{"any", "ANY", "  Any  "} {
+			var seenPaths []string
+			c := newTestClient(func(req *http.Request) (*http.Response, error) {
+				seenPaths = append(seenPaths, req.URL.Path)
+				if strings.Contains(req.URL.Path, "/zones/any") || strings.Contains(req.URL.Path, "/zones/ANY") {
+					t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+				}
+				if strings.HasSuffix(req.URL.Path, "/aggregated/disks") {
+					return jsonResponse(http.StatusOK, `{
+						"items": {
+							"zones/us-central1-a": {
+								"disks": [{"name": "secondary-vm-games", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a"}]
+							}
+						}
+					}`), nil
+				}
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			c.Zone = rawZone
+			c.Region = ""
+
+			gotZone, err := c.ResolveDiskZone(context.Background(), "secondary-vm-games")
+			if err != nil {
+				t.Fatalf("ResolveDiskZone(%q) error: %v", rawZone, err)
+			}
+			if gotZone != "us-central1-a" || c.Zone != "us-central1-a" {
+				t.Fatalf("ResolveDiskZone(%q) = %q (c.Zone=%q), want us-central1-a", rawZone, gotZone, c.Zone)
+			}
+			if len(seenPaths) != 1 || !strings.HasSuffix(seenPaths[0], "/aggregated/disks") {
+				t.Fatalf("expected aggregated disks lookup, got paths %v", seenPaths)
+			}
+		}
+	})
+
+	t.Run("GetStatus normalizes literal any zone via resolveInstanceZone", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(strings.ToLower(req.URL.Path), "/zones/any") {
+				t.Fatalf("unexpected literal any zone in request path: %s", req.URL.Path)
+			}
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/aggregated/instances"):
+				return jsonResponse(http.StatusOK, `{
+					"items": {
+						"zones/asia-southeast1-c": {
+							"instances": [{"name": "secondary-vm", "zone": "https://www.googleapis.com/compute/v1/projects/test-proj/zones/asia-southeast1-c"}]
+						}
+					}
+				}`), nil
+			case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-c/instances/secondary-vm"):
+				return jsonResponse(http.StatusOK, `{
+					"name": "secondary-vm",
+					"status": "RUNNING",
+					"machineType": "zones/asia-southeast1-c/machineTypes/g2-standard-4"
+				}`), nil
+			case strings.Contains(req.URL.Path, "/skus"):
+				return jsonResponse(http.StatusOK, `{"skus":[]}`), nil
+			default:
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			}
+		})
+		c.Zone = "ANY"
+		c.Region = ""
+
+		st, err := c.GetStatus(context.Background(), "secondary-vm")
+		if err != nil {
+			t.Fatalf("GetStatus() error: %v", err)
+		}
+		if !st.Exists || st.Zone != "asia-southeast1-c" {
+			t.Fatalf("unexpected status: %+v", st)
+		}
+	})
+}

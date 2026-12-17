@@ -27,6 +27,7 @@ type cliDeps struct {
 	CheckDeps              func(ctx context.Context) []stream.DepStatus
 	GetGCPStatus           func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error)
 	GetGCPSerialPortOutput func(ctx context.Context, env *config.Env, name, zone string) (string, error)
+	NewGCPClient           func(env *config.Env) (*gcp.Client, error)
 	GetAWSStatus           func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error)
 	GetAWSStatusByID       func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error)
 	GetAWSConsoleOutput    func(ctx context.Context, region, instanceID string) (string, error)
@@ -62,26 +63,31 @@ func (d cliDeps) withDefaults() cliDeps {
 	if d.CheckDeps == nil {
 		d.CheckDeps = stream.CheckDeps
 	}
+	if d.NewGCPClient == nil {
+		d.NewGCPClient = newGCPClient
+	}
 	if d.GetGCPStatus == nil {
+		newClient := d.NewGCPClient
 		d.GetGCPStatus = func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
-			c, err := gcp.NewClient(env)
+			c, err := newClient(env)
 			if err != nil {
 				return nil, err
 			}
 			if zone != "" {
-				c.Zone = zone
+				c.Zone = normalizeZoneFlag(zone)
 			}
 			return c.GetStatus(ctx, name)
 		}
 	}
 	if d.GetGCPSerialPortOutput == nil {
+		newClient := d.NewGCPClient
 		d.GetGCPSerialPortOutput = func(ctx context.Context, env *config.Env, name, zone string) (string, error) {
-			c, err := gcp.NewClient(env)
+			c, err := newClient(env)
 			if err != nil {
 				return "", err
 			}
 			if zone != "" {
-				c.Zone = zone
+				c.Zone = normalizeZoneFlag(zone)
 			}
 			return c.GetSerialPortOutput(ctx, name)
 		}

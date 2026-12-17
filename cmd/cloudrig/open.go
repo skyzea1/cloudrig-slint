@@ -69,6 +69,7 @@ type startOrOpenVMConfig struct {
 	FetchStatus func(ctx context.Context) (vmStatusSnapshot, error)
 	StartVM     func(ctx context.Context) error
 	StopVM      func(ctx context.Context) error
+	BuildTarget func(st vmStatusSnapshot, externalIP string) streamingTarget
 	Deps        cliDeps
 
 	// Optional overrides for unit tests.
@@ -168,7 +169,11 @@ func runStartOrOpenVM(ctx context.Context, env *config.Env, out *output.Out, cfg
 				refreshIP func(context.Context) (string, error),
 				stopFn func(context.Context) error,
 			) int {
-				return openWithMoonlight(ctx, env, out, vmLabel, fallbackIP, startedVM, refreshIP, stopFn, cfg.Deps)
+				target := streamingTarget{IsDefault: true, ExternalIP: fallbackIP}
+				if cfg.BuildTarget != nil {
+					target = cfg.BuildTarget(st, fallbackIP)
+				}
+				return openWithMoonlight(ctx, env, out, vmLabel, target, startedVM, refreshIP, stopFn, cfg.Deps)
 			}
 		}
 		return openFn(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, cfg.StopVM)
@@ -238,7 +243,8 @@ func openWithMoonlight(
 	ctx context.Context,
 	env *config.Env,
 	out *output.Out,
-	vmLabel, fallbackIP string,
+	vmLabel string,
+	target streamingTarget,
 	startedVM bool,
 	refreshIP func(context.Context) (string, error),
 	stopFn func(context.Context) error,
@@ -246,12 +252,13 @@ func openWithMoonlight(
 ) int {
 	deps = deps.withDefaults()
 	bootCfg := defaultBootWaitConfig(env, deps)
+	tsHost, tsKey := resolveStreamingTailscaleConfig(env, target)
 	return runOpenSession(ctx, out, openSessionConfig{
 		VMLabel:            vmLabel,
-		FallbackIP:         fallbackIP,
+		FallbackIP:         target.ExternalIP,
 		StartedVM:          startedVM,
-		TailscaleHost:      bootCfg.TailscaleHost,
-		TailscaleKey:       bootCfg.TailscaleAuthKey,
+		TailscaleHost:      tsHost,
+		TailscaleKey:       tsKey,
 		AutoStop:           env.Get("GAME_AUTO_STOP_ON_EXIT") == "1",
 		ResolveTailscaleIP: bootCfg.ResolveTailscale,
 		ProbeTCP:           bootCfg.ProbeTCPCtx,
@@ -260,8 +267,8 @@ func openWithMoonlight(
 		ProbeTimeout:       bootCfg.ProbeTimeout,
 		Now:                bootCfg.Now,
 		RefreshIP:          refreshIP,
-		LaunchMoonlight: func(launchCtx context.Context, target string, waitForExit bool) error {
-			return launchMoonlightForEnv(launchCtx, env, target, waitForExit, deps)
+		LaunchMoonlight: func(launchCtx context.Context, targetHost string, waitForExit bool) error {
+			return launchMoonlightForEnv(launchCtx, env, targetHost, waitForExit, deps)
 		},
 		StopVM: stopFn,
 	})
