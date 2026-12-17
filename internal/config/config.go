@@ -5,9 +5,12 @@ package config
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -95,7 +98,7 @@ var Registry = []Setting{
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
-	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
+	{Key: "GAME_FPS", Kind: "text", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (auto to match client monitor refresh rate, or 24-240 FPS)."},
 	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500-150000", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
@@ -579,6 +582,75 @@ func isValidHostOrIP(host string) bool {
 	return len(host) <= 253 && reHostname.MatchString(host)
 }
 
+const (
+	defaultTailscaleHostname = "cloudrig-box"
+	maxTailscaleLabelLen     = 63
+	tailscaleHashSuffixLen   = 8
+)
+
+func sanitizeTailscaleLabel(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastHyphen := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			lastHyphen = false
+		} else if b.Len() > 0 && !lastHyphen {
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// DeriveTailscaleHostname derives a deterministic, RFC 1123 and GCP-label-safe
+// Tailscale hostname (1-63 chars, lowercase ASCII [a-z0-9-], no leading/trailing
+// hyphens) for a VM by combining the sanitized TAILSCALE_HOSTNAME prefix with
+// the cloud VM name. When the combined label exceeds 63 characters, it truncates
+// and appends a deterministic 8-hex-character SHA-256 suffix.
+func DeriveTailscaleHostname(prefix, vmName string) string {
+	cleanPrefix := sanitizeTailscaleLabel(prefix)
+	if cleanPrefix == "" {
+		cleanPrefix = defaultTailscaleHostname
+	}
+	rawVM := strings.TrimSpace(vmName)
+	cleanVM := sanitizeTailscaleLabel(rawVM)
+
+	shortHash := func() string {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(prefix) + "\x00" + rawVM))
+		return hex.EncodeToString(sum[:])[:tailscaleHashSuffixLen]
+	}
+
+	var combined string
+	switch {
+	case rawVM == "":
+		combined = cleanPrefix
+	case cleanVM == "":
+		combined = cleanPrefix + "-" + shortHash()
+	case cleanVM == cleanPrefix:
+		combined = cleanPrefix
+	default:
+		combined = cleanPrefix + "-" + cleanVM
+	}
+
+	if len(combined) <= maxTailscaleLabelLen {
+		return combined
+	}
+
+	suffix := shortHash()
+	maxBase := maxTailscaleLabelLen - 1 - len(suffix)
+	base := strings.TrimRight(combined[:maxBase], "-")
+	if base == "" {
+		base = "vm"
+	}
+	return base + "-" + suffix
+}
+
 // Validate checks a value against Registry rules and rejects newline/control-character
 // injection, leading-dash flags, path-traversal/URL-control characters in GCP identifiers,
 // and malformed identifiers/hostnames without echoing secret values.
@@ -596,6 +668,18 @@ func Validate(key, value string) string {
 		}
 		if _, _, ok := ParseResolution(value); !ok {
 			return fmt.Sprintf("must be 'auto' or <width>x<height> between %dx%d and %dx%d", MinResWidth, MinResHeight, MaxResWidth, MaxResHeight)
+		}
+		return ""
+	case "GAME_FPS":
+		if strings.EqualFold(value, "auto") {
+			return ""
+		}
+		if !isASCIIUnsignedInt(value) {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil || n < MinGameFPS || n > MaxGameFPS {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
 		}
 		return ""
 	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
@@ -673,6 +757,8 @@ func validateKeySpecific(key, value string) string {
 		if !isValidHostOrIP(value) {
 			return "must be a valid hostname or IP address"
 		}
+	case "OWN_MAC":
+		return ValidateMAC(value)
 	case "GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME":
 		if key == "GCP_ZONE" && strings.EqualFold(value, "any") {
 			return ""
@@ -687,6 +773,19 @@ func validateKeySpecific(key, value string) string {
 		if strings.HasPrefix(value, "-") {
 			return "must not start with '-'"
 		}
+	}
+	return ""
+}
+
+// ValidateMAC validates an optional 6-byte Ethernet MAC address for Wake-on-LAN.
+// Empty values are allowed because Wake-on-LAN is optional.
+func ValidateMAC(mac string) string {
+	if mac == "" {
+		return ""
+	}
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return "must be a valid 6-byte Ethernet MAC address (e.g. AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)"
 	}
 	return ""
 }

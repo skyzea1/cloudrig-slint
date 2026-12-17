@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,9 +26,10 @@ import (
 
 func TestParseTargetFlags(t *testing.T) {
 	tests := []struct {
-		name string
-		args []string
-		want targetFlags
+		name    string
+		args    []string
+		want    targetFlags
+		wantErr string
 	}{
 		{
 			name: "empty args preserve default behavior",
@@ -40,27 +42,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:    "cloudrig-dev-l4",
 				Zone:    "asia-southeast1-b",
-				HasZone: true,
-			},
-		},
-		{
-			name: "gcp zone any normalizes to empty with HasZone",
-			args: []string{"--name", "cloudrig-dev-l4", "--zone", "Any"},
-			want: targetFlags{
-				Name:    "cloudrig-dev-l4",
-				Zone:    "",
-				HasZone: true,
-			},
-		},
-		{
-			name: "gcp image create with name zone image-name and force",
-			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked", "--force"},
-			want: targetFlags{
-				Name:      "cloudrig-dev-l4",
-				Zone:      "us-central1-a",
-				HasZone:   true,
-				ImageName: "win11-baked",
-				Force:     true,
+				ZoneSet: true,
 			},
 		},
 		{
@@ -69,7 +51,7 @@ func TestParseTargetFlags(t *testing.T) {
 			want: targetFlags{
 				Name:      "cloudrig-dev-l4",
 				Zone:      "us-central1-a",
-				HasZone:   true,
+				ZoneSet:   true,
 				ImageName: "win11-baked",
 			},
 		},
@@ -77,43 +59,106 @@ func TestParseTargetFlags(t *testing.T) {
 			name: "aws instance id and include disks",
 			args: []string{"--include-disks", "--instance-id", "i-0123456789abcdef0"},
 			want: targetFlags{
+				InstanceID: "i-0123456789abcdef0",
+				IncludeAll: true,
+			},
+		},
+		{
+			name: "supports equals-delimited flags and tailscale-host",
+			args: []string{
+				"--name=vm-secondary",
+				"--zone=us-central1-b",
+				"--instance-id=i-0123456789abcdef0",
+				"--image-name=img-v2",
+				"--tailscale-host=secondary-rig.tailnet.ts.net",
+				"--purge",
+			},
+			want: targetFlags{
+				Name:          "vm-secondary",
+				Zone:          "us-central1-b",
+				ZoneSet:       true,
 				InstanceID:    "i-0123456789abcdef0",
-				HasInstanceID: true,
+				ImageName:     "img-v2",
+				TailscaleHost: "secondary-rig.tailnet.ts.net",
 				IncludeAll:    true,
 			},
 		},
 		{
-			name: "aws instance-id equals syntax",
-			args: []string{"--instance-id=i-0123456789abcdef0"},
+			name: "normalizes case-insensitive zone any to empty string",
+			args: []string{"--name", "vm-2", "--zone", "AnY"},
 			want: targetFlags{
-				InstanceID:    "i-0123456789abcdef0",
-				HasInstanceID: true,
+				Name:    "vm-2",
+				Zone:    "",
+				ZoneSet: true,
 			},
 		},
 		{
-			name: "aws missing instance-id value",
-			args: []string{"--instance-id"},
+			name: "normalizes equals-delimited zone any",
+			args: []string{"--zone=ANY"},
 			want: targetFlags{
-				HasInstanceID:     true,
-				MissingInstanceID: true,
+				Zone:    "",
+				ZoneSet: true,
 			},
 		},
 		{
 			name: "trims surrounding whitespace",
-			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-abc  "},
+			args: []string{"--name", "  vm-2  ", "--zone", "  asia-east1-a  ", "--instance-id", "  i-0123456789abcdef0  "},
 			want: targetFlags{
-				Name:          "vm-2",
-				Zone:          "asia-east1-a",
-				HasZone:       true,
-				InstanceID:    "i-abc",
-				HasInstanceID: true,
+				Name:       "vm-2",
+				Zone:       "asia-east1-a",
+				ZoneSet:    true,
+				InstanceID: "i-0123456789abcdef0",
 			},
+		},
+		{
+			name:    "rejects missing instance-id value",
+			args:    []string{"--instance-id"},
+			wantErr: "--instance-id requires a valid EC2 instance ID",
+		},
+		{
+			name:    "rejects dangling instance-id followed by another flag",
+			args:    []string{"--instance-id", "--include-disks"},
+			wantErr: "--instance-id requires a valid EC2 instance ID",
+		},
+		{
+			name:    "rejects invalid instance-id value",
+			args:    []string{"--instance-id=i-abc"},
+			wantErr: "invalid EC2 instance ID",
+		},
+		{
+			name:    "rejects empty equals value",
+			args:    []string{"--name="},
+			wantErr: "--name requires a non-empty value",
+		},
+		{
+			name:    "rejects missing zone value",
+			args:    []string{"--zone"},
+			wantErr: "--zone requires a value",
+		},
+		{
+			name:    "rejects unknown flag",
+			args:    []string{"--bogus"},
+			wantErr: "unknown flag",
+		},
+		{
+			name:    "rejects invalid tailscale-host",
+			args:    []string{"--tailscale-host", "bad host!"},
+			wantErr: "invalid --tailscale-host",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseTargetFlags(tc.args)
+			got, err := parseTargetFlags(tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseTargetFlags(%v) err = %v, want substring %q", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseTargetFlags(%v) unexpected error: %v", tc.args, err)
+			}
 			if got != tc.want {
 				t.Fatalf("parseTargetFlags(%v) = %+v, want %+v", tc.args, got, tc.want)
 			}
@@ -239,47 +284,79 @@ func TestRenderBootstrapStatus(t *testing.T) {
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {
-	t.Run("auto uses detected monitor resolution and refresh rate", func(t *testing.T) {
+	t.Run("auto resolution preserves explicit numeric FPS without warning", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "60",
 		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
 		})
-		if res != "3440x1440" || fps != 144 {
-			t.Fatalf("got %s@%d, want 3440x1440@144", res, fps)
+		if res != "2560x1440" || fps != 60 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@60, empty)", res, fps, warn)
 		}
 	})
 
-	t.Run("auto falls back cleanly when detection fails", func(t *testing.T) {
+	t.Run("auto resolution with auto FPS matches both", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
-			"GAME_FPS": "120",
+			"GAME_FPS": "auto",
 		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{}, false
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, nil
 		})
-		if res != "1920x1080" || fps != 120 {
-			t.Fatalf("got %s@%d, want 1920x1080@120", res, fps)
+		if res != "3440x1440" || fps != 144 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (3440x1440@144, empty)", res, fps, warn)
 		}
 	})
 
-	t.Run("explicit custom resolution keeps configured FPS", func(t *testing.T) {
+	t.Run("explicit resolution with auto FPS matches only refresh rate", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
-			"GAME_RES": "1920x1200",
-			"GAME_FPS": "90",
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "auto",
 		}}
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, nil
+		})
+		if res != "2560x1440" || fps != 144 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@144, empty)", res, fps, warn)
+		}
+	})
+
+	t.Run("auto falls back with warning when detection fails or refresh is zero", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{}, errors.New("xrandr failed")
+		})
+		if res != "1920x1080" || fps != 60 || !strings.Contains(warn, "xrandr failed") {
+			t.Fatalf("got (%s@%d, warn=%q), want 1920x1080@60 with error warning", res, fps, warn)
+		}
+		res, fps, warn = resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3024, Height: 1964, RefreshHz: 0}, nil
+		})
+		if res != "3024x1964" || fps != 60 || warn == "" {
+			t.Fatalf("got (%s@%d, warn=%q), want 3024x1964@60 with refresh warning", res, fps, warn)
+		}
+	})
+
+	t.Run("explicit custom resolution keeps configured FPS without invoking detect", func(t *testing.T) {
 		called := false
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "120",
+		}}
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
 			called = true
-			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 60}, true
+			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 144}, nil
 		})
 		if called {
-			t.Fatalf("expected detect not to be called for explicit GAME_RES")
+			t.Fatalf("expected detect not to be called when GAME_RES and GAME_FPS are explicit")
 		}
-		if res != "1920x1200" || fps != 90 {
-			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
+		if res != "2560x1440" || fps != 120 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@120, empty)", res, fps, warn)
 		}
 	})
 }
@@ -393,7 +470,7 @@ func TestLaunchMoonlightForEnvSanitization(t *testing.T) {
 			}
 
 			env := &config.Env{Values: tc.values}
-			if err := launchMoonlightForEnv(context.Background(), env, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
+			if err := launchMoonlightForEnv(context.Background(), env, nil, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
 				t.Fatalf("launchMoonlightForEnv failed: %v", err)
 			}
 			if got != tc.wantOpts {
@@ -1277,6 +1354,420 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	}
 }
 
+func TestParseTargetFlagsWithPositionalsProviderAndEquals(t *testing.T) {
+	t.Parallel()
+
+	flags, pos, err := parseTargetFlagsWithPositionals([]string{
+		"1234", "--provider", "AWS", "--instance-id=i-0123456789abcdef0",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if flags.Provider != "aws" || flags.InstanceID != "i-0123456789abcdef0" {
+		t.Fatalf("got flags %+v", flags)
+	}
+	if !slices.Equal(pos, []string{"1234"}) {
+		t.Fatalf("got positionals %v, want [1234]", pos)
+	}
+
+	if _, _, err := parseTargetFlagsWithPositionals([]string{"--provider", "azure"}); err == nil {
+		t.Fatalf("expected error for unsupported provider")
+	}
+}
+
+func TestPopulateStreamingReadinessUsesPerVMHostnameAndLegacyFallback(t *testing.T) {
+	t.Parallel()
+
+	var resolvedHosts []string
+	var probedTargets []string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(_ context.Context, host string) string {
+			resolvedHosts = append(resolvedHosts, host)
+			switch host {
+			case "cloudrig-box-vm2":
+				return "100.64.0.22"
+			case "cloudrig-box":
+				return "100.64.0.11"
+			default:
+				return ""
+			}
+		},
+		ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+			probedTargets = append(probedTargets, host+":"+port)
+			return host == "100.64.0.22" && port == "47989"
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
+
+	ip, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, deps)
+	if ip != "100.64.0.22" || !ready {
+		t.Fatalf("got (ip=%q, ready=%v), want (100.64.0.22, true)", ip, ready)
+	}
+
+	// Legacy fallback when per-VM hostname is empty
+	ipLegacy, readyLegacy := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: true, ExternalIP: "34.1.2.1"}, deps)
+	if ipLegacy != "100.64.0.11" || readyLegacy {
+		t.Fatalf("legacy got (ip=%q, ready=%v), want (100.64.0.11, false)", ipLegacy, readyLegacy)
+	}
+
+	if !slices.Equal(resolvedHosts, []string{"cloudrig-box-vm2", "cloudrig-box"}) {
+		t.Fatalf("resolvedHosts = %v", resolvedHosts)
+	}
+	if !slices.Equal(probedTargets, []string{"100.64.0.22:47989", "100.64.0.11:47989"}) {
+		t.Fatalf("probedTargets = %v", probedTargets)
+	}
+}
+
+func TestHandlePairSSHLogsMultiVMTargetFlags(t *testing.T) {
+	t.Parallel()
+
+	baseDeps := func() cliDeps {
+		return cliDeps{
+			ProbeTCP: func(_ context.Context, _, port string, _ time.Duration) bool {
+				return port == "47990"
+			},
+			GetGCPStatus: func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				if name == "vm2" && zone == "us-central1-b" {
+					return &gcp.InstanceStatus{
+						Exists:            true,
+						Name:              "vm2",
+						Zone:              "us-central1-b",
+						ExternalIP:        "34.10.0.2",
+						TailscaleHostname: "cloudrig-box-vm2",
+					}, nil
+				}
+				if name == "legacy-vm" {
+					return &gcp.InstanceStatus{
+						Exists:     true,
+						Name:       "legacy-vm",
+						Zone:       "us-central1-a",
+						ExternalIP: "34.10.0.1",
+					}, nil
+				}
+				return &gcp.InstanceStatus{Exists: false}, nil
+			},
+			GetAWSStatusByID: func(_ context.Context, _ string, instanceID string) (*aws.InstanceStatus, error) {
+				if instanceID == "i-0123456789abcdef2" {
+					return &aws.InstanceStatus{
+						Exists:            true,
+						InstanceID:        instanceID,
+						Name:              "aws-vm2",
+						Region:            "ap-southeast-1",
+						ExternalIP:        "52.10.0.2",
+						TailscaleHostname: "cloudrig-box-aws-vm2",
+					}, nil
+				}
+				return &aws.InstanceStatus{Exists: false}, nil
+			},
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				switch host {
+				case "cloudrig-box-vm2":
+					return "100.64.0.2"
+				case "cloudrig-box-aws-vm2":
+					return "100.64.0.4"
+				case "cloudrig-box":
+					return "100.64.0.1"
+				default:
+					return ""
+				}
+			},
+		}
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":     "gcp",
+		"GCP_INSTANCE_NAME":  "vm1",
+		"TAILSCALE_HOSTNAME": "cloudrig-box",
+		"SUNSHINE_USER":      "cloudrig",
+		"SUNSHINE_PASS":      "StrongPass123!",
+		"VM_OS_MODE":         "linux",
+	}}
+
+	t.Run("pair targets GCP vm2 via --provider --name --zone", func(t *testing.T) {
+		t.Parallel()
+		var gotHost, gotPin string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, pin string) error {
+			gotHost = host
+			gotPin = pin
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), env, []string{"4321", "--provider", "gcp", "--name", "vm2", "--zone", "us-central1-b"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.2" || gotPin != "4321" {
+			t.Fatalf("pairSunshine called with host=%q pin=%q, want (100.64.0.2, 4321)", gotHost, gotPin)
+		}
+	})
+
+	t.Run("pair targets AWS vm2 via --provider --instance-id", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), env, []string{"9876", "--provider", "aws", "--instance-id", "i-0123456789abcdef2"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair AWS rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.4" {
+			t.Fatalf("pairSunshine AWS host=%q, want 100.64.0.4", gotHost)
+		}
+	})
+
+	t.Run("pair falls back to global TAILSCALE_HOSTNAME for legacy VM without label", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		legacyEnv := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp", "GCP_INSTANCE_NAME": "legacy-vm", "TAILSCALE_HOSTNAME": "cloudrig-box", "SUNSHINE_USER": "cloudrig", "SUNSHINE_PASS": "StrongPass123!", "VM_OS_MODE": "linux"}}
+		rc := handlePair(context.Background(), legacyEnv, []string{"1111", "--provider", "gcp", "--name", "legacy-vm"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair legacy rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.1" {
+			t.Fatalf("pairSunshine legacy host=%q, want 100.64.0.1", gotHost)
+		}
+	})
+
+	t.Run("ssh targets selected VM via target flags", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.OpenSSH = func(_ context.Context, host, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		rc := handleSSH(context.Background(), env, []string{"--provider", "aws", "--instance-id", "i-0123456789abcdef2"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handleSSH rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.4" {
+			t.Fatalf("openSSH host=%q, want 100.64.0.4", gotHost)
+		}
+	})
+
+	t.Run("logs resolves targeted VM Tailscale hostname before console fallback", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.FetchBootstrapLog = func(_ context.Context, host, _ string) (*stream.BootstrapStatus, error) {
+			gotHost = host
+			return &stream.BootstrapStatus{Host: host, Ready: true, Lines: []string{"[cloudrig] Bootstrap complete"}}, nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handleLogs(context.Background(), env, []string{"--provider", "gcp", "--name", "vm2", "--zone", "us-central1-b"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handleLogs rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.2" {
+			t.Fatalf("fetchBootstrapLog host=%q, want 100.64.0.2", gotHost)
+		}
+	})
+}
+
+func newFakeGCPClient(t *testing.T, srv *httptest.Server, project, region, zone string) *gcp.Client {
+	t.Helper()
+	c := &gcp.Client{
+		Project:      project,
+		Region:       region,
+		Zone:         zone,
+		HTTP:         srv.Client(),
+		BaseURL:      srv.URL + "/compute/v1",
+		PollInterval: time.Millisecond,
+	}
+	c.SetToken("test-token", time.Now().Add(time.Hour))
+	return c
+}
+
+func TestHandlePairTargetsExplicitGCPVM(t *testing.T) {
+	t.Parallel()
+	tsCalled := false
+	var gotName, gotZone, pairedHost, pairedPin string
+	deps := cliDeps{
+		ProbeTCP: func(_ context.Context, _, port string, _ time.Duration) bool { return port == "47990" },
+		ResolveTailscaleIP: func(ctx context.Context, host string) string {
+			tsCalled = true
+			return "100.64.0.1"
+		},
+		GetGCPStatus: func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+			gotName, gotZone = name, zone
+			return &gcp.InstanceStatus{
+				Exists:     true,
+				Name:       name,
+				Zone:       zone,
+				Status:     "RUNNING",
+				ExternalIP: "34.124.88.19",
+			}, nil
+		},
+		PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+			pairedHost = host
+			pairedPin = pin
+			return nil
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":     "gcp",
+		"GCP_PROJECT":        "demo-project",
+		"GCP_INSTANCE_NAME":  "vm-1",
+		"GCP_ZONE":           "asia-southeast1-b",
+		"TAILSCALE_HOSTNAME": "vm-1-ts",
+		"SUNSHINE_USER":      "admin",
+		"SUNSHINE_PASS":      "pass",
+	}}
+	stderr := &bytes.Buffer{}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: stderr, JSON: true}
+	rc := handlePair(context.Background(), env, []string{"1234", "--provider", "gcp", "--name", "vm-2", "--zone", "us-central1-a"}, out, deps)
+	if rc != 0 {
+		t.Fatalf("handlePair failed with rc=%d, stderr=%s", rc, stderr.String())
+	}
+	if tsCalled {
+		t.Fatal("expected default TAILSCALE_HOSTNAME not to be queried for secondary VM vm-2")
+	}
+	if gotName != "vm-2" || gotZone != "us-central1-a" {
+		t.Fatalf("expected GCP status lookup for vm-2 in us-central1-a, got name=%q zone=%q", gotName, gotZone)
+	}
+	if pairedHost != "34.124.88.19" || pairedPin != "1234" {
+		t.Fatalf("expected PairSunshine(34.124.88.19, 1234), got (%q, %q)", pairedHost, pairedPin)
+	}
+}
+
+func TestHandleGCPWatchdogAndSnapshotCreateTargetSecondaryVM(t *testing.T) {
+	origNewGCP := newGCPClient
+	t.Cleanup(func() { newGCPClient = origNewGCP })
+
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/oauth/token" {
+			_, _ = w.Write([]byte(`{"access_token":"test-token","expires_in":3600}`))
+			return
+		}
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resourcePolicies/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found"}}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/instances/vm-2"):
+			_, _ = w.Write([]byte(`{"name":"vm-2","status":"RUNNING"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/disks/vm-2-games"):
+			_, _ = w.Write([]byte(`{"name":"vm-2-games","sizeGb":"100","status":"READY"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/resourcePolicies"):
+			_, _ = w.Write([]byte(`{"name":"op-rp","status":"DONE"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/instances/vm-2/addResourcePolicies"):
+			_, _ = w.Write([]byte(`{"name":"op-add","status":"DONE"}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/disks/vm-2-games/createSnapshot"):
+			_, _ = w.Write([]byte(`{"name":"op-snap","status":"DONE"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/global/snapshots/"):
+			_, _ = w.Write([]byte(`{"name":"vm-2-games-snap","status":"READY","diskSizeGb":"100"}`))
+		case strings.Contains(r.URL.Path, "/operations/"):
+			_, _ = w.Write([]byte(`{"name":"op","status":"DONE"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"unexpected path"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	newGCPClient = func(env *config.Env) (*gcp.Client, error) {
+		return newFakeGCPClient(t, srv, "demo-project", "asia-southeast1", "asia-southeast1-b"), nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"GCP_PROJECT":         "demo-project",
+		"GCP_INSTANCE_NAME":   "vm-1",
+		"GCP_REGION":          "asia-southeast1",
+		"GCP_ZONE":            "asia-southeast1-b",
+		"GCP_DAILY_STOP_CRON": "0 4 * * *",
+		"GCP_TIMEZONE":        "Asia/Kuala_Lumpur",
+	}}
+	stderr := &bytes.Buffer{}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: stderr, JSON: true}
+
+	if rc := handleGCP(context.Background(), env, []string{"watchdog", "--name", "vm-2", "--zone", "us-central1-a"}, out); rc != 0 {
+		t.Fatalf("handleGCP watchdog failed with rc=%d, stderr=%s, paths=%v", rc, stderr.String(), paths)
+	}
+	foundAttach := false
+	foundRegionalPolicy := false
+	for _, p := range paths {
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/regions/us-central1/resourcePolicies") {
+			foundRegionalPolicy = true
+		}
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/zones/us-central1-a/instances/vm-2/addResourcePolicies") {
+			foundAttach = true
+		}
+	}
+	if !foundRegionalPolicy || !foundAttach {
+		t.Fatalf("expected watchdog to create policy in us-central1 and attach to vm-2 in us-central1-a; paths=%v", paths)
+	}
+
+	paths = nil
+	stderr.Reset()
+	if rc := handleGCP(context.Background(), env, []string{"snapshot", "create", "--name", "vm-2", "--zone", "us-central1-a"}, out); rc != 0 {
+		t.Fatalf("handleGCP snapshot create failed with rc=%d, stderr=%s, paths=%v", rc, stderr.String(), paths)
+	}
+	foundSnap := false
+	for _, p := range paths {
+		if strings.Contains(p, "POST /compute/v1/projects/demo-project/zones/us-central1-a/disks/vm-2-games/createSnapshot") {
+			foundSnap = true
+		}
+	}
+	if !foundSnap {
+		t.Fatalf("expected snapshot create on vm-2-games in us-central1-a; paths=%v", paths)
+	}
+}
+
+func TestHandleAWSWatchdogTargetsExplicitInstanceID(t *testing.T) {
+	origAttach := attachAWSDailyStopByIDFn
+	t.Cleanup(func() { attachAWSDailyStopByIDFn = origAttach })
+
+	var capturedID string
+	attachAWSDailyStopByIDFn = func(ctx context.Context, env *config.Env, instanceID string) error {
+		capturedID = instanceID
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":          "ap-southeast-1",
+		"AWS_DAILY_STOP_CRON": "0 4 * * *",
+		"AWS_TIMEZONE":        "Asia/Kuala_Lumpur",
+	}}
+	out := &output.Out{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, JSON: true}
+	rc := handleAWS(context.Background(), env, []string{"watchdog", "--instance-id", "i-0abc1234567890def"}, out)
+	if rc != 0 {
+		t.Fatalf("handleAWS watchdog failed with rc=%d", rc)
+	}
+	if capturedID != "i-0abc1234567890def" {
+		t.Fatalf("expected AttachDailyStopScheduleByID(i-0abc1234567890def), got %q", capturedID)
+	}
+
+	// Verify helper treats matching default Name tag as default AWS target and non-matching as secondary.
+	env.Values["AWS_INSTANCE_NAME"] = "cloudrig-box"
+	if !isDefaultAWSTarget(env, targetFlags{InstanceID: "i-0111"}, &aws.InstanceStatus{Name: "cloudrig-box"}) {
+		t.Fatal("expected matching AWS_INSTANCE_NAME to be treated as default target")
+	}
+	if isDefaultAWSTarget(env, targetFlags{InstanceID: "i-0222"}, &aws.InstanceStatus{Name: "vm-2"}) {
+		t.Fatal("expected non-matching AWS VM name to be treated as secondary target")
+	}
+}
+
 func TestParseDiskRestoreSizeFlag(t *testing.T) {
 	valid := []struct {
 		name string
@@ -2020,8 +2511,8 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 		}}
 		var gotOpts stream.LaunchOptions
 		deps := cliDeps{
-			DetectPrimaryDisplay: func() (stream.DisplayMode, bool) {
-				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, true
+			DetectPrimaryDisplay: func() (stream.DisplayMode, error) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
 			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
@@ -2029,12 +2520,38 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 			},
 		}
 
-		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", true, deps); err != nil {
+		if err := launchMoonlightForEnv(context.Background(), env, nil, "100.64.0.10", true, deps); err != nil {
 			t.Fatalf("launchMoonlightForEnv() error: %v", err)
 		}
-		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 ||
+		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 60 ||
 			gotOpts.BitrateKbps != 45000 || gotOpts.DisplayMode != "borderless" ||
 			gotOpts.VideoCodec != "AV1" || !gotOpts.PerfOverlay || !gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+	})
+
+	t.Run("resolves auto FPS from detected display refresh rate", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES":          "auto",
+			"GAME_FPS":          "auto",
+			"GAME_BITRATE_KBPS": "45000",
+		}}
+		var gotOpts stream.LaunchOptions
+		deps := cliDeps{
+			DetectPrimaryDisplay: func() (stream.DisplayMode, error) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
+			},
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		}
+
+		if err := launchMoonlightForEnv(context.Background(), env, nil, "100.64.0.10", false, deps); err != nil {
+			t.Fatalf("launchMoonlightForEnv() error: %v", err)
+		}
+		if gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 {
 			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
 		}
 	})
@@ -2055,7 +2572,7 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 			},
 		}
 
-		err := launchMoonlightForEnv(context.Background(), env, "192.168.1.50", false, deps)
+		err := launchMoonlightForEnv(context.Background(), env, nil, "192.168.1.50", false, deps)
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("got %v, want %v", err, wantErr)
 		}
@@ -2086,7 +2603,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "100.64.0.9" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "100.64.0.9" {
 			t.Fatalf("got %q, want 100.64.0.9", got)
 		}
 	})
@@ -2107,7 +2624,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "54.10.20.30" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "54.10.20.30" {
 			t.Fatalf("got %q, want 54.10.20.30", got)
 		}
 	})
@@ -2121,7 +2638,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, errors.New("aws error")
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "" {
 			t.Fatalf("got %q, want empty", got)
 		}
 	})
@@ -2140,7 +2657,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.12.34.56"}, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "34.12.34.56" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "34.12.34.56" {
 			t.Fatalf("got %q, want 34.12.34.56", got)
 		}
 		if gotName != "my-rig" {
@@ -2183,6 +2700,7 @@ func TestHandleOwn(t *testing.T) {
 		}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 		}
 		rc := handleOwn(context.Background(), env, []string{"status"}, out, deps)
 		if rc != 0 {
@@ -2204,9 +2722,10 @@ func TestHandleOwn(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 		}
 		rc := handleOwn(context.Background(), env, nil, out, deps)
-		if rc != 0 || !strings.Contains(stdout.String(), "Own PC 192.168.1.42 -> 192.168.1.42 (direct)") {
+		if rc != 0 || !strings.Contains(stdout.String(), "Own PC 192.168.1.42 -> 192.168.1.42 (LAN)") {
 			t.Fatalf("rc=%d stdout=%q", rc, stdout.String())
 		}
 	})
@@ -2219,6 +2738,7 @@ func TestHandleOwn(t *testing.T) {
 		var gotOpts stream.LaunchOptions
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
 				return nil
@@ -2243,6 +2763,7 @@ func TestHandleOwn(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				return errors.New("moonlight not found")
 			},
@@ -2281,7 +2802,126 @@ func TestHandlePair(t *testing.T) {
 		}
 	})
 
-	t.Run("submits PIN to resolved host", func(t *testing.T) {
+	t.Run("rejects non-digit PIN before any Tailscale or TCP probe", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
+		tsCalled := false
+		probeCalled := false
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"12a4"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				tsCalled = true
+				return "100.64.0.10"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probeCalled = true
+				return true
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if tsCalled || probeCalled || pairCalled {
+			t.Fatalf("expected zero network calls for invalid PIN (ts=%v probe=%v pair=%v)", tsCalled, probeCalled, pairCalled)
+		}
+		if !strings.Contains(stderr.String(), "4 digits") {
+			t.Fatalf("expected 4-digit PIN error, got stderr=%q", stderr.String())
+		}
+	})
+
+	t.Run("offline Tailscale peer fails with Tailscale/bootstrap message instead of public host error", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-example",
+		}}
+		probeCalled := false
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"1234"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				return ""
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probeCalled = true
+				return true
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if probeCalled || pairCalled {
+			t.Fatalf("expected no probe or pairing call when Tailscale is offline")
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "not online yet") || !strings.Contains(msg, "Check Bootstrap") {
+			t.Fatalf("expected Tailscale/bootstrap diagnostic, got %q", msg)
+		}
+		if strings.Contains(msg, "public host") {
+			t.Fatalf("must not fall back to public host error, got %q", msg)
+		}
+	})
+
+	t.Run("closed port 47990 fails fast with port 47990 bootstrap message", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
+		var probedHost, probedPort string
+		var probedTimeout time.Duration
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"1234"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				return "100.64.0.10"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost = host
+				probedPort = port
+				probedTimeout = timeout
+				return false
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if probedHost != "100.64.0.10" || probedPort != "47990" || probedTimeout != defaultTCPProbeTimeout {
+			t.Fatalf("unexpected probe args: host=%q port=%q timeout=%v", probedHost, probedPort, probedTimeout)
+		}
+		if pairCalled {
+			t.Fatal("expected PairSunshine not to be called when port 47990 is closed")
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "port 47990") || !strings.Contains(msg, "Check Bootstrap") {
+			t.Fatalf("expected port 47990 bootstrap message, got %q", msg)
+		}
+	})
+
+	t.Run("submits PIN to resolved host when port 47990 is reachable", func(t *testing.T) {
 		t.Parallel()
 		var stdout, stderr bytes.Buffer
 		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
@@ -2293,12 +2933,15 @@ func TestHandlePair(t *testing.T) {
 		var gotHost, gotUser, gotPass, gotPIN string
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.64.0.77" && port == "47990"
+			},
 			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
 				gotHost, gotUser, gotPass, gotPIN = host, user, pass, pin
 				return nil
 			},
 		}
-		rc := handlePair(context.Background(), env, []string{"4821"}, out, deps)
+		rc := handlePair(context.Background(), env, []string{" 4821 "}, out, deps)
 		if rc != 0 {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
@@ -2317,12 +2960,15 @@ func TestHandlePair(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.64.0.77" && port == "47990"
+			},
 			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
-				return errors.New("sunshine rejected PIN (401)")
+				return errors.New("sunshine authentication failed (HTTP 401)")
 			},
 		}
 		rc := handlePair(context.Background(), env, []string{"1234"}, out, deps)
-		if rc != 1 || !strings.Contains(stderr.String(), "sunshine rejected PIN") {
+		if rc != 1 || !strings.Contains(stderr.String(), "sunshine authentication failed") {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
 	})
@@ -2381,7 +3027,7 @@ func TestHandleLogs(t *testing.T) {
 				return "[cloudrig] Bootstrap complete\n", nil
 			},
 		}
-		rc := handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		rc := handleLogs(context.Background(), env, []string{"--instance-id", "i-0123456789abcdef0"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
 		if rc != 0 || !strings.Contains(stdout.String(), `"ready": true`) {
 			t.Fatalf("explicit AWS console rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
 		}
@@ -2395,7 +3041,7 @@ func TestHandleLogs(t *testing.T) {
 		deps.FetchBootstrapLog = func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error) {
 			return &stream.BootstrapStatus{Host: host, Failed: true, Lines: []string{"[cloudrig] Bootstrap failed"}}, nil
 		}
-		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-123"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-0123456789abcdef0"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: false}, deps)
 		if rc != 0 || !strings.Contains(stdout.String(), "Bootstrap status (54.1.2.3): FAILED") {
 			t.Fatalf("explicit AWS SSH fallback rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
 		}
@@ -2405,7 +3051,7 @@ func TestHandleLogs(t *testing.T) {
 		deps.GetAWSStatusByID = func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error) {
 			return &aws.InstanceStatus{Exists: false}, nil
 		}
-		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-missing"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
+		rc = handleLogs(context.Background(), env, []string{"--instance-id", "i-00000000000000000"}, &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, deps)
 		if rc != 1 || !strings.Contains(stderr.String(), "does not exist") {
 			t.Fatalf("missing AWS instance rc=%d stderr=%q", rc, stderr.String())
 		}
@@ -2480,25 +3126,29 @@ func TestHandleLogs(t *testing.T) {
 func TestHandleSSHAndHandleDeps(t *testing.T) {
 	t.Parallel()
 
-	t.Run("handleSSH passes resolved host and propagates error", func(t *testing.T) {
+	t.Run("handleSSH passes resolved host and osMode and propagates error", func(t *testing.T) {
 		t.Parallel()
-		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
-		var gotHost string
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"VM_OS_MODE":         "windows",
+		}}
+		var gotHost, gotOSMode string
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.22" },
-			OpenSSH: func(ctx context.Context, host string) error {
+			OpenSSH: func(ctx context.Context, host, osMode string) error {
 				gotHost = host
+				gotOSMode = osMode
 				return nil
 			},
 		}
 		var stdout, stderr bytes.Buffer
 		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
-		if rc := handleSSH(context.Background(), env, out, deps); rc != 0 || gotHost != "100.64.0.22" {
-			t.Fatalf("rc=%d host=%q stderr=%s", rc, gotHost, stderr.String())
+		if rc := handleSSH(context.Background(), env, nil, out, deps); rc != 0 || gotHost != "100.64.0.22" || gotOSMode != "windows" {
+			t.Fatalf("rc=%d host=%q osMode=%q stderr=%s", rc, gotHost, gotOSMode, stderr.String())
 		}
 
-		deps.OpenSSH = func(ctx context.Context, host string) error { return errors.New("ssh failed") }
-		if rc := handleSSH(context.Background(), env, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
+		deps.OpenSSH = func(ctx context.Context, host, osMode string) error { return errors.New("ssh failed") }
+		if rc := handleSSH(context.Background(), env, nil, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
 	})
@@ -2532,4 +3182,560 @@ func TestHandleSSHAndHandleDeps(t *testing.T) {
 			t.Fatalf("unexpected text output:\n%s", txt)
 		}
 	})
+}
+
+func TestRunTopLevelStatusAndOpenForwardFlags(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("gcp status forwards targeting flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--name", "vm-sec", "--zone", "any", "--tailscale-host", "vm-sec-ts"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected no AWS calls, got %v", *awsCalls)
+		}
+		want := []string{"status", "--name", "vm-sec", "--zone", "any", "--tailscale-host", "vm-sec-ts"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp status args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws status forwards instance-id and tailscale-host", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"status", "--instance-id=i-0123456789abcdef0", "--tailscale-host=sec-aws"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected no GCP calls, got %v", *gcpCalls)
+		}
+		want := []string{"status", "--instance-id=i-0123456789abcdef0", "--tailscale-host=sec-aws"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws status args = %v, want %v", *awsCalls, want)
+		}
+	})
+
+	t.Run("gcp open forwards targeting flags", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "gcp"})
+		gcpCalls, _ := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--name", "vm-sec", "--zone", "us-central1-a", "--tailscale-host", "vm-sec-ts"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--name", "vm-sec", "--zone", "us-central1-a", "--tailscale-host", "vm-sec-ts"}
+		if len(*gcpCalls) != 1 || !slices.Equal((*gcpCalls)[0], want) {
+			t.Fatalf("gcp open args = %v, want %v", *gcpCalls, want)
+		}
+	})
+
+	t.Run("aws open forwards instance-id and tailscale-host", func(t *testing.T) {
+		setupTestEnvFile(t, map[string]string{"CLOUD_PROVIDER": "aws"})
+		_, awsCalls := stubCloudHandlers(t)
+
+		rc := run(ctx, []string{"open", "--instance-id", "i-0123456789abcdef0", "--tailscale-host", "sec-aws"})
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d", rc)
+		}
+		want := []string{"open", "--instance-id", "i-0123456789abcdef0", "--tailscale-host", "sec-aws"}
+		if len(*awsCalls) != 1 || !slices.Equal((*awsCalls)[0], want) {
+			t.Fatalf("aws open args = %v, want %v", *awsCalls, want)
+		}
+	})
+}
+
+func TestHandleAWSDestroyRejectsMalformedInstanceIDWithoutCallingDelete(t *testing.T) {
+	origDel := awsDeleteInstanceFunc
+	origDelByID := awsDeleteInstanceByIDFn
+	t.Cleanup(func() {
+		awsDeleteInstanceFunc = origDel
+		awsDeleteInstanceByIDFn = origDelByID
+	})
+
+	calledDefault := false
+	calledByID := false
+	awsDeleteInstanceFunc = func(_ context.Context, _ *config.Env, _ bool) error {
+		calledDefault = true
+		return nil
+	}
+	awsDeleteInstanceByIDFn = func(_ context.Context, _, _ string, _ bool) error {
+		calledByID = true
+		return nil
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+
+	for _, args := range [][]string{
+		{"destroy", "--instance-id=bad"},
+		{"destroy", "--instance-id"},
+		{"destroy", "--instance-id", "--include-disks"},
+		{"destroy", "--unknown-flag"},
+	} {
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handleAWS(context.Background(), env, args, out)
+		if rc == 0 {
+			t.Fatalf("handleAWS(%v) returned 0, want non-zero", args)
+		}
+		if calledDefault || calledByID {
+			t.Fatalf("handleAWS(%v) must not call aws delete (default=%v, byID=%v)", args, calledDefault, calledByID)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGCPCommandsAndLogsNormalizeZoneAnyBeforeAPI(t *testing.T) {
+	t.Parallel()
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":         "gcp",
+		"GCP_PROJECT":            "demo-proj",
+		"GCP_ZONE":               "us-central1-a",
+		"GCP_INSTANCE_NAME":      "primary-vm",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+
+	makeMockGCPClient := func(t *testing.T, onReq func(req *http.Request) (*http.Response, error)) *gcp.Client {
+		t.Helper()
+		return &gcp.Client{
+			Project:       "demo-proj",
+			Zone:          "us-central1-a",
+			Region:        "us-central1",
+			PollInterval:  time.Millisecond,
+			TokenProvider: func(context.Context) (string, error) { return "test-token", nil },
+			HTTP: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(strings.ToLower(req.URL.Path), "/zones/any") {
+					t.Fatalf("literal 'any' zone leaked into GCE API request: %s %s", req.Method, req.URL.Path)
+				}
+				return onReq(req)
+			})},
+		}
+	}
+
+	jsonResp := func(body string) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+	}
+
+	aggregatedResp := `{"items":{"zones/asia-southeast1-b":{"instances":[{"name":"secondary-vm","status":"RUNNING","machineType":"zones/asia-southeast1-b/machineTypes/g2-standard-4","networkInterfaces":[{"accessConfigs":[{"natIP":"34.124.10.20"}]}],"zone":"https://www.googleapis.com/compute/v1/projects/demo-proj/zones/asia-southeast1-b"}]}}}`
+	instanceResp := `{"name":"secondary-vm","status":"RUNNING","machineType":"zones/asia-southeast1-b/machineTypes/g2-standard-4","disks":[{"boot":true,"source":"zones/asia-southeast1-b/disks/secondary-vm"}],"networkInterfaces":[{"accessConfigs":[{"natIP":"34.124.10.20"}]}]}`
+
+	cases := []struct {
+		name string
+		run  func(out *output.Out, deps cliDeps) int
+	}{
+		{
+			name: "gcp status --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"status", "--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+		{
+			name: "gcp start --zone=ANY",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"start", "--name", "secondary-vm", "--zone=ANY"}, out, deps)
+			},
+		},
+		{
+			name: "gcp open --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"open", "--skip-preflight", "--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+		{
+			name: "gcp image create --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleGCPWithDeps(context.Background(), env, []string{"image", "create", "--name", "secondary-vm", "--zone", "any", "--image-name", "sec-img"}, out, deps)
+			},
+		},
+		{
+			name: "logs --zone any",
+			run: func(out *output.Out, deps cliDeps) int {
+				return handleLogs(context.Background(), env, []string{"--name", "secondary-vm", "--zone", "any"}, out, deps)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sawAggregated := false
+			deps := cliDeps{
+				ResolveTailscaleIP: func(_ context.Context, _ string) string { return "" },
+				ProbeTCP:           func(_ context.Context, _, _ string, _ time.Duration) bool { return true },
+				LaunchMoonlight:    func(_ context.Context, _ stream.LaunchOptions) error { return nil },
+				NewGCPClient: func(_ *config.Env) (*gcp.Client, error) {
+					return makeMockGCPClient(t, func(req *http.Request) (*http.Response, error) {
+						switch {
+						case strings.HasSuffix(req.URL.Path, "/aggregated/instances"):
+							sawAggregated = true
+							return jsonResp(aggregatedResp), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm"):
+							return jsonResp(instanceResp), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm/serialPort"):
+							return jsonResp(`{"contents":"[cloudrig] Bootstrap complete\n"}`), nil
+						case strings.HasSuffix(req.URL.Path, "/zones/asia-southeast1-b/instances/secondary-vm/stop"):
+							return jsonResp(`{"name":"op-stop","status":"DONE"}`), nil
+						case strings.HasSuffix(req.URL.Path, "/global/images") && req.Method == http.MethodPost:
+							return jsonResp(`{"name":"op-img","status":"DONE"}`), nil
+						default:
+							if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/global/images/") {
+								return &http.Response{
+									StatusCode: http.StatusNotFound,
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       io.NopCloser(strings.NewReader(`{"error":{"code":404,"message":"not found"}}`)),
+								}, nil
+							}
+							return jsonResp(`{"name":"op-1","status":"DONE"}`), nil
+						}
+					}), nil
+				},
+			}
+
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+			rc := tc.run(out, deps)
+			if rc != 0 {
+				t.Fatalf("%s returned rc=%d, stderr=%s", tc.name, rc, stderr.String())
+			}
+			if !sawAggregated {
+				t.Fatalf("%s did not query /aggregated/instances after normalizing --zone any", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseProviderFlag(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		envProvider  string
+		args         []string
+		wantProvider string
+		wantExplicit bool
+		wantRest     []string
+		wantErr      string
+	}{
+		{
+			name:         "defaults to gcp when env empty and no flag",
+			envProvider:  "",
+			args:         []string{"1234"},
+			wantProvider: "gcp",
+			wantExplicit: false,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "falls back to aws from env",
+			envProvider:  "AWS",
+			args:         []string{"1234"},
+			wantProvider: "aws",
+			wantExplicit: false,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "explicit --provider aws overrides gcp env",
+			envProvider:  "gcp",
+			args:         []string{"--provider", "aws", "1234"},
+			wantProvider: "aws",
+			wantExplicit: true,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "explicit --provider=gcp overrides aws env",
+			envProvider:  "aws",
+			args:         []string{"--provider=GCP", "--name", "rig-1"},
+			wantProvider: "gcp",
+			wantExplicit: true,
+			wantRest:     []string{"--name", "rig-1"},
+		},
+		{
+			name:         "short -p flag works",
+			envProvider:  "gcp",
+			args:         []string{"-p", "aws"},
+			wantProvider: "aws",
+			wantExplicit: true,
+			wantRest:     []string{},
+		},
+		{
+			name:        "invalid provider returns clear error naming gcp and aws",
+			envProvider: "gcp",
+			args:        []string{"--provider", "azure", "1234"},
+			wantErr:     "expected gcp or aws",
+		},
+		{
+			name:        "missing value returns error naming gcp and aws",
+			envProvider: "gcp",
+			args:        []string{"--provider"},
+			wantErr:     "expected gcp or aws",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": tc.envProvider}}
+			gotProvider, gotExplicit, gotRest, err := parseProviderFlag(env, tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseProviderFlag(%v) err = %v, want substring %q", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseProviderFlag(%v) unexpected error: %v", tc.args, err)
+			}
+			if gotProvider != tc.wantProvider || gotExplicit != tc.wantExplicit || !slices.Equal(gotRest, tc.wantRest) {
+				t.Fatalf("parseProviderFlag(%v) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.args, gotProvider, gotExplicit, gotRest, tc.wantProvider, tc.wantExplicit, tc.wantRest)
+			}
+		})
+	}
+}
+
+func newProviderTestOut() (*output.Out, *bytes.Buffer, *bytes.Buffer) {
+	var stdout, stderr bytes.Buffer
+	return &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, &stdout, &stderr
+}
+
+func TestHandleLogsProviderRoutingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit --provider aws routes fallback to AWS even when env is gcp", func(t *testing.T) {
+		t.Parallel()
+		awsCalled := false
+		gcpCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				awsCalled = true
+				return &aws.InstanceStatus{Exists: true, Region: "ap-southeast-1", InstanceID: "i-aws123", ExternalIP: "54.1.2.3"}, nil
+			},
+			GetAWSConsoleOutput: func(context.Context, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				gcpCalled = true
+				return nil, fmt.Errorf("gcp should not be called")
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, []string{"--provider", "aws"}, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(--provider aws) rc = %d, want 0", rc)
+		}
+		if !awsCalled || gcpCalled {
+			t.Fatalf("expected AWS fallback only (awsCalled=%v, gcpCalled=%v)", awsCalled, gcpCalled)
+		}
+	})
+
+	t.Run("default env fallback routes to aws when CLOUD_PROVIDER=aws", func(t *testing.T) {
+		t.Parallel()
+		awsCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				awsCalled = true
+				return &aws.InstanceStatus{Exists: true, Region: "ap-southeast-1", InstanceID: "i-aws999", ExternalIP: "54.9.9.9"}, nil
+			},
+			GetAWSConsoleOutput: func(context.Context, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				t.Fatalf("gcp should not be called when CLOUD_PROVIDER=aws")
+				return nil, nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "aws"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, nil, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(nil) with CLOUD_PROVIDER=aws rc = %d, want 0", rc)
+		}
+		if !awsCalled {
+			t.Fatalf("expected AWS fallback to be called")
+		}
+	})
+
+	t.Run("default env fallback routes to gcp when CLOUD_PROVIDER=gcp", func(t *testing.T) {
+		t.Parallel()
+		gcpCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				gcpCalled = true
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.1.2.3"}, nil
+			},
+			GetGCPSerialPortOutput: func(context.Context, *config.Env, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatalf("aws should not be called when CLOUD_PROVIDER=gcp")
+				return nil, nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp", "GCP_INSTANCE_NAME": "cloudrig-box"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, nil, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(nil) with CLOUD_PROVIDER=gcp rc = %d, want 0", rc)
+		}
+		if !gcpCalled {
+			t.Fatalf("expected GCP fallback to be called")
+		}
+	})
+
+	t.Run("invalid --provider exits with status 1 and names gcp and aws", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, stderr := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, []string{"--provider", "invalid"}, out, cliDeps{}); rc != 1 {
+			t.Fatalf("handleLogs(--provider invalid) rc = %d, want 1", rc)
+		}
+		if !strings.Contains(stderr.String(), "gcp") || !strings.Contains(stderr.String(), "aws") {
+			t.Fatalf("expected error naming gcp and aws, got: %s", stderr.String())
+		}
+	})
+}
+
+func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pair --provider aws <PIN> pairs over Tailscale and probes port 47990", func(t *testing.T) {
+		t.Parallel()
+		var pairedHost, pairedPIN string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "cloudrig-box" {
+					return "100.64.20.40"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				return host == "100.64.20.40" && port == "47990"
+			},
+			PairSunshine: func(_ context.Context, host, _, _, pin string) error {
+				pairedHost = host
+				pairedPIN = pin
+				return nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
+		out, _, _ := newProviderTestOut()
+		if rc := handlePair(context.Background(), env, []string{"--provider", "aws", "4321"}, out, deps); rc != 0 {
+			t.Fatalf("handlePair(--provider aws 4321) rc = %d, want 0", rc)
+		}
+		if pairedHost != "100.64.20.40" || pairedPIN != "4321" {
+			t.Fatalf("paired (%q, %q), want (100.64.20.40, 4321)", pairedHost, pairedPIN)
+		}
+	})
+
+	t.Run("pair without --provider falls back to env CLOUD_PROVIDER", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			envProvider string
+			envVals     map[string]string
+			wantHost    string
+		}{
+			{
+				envProvider: "aws",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "aws", "TAILSCALE_HOSTNAME": "cloudrig-aws"},
+				wantHost:    "100.64.50.70",
+			},
+			{
+				envProvider: "gcp",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "gcp", "TAILSCALE_HOSTNAME": "cloudrig-gcp"},
+				wantHost:    "100.64.50.71",
+			},
+			{
+				envProvider: "own",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "own", "OWN_HOST": "192.168.1.50"},
+				wantHost:    "192.168.1.50",
+			},
+		} {
+			t.Run(tc.envProvider, func(t *testing.T) {
+				t.Parallel()
+				var pairedHost, pairedPIN string
+				deps := cliDeps{
+					ResolveTailscaleIP: func(_ context.Context, host string) string {
+						switch host {
+						case "cloudrig-aws":
+							return "100.64.50.70"
+						case "cloudrig-gcp":
+							return "100.64.50.71"
+						default:
+							return ""
+						}
+					},
+					ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+						return host == tc.wantHost && port == "47990"
+					},
+					PairSunshine: func(_ context.Context, host, _, _, pin string) error {
+						pairedHost = host
+						pairedPIN = pin
+						return nil
+					},
+				}
+
+				env := &config.Env{Values: tc.envVals}
+				out, _, _ := newProviderTestOut()
+				if rc := handlePair(context.Background(), env, []string{"9876"}, out, deps); rc != 0 {
+					t.Fatalf("handlePair(9876) rc = %d, want 0", rc)
+				}
+				if pairedHost != tc.wantHost || pairedPIN != "9876" {
+					t.Fatalf("paired (%q, %q), want (%q, 9876)", pairedHost, pairedPIN, tc.wantHost)
+				}
+			})
+		}
+	})
+}
+
+func TestHandleAWSStorageValidation(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION": "ap-southeast-1",
+	}}
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "disk missing action", args: []string{"disk"}},
+		{name: "disk resize missing size", args: []string{"disk", "resize", "vol-0123456789abcdef0"}},
+		{name: "disk resize non-positive size", args: []string{"disk", "resize", "vol-0123456789abcdef0", "0"}},
+		{name: "disk resize invalid volume id", args: []string{"disk", "resize", "bad-vol", "200"}},
+		{name: "disk delete missing volume id", args: []string{"disk", "delete"}},
+		{name: "disk delete invalid volume id", args: []string{"disk", "delete", "bad-vol"}},
+		{name: "snapshot create missing volume id", args: []string{"snapshot", "create"}},
+		{name: "snapshot create invalid volume id", args: []string{"snapshot", "create", "bad-vol"}},
+		{name: "snapshot delete missing snapshot id", args: []string{"snapshot", "delete"}},
+		{name: "snapshot delete invalid snapshot id", args: []string{"snapshot", "delete", "bad-snap"}},
+		{name: "snapshot unknown action", args: []string{"snapshot", "unknown"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+			code := handleAWS(context.Background(), env, tc.args, out)
+			if code == 0 {
+				t.Fatalf("handleAWS(%v) returned 0, want non-zero error exit code", tc.args)
+			}
+		})
+	}
 }

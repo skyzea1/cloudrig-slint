@@ -46,6 +46,14 @@ impl Provider {
             Provider::Aws => 1,
         }
     }
+
+    pub fn from_env(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("aws") {
+            Provider::Aws
+        } else {
+            Provider::Gcp
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +101,29 @@ pub struct BoxStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct OwnStatus {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub resolved_ip: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub sunshine_ready: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub mac_configured: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct DepStatus {
     #[serde(default)]
     pub name: String,
@@ -109,15 +140,61 @@ pub struct DepStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct BootstrapStage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub index: i32,
+    #[serde(default)]
+    pub total: i32,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub overall_state: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stages: Vec<BootstrapStage>,
+    #[serde(default)]
+    pub failed_stage: String,
+    #[serde(default)]
+    pub failure_reason: String,
+    #[serde(default)]
+    pub recovery_hint: String,
     #[serde(
         default,
         alias = "lines",
         deserialize_with = "deserialize_null_default"
     )]
     pub last_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PairingStatus {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub status: String, // "paired" | "unpaired" | "unknown"
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub client_count: usize,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -129,7 +206,11 @@ pub struct SnapshotInfo {
     #[serde(default)]
     pub disk_size_gb: String,
     #[serde(default)]
+    pub storage_mb: i64,
+    #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub source_disk: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -287,6 +368,8 @@ pub struct AwsDiskInfo {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
     pub size_gb: String,
     #[serde(default)]
     pub r#type: String,
@@ -304,6 +387,8 @@ pub struct AwsDiscovery {
     pub instances: Vec<CloudVmInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disks: Vec<AwsDiskInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub snapshots: Vec<SnapshotInfo>,
     #[serde(default)]
     pub usd_to_myr: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -372,6 +457,32 @@ pub struct RegionLatency {
     pub reachable: bool,
     #[serde(default)]
     pub median_ms: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PreflightCheck {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PreflightReport {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub checks: Vec<PreflightCheck>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -507,6 +618,11 @@ pub enum BackendEvent {
         line_count: usize,
         error: Option<String>,
     },
+    TextCopied {
+        label: String,
+        ok: bool,
+        error: Option<String>,
+    },
     ConfigLoaded(BTreeMap<String, String>),
     ConfigPathLoaded(String),
     SettingsSaved {
@@ -519,13 +635,17 @@ pub enum BackendEvent {
     StatusLoaded {
         provider: Provider,
         generation: u64,
+        target_generation: u64,
         status: BoxStatus,
     },
     StatusError {
         provider: Provider,
         generation: u64,
+        target_generation: u64,
         error: String,
     },
+    OwnStatusLoaded(OwnStatus),
+    OwnStatusError(String),
     StageEvent {
         action_id: u64,
         id: String,
@@ -553,6 +673,10 @@ pub enum BackendEvent {
         error_recovery: Option<ErrorRecovery>,
     },
     DepsLoaded(Vec<DepStatus>),
+    PairingStatusLoaded {
+        generation: u64,
+        status: PairingStatus,
+    },
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
     GcpDiscovered {
@@ -585,6 +709,15 @@ pub enum BackendEvent {
     AwsSpendError(String),
     LatencyLoaded(LatencyReport),
     LatencyError(String),
+    CredentialsTested {
+        provider: Provider,
+        ok: bool,
+        message: String,
+    },
+    PreflightCompleted {
+        provider: Provider,
+        result: Result<PreflightReport, String>,
+    },
     UpdateChecked(UpdateInfo),
     UpdateProgress {
         percent: u8,
@@ -604,6 +737,14 @@ pub enum BackendEvent {
         stage: String,
     },
     LogLine(String),
+    WatchdogLimitsSynced {
+        provider: Provider,
+        generation: u64,
+        ok: bool,
+        vm_name: String,
+        vm_running: bool,
+        message: String,
+    },
     WarnEvent {
         action_id: u64,
         message: String,
@@ -621,6 +762,31 @@ pub enum BackendEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_status_deserializes_live_fields() {
+        let json = r#"{
+            "provider": "own",
+            "host": "gaming-pc.ts.net",
+            "resolved_ip": "100.88.12.34",
+            "via": "tailscale",
+            "transport": "Tailscale",
+            "reachable": true,
+            "sunshine_ready": true,
+            "status": "ONLINE",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "mac_configured": true,
+            "port": 47989
+        }"#;
+        let st: OwnStatus = serde_json::from_str(json).expect("valid OwnStatus JSON");
+        assert_eq!(st.host, "gaming-pc.ts.net");
+        assert_eq!(st.resolved_ip, "100.88.12.34");
+        assert_eq!(st.transport, "Tailscale");
+        assert!(st.reachable);
+        assert!(st.sunshine_ready);
+        assert_eq!(st.status, "ONLINE");
+        assert!(st.mac_configured);
+    }
 
     #[test]
     fn aws_preset_deserializes_ondemand_and_spot_rates() {
@@ -785,6 +951,17 @@ mod tests {
         assert_eq!(report.quotas.len(), 1);
         assert_eq!(report.quotas[0].metric, "NVIDIA_L4_GPUS");
         assert!(report.quotas[0].ok);
+    }
+
+    #[test]
+    fn provider_from_env_parses_aws_case_insensitively_and_defaults_to_gcp() {
+        assert_eq!(Provider::from_env("aws"), Provider::Aws);
+        assert_eq!(Provider::from_env("AWS"), Provider::Aws);
+        assert_eq!(Provider::from_env("  AwS  "), Provider::Aws);
+        assert_eq!(Provider::from_env("gcp"), Provider::Gcp);
+        assert_eq!(Provider::from_env("GCP"), Provider::Gcp);
+        assert_eq!(Provider::from_env(""), Provider::Gcp);
+        assert_eq!(Provider::from_env("azure"), Provider::Gcp);
     }
 
     #[test]
@@ -1304,5 +1481,72 @@ mod tests {
             ..Default::default()
         };
         assert!(preset_by_flag.effective_built_in());
+    }
+
+    #[test]
+    fn bootstrap_status_deserializes_failed_flag_and_defaults_false() {
+        let failed_raw = r#"{
+            "ready": false,
+            "failed": true,
+            "last_lines": ["Installing NVIDIA driver...", "ERROR: driver install failed"]
+        }"#;
+        let failed_status: BootstrapStatus =
+            serde_json::from_str(failed_raw).expect("failed BootstrapStatus should deserialize");
+        assert!(!failed_status.ready);
+        assert!(failed_status.failed);
+        assert_eq!(
+            failed_status.last_lines,
+            vec![
+                "Installing NVIDIA driver...",
+                "ERROR: driver install failed"
+            ]
+        );
+
+        let omitted_raw = r#"{"ready": true, "last_lines": ["__READY__"]}"#;
+        let ready_status: BootstrapStatus =
+            serde_json::from_str(omitted_raw).expect("ready BootstrapStatus should deserialize");
+        assert!(ready_status.ready);
+        assert!(!ready_status.failed);
+        assert_eq!(ready_status.last_lines, vec!["__READY__"]);
+    }
+
+    #[test]
+    fn bootstrap_status_deserializes_legacy_and_structured_json() {
+        let legacy = r#"{"host":"100.64.0.1","ready":true,"lines":["line 1","line 2"]}"#;
+        let parsed_legacy: BootstrapStatus =
+            serde_json::from_str(legacy).expect("legacy BootstrapStatus should deserialize");
+        assert!(parsed_legacy.ready);
+        assert!(!parsed_legacy.failed);
+        assert!(parsed_legacy.stages.is_empty());
+        assert_eq!(parsed_legacy.last_lines, vec!["line 1", "line 2"]);
+
+        let structured = r#"{
+            "host": "34.1.2.3",
+            "ready": false,
+            "failed": true,
+            "overall_state": "failed",
+            "source": "GCP Serial",
+            "failed_stage": "Stage 6 of 8 failed: Sunshine Streaming Server",
+            "failure_reason": "Download failed for sunshine (HTTP 503).",
+            "recovery_hint": "Check network connectivity.",
+            "stages": [
+                {"id": "tailscale", "name": "Tailscale VPN", "index": 1, "total": 8, "state": "ok", "message": "Connected"},
+                {"id": "sunshine", "name": "Sunshine Streaming Server", "index": 6, "total": 8, "state": "failed", "message": "HTTP 503"}
+            ],
+            "lines": ["[cloudrig] Bootstrap failed"]
+        }"#;
+        let parsed: BootstrapStatus = serde_json::from_str(structured)
+            .expect("structured BootstrapStatus should deserialize");
+        assert!(!parsed.ready);
+        assert!(parsed.failed);
+        assert_eq!(parsed.overall_state, "failed");
+        assert_eq!(parsed.source, "GCP Serial");
+        assert_eq!(
+            parsed.failed_stage,
+            "Stage 6 of 8 failed: Sunshine Streaming Server"
+        );
+        assert_eq!(parsed.stages.len(), 2);
+        assert_eq!(parsed.stages[1].state, "failed");
+        assert_eq!(parsed.last_lines, vec!["[cloudrig] Bootstrap failed"]);
     }
 }

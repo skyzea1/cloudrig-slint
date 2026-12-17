@@ -19,16 +19,16 @@ func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
 	if winTarget != "Administrator@100.64.0.10" {
 		t.Fatalf("windows SSH target = %q, want Administrator@100.64.0.10", winTarget)
 	}
-	if !strings.Contains(winCmd, `C:\cloudrig-ready`) || !strings.Contains(winCmd, `C:\cloudrig-bootstrap.log`) {
-		t.Fatalf("windows SSH cmd missing Windows paths: %s", winCmd)
+	if !strings.Contains(winCmd, `C:\cloudrig-failed`) || !strings.Contains(winCmd, `C:\cloudrig-ready`) || !strings.Contains(winCmd, `C:\cloudrig-bootstrap.log`) || !strings.Contains(winCmd, `[cloudrig:stage]`) {
+		t.Fatalf("windows SSH cmd missing Windows paths or stage extraction: %s", winCmd)
 	}
 
 	linTarget, linCmd := buildBootstrapLogSSHSpec("100.64.0.10", "linux")
 	if linTarget != "gamer@100.64.0.10" {
 		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
 	}
-	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "__FAILED__") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
-		t.Fatalf("linux SSH cmd missing Linux paths or __FAILED__: %s", linCmd)
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "__FAILED__") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") || !strings.Contains(linCmd, "[cloudrig:stage]") {
+		t.Fatalf("linux SSH cmd missing Linux paths, __FAILED__, or stage extraction: %s", linCmd)
 	}
 	if strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-failed") >= strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-ready") {
 		t.Fatalf("linux SSH cmd must check cloudrig-failed before cloudrig-ready: %s", linCmd)
@@ -228,15 +228,15 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	failed := filepath.Join(tmpDir, "lib-failed")
+	failedFile := filepath.Join(tmpDir, "lib-failed")
 	persistent := filepath.Join(tmpDir, "lib-ready")
 	legacy := filepath.Join(tmpDir, "run-ready")
 	logFile := filepath.Join(tmpDir, "bootstrap.log")
-	if err := os.WriteFile(logFile, []byte("[cloudrig] ok\n"), 0o600); err != nil {
+	if err := os.WriteFile(logFile, []byte("[cloudrig:stage] id=tailscale index=1 total=8 state=ok msg=Tailscale VPN connected\n[cloudrig] ok\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failed)
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failedFile)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/lib/cloudrig/cloudrig-ready", persistent)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
@@ -277,8 +277,8 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
 	}
 
-	// Failed marker takes precedence even when legacy /var/run/cloudrig-ready exists -> __FAILED__
-	if err := os.WriteFile(failed, []byte("step=sunshine-install\n"), 0o600); err != nil {
+	// Failed marker takes precedence even when legacy /var/run/cloudrig-ready exists and includes structured failure metadata
+	if err := os.WriteFile(failedFile, []byte("step=sunshine\nindex=6\ntotal=8\nexit_code=22\nerror=Download failed\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
@@ -287,6 +287,13 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "__FAILED__\n") {
 		t.Fatalf("expected __FAILED__ to take precedence over legacy ready marker, got: %q", string(out))
+	}
+	bs := parseBootstrapLogOutput("100.64.0.10", string(out))
+	if !bs.Failed || bs.Ready || bs.OverallState != "failed" {
+		t.Fatalf("expected failed status from cloudrig-failed marker, got ready=%v failed=%v overall=%q", bs.Ready, bs.Failed, bs.OverallState)
+	}
+	if bs.FailureReason != "Download failed" {
+		t.Fatalf("FailureReason = %q, want Download failed", bs.FailureReason)
 	}
 
 	// Failed marker also takes precedence when persistent ready marker exists -> __FAILED__
@@ -305,7 +312,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 func TestOpenSSH(t *testing.T) {
 	t.Parallel()
 
-	t.Run("rejects empty host without executing ssh", func(t *testing.T) {
+	t.Run("rejects empty and invalid hosts without executing ssh", func(t *testing.T) {
 		t.Parallel()
 		called := false
 		rt := streamRuntime{
@@ -314,14 +321,49 @@ func TestOpenSSH(t *testing.T) {
 				return nil
 			},
 		}
-		if err := rt.openSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+		if err := rt.openSSH(context.Background(), "", "linux"); err == nil || !strings.Contains(err.Error(), "no host IP found") {
 			t.Fatalf("expected empty host error, got %v", err)
 		}
-		if called {
-			t.Fatal("expected runInteractive not to be called for empty host")
+		for _, bad := range []string{"   ", "-oProxyCommand=calc", "100.64.0.1;whoami", "100.64.0.1 calc"} {
+			if err := rt.openSSH(context.Background(), bad, "windows"); err == nil {
+				t.Errorf("expected error for invalid host %q", bad)
+			}
 		}
-		if err := OpenSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+		if called {
+			t.Fatal("expected runInteractive not to be called for empty or invalid hosts")
+		}
+		if err := OpenSSH(context.Background(), "", "linux"); err == nil || !strings.Contains(err.Error(), "no host IP found") {
 			t.Fatalf("expected exported OpenSSH empty host error, got %v", err)
+		}
+	})
+
+	t.Run("selects ssh user by osMode", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			osMode string
+			want   string
+		}{
+			{osMode: "windows", want: "Administrator@100.64.0.25"},
+			{osMode: "Windows", want: "Administrator@100.64.0.25"},
+			{osMode: "linux", want: "gamer@100.64.0.25"},
+			{osMode: "", want: "gamer@100.64.0.25"},
+		}
+		for _, tc := range cases {
+			var gotArgs []string
+			rt := streamRuntime{
+				commandName: func(name string) string { return "ssh" },
+				runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+					gotArgs = slices.Clone(args)
+					return nil
+				},
+			}
+			if err := rt.openSSH(context.Background(), "100.64.0.25", tc.osMode); err != nil {
+				t.Fatalf("openSSH(%q) returned unexpected error: %v", tc.osMode, err)
+			}
+			wantArgs := []string{"-o", "StrictHostKeyChecking=accept-new", tc.want}
+			if !slices.Equal(gotArgs, wantArgs) {
+				t.Fatalf("openSSH(%q) args = %v, want %v", tc.osMode, gotArgs, wantArgs)
+			}
 		}
 	})
 
@@ -355,7 +397,7 @@ func TestOpenSSH(t *testing.T) {
 			},
 		}
 
-		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+		if err := rt.openSSH(context.Background(), "100.64.0.10", "linux"); err != nil {
 			t.Fatalf("openSSH returned unexpected error: %v", err)
 		}
 		if gotBin != "/mock/ssh" {
@@ -383,7 +425,7 @@ func TestOpenSSH(t *testing.T) {
 				return nil
 			},
 		}
-		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+		if err := rt.openSSH(context.Background(), "100.64.0.10", "linux"); err != nil {
 			t.Fatalf("openSSH returned unexpected error: %v", err)
 		}
 		if gotIn != os.Stdin || gotOut != os.Stdout || gotErr != os.Stderr {
@@ -400,7 +442,7 @@ func TestOpenSSH(t *testing.T) {
 				return wantErr
 			},
 		}
-		err := rt.openSSH(context.Background(), "100.64.0.10")
+		err := rt.openSSH(context.Background(), "100.64.0.10", "linux")
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("got %v, want %v", err, wantErr)
 		}
