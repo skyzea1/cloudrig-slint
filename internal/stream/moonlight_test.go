@@ -417,6 +417,51 @@ printf '\n' >> "$MOCK_ML_LOG"
 	}
 }
 
+func TestLaunchMoonlightGUIMissingBinary(t *testing.T) {
+	orig := findMoonlightFunc
+	t.Cleanup(func() { findMoonlightFunc = orig })
+	findMoonlightFunc = func() string { return "" }
+
+	err := LaunchMoonlightGUI()
+	if err == nil {
+		t.Fatal("expected error when moonlight binary is missing")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Fatalf("expected 'not found' error, got %q", err.Error())
+	}
+}
+
+func TestLaunchMoonlightGUIStartsWithoutStreamArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock used in Linux/macOS test environment")
+	}
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "gui-args.txt")
+	mockBin := filepath.Join(dir, "moonlight")
+	script := "#!/bin/sh\nprintf 'ARGC=%d\\n' \"$#\" > \"" + outPath + "\"\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock moonlight: %v", err)
+	}
+	orig := findMoonlightFunc
+	t.Cleanup(func() { findMoonlightFunc = orig })
+	findMoonlightFunc = func() string { return mockBin }
+
+	if err := LaunchMoonlightGUI(); err != nil {
+		t.Fatalf("LaunchMoonlightGUI failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(outPath); err == nil && strings.TrimSpace(string(data)) != "" {
+			if strings.TrimSpace(string(data)) != "ARGC=0" {
+				t.Fatalf("expected zero args to Moonlight GUI, got %q", strings.TrimSpace(string(data)))
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for mock Moonlight GUI script output at %s", outPath)
+}
+
 func flagValue(args []string, flag string) (string, bool) {
 	idx := slices.Index(args, flag)
 	if idx == -1 || idx+1 >= len(args) {

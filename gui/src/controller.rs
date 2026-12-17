@@ -604,6 +604,9 @@ pub struct AppController {
     checking_backend: bool,
     backend_bin_path: String,
     copying_logs: bool,
+    pairing_in_flight: bool,
+    last_action_is_pair: bool,
+    pending_pairing_recovery: Option<String>,
     action_in_flight: bool,
     cloud_synced: bool,
     cloud_syncing: bool,
@@ -697,6 +700,9 @@ impl AppController {
             checking_backend: true,
             backend_bin_path: String::new(),
             copying_logs: false,
+            pairing_in_flight: false,
+            last_action_is_pair: false,
+            pending_pairing_recovery: None,
             action_in_flight: false,
             cloud_synced: false,
             cloud_syncing: true,
@@ -1321,6 +1327,26 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_copy_tailscale_ip(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let ip = ui
+                        .global::<AppState>()
+                        .get_vm_tailscale_ip()
+                        .trim()
+                        .to_string();
+                    if ip.is_empty() {
+                        return;
+                    }
+                    let c = ctrl.borrow();
+                    let label = format!("Tailscale IP ({ip})");
+                    backend::copy_labeled_text_to_clipboard_async(c.tx.clone(), ip, label);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_pair_own_pc(move |pin| {
                 if let Some(ui) = weak.upgrade() {
                     let trimmed = pin.trim().to_string();
@@ -1351,9 +1377,34 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_open_moonlight(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.last_action_is_pair = false;
+                    c.start_action(&ui, vec!["moonlight".into()], "Open Moonlight");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_validate_own_mac(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow().validate_own_mac_input(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_dismiss_pairing_recovery(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.pending_pairing_recovery = None;
+                    ui.global::<AppState>()
+                        .set_pairing_recovery_text(SharedString::default());
                 }
             });
         }
@@ -1366,6 +1417,7 @@ impl AppController {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
                     if is_valid_pair_pin(&trimmed) {
+                        c.last_action_is_pair = true;
                         let provider = c.provider.as_str().to_string();
                         c.start_action(
                             &ui,
@@ -1373,7 +1425,8 @@ impl AppController {
                             "Moonlight PIN Pairing",
                         );
                     } else {
-                        let msg = "Enter the 4-digit PIN shown in Moonlight before clicking Pair Moonlight.";
+                        let msg =
+                            "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
                         let state = ui.global::<AppState>();
                         state.set_banner_ok(false);
                         state.set_banner_text(msg.into());
@@ -2569,6 +2622,23 @@ impl AppController {
                         self.append_ui_log("error", format!("Clipboard copy failed: {err}"));
                 }
             }
+            BackendEvent::TextCopied { label, ok, error } => {
+                let state = ui.global::<AppState>();
+                if ok {
+                    let msg = format!("Copied {label} to clipboard.");
+                    state.set_banner_ok(true);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, true, msg.clone());
+                    logs_dirty |= self.append_ui_log("ok", msg);
+                } else {
+                    let err = error.unwrap_or_else(|| "unknown clipboard error".into());
+                    let msg = format!("Failed to copy {label}: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    logs_dirty |= self.append_ui_log("error", msg);
+                }
+            }
             BackendEvent::ConfigPathLoaded(path) => {
                 self.env_path = path.clone();
                 ui.global::<AppState>().set_env_path(path.into());
@@ -2785,6 +2855,7 @@ impl AppController {
                 {
                     self.stop_bootstrap_polling(ui);
                 }
+                self.maybe_refresh_pairing_status(ui);
                 self.schedule_status_poll_timer();
             }
             BackendEvent::StatusError {
@@ -2884,6 +2955,25 @@ impl AppController {
             BackendEvent::DepsLoaded(deps) => {
                 self.deps = deps;
                 self.sync_deps_model(ui);
+            }
+            BackendEvent::PairingStatusLoaded { generation, status } => {
+                self.pairing_in_flight = false;
+                if generation != self.provider_generation {
+                    return logs_dirty;
+                }
+                let normalized = match status.status.as_str() {
+                    "paired" => "paired",
+                    "unpaired" => "unpaired",
+                    _ if status.paired => "paired",
+                    _ => "unknown",
+                };
+                let state = ui.global::<AppState>();
+                state.set_pairing_status(normalized.into());
+                state.set_pairing_client_count(status.client_count as i32);
+                if normalized == "paired" {
+                    self.pending_pairing_recovery = None;
+                    state.set_pairing_recovery_text(SharedString::default());
+                }
             }
             BackendEvent::BootstrapLoaded(bs) => {
                 self.checking_bootstrap = false;
@@ -3404,6 +3494,8 @@ impl AppController {
                 let was_dep_install = self.dep_installing;
                 self.own_waking = false;
                 let was_boot_wait = self.boot_wait_active;
+                let was_pair_action = std::mem::take(&mut self.last_action_is_pair);
+                let pairing_recovery = self.pending_pairing_recovery.take();
                 self.finish_action();
                 if self.boot_wait_active {
                     self.reset_boot_stepper(ui, false);
@@ -3414,8 +3506,15 @@ impl AppController {
                 state.set_dep_install_progress(0.0);
                 state.set_dep_install_percent(0);
                 state.set_dep_install_text(SharedString::default());
-                state.set_banner_ok(ok || cancelled);
-                state.set_banner_text(message.clone().into());
+                if let Some(recovery_msg) = pairing_recovery {
+                    state.set_pairing_recovery_text(recovery_msg.clone().into());
+                    state.set_banner_ok(false);
+                    state.set_banner_text(recovery_msg.clone().into());
+                    self.show_toast(ui, false, recovery_msg);
+                } else {
+                    state.set_banner_ok(ok || cancelled);
+                    state.set_banner_text(message.clone().into());
+                }
                 match (!ok && !cancelled).then_some(error_recovery).flatten() {
                     Some(crate::state::ErrorRecovery::SpotStockout { exhausted_zones }) => {
                         let banner_msg = self.format_stockout_message(&exhausted_zones, error_hint);
@@ -3436,8 +3535,15 @@ impl AppController {
                 }
                 if was_dep_install
                     || (ok && (message.contains("resized") || message.contains("Resize")))
+                    || (!ok && !cancelled && message.contains("Open Moonlight"))
                 {
                     self.show_toast(ui, ok, message.clone());
+                }
+                if was_pair_action && ok && !cancelled {
+                    state.set_pair_pin(SharedString::default());
+                    state.set_pairing_recovery_text(SharedString::default());
+                    self.show_toast(ui, true, "Moonlight paired with Sunshine!");
+                    self.refresh_pairing_status(true);
                 }
                 let log_prefix = if cancelled {
                     "[WARN]"
@@ -3659,6 +3765,8 @@ impl AppController {
         self.cloud_syncing = self.backend_ok;
         self.status_synced = false;
         self.discovery_synced = false;
+        self.pairing_in_flight = false;
+        self.pending_pairing_recovery = None;
         true
     }
 
@@ -3723,6 +3831,9 @@ impl AppController {
         state.set_preflight_error(SharedString::default());
         self.preflight_in_flight = false;
         self.pending_start_and_play = None;
+        state.set_pairing_status("unknown".into());
+        state.set_pairing_client_count(0);
+        state.set_pairing_recovery_text(SharedString::default());
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -4039,12 +4150,55 @@ impl AppController {
         }
     }
 
+    fn refresh_pairing_status(&mut self, force: bool) {
+        if !self.backend_ok {
+            return;
+        }
+        if self.pairing_in_flight && !force {
+            return;
+        }
+        self.pairing_in_flight = true;
+        backend::fetch_pairing_status(self.tx.clone(), self.provider_generation);
+    }
+
+    fn maybe_refresh_pairing_status(&mut self, ui: &AppWindow) {
+        let vm_running =
+            self.status.exists && self.status.state.trim().eq_ignore_ascii_case("RUNNING");
+        if vm_running && (self.status.sunshine_ready || !self.status.tailscale_ip.is_empty()) {
+            self.refresh_pairing_status(false);
+        } else {
+            self.pairing_in_flight = false;
+            let state = ui.global::<AppState>();
+            state.set_pairing_status("unknown".into());
+            state.set_pairing_client_count(0);
+        }
+    }
+
     fn apply_stage_event(&mut self, ui: &AppWindow, id: &str, step_state: &str, text: &str) {
         let state = ui.global::<AppState>();
         if !text.is_empty() {
             state.set_banner_ok(true);
             state.set_banner_text(text.into());
         }
+        if id == "pairing-required" {
+            let msg = if text.trim().is_empty() {
+                "Moonlight pairing is required before streaming. Copy the Tailscale IP, open Moonlight, and enter the 4-digit PIN.".to_string()
+            } else {
+                text.trim().to_string()
+            };
+            self.pending_pairing_recovery = Some(msg.clone());
+            state.set_pairing_recovery_text(msg.into());
+            if text.to_ascii_lowercase().contains("pairing required") {
+                state.set_pairing_status("unpaired".into());
+                state.set_pairing_client_count(0);
+            }
+            return;
+        }
+        if id == "pairing-check" && step_state.eq_ignore_ascii_case("ok") {
+            self.pending_pairing_recovery = None;
+            state.set_pairing_status("paired".into());
+            state.set_pairing_recovery_text(SharedString::default());
+
         let is_ok = step_state.eq_ignore_ascii_case("ok");
         match id {
             "own-wol" => {
@@ -4126,6 +4280,17 @@ impl AppController {
                         "Auto-polling every 3s · Moonlight will launch automatically".into(),
                     );
                 }
+            }
+            "pairing-check" => {
+                state.set_boot_step_4_state("ok".into());
+                state.set_boot_step_4_title("Checking Moonlight Pairing...".into());
+                state.set_boot_step_4_detail(if is_ok {
+                    "Paired".into()
+                } else {
+                    "Verifying Sunshine clients...".into()
+                });
+                self.status.sunshine_ready = true;
+                state.set_sunshine_ready(true);
             }
             "moonlight" => {
                 state.set_boot_step_4_state("ok".into());
@@ -13130,6 +13295,102 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
             assert_eq!(state.get_watchdog_sync_state().as_str(), "synced");
+        });
+    }
+
+    fn pairing_status_and_recovery_banner_lifecycle() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            // Unpaired status updates pill to "unpaired"
+            tx.send(BackendEvent::PairingStatusLoaded {
+                generation: ctrl.provider_generation,
+                status: crate::state::PairingStatus {
+                    host: "100.64.0.10".into(),
+                    status: "unpaired".into(),
+                    paired: false,
+                    client_count: 0,
+                    error: String::new(),
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_pairing_status().as_str(), "unpaired");
+            assert_eq!(state.get_pairing_client_count(), 0);
+
+            // Simulate active Start & Play action emitting pairing-required stage event
+            let action_id = ctrl.begin_action();
+            ctrl.boot_wait_active = true;
+            tx.send(BackendEvent::StageEvent {
+                action_id,
+                id: "pairing-required".into(),
+                state: "warn".into(),
+                text: "Moonlight pairing required for GCP VM (100.64.0.10) — VM left running."
+                    .into(),
+            })
+            .unwrap();
+            tx.send(BackendEvent::ActionFinished {
+                action_id,
+                ok: true,
+                cancelled: false,
+                message: "Start & Play completed.".into(),
+                error_hint: None,
+                error_recovery: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state
+                .get_pairing_recovery_text()
+                .as_str()
+                .contains("Moonlight pairing required"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+
+            // Paired status clears recovery banner and updates pill to "paired"
+            tx.send(BackendEvent::PairingStatusLoaded {
+                generation: ctrl.provider_generation,
+                status: crate::state::PairingStatus {
+                    host: "100.64.0.10".into(),
+                    status: "paired".into(),
+                    paired: true,
+                    client_count: 1,
+                    error: String::new(),
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_pairing_status().as_str(), "paired");
+            assert_eq!(state.get_pairing_client_count(), 1);
+            assert!(state.get_pairing_recovery_text().is_empty());
+        });
+    }
+
+    fn text_copied_event_shows_confirmation_toast() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            tx.send(BackendEvent::TextCopied {
+                label: "Tailscale IP (100.64.0.10)".into(),
+                ok: true,
+                error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_toast_visible());
+            assert!(state.get_toast_ok());
+            assert!(state
+                .get_toast_text()
+                .as_str()
+                .contains("Tailscale IP (100.64.0.10)"));
         });
     }
 }

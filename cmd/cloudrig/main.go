@@ -131,6 +131,8 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		return gcpHandler(ctx, env, subArgs, out)
 	case "pair":
 		return handlePair(ctx, env, rest, out, deps)
+	case "moonlight":
+		return handleMoonlight(out, deps)
 	case "logs", "bootstrap-log":
 		return handleLogs(ctx, env, rest, out, deps)
 	case "ssh":
@@ -168,7 +170,7 @@ var (
 
 func commandValidationScope(env *config.Env, cmd string, rest []string) (keys []string, strictCronKey, strictTZKey string, warnUnrelated bool) {
 	switch cmd {
-	case "config", "deps", "latency":
+	case "config", "deps", "latency", "moonlight":
 		return nil, "", "", false
 	case "gcp":
 		sub := "status"
@@ -463,6 +465,17 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	return handleOwnWithDeps(ctx, env, args, out, own)
 }
 
+func handleMoonlight(out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
+	out.Step("moonlight-gui", "Opening Moonlight desktop app...")
+	if err := deps.LaunchMoonlightGUI(); err != nil {
+		out.Fail(err)
+		return 1
+	}
+	out.OK("moonlight-gui", "Opened Moonlight desktop app")
+	return 0
+}
+
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
 	provider, explicitProvider, rest, err := parseProviderFlag(env, args)
@@ -474,8 +487,11 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 		provider = "own"
 	}
 	if len(rest) < 1 {
-		out.Die("usage: cloudrig pair [--provider <gcp|aws>] <4-digit-PIN>")
+		out.Die("usage: cloudrig pair [--provider <gcp|aws>] <4-digit-PIN> | status")
 		return 1
+	}
+	if rest[0] == "status" {
+		return handlePairStatus(ctx, env, provider, out, deps)
 	}
 	pin, err := stream.ValidatePairPIN(rest[0])
 	if err != nil {
@@ -551,6 +567,34 @@ func handlePair(ctx context.Context, env *config.Env, args []string, out *output
 		return 1
 	}
 	out.OK("pair", "Moonlight paired with Sunshine!")
+	return 0
+}
+
+func handlePairStatus(ctx context.Context, env *config.Env, provider string, out *output.Out, deps cliDeps) int {
+	deps = deps.withDefaults()
+	host := resolveActiveHost(ctx, env, provider, deps)
+	st, err := deps.CheckSunshinePairing(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"))
+	if err != nil {
+		st.Status = "unknown"
+		st.Paired = false
+		st.Error = err.Error()
+	}
+	if out.JSON {
+		return printJSONOrFail(out, st)
+	}
+	w := stdoutWriter(out)
+	switch st.Status {
+	case "paired":
+		fmt.Fprintf(w, "Sunshine pairing (%s): PAIRED (%d client(s))\n", st.Host, st.ClientCount)
+	case "unpaired":
+		fmt.Fprintf(w, "Sunshine pairing (%s): PAIRING NEEDED (0 clients)\n", st.Host)
+	default:
+		if st.Error != "" {
+			fmt.Fprintf(w, "Sunshine pairing: UNKNOWN (%s)\n", st.Error)
+		} else {
+			fmt.Fprintln(w, "Sunshine pairing: UNKNOWN")
+		}
+	}
 	return 0
 }
 
