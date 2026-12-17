@@ -1181,18 +1181,14 @@ func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...s
 	volumeDetachTimeout = 40 * time.Millisecond
 	volumeDetachPollInterval = 5 * time.Millisecond
 
-	terminatedVolumesMu.Lock()
-	terminatedVolumes = map[string][]string{}
-	terminatedVolumesMu.Unlock()
+	resetTerminatedState()
 
 	t.Cleanup(func() {
 		runAWSFunc = origFn
 		startWaitInterval = origStartPoll
 		volumeDetachTimeout = origTimeout
 		volumeDetachPollInterval = origPoll
-		terminatedVolumesMu.Lock()
-		terminatedVolumes = map[string][]string{}
-		terminatedVolumesMu.Unlock()
+		resetTerminatedState()
 	})
 }
 
@@ -3636,4 +3632,109 @@ func TestSubprocessLatencyMultiPollAndRepeatedErrorStatus(t *testing.T) {
 			t.Fatalf("expected negative-cached GetStatus (%v) to be faster than uncached (%v)", afterElapsed, beforeElapsed)
 		}
 	})
+}
+
+func TestDeleteInstanceByIDDeletesScheduleAndScopedVolumesOnly(t *testing.T) {
+	const (
+		targetInstID       = "i-0123456789abcdef9"
+		targetInstName     = "cloudrig-secondary"
+		targetAttachedVol  = "vol-0000000000000011"
+		targetGamesVol     = "vol-0000000000000012"
+		siblingGamesVol    = "vol-0000000000000099"
+		expectedSchedName  = "cloudrig-secondary-daily-stop"
+		expectedGamesTagNm = "cloudrig-secondary-games"
+	)
+
+	var (
+		deletedSchedules []string
+		deletedVols      []string
+		capturedFilters  []ec2Filter
+	)
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "` + targetInstID + `",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "` + targetInstName + `"}],
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "` + targetAttachedVol + `"}}]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			name, ok := findArgValue(args, "--name")
+			if !ok {
+				t.Fatalf("missing --name in scheduler delete-schedule: %v", args)
+			}
+			deletedSchedules = append(deletedSchedules, name)
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			volID, _ := findArgValue(args, "--volume-ids")
+			return []byte(`{"Volumes":[{"VolumeId":"` + volID + `","State":"available"}]}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters in describe-volumes: %v", args)
+			}
+			if err := json.Unmarshal([]byte(rawFilters), &capturedFilters); err != nil {
+				t.Fatalf("unmarshal filters: %v", err)
+			}
+			// Simulate AWS EC2 filtering by tag:Name; sibling volume would be returned if filter were missing!
+			hasNameFilter := false
+			for _, f := range capturedFilters {
+				if f.Name == "tag:Name" && slices.Equal(f.Values, []string{expectedGamesTagNm}) {
+					hasNameFilter = true
+				}
+			}
+			if hasNameFilter {
+				return []byte(`{"Volumes":[{"VolumeId":"` + targetGamesVol + `"}]}`), nil
+			}
+			return []byte(`{"Volumes":[{"VolumeId":"` + targetGamesVol + `"},{"VolumeId":"` + siblingGamesVol + `"}]}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "delete-volume":
+			volID, _ := findArgValue(args, "--volume-id")
+			deletedVols = append(deletedVols, volID)
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", targetInstID, false); err != nil {
+		t.Fatalf("DeleteInstanceByID() error: %v", err)
+	}
+	if !slices.Equal(deletedSchedules, []string{expectedSchedName}) {
+		t.Fatalf("deleted schedules = %v, want [%s]", deletedSchedules, expectedSchedName)
+	}
+
+	// Default env points to a DIFFERENT primary VM name ("cloudrig-box").
+	env := testAWSEnv(map[string]string{"AWS_INSTANCE_NAME": "cloudrig-box"})
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted count = %d, want 2 (deletedVols=%v)", n, deletedVols)
+	}
+	if slices.Contains(deletedVols, siblingGamesVol) {
+		t.Fatalf("sibling volume %s must NOT be deleted! deletedVols=%v", siblingGamesVol, deletedVols)
+	}
+	wantDeleted := []string{targetAttachedVol, targetGamesVol}
+	if !slices.Equal(deletedVols, wantDeleted) {
+		t.Fatalf("deletedVols = %v, want %v", deletedVols, wantDeleted)
+	}
+	hasNameFilter := false
+	for _, f := range capturedFilters {
+		if f.Name == "tag:Name" && slices.Equal(f.Values, []string{expectedGamesTagNm}) {
+			hasNameFilter = true
+		}
+	}
+	if !hasNameFilter {
+		t.Fatalf("expected tag:Name=%s filter in describe-volumes, got %+v", expectedGamesTagNm, capturedFilters)
+	}
 }

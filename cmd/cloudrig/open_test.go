@@ -638,7 +638,7 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			env,
 			out,
 			"GCP VM cloudrig",
-			"34.1.2.3",
+			streamingTarget{IsDefault: true, ExternalIP: "34.1.2.3"},
 			true,
 			nil,
 			func(ctx context.Context) error {
@@ -684,7 +684,7 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			env,
 			out,
 			"AWS EC2 VM",
-			"54.1.2.3",
+			streamingTarget{IsDefault: true, ExternalIP: "54.1.2.3"},
 			false,
 			nil,
 			func(ctx context.Context) error {
@@ -701,6 +701,119 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 		}
 		if stopCalled {
 			t.Fatal("expected StopVM not to be called when GAME_AUTO_STOP_ON_EXIT=0")
+		}
+	})
+}
+
+func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T) {
+	t.Parallel()
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "default-primary-ts",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+
+	t.Run("secondary VM falls back to ExternalIP when VM name is not on Tailscale", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "default-primary-ts" {
+					t.Fatalf("openWithMoonlight must NEVER resolve default TAILSCALE_HOSTNAME %q for secondary VM", host)
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "34.124.99.88"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "GCP VM secondary-vm", streamingTarget{
+			IsDefault:  false,
+			VMName:     "secondary-vm",
+			ExternalIP: "34.124.99.88",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "34.124.99.88" {
+			t.Fatalf("launchedTarget = %q, want 34.124.99.88", launchedTarget)
+		}
+	})
+
+	t.Run("secondary VM uses its own Tailscale name when resolvable", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "default-primary-ts" {
+					t.Fatalf("openWithMoonlight must NEVER resolve default TAILSCALE_HOSTNAME %q for secondary VM", host)
+				}
+				if host == "secondary-vm" {
+					return "100.64.0.77"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "100.64.0.77"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "GCP VM secondary-vm", streamingTarget{
+			IsDefault:  false,
+			VMName:     "secondary-vm",
+			ExternalIP: "34.124.99.88",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "100.64.0.77" {
+			t.Fatalf("launchedTarget = %q, want 100.64.0.77", launchedTarget)
+		}
+	})
+
+	t.Run("secondary VM honors explicit --tailscale-host override", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "override-sec-ts" {
+					return "100.64.0.88"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "100.64.0.88"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "AWS EC2 VM sec", streamingTarget{
+			IsDefault:     false,
+			VMName:        "secondary-vm",
+			TailscaleHost: "override-sec-ts",
+			ExternalIP:    "54.200.1.2",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "100.64.0.88" {
+			t.Fatalf("launchedTarget = %q, want 100.64.0.88", launchedTarget)
 		}
 	})
 }

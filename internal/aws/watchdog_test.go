@@ -308,3 +308,38 @@ func TestEnsureDailyStopScheduleCancelsSiblingsOnError(t *testing.T) {
 		t.Fatalf("expected both iam get-role and scheduler get-schedule to observe cancellation, got %d", canceledCalls)
 	}
 }
+
+func TestDeleteDailyStopScheduleByName(t *testing.T) {
+	origRun := runAWSFunc
+	t.Cleanup(func() { runAWSFunc = origRun })
+
+	var calls []string
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, region+":"+strings.Join(args, " "))
+		if strings.Contains(strings.Join(args, " "), "missing-vm-daily-stop") {
+			return nil, fmt.Errorf("ResourceNotFoundException: Schedule does not exist")
+		}
+		return []byte(`{}`), nil
+	}
+
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "secondary-rig"); err != nil {
+		t.Fatalf("DeleteDailyStopScheduleByName() error: %v", err)
+	}
+	if len(calls) != 1 || calls[0] != "ap-southeast-1:scheduler delete-schedule --name cloudrig-secondary-rig-daily-stop" {
+		t.Fatalf("unexpected calls: %v", calls)
+	}
+
+	// Missing schedule is ignored.
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "missing-vm"); err != nil {
+		t.Fatalf("expected missing schedule to be ignored, got: %v", err)
+	}
+
+	// Empty instance name is a no-op without calling AWS CLI.
+	callsBefore := len(calls)
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "   "); err != nil {
+		t.Fatalf("expected empty instance name to be no-op, got: %v", err)
+	}
+	if len(calls) != callsBefore {
+		t.Fatalf("expected no AWS CLI call for empty instance name, got %v", calls[callsBefore:])
+	}
+}

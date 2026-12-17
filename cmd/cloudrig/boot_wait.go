@@ -27,6 +27,7 @@ type vmStatusSnapshot struct {
 	ExternalIP string
 	VMLabel    string
 	Zone       string
+	VMName     string
 }
 
 type bootWaitConfig struct {
@@ -41,6 +42,26 @@ type bootWaitConfig struct {
 	RefreshIP               func(ctx context.Context) (string, error)
 	ProbeTCPCtx             func(ctx context.Context, host, port string, timeout time.Duration) bool
 	Now                     func() time.Time
+}
+
+type streamingTarget struct {
+	IsDefault     bool
+	VMName        string
+	TailscaleHost string
+	ExternalIP    string
+}
+
+func resolveStreamingTailscaleConfig(env *config.Env, target streamingTarget) (tsHost string, tsKey string) {
+	tsKey = strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+	if explicit := strings.TrimSpace(target.TailscaleHost); explicit != "" {
+		return explicit, tsKey
+	}
+	if target.IsDefault {
+		return strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), tsKey
+	}
+	// Secondary VM without explicit --tailscale-host: never use .env TAILSCALE_HOSTNAME.
+	// Try the target VM's own name if resolvable on Tailscale, otherwise fall back to ExternalIP.
+	return strings.TrimSpace(target.VMName), ""
 }
 
 func defaultBootWaitConfig(env *config.Env, deps cliDeps) bootWaitConfig {
@@ -333,20 +354,20 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func populateStreamingReadiness(ctx context.Context, env *config.Env, externalIP string, deps cliDeps) (tailscaleIP string, sunshineReady bool) {
+func populateStreamingReadiness(ctx context.Context, env *config.Env, target streamingTarget, deps cliDeps) (tailscaleIP string, sunshineReady bool) {
 	deps = deps.withDefaults()
-	tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+	tsHost, _ := resolveStreamingTailscaleConfig(env, target)
 	if tsHost != "" {
 		tsCtx, cancel := context.WithTimeout(ctx, defaultStatusTailscaleBudget)
 		tailscaleIP = strings.TrimSpace(deps.ResolveTailscaleIP(tsCtx, tsHost))
 		cancel()
 	}
-	target := tailscaleIP
-	if target == "" {
-		target = strings.TrimSpace(externalIP)
+	probeHost := tailscaleIP
+	if probeHost == "" {
+		probeHost = strings.TrimSpace(target.ExternalIP)
 	}
-	if target != "" {
-		sunshineReady = deps.ProbeTCP(ctx, target, "47989", defaultStatusTCPProbeBudget)
+	if probeHost != "" {
+		sunshineReady = deps.ProbeTCP(ctx, probeHost, "47989", defaultStatusTCPProbeBudget)
 	}
 	return tailscaleIP, sunshineReady
 }

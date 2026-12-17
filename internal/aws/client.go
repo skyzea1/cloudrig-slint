@@ -204,16 +204,28 @@ var (
 	volumeDetachPollInterval = 2 * time.Second
 	rollbackCleanupTimeout   = 90 * time.Second
 
-	terminatedVolumesMu sync.Mutex
-	terminatedVolumes   = map[string][]string{}
+	terminatedVolumesMu       sync.Mutex
+	terminatedVolumes         = map[string][]string{}
+	terminatedInstanceNames   = map[string]string{}
+	terminatedInstanceTracked = map[string]bool{}
 )
 
-func recordTerminatedVolumes(region string, volumeIDs []string) {
+func resetTerminatedState() {
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	terminatedVolumes = map[string][]string{}
+	terminatedInstanceNames = map[string]string{}
+	terminatedInstanceTracked = map[string]bool{}
+}
+
+func recordTerminatedInstance(region, instanceName string, volumeIDs []string) {
+	terminatedVolumesMu.Lock()
+	defer terminatedVolumesMu.Unlock()
+	terminatedInstanceNames[region] = strings.TrimSpace(instanceName)
+	terminatedInstanceTracked[region] = true
 	if len(volumeIDs) == 0 {
 		return
 	}
-	terminatedVolumesMu.Lock()
-	defer terminatedVolumesMu.Unlock()
 	existing := terminatedVolumes[region]
 	seen := make(map[string]struct{}, len(existing)+len(volumeIDs))
 	for _, id := range existing {
@@ -233,12 +245,16 @@ func recordTerminatedVolumes(region string, volumeIDs []string) {
 	terminatedVolumes[region] = existing
 }
 
-func consumeTerminatedVolumes(region string) []string {
+func consumeTerminatedInstance(region string) (instanceName string, tracked bool, volumeIDs []string) {
 	terminatedVolumesMu.Lock()
 	defer terminatedVolumesMu.Unlock()
-	vols := terminatedVolumes[region]
+	volumeIDs = terminatedVolumes[region]
+	instanceName = terminatedInstanceNames[region]
+	tracked = terminatedInstanceTracked[region]
 	delete(terminatedVolumes, region)
-	return vols
+	delete(terminatedInstanceNames, region)
+	delete(terminatedInstanceTracked, region)
+	return instanceName, tracked, volumeIDs
 }
 
 // FindAWSCLI prefers the official AWS CLI v2 native Windows binary over broken
@@ -1404,7 +1420,11 @@ func terminateInstanceStatus(ctx context.Context, region string, st *InstanceSta
 	if _, err := runAWS(ctx, region, "ec2", "terminate-instances", "--instance-ids", st.InstanceID); err != nil {
 		return err
 	}
-	recordTerminatedVolumes(region, st.VolumeIDs)
+	trackedName := strings.TrimSpace(st.Name)
+	if trackedName == strings.TrimSpace(st.InstanceID) {
+		trackedName = ""
+	}
+	recordTerminatedInstance(region, trackedName, st.VolumeIDs)
 	return nil
 }
 
@@ -1433,6 +1453,9 @@ func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) e
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(st.Name) == "" {
+		st.Name = strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	}
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	if err := terminateInstanceStatus(ctx, region, st); err != nil {
 		return err
@@ -1456,7 +1479,7 @@ func DeleteInstance(ctx context.Context, env *config.Env, waitTerminated bool) e
 }
 
 // DeleteInstanceByID cancels any persistent Spot request before terminating a specific EC2 instance by ID,
-// optionally waiting for `aws ec2 wait instance-terminated` before returning.
+// optionally waiting for `aws ec2 wait instance-terminated` and deleting its EventBridge daily stop schedule.
 func DeleteInstanceByID(ctx context.Context, region, instanceID string, waitTerminated bool) error {
 	region = strings.TrimSpace(region)
 	instanceID = strings.TrimSpace(instanceID)
@@ -1473,7 +1496,13 @@ func DeleteInstanceByID(ctx context.Context, region, instanceID string, waitTerm
 	if !st.Exists {
 		return fmt.Errorf("no AWS instance %q found in %s", instanceID, region)
 	}
-	return deleteInstanceStatus(ctx, region, st, waitTerminated)
+	if err := deleteInstanceStatus(ctx, region, st, waitTerminated); err != nil {
+		return err
+	}
+	if name := strings.TrimSpace(st.Name); name != "" && name != st.InstanceID {
+		return DeleteDailyStopScheduleByName(ctx, region, name)
+	}
+	return nil
 }
 func isVolumeNotFoundErr(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "InvalidVolume.NotFound")
@@ -1565,16 +1594,15 @@ func waitForDetachedVolumes(ctx context.Context, region string, volumeIDs []stri
 	return ready, errs
 }
 
-// DeleteRelatedVolumes deletes unattached (available) CloudRig-managed EBS volumes
-// in the region as well as any detached volumes recorded from terminated instances.
-func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
-	region := strings.TrimSpace(env.Get("AWS_REGION"))
+// DeleteInstanceVolumes deletes EBS volumes belonging to a specific CloudRig
+// instance: any explicitly provided/attached volume IDs (waiting for them to
+// detach) plus an available CloudRig-managed volume matching
+// cloudutil.GamesStorageName(instanceName) with tag ManagedBy=cloudrig-slint.
+func DeleteInstanceVolumes(ctx context.Context, region, instanceName string, volumeIDs ...string) (int, error) {
+	region = strings.TrimSpace(region)
 	if err := ValidateRegion(region); err != nil {
 		return 0, err
 	}
-
-	recorded := consumeTerminatedVolumes(region)
-	recorded = append(recorded, extraVolumeIDs...)
 
 	var errs []error
 	toDelete := make([]string, 0)
@@ -1591,36 +1619,41 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs .
 		toDelete = append(toDelete, id)
 	}
 
-	if len(recorded) > 0 {
-		ready, waitErrs := waitForDetachedVolumes(ctx, region, recorded)
+	if len(volumeIDs) > 0 {
+		ready, waitErrs := waitForDetachedVolumes(ctx, region, volumeIDs)
 		for _, id := range ready {
 			addVolume(id)
 		}
 		errs = append(errs, waitErrs...)
 	}
 
-	filtersJSON, err := json.Marshal([]ec2Filter{
-		{Name: "status", Values: []string{"available"}},
-		{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
-	})
-	if err != nil {
-		errs = append(errs, fmt.Errorf("encode volume filters: %w", err))
-	} else {
-		raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
-			"--filters", string(filtersJSON))
+	instanceName = strings.TrimSpace(instanceName)
+	if instanceName != "" {
+		gamesVolName := cloudutil.GamesStorageName(instanceName)
+		filtersJSON, err := json.Marshal([]ec2Filter{
+			{Name: "status", Values: []string{"available"}},
+			{Name: "tag:ManagedBy", Values: []string{"cloudrig-slint"}},
+			{Name: "tag:Name", Values: []string{gamesVolName}},
+		})
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, fmt.Errorf("encode volume filters: %w", err))
 		} else {
-			var resp struct {
-				Volumes []struct {
-					VolumeId string `json:"VolumeId"`
-				} `json:"Volumes"`
-			}
-			if err := json.Unmarshal(raw, &resp); err != nil {
+			raw, err := runAWS(ctx, region, "ec2", "describe-volumes",
+				"--filters", string(filtersJSON))
+			if err != nil {
 				errs = append(errs, err)
 			} else {
-				for _, v := range resp.Volumes {
-					addVolume(v.VolumeId)
+				var resp struct {
+					Volumes []struct {
+						VolumeId string `json:"VolumeId"`
+					} `json:"Volumes"`
+				}
+				if err := json.Unmarshal(raw, &resp); err != nil {
+					errs = append(errs, err)
+				} else {
+					for _, v := range resp.Volumes {
+						addVolume(v.VolumeId)
+					}
 				}
 			}
 		}
@@ -1638,4 +1671,21 @@ func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs .
 		deleted++
 	}
 	return deleted, errors.Join(errs...)
+}
+
+// DeleteRelatedVolumes deletes EBS volumes scoped to the recently terminated
+// CloudRig instance (or the default configured instance when no instance was
+// recently terminated in this process).
+func DeleteRelatedVolumes(ctx context.Context, env *config.Env, extraVolumeIDs ...string) (int, error) {
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	if err := ValidateRegion(region); err != nil {
+		return 0, err
+	}
+
+	instanceName, tracked, recorded := consumeTerminatedInstance(region)
+	if !tracked {
+		instanceName = strings.TrimSpace(env.Get("AWS_INSTANCE_NAME"))
+	}
+	volumeIDs := append(recorded, extraVolumeIDs...)
+	return DeleteInstanceVolumes(ctx, region, instanceName, volumeIDs...)
 }
