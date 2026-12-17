@@ -75,6 +75,45 @@ func TestClassifyBillingSKU(t *testing.T) {
 		{name: "unrelated family", desc: "e2 instance core running in americas", resGroup: "CPU", want: ""},
 		{name: "no core or ram", desc: "g2 instance storage running in americas", resGroup: "Storage", want: ""},
 		{name: "unknown gpu model", desc: "nvidia unknown gpu running in americas", resGroup: "GPU", want: ""},
+
+		// Mixed-case descriptions (inline ASCII folding without heap allocations)
+		{name: "mixed case rtx pro 6000 space", desc: "NVIDIA RTX PRO 6000 GPU running in Americas", resGroup: "GPU", want: "nvidia-rtx-pro-6000"},
+		{name: "mixed case rtx pro 6000 dash", desc: "Preemptible RTX-Pro-6000 running in Europe", resGroup: "gpu", want: "nvidia-rtx-pro-6000"},
+		{name: "mixed case nvidia l4", desc: "Spot Preemptible NVIDIA L4 GPU running in Americas", resGroup: "GPU", want: "nvidia-l4"},
+		{name: "mixed case tesla v100 via nvidia marker", desc: "NVIDIA Tesla V100 running in US", resGroup: "", want: "nvidia-tesla-v100"},
+		{name: "mixed case a100 80gb", desc: "NVIDIA A100 80GB GPU running in US", resGroup: "GPU", want: "nvidia-a100-80gb"},
+		{name: "mixed case h100 mega", desc: "NVIDIA H100 MEGA 80GB GPU", resGroup: "GPU", want: "nvidia-h100-mega-80gb"},
+		{name: "mixed case h100 80gb", desc: "NVIDIA H100 80GB GPU", resGroup: "GPU", want: "nvidia-h100-80gb"},
+		{name: "mixed case h200", desc: "NVIDIA H200 141GB GPU", resGroup: "GPU", want: "nvidia-h200-141gb"},
+		{name: "mixed case b200", desc: "NVIDIA B200 GPU", resGroup: "GPU", want: "nvidia-b200"},
+		{name: "mixed case g4 cpu", desc: "G4 Instance Core running in Americas", resGroup: "CPU", want: "g4_cpu"},
+		{name: "mixed case n1 ram", desc: "N1 Predefined Instance Ram running in Americas", resGroup: "N1Standard", want: "n1_ram"},
+
+		// Boundary indices & short descriptions
+		{name: "empty description", desc: "", resGroup: "GPU", want: ""},
+		{name: "short 2-byte description", desc: "g4", resGroup: "GPU", want: ""},
+		{name: "short 3-byte gpu only", desc: "GPU", resGroup: "GPU", want: ""},
+		{name: "exact 4-byte gpu model a100", desc: "A100", resGroup: "GPU", want: "nvidia-tesla-a100"},
+		{name: "exact 4-byte gpu model b200", desc: "B200", resGroup: "gpu", want: "nvidia-b200"},
+		{name: "exact 4-byte gpu model h200", desc: "H200", resGroup: "Gpu", want: "nvidia-h200-141gb"},
+		{name: "exact 8-byte tesla t4", desc: "Tesla T4", resGroup: "GPU", want: "nvidia-tesla-t4"},
+		{name: "exact 9-byte nvidia l4", desc: "NVIDIA L4", resGroup: "", want: "nvidia-l4"},
+		{name: "exact 12-byte rtx pro 6000", desc: "RTX PRO 6000", resGroup: "GPU", want: "nvidia-rtx-pro-6000"},
+		{name: "exact boundary family at end and ram at start", desc: "RAM G4 ", resGroup: "RAM", want: "g4_ram"},
+		{name: "exact boundary core at end", desc: "A2-CORE", resGroup: "CPU", want: "a2_cpu"},
+		{name: "exact boundary vcpu at end", desc: "N1-VCPU", resGroup: "CPU", want: "n1_cpu"},
+
+		// GPU false triggers falling through to CPU/RAM classification
+		{name: "gpu false trigger a4-highgpu cpu", desc: "A4-HighGPU vCPU running in US", resGroup: "CPU", want: "a4_cpu"},
+		{name: "gpu false trigger a4-highgpu ram", desc: "Spot Preemptible A4-HighGPU RAM running in US", resGroup: "RAM", want: "a4_ram"},
+		{name: "gpu false trigger a3-highgpu ram", desc: "A3-HighGPU Instance Ram running in Europe", resGroup: "RAM", want: "a3_ram"},
+		{name: "gpu false trigger with GPU resGroup falls through to cpu", desc: "G2 Instance Core running in Asia", resGroup: "GPU", want: "g2_cpu"},
+
+		// GPU precedence & overlapping prefix edge cases
+		{name: "gpu wins over cpu and ram", desc: "G2 Instance Core RAM with NVIDIA L4 GPU", resGroup: "Compute", want: "nvidia-l4"},
+		{name: "overlapping tesla prefix", desc: "NVIDIA Tesla Tesla T4 GPU", resGroup: "GPU", want: "nvidia-tesla-t4"},
+		{name: "h100 without qualifier falls through to h200", desc: "NVIDIA H100 and H200 GPU", resGroup: "GPU", want: "nvidia-h200-141gb"},
+		{name: "rtx mixed separator does not match", desc: "RTX PRO-6000 GPU", resGroup: "GPU", want: ""},
 	}
 
 	for _, tc := range tests {
@@ -89,8 +128,10 @@ func TestClassifyBillingSKU(t *testing.T) {
 func TestClassifyBillingSKUZeroAllocs(t *testing.T) {
 	inputs := [][2]string{
 		{"nvidia l4 gpu running in asia", "GPU"},
+		{"Spot Preemptible NVIDIA L4 GPU running in Americas", "GPU"},
 		{"spot preemptible g2 instance core running in asia", "CPU"},
-		{"n1 predefined instance ram running in americas", "N1Standard"},
+		{"A4-HighGPU vCPU running in US", "CPU"},
+		{"N1 Predefined Instance Ram running in Americas", "N1Standard"},
 		{"e2 instance core running in americas", "CPU"},
 		{"storage pd capacity", "Storage"},
 	}
@@ -203,7 +244,8 @@ func TestFetchRegionBillingRatesResourceFamilyFiltering(t *testing.T) {
 					}}},
 				},
 			},
-			// Excluded modifier (workstation) must be skipped even for Compute.
+			// Excluded modifier (workstation) must be skipped even for Compute,
+			// and its tieredRates must not need to be parsed.
 			{
 				"description":    "NVIDIA L4 Virtual Workstation GPU",
 				"serviceRegions": []string{region},
@@ -215,6 +257,64 @@ func TestFetchRegionBillingRatesResourceFamilyFiltering(t *testing.T) {
 				"pricingInfo": []map[string]any{
 					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
 						{"unitPrice": map[string]any{"units": "0", "nanos": 50000000}},
+					}}},
+				},
+			},
+			// Excluded modifiers in mixed case with lower prices must still be skipped before price parsing.
+			{
+				"description":    "G2 Instance Core Sole Tenancy running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "CPU",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "not-a-float", "nanos": 1000000}},
+					}}},
+				},
+			},
+			{
+				"description":    "NVIDIA L4 GPU DWS Calendar Reservation running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "GPU",
+					"usageType":      "Preemptible",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 10000000}},
+					}}},
+				},
+			},
+			{
+				"description":    "N1 Custom Extended Instance Ram Commitment running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "RAM",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "0", "nanos": 100000}},
+					}}},
+				},
+			},
+			// Unclassified Compute SKU with malformed units must be skipped before price parsing.
+			{
+				"description":    "E2 Instance Core running in Americas",
+				"serviceRegions": []string{region},
+				"category": map[string]string{
+					"resourceFamily": "Compute",
+					"resourceGroup":  "CPU",
+					"usageType":      "OnDemand",
+				},
+				"pricingInfo": []map[string]any{
+					{"pricingExpression": map[string]any{"tieredRates": []map[string]any{
+						{"unitPrice": map[string]any{"units": "malformed", "nanos": 1000000}},
 					}}},
 				},
 			},
