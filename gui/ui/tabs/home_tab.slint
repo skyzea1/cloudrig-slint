@@ -727,7 +727,13 @@ export component HomeTab inherits VerticalLayout {
                         enabled: !AppState.vm-action-busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-sync-busy && (AppState.vm-missing || !AppState.vm-running);
                         loading: AppState.vm-action-busy && (AppState.active-action-kind == "create-vm" || AppState.active-action-kind == "start-vm");
                         loading-text: AppState.vm-missing ? "Creating..." : "Starting...";
-                        clicked => { AppLogic.create-box(); }
+                        clicked => {
+                            if (AppState.vm-missing) {
+                                AppLogic.create-box();
+                            } else {
+                                AppLogic.start-box();
+                            }
+                        }
                     }
                 }
 

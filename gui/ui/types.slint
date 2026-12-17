@@ -437,6 +437,7 @@ export global AppLogic {
     callback cancel-wait();
     callback stop-box();
     callback create-box();
+    callback start-box();
     callback confirm-destroy-box(bool);
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
@@ -470,11 +471,13 @@ export global AppLogic {
     callback select-gpu-preset(string, string);
     callback select-vm-os-mode(int);
     callback select-disk-type(int);
+    callback edit-disk-size();
     callback toggle-spot(bool);
     callback select-gcp-network-tier(int);
     callback save-machine-settings();
     callback save-all-settings();
     callback save-and-create-box();
+    callback save-and-start-box();
 
     // Safety actions
     callback toggle-auto-stop(bool);

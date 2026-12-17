@@ -148,6 +148,36 @@ pub fn disk_display_label(provider: Provider, index: i32) -> &'static str {
     opt.display_label
 }
 
+pub fn disk_rate_and_display_for_type(provider: Provider, raw_type: &str) -> (f64, String) {
+    let trimmed = raw_type.trim();
+    let options = match provider {
+        Provider::Gcp => GCP_DISK_TYPES,
+        Provider::Aws => AWS_DISK_TYPES,
+    };
+    if let Some(opt) = options
+        .iter()
+        .find(|opt| opt.env_value.eq_ignore_ascii_case(trimmed))
+    {
+        return (opt.rate_usd, opt.display_label.to_string());
+    }
+    match (provider, trimmed.to_ascii_lowercase().as_str()) {
+        (Provider::Gcp, "pd-extreme") => (0.125, "Extreme SSD".to_string()),
+        (Provider::Gcp, "hyperdisk-balanced") => (0.08, "Hyperdisk Balanced".to_string()),
+        (Provider::Aws, "io1") => (0.125, "High-Speed IOPS SSD".to_string()),
+        (Provider::Aws, "st1") => (0.045, "Throughput HDD".to_string()),
+        (Provider::Aws, "sc1") => (0.015, "Cold HDD".to_string()),
+        _ => {
+            let fallback = &options[0];
+            let label = if trimmed.is_empty() {
+                fallback.display_label.to_string()
+            } else {
+                trimmed.to_string()
+            };
+            (fallback.rate_usd, label)
+        }
+    }
+}
+
 pub fn vm_os_mode_to_env(index: i32) -> &'static str {
     str_option(VM_OS_MODES, index)
 }
