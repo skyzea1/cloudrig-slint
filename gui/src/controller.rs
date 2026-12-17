@@ -2026,20 +2026,11 @@ impl AppController {
 
         {
             let weak = ui.as_weak();
-            let ctrl = Rc::clone(ctrl_rc);
             logic.on_toggle_auto_stop(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let val = if enabled { "1" } else { "0" };
-                    c.config.insert("GAME_AUTO_STOP_ON_EXIT".into(), val.into());
-                    ui.global::<AppState>().set_auto_stop_on_exit(enabled);
-                    c.save_entries(
-                        &ui,
-                        "safety",
-                        "Auto-Stop setting",
-                        vec![("GAME_AUTO_STOP_ON_EXIT".into(), val.into())],
-                        false,
-                    );
+                    let state = ui.global::<AppState>();
+                    state.set_auto_stop_on_exit(enabled);
+                    state.set_safety_dirty(true);
                 }
             });
         }
@@ -2475,18 +2466,11 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let state = ui.global::<AppState>();
                     state.set_game_res_index(idx);
+                    state.set_streaming_dirty(true);
                     if let Some(val) = Self::res_preset_from_index(idx) {
                         state.set_game_res(val.into());
-                        c.config.insert("GAME_RES".into(), val.into());
                         c.push_ui_log(&ui, "ui", format!("Resolution preset selected: {val}"));
                         c.sync_vm_specs(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Resolution",
-                            vec![("GAME_RES".into(), val.into())],
-                            false,
-                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Resolution set to Custom");
                         c.sync_vm_specs(&ui);
@@ -2503,9 +2487,9 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let state = ui.global::<AppState>();
                     state.set_game_fps_index(idx);
+                    state.set_streaming_dirty(true);
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
-                        c.config.insert("GAME_FPS".into(), val.into());
                         let log_label = if val.eq_ignore_ascii_case("auto") {
                             "Frame rate preset selected: Auto (Match Client)".to_string()
                         } else {
@@ -2513,13 +2497,6 @@ impl AppController {
                         };
                         c.push_ui_log(&ui, "ui", log_label);
                         c.sync_vm_specs(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Frame Rate",
-                            vec![("GAME_FPS".into(), val.into())],
-                            false,
-                        );
                     } else {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
                         c.sync_vm_specs(&ui);
@@ -2560,9 +2537,9 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     let state = ui.global::<AppState>();
                     state.set_game_bitrate_index(idx);
+                    state.set_streaming_dirty(true);
                     if let Some(val) = Self::bitrate_preset_from_index(idx) {
                         state.set_game_bitrate_kbps(val.into());
-                        c.config.insert("GAME_BITRATE_KBPS".into(), val.into());
                         let mbps: f64 = val.parse::<f64>().unwrap_or(20000.0) / 1000.0;
                         state.set_game_bitrate_mbps_label(format!("{mbps:.1} Mbps").into());
                         c.push_ui_log(
@@ -2572,13 +2549,6 @@ impl AppController {
                         );
                         c.sync_vm_specs(&ui);
                         c.sync_cost_estimator(&ui);
-                        c.save_entries(
-                            &ui,
-                            "streaming",
-                            "Stream Bitrate",
-                            vec![("GAME_BITRATE_KBPS".into(), val.into())],
-                            false,
-                        );
                     } else {
                         let kbps: f64 = state
                             .get_game_bitrate_kbps()
@@ -2999,8 +2969,10 @@ impl AppController {
                     ui,
                     format!("{} [CONFIG] {detail}", if ok { "[OK]" } else { "[ERROR]" }),
                 );
-                let had_pending_nav =
-                    ok && self.saving_config_count == 0 && self.pending_nav.is_some();
+                let had_pending_nav = ok
+                    && section == "all"
+                    && self.saving_config_count == 0
+                    && self.pending_nav.is_some();
                 if had_pending_nav {
                     self.execute_pending_nav(ui);
                 }
@@ -6053,6 +6025,7 @@ impl AppController {
 
     fn save_all_settings_with_action(&mut self, ui: &AppWindow, post_action: PostSaveAction) {
         if !self.validate_safety_inputs(ui) {
+            self.pending_nav = None;
             let msg = "Fix invalid Safety settings before saving.";
             let state = ui.global::<AppState>();
             state.set_banner_ok(false);
@@ -13688,93 +13661,253 @@ exit /b 0\r\n",
     }
 
     #[test]
-    fn streaming_presets_save_non_custom_and_keep_custom_dirty() {
+    fn streaming_presets_stage_dirty_without_quick_save_and_save_together() {
         run_on_slint_thread(|ui| {
-            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            let mut initial = new_test_controller();
+            initial
+                .config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-old".into());
+            initial.config.insert("GAME_RES".into(), "1920x1080".into());
+            initial.config.insert("GAME_FPS".into(), "60".into());
+            initial
+                .config
+                .insert("GAME_BITRATE_KBPS".into(), "20000".into());
+            initial.push_config_to_ui(&ui);
+
+            let ctrl_rc = Rc::new(RefCell::new(initial));
             AppController::bind_callbacks(&ui, &ctrl_rc);
             let state = ui.global::<AppState>();
             let logic = ui.global::<AppLogic>();
 
-            // Selecting a non-Custom preset persists via save_entries
+            // Edit Tailscale Auth Key, then select Resolution, FPS, and Bitrate presets
+            state.set_tailscale_auth_key("tskey-auth-new".into());
             state.set_streaming_dirty(true);
-            let (tx, rx) = mpsc::channel();
-            logic.invoke_select_game_res(3); // 2560x1440
-            {
-                let mut c = ctrl_rc.borrow_mut();
-                c.rx = Some(rx);
-                assert_eq!(
-                    c.config.get("GAME_RES").map(String::as_str),
-                    Some("2560x1440")
-                );
-                assert!(
-                    c.saving_config_count > 0,
-                    "preset selection must trigger save_entries"
-                );
-                assert!(state.get_saving_config());
-            }
 
-            // SettingsSaved for section "streaming" clears streaming-dirty
-            tx.send(BackendEvent::SettingsSaved {
-                section: "streaming".into(),
-                ok: true,
-                message: "Stream Resolution saved to .env".into(),
-                detail: "GAME_RES=2560x1440".into(),
-                refresh_cloud: false,
-            })
-            .unwrap();
-            ctrl_rc.borrow_mut().poll_events(&ui);
-            assert!(!state.get_streaming_dirty());
+            logic.invoke_select_game_res(3); // 2560x1440
+            logic.invoke_select_game_fps(3); // 120
+            logic.invoke_select_game_bitrate(4); // 30000
+
+            assert!(state.get_streaming_dirty());
+            assert!(state.get_has_unsaved_changes());
             assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
             assert!(!state.get_saving_config());
-            assert!(!state.get_busy());
-
-            // Selecting Custom does not trigger save_entries and keeps streaming-dirty true
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_res(7); // Custom
-            assert!(state.get_streaming_dirty());
-            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
-
-            // Bitrate preset also triggers save_entries
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_bitrate(4); // 30000
+            assert_eq!(state.get_game_res().as_str(), "2560x1440");
+            assert_eq!(state.get_game_fps().as_str(), "120");
+            assert_eq!(state.get_game_bitrate_kbps().as_str(), "30000");
+            assert_eq!(state.get_game_bitrate_mbps_label().as_str(), "30.0 Mbps");
+            assert!(state
+                .get_spec_stream_text()
+                .as_str()
+                .contains("2560x1440 @ 120 FPS · 30.0 Mbps"));
+            // Persisted self.config must remain unchanged until explicit save
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_RES").map(String::as_str),
+                Some("1920x1080")
+            );
+            assert_eq!(
+                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
+                Some("60")
+            );
             assert_eq!(
                 ctrl_rc
                     .borrow()
                     .config
                     .get("GAME_BITRATE_KBPS")
                     .map(String::as_str),
-                Some("30000")
+                Some("20000")
             );
-            assert!(ctrl_rc.borrow().saving_config_count > 0);
 
-            // FPS preset also triggers save_entries
-            ctrl_rc.borrow_mut().finish_save_settings();
-            state.set_streaming_dirty(true);
-            logic.invoke_select_game_fps(4); // 120
-            assert_eq!(
-                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
-                Some("120")
-            );
-            assert!(ctrl_rc.borrow().saving_config_count > 0);
-            assert!(state.get_spec_stream_text().contains("@ 120 FPS"));
+            // Discard restores all staged controls atomically from self.config
+            logic.invoke_discard_unsaved_changes();
+            assert!(!state.get_streaming_dirty());
+            assert_eq!(state.get_tailscale_auth_key().as_str(), "tskey-auth-old");
+            assert_eq!(state.get_game_res().as_str(), "1920x1080");
+            assert_eq!(state.get_game_fps().as_str(), "60");
+            assert_eq!(state.get_game_bitrate_kbps().as_str(), "20000");
 
-            // Auto FPS preset persists "auto" and renders "Auto FPS" in stream summary
-            ctrl_rc.borrow_mut().finish_save_settings();
+            // Re-stage both Tailscale Auth Key and Resolution preset, then Save Changes
+            state.set_tailscale_auth_key("tskey-auth-new".into());
             state.set_streaming_dirty(true);
-            logic.invoke_select_game_res(0); // Auto (Match Client)
-            ctrl_rc.borrow_mut().finish_save_settings();
-            logic.invoke_select_game_fps(0); // Auto (Match Client)
+            logic.invoke_select_game_res(3); // 2560x1440
+            assert!(state.get_streaming_dirty());
+
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_save_all_settings();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.rx = Some(rx);
+                assert_eq!(c.saving_config_count, 1);
+                assert_eq!(
+                    c.config.get("TAILSCALE_AUTH_KEY").map(String::as_str),
+                    Some("tskey-auth-new")
+                );
+                assert_eq!(
+                    c.config.get("GAME_RES").map(String::as_str),
+                    Some("2560x1440")
+                );
+            }
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert!(!state.get_streaming_dirty());
+            assert!(!state.get_has_unsaved_changes());
             assert_eq!(
-                ctrl_rc.borrow().config.get("GAME_FPS").map(String::as_str),
-                Some("auto")
+                state.get_saved_tailscale_auth_key().as_str(),
+                "tskey-auth-new"
             );
-            assert_eq!(AppController::fps_index_from_value("auto"), 0);
-            assert_eq!(AppController::fps_index_from_value("AUTO"), 0);
-            assert_eq!(AppController::fps_index_from_value("60"), 2);
-            assert_eq!(AppController::fps_index_from_value("75"), 6);
+        });
+    }
+
+    #[test]
+    fn layer1_auto_stop_toggle_stages_safety_dirty_without_quick_save() {
+        run_on_slint_thread(|ui| {
+            let mut initial = new_test_controller();
+            initial
+                .config
+                .insert("GAME_AUTO_STOP_ON_EXIT".into(), "1".into());
+            initial.config.insert("GAME_IDLE_MIN".into(), "15".into());
+            initial.push_config_to_ui(&ui);
+
+            let ctrl_rc = Rc::new(RefCell::new(initial));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Edit Idle Auto-Stop minutes and toggle Layer 1 auto-stop off
+            state.set_game_idle_min("25".into());
+            state.set_safety_dirty(true);
+            logic.invoke_toggle_auto_stop(false);
+
+            assert!(!state.get_auto_stop_on_exit());
+            assert!(state.get_safety_dirty());
+            assert!(state.get_has_unsaved_changes());
+            assert_eq!(ctrl_rc.borrow().saving_config_count, 0);
+            assert_eq!(
+                ctrl_rc
+                    .borrow()
+                    .config
+                    .get("GAME_AUTO_STOP_ON_EXIT")
+                    .map(String::as_str),
+                Some("1")
+            );
+
+            // Discard restores both fields from self.config
+            logic.invoke_discard_unsaved_changes();
+            assert!(!state.get_safety_dirty());
+            assert!(state.get_auto_stop_on_exit());
+            assert_eq!(state.get_game_idle_min().as_str(), "15");
+
+            // Re-edit both and save via Save Safety Settings
+            state.set_game_idle_min("30".into());
+            logic.invoke_toggle_auto_stop(false);
+            assert!(state.get_safety_dirty());
+
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_save_safety_settings();
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.rx = Some(rx);
+                assert_eq!(c.saving_config_count, 1);
+                assert_eq!(
+                    c.config.get("GAME_IDLE_MIN").map(String::as_str),
+                    Some("30")
+                );
+                assert_eq!(
+                    c.config.get("GAME_AUTO_STOP_ON_EXIT").map(String::as_str),
+                    Some("0")
+                );
+            }
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "safety".into(),
+                ok: true,
+                message: "Safety settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert!(!state.get_safety_dirty());
+            assert!(!state.get_has_unsaved_changes());
+        });
+    }
+
+    #[test]
+    fn failed_safety_validation_clears_pending_nav_and_non_all_save_never_navigates() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            // Go to SafetyTab (3), enter invalid Idle Auto-Stop, and attempt to switch to Home (0)
+            logic.invoke_request_tab_switch(3);
+            assert_eq!(state.get_active_tab(), 3);
+            state.set_game_idle_min("0".into());
+            state.set_safety_dirty(true);
+            logic.invoke_validate_safety_fields();
+            assert!(state.get_safety_has_errors());
+
+            logic.invoke_request_tab_switch(0);
+            assert!(state.get_unsaved_modal_open());
+            assert_eq!(ctrl_rc.borrow().pending_nav, Some(PendingNav::Tab(0)));
+
+            // Clicking Save Changes in UnsavedChangesModal fails validation and clears pending_nav
+            logic.invoke_unsaved_modal_save();
+            assert!(!state.get_unsaved_modal_open());
+            assert_eq!(state.get_active_tab(), 3);
+            assert!(ctrl_rc.borrow().pending_nav.is_none());
+            assert!(!state.get_banner_ok());
             assert!(state
-                .get_spec_stream_text()
-                .contains("Auto (Match Client) @ Auto (Match Client)"));
+                .get_banner_text()
+                .as_str()
+                .contains("Fix invalid Safety settings"));
+
+            // Fixing the field and saving later must NOT jump to the abandoned tab
+            state.set_game_idle_min("20".into());
+            logic.invoke_validate_safety_fields();
+            assert!(!state.get_safety_has_errors());
+
+            let (tx, rx) = mpsc::channel();
+            logic.invoke_save_all_settings();
+            ctrl_rc.borrow_mut().rx = Some(rx);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "all".into(),
+                ok: true,
+                message: "All settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 3);
+
+            // Even if pending_nav were set, a non-"all" SettingsSaved event must NOT execute it
+            {
+                let mut c = ctrl_rc.borrow_mut();
+                c.pending_nav = Some(PendingNav::Tab(0));
+                c.begin_save_settings();
+            }
+            let (tx2, rx2) = mpsc::channel();
+            ctrl_rc.borrow_mut().rx = Some(rx2);
+            tx2.send(BackendEvent::SettingsSaved {
+                section: "notifications".into(),
+                ok: true,
+                message: "Notification timeout saved".into(),
+                detail: "UI_TOAST_TIMEOUT_SEC=10".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl_rc.borrow_mut().poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 3);
+            assert_eq!(ctrl_rc.borrow().pending_nav, Some(PendingNav::Tab(0)));
         });
     }
 
