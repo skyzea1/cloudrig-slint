@@ -1,14 +1,15 @@
 # VM Transitions & Persistent Disk Upgrades
 
-CloudRig separates the ephemeral **OS boot disk** from your **persistent games library disk** on GCP so you can swap GPU types, switch between Spot and On-Demand, move across zones/regions, or expand storage without re-downloading your games.
+CloudRig separates the ephemeral **OS boot disk** from your **persistent games library disk** on GCP and AWS so you can swap GPU types, switch between Spot and On-Demand, move across zones/regions, or expand storage without re-downloading your games.
 
 ## 1. Storage Layout in CloudRig
 
-| Disk | Naming | Default Setting | `autoDelete` | Purpose |
+| Disk | Naming | Default Setting | Auto-Delete / `DeleteOnTermination` | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **GCP Boot Disk** | `<GCP_INSTANCE_NAME>` | `GCP_DISK_GB=60` | `true` | OS (Ubuntu 22.04 or Windows 11 Pro), NVIDIA drivers, Tailscale, Sunshine, Steam client. |
 | **GCP Persistent Games Disk** | `<GCP_INSTANCE_NAME>-games` | `GCP_GAMES_DISK_GB=100` | `false` | Secondary disk mounted at `/home/gamer/Games` (Linux) or `G:\` (Windows). Survives VM deletion unless you explicitly opt to purge disks. |
-| **AWS Root EBS Volume** | `/dev/sda1` | `AWS_DISK_GB=80` | `true` | Single EBS volume (`gp3`/`gp2`/`io2`). Persist across transitions via EBS Snapshot/AMI. |
+| **AWS Root EBS Volume** | `<AWS_INSTANCE_NAME>` (`/dev/sda1`) | `AWS_DISK_GB=80` | `true` | Root EBS volume (`gp3`/`gp2`/`io2`) for OS, NVIDIA drivers, Tailscale, Sunshine, and Steam client. |
+| **AWS Persistent Games EBS Volume** | `<AWS_INSTANCE_NAME>-games` (`/dev/sdf`) | `AWS_GAMES_DISK_GB=100` | `false` (`DeleteOnTermination: false`) | Secondary persistent EBS volume attached at `/dev/sdf` and mounted at `/home/gamer/Games` by `UUID` (Linux) or a persistent drive letter (Windows), ignoring ephemeral EC2 NVMe Instance Storage. Survives VM termination unless explicitly purged. |
 
 ---
 
@@ -113,12 +114,30 @@ After GCP increases the underlying block device size, the guest OS filesystem mu
     Resize-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -Size $max
     ```
 
-### AWS EBS Volume Upgrades
+### AWS Persistent Games Volume, AZ Pinning, Online Resize & Cross-Zone Migration
 
-On AWS, CloudRig uses a single root EBS volume (`AWS_DISK_GB`). To expand an existing EC2 volume without rebuilding:
+On AWS, CloudRig separates the root EBS volume (`/dev/sda1`, `AWS_DISK_GB=80`, `DeleteOnTermination: true`) from the persistent games EBS volume (`<AWS_INSTANCE_NAME>-games` at `/dev/sdf`, `AWS_GAMES_DISK_GB=100`, `DeleteOnTermination: false`; set `AWS_GAMES_DISK_GB=0` to disable):
 
-```powershell
-aws ec2 modify-volume --volume-id <vol-id> --size 200
-```
-
-Then expand the guest partition (`sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1` on Linux, or Disk Management / `Resize-Partition` on Windows). To keep data across EC2 instance-type transitions, stop the instance and change its instance type (`aws ec2 modify-instance-attribute`), or create an AMI/EBS snapshot and set `AWS_CUSTOM_AMI`.
+- **First-time launch:** `ec2 run-instances` creates `/dev/sdf` at launch via `BlockDeviceMappings` with `DeleteOnTermination: false` and tags it `Name=<AWS_INSTANCE_NAME>-games` and `ManagedBy=cloudrig-slint`. Linux and Windows guest scripts filter out ephemeral `Amazon EC2 NVMe Instance Storage` devices and mount only the persistent EBS volume (by `UUID=` in `/etc/fstab` on Linux, or NTFS `Games` partition on Windows).
+- **Reusing an existing games volume (Availability Zone pinning):** EBS volumes are zonal. When an available `<AWS_INSTANCE_NAME>-games` volume already exists, CloudRig automatically pins the new EC2 launch to that volume's Availability Zone, re-attaches it at `/dev/sdf` with `DeleteOnTermination: false`, and mounts it without formatting.
+- **Online resize:**
+  - **On rebuild:** Increase `AWS_GAMES_DISK_GB` in your settings; CloudRig automatically calls `aws ec2 modify-volume` before re-attaching the existing volume, and guest bootstrap expands the filesystem (`resize2fs` on Linux / `Resize-Partition` on Windows).
+  - **Live on a running VM:** Expand either the root or persistent games EBS volume via AWS CLI:
+    ```powershell
+    aws ec2 modify-volume --volume-id <vol-id> --size 200
+    ```
+    Then expand the guest filesystem (`sudo resize2fs /dev/<ebs-nvme-dev>` for the games volume or `sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1` for the root volume on Linux; or Disk Management / `Resize-Partition` on Windows).
+- **Cross-zone EBS snapshot migration:** If the pinned Availability Zone lacks GPU capacity (or you want to move `<AWS_INSTANCE_NAME>-games` to a different AZ in the same region):
+  1. Snapshot the existing games volume:
+     ```powershell
+     aws ec2 create-snapshot --volume-id <old-vol-id> --description "Migrate <AWS_INSTANCE_NAME>-games"
+     ```
+  2. Wait for the snapshot to complete, then create a new volume in the target Availability Zone with CloudRig's tags:
+     ```powershell
+     aws ec2 create-volume `
+       --snapshot-id <snap-id> `
+       --availability-zone <target-az> `
+       --volume-type gp3 `
+       --tag-specifications '[{"ResourceType":"volume","Tags":[{"Key":"Name","Value":"<AWS_INSTANCE_NAME>-games"},{"Key":"ManagedBy","Value":"cloudrig-slint"}]}]'
+     ```
+  3. Delete (or rename the `Name` tag on) the old volume so CloudRig discovers the new volume in `<target-az>` on your next `cloudrig aws create`.

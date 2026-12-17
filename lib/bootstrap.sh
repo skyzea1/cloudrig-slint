@@ -15,12 +15,37 @@ READY_FILE="/var/lib/cloudrig/cloudrig-ready"
 FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
 mount_games_disk() {
   local dev="" fs_type="" pt_type="" uuid=""
-  for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
+  local root_src root_disk resolved pkname model_file nvme_dev model
+  root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  root_disk=""
+  if [ -n "$root_src" ]; then
+    resolved=$(readlink -f "$root_src" 2>/dev/null || echo "$root_src")
+    pkname=$(lsblk -no PKNAME "$resolved" 2>/dev/null | head -n1 || true)
+    root_disk="${pkname:-$(basename "$resolved")}"
+  fi
+  for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb; do
     if [ -b "$candidate" ]; then
-      dev="$candidate"
-      break
+      resolved=$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")
+      if [ -z "$root_disk" ] || [ "$(basename "$resolved")" != "$root_disk" ]; then
+        dev="$candidate"
+        break
+      fi
     fi
   done
+  if [ -z "$dev" ]; then
+    for model_file in /sys/block/nvme*/device/model; do
+      [ -r "$model_file" ] || continue
+      nvme_dev=$(basename "$(dirname "$(dirname "$model_file")")")
+      if [ -n "$root_disk" ] && [ "$nvme_dev" = "$root_disk" ]; then
+        continue
+      fi
+      model=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$model_file" 2>/dev/null || true)
+      if [ "$model" = "Amazon Elastic Block Store" ] && [ -b "/dev/$nvme_dev" ]; then
+        dev="/dev/$nvme_dev"
+        break
+      fi
+    done
+  fi
   [ -n "$dev" ] || return 0
   fs_type=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
   pt_type=$(blkid -o value -s PTTYPE "$dev" 2>/dev/null || true)
@@ -185,11 +210,105 @@ fi
 # Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
 chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
-# 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
+# 3. Mount persistent secondary games disk if attached (GCP google-cloudrig-games or AWS EBS)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
-mount_games_disk
-if mountpoint -q /home/gamer/Games 2>/dev/null; then
+EXPECT_GAMES_DISK="${CLOUDRIG_EXPECT_GAMES_DISK:-0}"
+GAMES_DISK_TIMEOUT="${CLOUDRIG_GAMES_DISK_TIMEOUT:-90}"
+GAMES_DISK_POLL_INTERVAL="${CLOUDRIG_GAMES_DISK_POLL_INTERVAL:-2}"
+
+resolve_root_disk() {
+  local root_src resolved pkname
+  root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  if [ -z "$root_src" ]; then
+    echo ""
+    return
+  fi
+  resolved=$(readlink -f "$root_src" 2>/dev/null || echo "$root_src")
+  pkname=$(lsblk -no PKNAME "$resolved" 2>/dev/null | head -n1 || true)
+  if [ -n "$pkname" ]; then
+    echo "$pkname"
+  else
+    basename "$resolved"
+  fi
+}
+
+detect_games_disk() {
+  local root_disk="$1"
+  local gcp_link="/dev/disk/by-id/google-cloudrig-games"
+  local resolved dev model_file model
+
+  if [ -b "$gcp_link" ]; then
+    resolved=$(readlink -f "$gcp_link" 2>/dev/null || echo "$gcp_link")
+    if [ -z "$root_disk" ] || [ "$(basename "$resolved")" != "$root_disk" ]; then
+      echo "$gcp_link"
+      return 0
+    fi
+  fi
+
+  for model_file in /sys/block/nvme*/device/model; do
+    [ -r "$model_file" ] || continue
+    dev=$(basename "$(dirname "$(dirname "$model_file")")")
+    if [ -n "$root_disk" ] && [ "$dev" = "$root_disk" ]; then
+      continue
+    fi
+    model=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$model_file" 2>/dev/null || true)
+    if [ "$model" = "Amazon Elastic Block Store" ] && [ -b "/dev/$dev" ]; then
+      echo "/dev/$dev"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+ROOT_DISK=$(resolve_root_disk)
+GAMES_DEV=""
+if [ "$EXPECT_GAMES_DISK" = "1" ]; then
+  if [[ ! "$GAMES_DISK_TIMEOUT" =~ ^[0-9]+$ ]]; then
+    GAMES_DISK_TIMEOUT=90
+  fi
+  if [[ ! "$GAMES_DISK_POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
+    GAMES_DISK_POLL_INTERVAL=2
+  fi
+  games_deadline=$(( $(date +%s) + GAMES_DISK_TIMEOUT ))
+  while true; do
+    if GAMES_DEV=$(detect_games_disk "$ROOT_DISK"); then
+      break
+    fi
+    if [ "$(date +%s)" -ge "$games_deadline" ]; then
+      echo "[cloudrig] [ERROR] Expected persistent games disk was not detected within ${GAMES_DISK_TIMEOUT}s" >&2
+      exit 1
+    fi
+    sleep "$GAMES_DISK_POLL_INTERVAL"
+  done
+else
+  GAMES_DEV=$(detect_games_disk "$ROOT_DISK" || true)
+fi
+
+if [ -n "$GAMES_DEV" ]; then
+  if ! blkid "$GAMES_DEV" >/dev/null 2>&1; then
+    echo "[cloudrig] Formatting new persistent games disk $GAMES_DEV as ext4..."
+    mkfs.ext4 -F "$GAMES_DEV"
+  fi
+  mkdir -p /home/gamer/Games
+  if ! mountpoint -q /home/gamer/Games; then
+    if ! mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games; then
+      echo "[cloudrig] [ERROR] Failed to mount persistent games disk $GAMES_DEV at /home/gamer/Games" >&2
+      exit 1
+    fi
+  fi
+  # Online-expand ext4 filesystem if the persistent disk was upgraded to a larger size
+  resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
   chown -R gamer:gamer /home/gamer/Games
+  GAMES_UUID=$(blkid -s UUID -o value "$GAMES_DEV" 2>/dev/null || true)
+  if [ -z "$GAMES_UUID" ]; then
+    echo "[cloudrig] [ERROR] Failed to read filesystem UUID for persistent games disk $GAMES_DEV" >&2
+    exit 1
+  fi
+  if ! grep -q "/home/gamer/Games" /etc/fstab; then
+    echo "UUID=${GAMES_UUID} /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  fi
+  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games (UUID=${GAMES_UUID})"
 fi
 
 # 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)
