@@ -129,6 +129,105 @@ func TestResolveUsesPATHWhenPresent(t *testing.T) {
 	}
 }
 
+func TestWindowsPrefersNativeInstallsOverPATHShims(t *testing.T) {
+	root := t.TempDir()
+	pf := filepath.Join(root, "ProgramFiles")
+	pf86 := filepath.Join(root, "ProgramFilesX86")
+	localApp := filepath.Join(root, "LocalAppData")
+	sysRoot := filepath.Join(root, "Windows")
+
+	env := map[string]string{
+		"ProgramFiles":      pf,
+		"ProgramFiles(x86)": pf86,
+		"LocalAppData":      localApp,
+		"SystemRoot":        sysRoot,
+	}
+
+	nativePaths := map[string]string{
+		"aws":       filepath.Join(pf, "Amazon", "AWSCLIV2", "aws.exe"),
+		"gcloud":    filepath.Join(localApp, "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+		"tailscale": filepath.Join(pf, "Tailscale", "tailscale.exe"),
+		"ssh":       filepath.Join(sysRoot, "System32", "OpenSSH", "ssh.exe"),
+		"moonlight": filepath.Join(pf, "Moonlight Game Streaming", "Moonlight.exe"),
+	}
+	for _, p := range nativePaths {
+		touchFile(t, p)
+	}
+
+	shimPaths := map[string]string{
+		"aws":       `C:\Users\gamer\.local\bin\aws.cmd`,
+		"gcloud":    `C:\Users\gamer\.local\bin\gcloud.cmd`,
+		"tailscale": `C:\Users\gamer\AppData\Local\Microsoft\WindowsApps\tailscale.exe`,
+		"ssh":       `C:\msys64\usr\bin\ssh.exe`,
+		"Moonlight": `C:\shims\Moonlight.cmd`,
+		"moonlight": `C:\shims\moonlight.cmd`,
+	}
+
+	r := resolver{
+		goos:   "windows",
+		getenv: func(k string) string { return env[k] },
+		lookPath: func(file string) (string, error) {
+			if p, ok := shimPaths[file]; ok {
+				return p, nil
+			}
+			return "", errors.New("not found")
+		},
+		stat: os.Stat,
+	}
+
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"aws", nativePaths["aws"]},
+		{"gcloud", nativePaths["gcloud"]},
+		{"tailscale", nativePaths["tailscale"]},
+		{"ssh", nativePaths["ssh"]},
+		{"Moonlight", nativePaths["moonlight"]},
+		{"moonlight", nativePaths["moonlight"]},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := r.resolve(tc.name)
+			if got != tc.want {
+				t.Fatalf("resolve(%q) = %q, want native install %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNonWindowsIgnoresWindowsNativePaths(t *testing.T) {
+	root := t.TempDir()
+	pf := filepath.Join(root, "ProgramFiles")
+	nativeMoonlight := filepath.Join(pf, "Moonlight Game Streaming", "Moonlight.exe")
+	touchFile(t, nativeMoonlight)
+
+	r := resolver{
+		goos: "linux",
+		getenv: func(k string) string {
+			if k == "ProgramFiles" {
+				return pf
+			}
+			return ""
+		},
+		lookPath: func(file string) (string, error) {
+			if file == "moonlight-qt" {
+				return "/usr/bin/moonlight-qt", nil
+			}
+			return "", errors.New("not found")
+		},
+		stat: os.Stat,
+	}
+
+	if got := r.resolve("Moonlight"); got != "/usr/bin/moonlight-qt" {
+		t.Fatalf("resolve(Moonlight) on linux = %q, want /usr/bin/moonlight-qt", got)
+	}
+	if got := r.resolve("aws"); got != "" {
+		t.Fatalf("resolve(aws) on linux = %q, want empty", got)
+	}
+}
+
 func TestCommandFallsBackToToolNameWhenMissing(t *testing.T) {
 	const missing = "cloudrig-definitely-missing-binary-xyz"
 	if got := Command(missing); got != missing {
