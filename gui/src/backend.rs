@@ -3391,6 +3391,7 @@ enum JsonFetchErrorPolicy {
         generation: u64,
     },
     AwsSpend,
+    GcpSpend,
     Bootstrap,
     PairingStatus {
         generation: u64,
@@ -3471,6 +3472,11 @@ impl JsonFetchErrorPolicy {
             }),
             Self::AwsSpend => Some(BackendEvent::AwsSpendError(
                 failure.into_structured("Could not parse AWS spend JSON"),
+            )),
+            Self::GcpSpend => Some(BackendEvent::GcpSpendError(
+                failure
+                    .into_structured("Could not parse GCP spend JSON")
+                    .message,
             )),
             Self::Bootstrap => Some(BackendEvent::BootstrapError(
                 failure.into_structured("Could not parse bootstrap status"),
@@ -3636,6 +3642,16 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
         ["aws", "spend", "--json"],
         BackendEvent::AwsSpendLoaded,
         JsonFetchErrorPolicy::AwsSpend,
+    );
+}
+
+pub fn fetch_gcp_spend(tx: Sender<BackendEvent>) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["gcp", "spend", "--json"],
+        BackendEvent::GcpSpendLoaded,
+        JsonFetchErrorPolicy::GcpSpend,
     );
 }
 

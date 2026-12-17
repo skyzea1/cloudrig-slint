@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
+import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -171,7 +171,7 @@ export component SpendingTab inherits VerticalLayout {
                     text: "Retry Sync";
                     variant: "secondary";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
                     clicked => { AppLogic.sync-cloud(); }
                 }
             }
@@ -204,7 +204,7 @@ export component SpendingTab inherits VerticalLayout {
                     text: "Retry Sync";
                     variant: "secondary";
                     compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
                     clicked => { AppLogic.sync-cloud(); }
                 }
             }
@@ -345,22 +345,46 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // AWS Live Month-to-Date Spend Card (provider-scoped)
-    if AppState.provider-index == 1 : Card {
-        accessible-title: "AWS Live Month-to-Date Spend (Cost Explorer)";
+    // Month-to-Date Spend Card (GCP Local Ledger Estimated + AWS Cost Explorer Live)
+    Card {
+        accessible-title: AppState.provider-index == 0
+            ? "GCP Month-to-Date Spend (Estimated Local Ledger)"
+            : "AWS Live Month-to-Date Spend (Cost Explorer)";
 
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
-            SectionHeading {
-                text: "AWS Live Month-to-Date Spend (Cost Explorer)";
-                level: 3;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                SectionHeading {
+                    text: AppState.provider-index == 0
+                        ? "GCP Month-to-Date Spend (Estimated)"
+                        : "AWS Live Month-to-Date Spend (Cost Explorer)";
+                    level: 3;
+                }
+                if AppState.provider-index == 0 : StatusPill {
+                    text: "Estimated";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
             }
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
-                ActionButton {
+                if AppState.provider-index == 0 : ActionButton {
+                    text: "Refresh GCP Spend";
+                    variant: "primary";
+                    compact: true;
+                    enabled: !AppState.checking-spend && AppState.backend-ok;
+                    clicked => { AppLogic.refresh-gcp-spend(); }
+                }
+                if AppState.provider-index == 0 : ActionButton {
+                    text: "Open GCP Billing";
+                    compact: true;
+                    clicked => { AppLogic.open-gcp-billing(); }
+                }
+                if AppState.provider-index == 1 : ActionButton {
                     text: "Refresh Live AWS Spend";
                     variant: "primary";
                     compact: true;
@@ -369,7 +393,7 @@ export component SpendingTab inherits VerticalLayout {
                     loading-text: "Checking...";
                     clicked => { AppLogic.refresh-aws-spend(); }
                 }
-                if AppState.aws-billing-url != "" : ActionButton {
+                if AppState.provider-index == 1 && AppState.aws-billing-url != "" : ActionButton {
                     text: "Open AWS Billing";
                     compact: true;
                     clicked => { AppLogic.open-aws-billing(); }
@@ -377,14 +401,60 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.has-aws-spend : Text {
+        // GCP Local Ledger Spend View
+        if AppState.provider-index == 0 && !AppState.has-gcp-spend : Text {
+            text: "Click 'Refresh GCP Spend' to load estimated month-to-date compute and storage spend from your local CloudRig ledger.";
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.provider-index == 0 && AppState.has-gcp-spend : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                alignment: start;
+
+                Text {
+                    text: AppState.gcp-spend-total;
+                    color: Theme.accent-green;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: AppState.gcp-spend-period;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
+                    vertical-alignment: center;
+                }
+            }
+
+            if AppState.gcp-spend-breakdown != "" : Text {
+                text: AppState.gcp-spend-breakdown;
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+
+            if AppState.gcp-spend-note != "" : Text {
+                text: AppState.gcp-spend-note;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                wrap: word-wrap;
+            }
+        }
+
+        // AWS Cost Explorer Spend View
+        if AppState.provider-index == 1 && !AppState.has-aws-spend : Text {
             text: "Click 'Refresh Live AWS Spend' to query your AWS Cost Explorer unblended month-to-date spend.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
+        if AppState.provider-index == 1 && AppState.has-aws-spend && AppState.aws-spend-available : HorizontalLayout {
             spacing: Theme.space-md;
             alignment: start;
 
@@ -403,11 +473,43 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.has-aws-spend && !AppState.aws-spend-available : Text {
+        if AppState.provider-index == 1 && AppState.has-aws-spend && !AppState.aws-spend-available : Text {
             text: AppState.aws-spend-note;
             color: Theme.accent-amber;
             font-size: Theme.font-sm;
             wrap: word-wrap;
+        }
+
+        // Monthly Budget Progress Bar (shown for both GCP and AWS when MONTHLY_BUDGET_USD > 0)
+        if AppState.has-monthly-budget : VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "Monthly Budget Usage";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+                Text {
+                    text: AppState.budget-progress-text;
+                    color: AppState.budget-progress-level == "error" ? Theme.accent-red
+                        : (AppState.budget-progress-level == "warn" ? Theme.accent-amber : Theme.accent-green);
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                }
+            }
+
+            ProgressBar {
+                progress: AppState.budget-progress;
+                percent: AppState.budget-percent;
+                label: "Monthly budget usage";
+                fill-color: AppState.budget-progress-level == "error" ? Theme.accent-red
+                    : (AppState.budget-progress-level == "warn" ? Theme.accent-amber : Theme.accent-green);
+            }
         }
     }
 
@@ -440,6 +542,36 @@ export component SpendingTab inherits VerticalLayout {
                     loading: AppState.vm-action-busy && AppState.active-action-kind == "create-snapshot";
                     loading-text: "Creating...";
                     clicked => { AppLogic.create-gcp-snapshot(); }
+                }
+            }
+        }
+
+        if AppState.storage-burn-total-text != "" : Rectangle {
+            background: Theme.bg-card-alt;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                alignment: space-between;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: AppState.storage-burn-total-text;
+                    color: Theme.accent-sky;
+                    font-size: Theme.font-sm;
+                    font-weight: 700;
+                }
+                if AppState.storage-burn-detail-text != "" : Text {
+                    text: AppState.storage-burn-detail-text;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
                 }
             }
         }

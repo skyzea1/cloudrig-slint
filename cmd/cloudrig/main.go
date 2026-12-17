@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/aws"
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
@@ -26,6 +27,7 @@ import (
 	"github.com/skyzea1/cloudrig-slint/internal/contract"
 	"github.com/skyzea1/cloudrig-slint/internal/gcp"
 	"github.com/skyzea1/cloudrig-slint/internal/latency"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/output"
 	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
@@ -838,6 +840,7 @@ type targetFlags struct {
 	IncludeSnapshots bool
 	SyncLimits       bool
 	SkipPreflight    bool
+	OverrideBudget   bool
 }
 
 func normalizeZoneFlag(raw string) string {
@@ -961,6 +964,11 @@ func parseTargetFlagsInternal(args []string, allowPositionals bool) (targetFlags
 				return targetFlags{}, nil, fmt.Errorf("unknown flag %q", arg)
 			}
 			f.SkipPreflight = true
+		case "--override-budget":
+			if hasEq {
+				return targetFlags{}, nil, fmt.Errorf("unknown flag %q", arg)
+			}
+			f.OverrideBudget = true
 		default:
 			if allowPositionals && !strings.HasPrefix(arg, "-") {
 				pos = append(pos, arg)
@@ -1289,6 +1297,14 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 		fmt.Printf("GCP Projects: %d | Zones: %d | VMs: %d | Disks: %d | Snapshots: %d\n",
 			len(disc.Projects), len(disc.Zones), len(disc.Instances), len(disc.Disks), len(disc.Snapshots))
 		return 0
+	case "spend":
+		rep := ledger.BuildSpendReport(ctx, env, "gcp", time.Now().UTC())
+		if out.JSON {
+			return printJSONOrFail(out, rep)
+		}
+		fmt.Printf("GCP Estimated Month-to-Date Spend (%s .. %s): $%.2f (~RM %.2f) [Compute: $%.2f, Storage MTD: $%.2f, Ongoing Storage: $%.2f/mo]\n",
+			rep.PeriodStart, rep.PeriodEnd, rep.TotalUSD, rep.TotalMYR, rep.ComputeUSD, rep.StorageUSD, rep.MonthlyStorageBurnUSD)
+		return 0
 	case "machines":
 		disc := gcp.Discover(ctx, env)
 		if out.JSON {
@@ -1445,9 +1461,11 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 		}
 		applyGCPTargetZone(c, flags)
 		return runStartOrOpenVM(ctx, env, out, startOrOpenVMConfig{
-			Open:         sub == "open",
-			VMLabel:      "GCP VM " + targetName,
-			NotExistsMsg: fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", targetName),
+			Open:           sub == "open",
+			VMLabel:        "GCP VM " + targetName,
+			NotExistsMsg:   fmt.Sprintf("GCP instance %q does not exist yet — run `cloudrig gcp init` first", targetName),
+			Provider:       "gcp",
+			OverrideBudget: flags.OverrideBudget,
 			FetchStatus: func(fetchCtx context.Context) (vmStatusSnapshot, error) {
 				cur, err := c.GetStatus(fetchCtx, targetName)
 				if err != nil {
@@ -1460,6 +1478,9 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 					TailscaleHostname: cur.TailscaleHostname,
 					Zone:              cmp.Or(c.Zone, cur.Zone),
 					VMName:            cmp.Or(cur.Name, targetName),
+					Name:              targetName,
+					MachineType:       cur.MachineType,
+					EstHourlyUSD:      cur.EstHourlyUSD,
 				}, nil
 			},
 			StartVM: func(startCtx context.Context) error { return c.StartInstance(startCtx, targetName) },
@@ -1471,6 +1492,12 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 					TailscaleHost: flags.TailscaleHost,
 					ExternalIP:    externalIP,
 				}
+			},
+			OnStartLedger: func(st vmStatusSnapshot) {
+				ledger.RecordStartBestEffort("gcp", targetName, cmp.Or(c.Zone, st.Zone), "", st.MachineType, st.EstHourlyUSD, time.Now().UTC())
+			},
+			OnStopLedger: func(_ vmStatusSnapshot, reason string) {
+				ledger.RecordStopBestEffort("gcp", targetName, "", time.Now().UTC(), reason)
 			},
 			Deps: deps,
 		})
@@ -1496,6 +1523,7 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 			out.Fail(err)
 			return 1
 		}
+		ledger.RecordStopBestEffort("gcp", targetName, "", time.Now().UTC(), "manual-stop")
 		out.OK("gcp-stop", fmt.Sprintf("GCP VM %s stopped in %s", targetName, c.Zone))
 		return 0
 	case "destroy", "delete":
@@ -2044,9 +2072,11 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		var lastAWSCur *aws.InstanceStatus
 		return runStartOrOpenVM(ctx, env, out, startOrOpenVMConfig{
-			Open:         sub == "open",
-			VMLabel:      vmLabel,
-			NotExistsMsg: notExistsMsg,
+			Open:           sub == "open",
+			VMLabel:        vmLabel,
+			NotExistsMsg:   notExistsMsg,
+			Provider:       "aws",
+			OverrideBudget: flags.OverrideBudget,
 			FetchStatus: func(fetchCtx context.Context) (vmStatusSnapshot, error) {
 				var (
 					cur *aws.InstanceStatus
@@ -2072,6 +2102,10 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 					TailscaleHostname: strings.TrimSpace(cur.TailscaleHostname),
 					VMLabel:           label,
 					VMName:            cur.Name,
+					Name:              cur.Name,
+					InstanceID:        cmp.Or(flags.InstanceID, cur.InstanceID),
+					MachineType:       cur.MachineType,
+					EstHourlyUSD:      cur.EstHourlyUSD,
 				}, nil
 			},
 			StartVM: func(startCtx context.Context) error {
@@ -2101,6 +2135,12 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 					ExternalIP:    externalIP,
 				}
 			},
+			OnStartLedger: func(st vmStatusSnapshot) {
+				ledger.RecordStartBestEffort("aws", st.Name, region, cmp.Or(flags.InstanceID, st.InstanceID), st.MachineType, st.EstHourlyUSD, time.Now().UTC())
+			},
+			OnStopLedger: func(st vmStatusSnapshot, reason string) {
+				ledger.RecordStopBestEffort("aws", st.Name, cmp.Or(flags.InstanceID, st.InstanceID), time.Now().UTC(), reason)
+			},
 			Deps: defaultCLIDeps(),
 		})
 	case "stop":
@@ -2120,6 +2160,7 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			out.Fail(stopErr)
 			return 1
 		}
+		ledger.RecordStopBestEffort("aws", env.Get("AWS_INSTANCE_NAME"), flags.InstanceID, time.Now().UTC(), "manual-stop")
 		out.OK("aws-stop", "AWS EC2 VM stopped")
 		return 0
 	case "destroy", "delete":

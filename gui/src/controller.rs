@@ -8,8 +8,8 @@ use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus,
     ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, ErrorRecovery, GcpDiscovery, GcpPreset,
-    LatencyReport, OwnStatus, Provider, QuotaItem, QuotaReport, SessionPhase, SnapshotInfo,
-    UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
+    GcpSpendReport, LatencyReport, OwnStatus, Provider, QuotaItem, QuotaReport, SessionPhase,
+    SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -791,6 +791,7 @@ pub struct AppController {
     aws_disc: Option<AwsDiscovery>,
     quota_report: Option<QuotaReport>,
     aws_spend: Option<AwsSpendReport>,
+    gcp_spend: Option<GcpSpendReport>,
     gcp_latency: Option<LatencyReport>,
     aws_latency: Option<LatencyReport>,
     update_info: Option<UpdateInfo>,
@@ -838,6 +839,9 @@ pub struct AppController {
     all_logs_model_dirty: bool,
     pending_nav: Option<PendingNav>,
     active_error_recovery: Option<ErrorRecovery>,
+    pending_budget_override: Option<(Vec<String>, String, bool)>,
+    session_budget_alert_shown: bool,
+    session_budget_stop_triggered: bool,
 
     self_weak: Option<RcWeak<RefCell<Self>>>,
     tx: Sender<BackendEvent>,
@@ -901,6 +905,7 @@ impl AppController {
             aws_disc: None,
             quota_report: None,
             aws_spend: None,
+            gcp_spend: None,
             gcp_latency: None,
             aws_latency: None,
             update_info: None,
@@ -947,6 +952,9 @@ impl AppController {
             all_logs_model_dirty: false,
             pending_nav: None,
             active_error_recovery: None,
+            pending_budget_override: None,
+            session_budget_alert_shown: false,
+            session_budget_stop_triggered: false,
             self_weak: None,
             tx,
             rx: Some(rx),
@@ -1150,6 +1158,9 @@ impl AppController {
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_cost_estimator(&ui);
                     c.sync_aws_spend(&ui);
+                    c.sync_gcp_spend(&ui);
+                    c.sync_budget_progress(&ui);
+                    c.sync_storage_models(&ui);
                 }
             });
         }
@@ -1367,6 +1378,26 @@ impl AppController {
             logic.on_start_and_play(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().begin_start_and_play(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_budget_override(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().confirm_budget_override(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_cancel_budget_override(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().cancel_budget_override(&ui);
                 }
             });
         }
@@ -2258,6 +2289,33 @@ impl AppController {
                     let url = ui.global::<AppState>().get_aws_billing_url().to_string();
                     let target = if url.is_empty() {
                         "https://console.aws.amazon.com/billing/home#/"
+                    } else {
+                        url.as_str()
+                    };
+                    backend::open_url(target);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_refresh_gcp_spend(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let c = ctrl.borrow();
+                    ui.global::<AppState>().set_checking_spend(true);
+                    backend::fetch_gcp_spend(c.tx.clone());
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_gcp_billing(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let url = ui.global::<AppState>().get_gcp_billing_url().to_string();
+                    let target = if url.is_empty() {
+                        "https://console.cloud.google.com/billing"
                     } else {
                         url.as_str()
                     };
@@ -3628,6 +3686,10 @@ impl AppController {
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
                 self.sync_storage_models(ui);
+                self.sync_budget_progress(ui);
+                if self.backend_ok {
+                    backend::fetch_gcp_spend(self.tx.clone());
+                }
                 if let Some(d) = &self.gcp_disc {
                     let summary = format!(
                         "GCP discovery synced ({sync_status}): {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
@@ -3693,6 +3755,7 @@ impl AppController {
                 self.sync_vm_specs(ui);
                 self.sync_cost_estimator(ui);
                 self.sync_storage_models(ui);
+                self.sync_budget_progress(ui);
                 if let Some(d) = &self.aws_disc {
                     let summary = format!(
                         "AWS discovery synced ({sync_status}): {} VM(s), {} volume(s), {} snapshot(s), {} GPU preset(s).",
@@ -3774,7 +3837,9 @@ impl AppController {
                 ui.global::<AppState>().set_checking_spend(false);
                 self.aws_spend = Some(rep);
                 self.sync_disk_type_options(ui);
+                self.sync_cost_estimator(ui);
                 self.sync_aws_spend(ui);
+                self.sync_budget_progress(ui);
             }
             BackendEvent::AwsSpendError(error) => {
                 let state = ui.global::<AppState>();
@@ -3792,6 +3857,23 @@ impl AppController {
                     }
                 }
                 self.apply_structured_error_hint(ui, &serr);
+                self.show_toast(ui, false, msg.clone());
+                self.push_ui_log_deferred(ui, "warn", msg);
+            }
+            BackendEvent::GcpSpendLoaded(rep) => {
+                ui.global::<AppState>().set_checking_spend(false);
+                self.gcp_spend = Some(rep);
+                self.sync_disk_type_options(ui);
+                self.sync_cost_estimator(ui);
+                self.sync_gcp_spend(ui);
+                self.sync_budget_progress(ui);
+            }
+            BackendEvent::GcpSpendError(error) => {
+                let state = ui.global::<AppState>();
+                state.set_checking_spend(false);
+                let msg = format!("GCP local spend check failed: {error}");
+                state.set_banner_ok(false);
+                state.set_banner_text(msg.clone().into());
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -4231,6 +4313,8 @@ impl AppController {
         self.session_warning_level = SessionWarningLevel::None;
         self.session_warning_toast_level = SessionWarningLevel::None;
         self.session_warning_dismissed = false;
+        self.session_budget_alert_shown = false;
+        self.session_budget_stop_triggered = false;
         self.session_timer.stop();
     }
 
@@ -4568,6 +4652,9 @@ impl AppController {
         self.sync_vm_specs(ui);
         self.sync_cost_estimator(ui);
         self.sync_storage_models(ui);
+        self.sync_gcp_spend(ui);
+        self.sync_aws_spend(ui);
+        self.sync_budget_progress(ui);
         self.sync_multi_vm_and_inventory(ui);
         self.sync_safety_schedule_controls(ui);
         self.save_entries(
@@ -4640,12 +4727,128 @@ impl AppController {
     }
 
     fn start_box(&mut self, ui: &AppWindow) {
+        if self.has_live_session() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                "Ignored VM start: an active Moonlight session is still running.",
+            );
+            return;
+        }
         let p = self.provider.as_str().to_string();
         let target = self.active_vm_target();
         let mut args = vec![p, "start".into()];
         self.append_target_flags(&mut args, &target);
         let label = format!("Start VM ({})", target.name);
-        self.start_action(ui, args, &label);
+        self.request_budget_checked_launch(ui, args, &label, false);
+    }
+
+    fn monthly_budget_usd(&self) -> f64 {
+        self.config
+            .get("MONTHLY_BUDGET_USD")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    fn session_budget_usd(&self) -> f64 {
+        self.config
+            .get("SESSION_BUDGET_USD")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    fn budget_alert_pct(&self) -> f64 {
+        self.config
+            .get("BUDGET_ALERT_PCT")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100.0)
+            .unwrap_or(80.0)
+    }
+
+    fn current_provider_mtd_spend_usd(&self) -> Option<f64> {
+        match self.provider {
+            Provider::Gcp => self.gcp_spend.as_ref().map(|r| r.total_usd),
+            Provider::Aws => self
+                .aws_spend
+                .as_ref()
+                .filter(|r| r.available)
+                .map(|r| r.total_usd),
+        }
+    }
+
+    fn request_budget_checked_launch(
+        &mut self,
+        ui: &AppWindow,
+        args: Vec<String>,
+        label: &str,
+        boot_wait: bool,
+    ) {
+        let monthly_cap = self.monthly_budget_usd();
+        if monthly_cap > 0.0 && !self.active_vm_is_running() {
+            if let Some(mtd_usd) = self.current_provider_mtd_spend_usd() {
+                if mtd_usd >= monthly_cap {
+                    let msg = format!(
+                        "Your {} month-to-date spend ({}) has reached or exceeded your monthly budget cap ({}). Launch anyway?",
+                        self.provider.short_label(),
+                        self.format_money(mtd_usd),
+                        self.format_money(monthly_cap),
+                    );
+                    self.pending_budget_override = Some((args, label.to_string(), boot_wait));
+                    let state = ui.global::<AppState>();
+                    state.set_budget_override_message(msg.clone().into());
+                    state.set_budget_override_modal_open(true);
+                    self.push_ui_log(ui, "warn", msg);
+                    return;
+                }
+                let alert_pct = self.budget_alert_pct();
+                if alert_pct > 0.0 {
+                    let pct = (mtd_usd / monthly_cap) * 100.0;
+                    if pct >= alert_pct {
+                        let warn = format!(
+                            "Monthly budget alert ({}): {} / {} ({:.0}% of cap).",
+                            self.provider.short_label(),
+                            self.format_money(mtd_usd),
+                            self.format_money(monthly_cap),
+                            pct
+                        );
+                        self.show_toast(ui, false, warn.clone());
+                        self.push_ui_log(ui, "warn", warn);
+                    }
+                }
+            }
+        }
+        if boot_wait {
+            self.start_boot_wait_action(ui, args, label);
+        } else {
+            self.start_action(ui, args, label);
+        }
+    }
+
+    fn confirm_budget_override(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_budget_override_modal_open(false);
+        if let Some((mut args, label, boot_wait)) = self.pending_budget_override.take() {
+            args.push("--override-budget".into());
+            self.push_ui_log(
+                ui,
+                "warn",
+                format!("Monthly budget cap override confirmed for {label}."),
+            );
+            if boot_wait {
+                self.start_boot_wait_action(ui, args, &label);
+            } else {
+                self.start_action(ui, args, &label);
+            }
+        }
+    }
+
+    fn cancel_budget_override(&mut self, ui: &AppWindow) {
+        self.pending_budget_override = None;
+        ui.global::<AppState>()
+            .set_budget_override_modal_open(false);
+        self.push_ui_log(ui, "ui", "Launch cancelled due to monthly budget cap.");
     }
 
     fn save_and_create_box(&mut self, ui: &AppWindow) {
@@ -6696,6 +6899,9 @@ impl AppController {
             auto_stop_on_exit: state.get_auto_stop_on_exit(),
             idle_min: state.get_game_idle_min().to_string(),
             max_session_hours: state.get_game_max_session_hours().to_string(),
+            monthly_budget_usd: state.get_monthly_budget_usd().to_string(),
+            session_budget_usd: state.get_session_budget_usd().to_string(),
+            budget_alert_pct: state.get_budget_alert_pct().to_string(),
             gcp_daily_stop_cron: state.get_gcp_daily_stop_cron().to_string(),
             gcp_timezone: state.get_gcp_timezone().to_string(),
             aws_daily_stop_cron: state.get_aws_daily_stop_cron().to_string(),
@@ -6821,6 +7027,11 @@ impl AppController {
         let state = ui.global::<AppState>();
         let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
         let max_err = validation::validate_max_session_hours(&state.get_game_max_session_hours());
+        let monthly_budget_err =
+            validation::validate_budget_usd(&state.get_monthly_budget_usd(), "Monthly budget cap");
+        let session_budget_err =
+            validation::validate_budget_usd(&state.get_session_budget_usd(), "Session budget cap");
+        let alert_pct_err = validation::validate_budget_alert_pct(&state.get_budget_alert_pct());
         let (cron_val, tz_val, is_aws) = match self.provider {
             Provider::Gcp => (
                 state.get_gcp_daily_stop_cron().to_string(),
@@ -6836,10 +7047,18 @@ impl AppController {
         let cron_err = validation::validate_cron(&cron_val, is_aws);
         let tz_err = validation::validate_timezone(&tz_val);
 
-        let has_errors =
-            idle_err.is_some() || max_err.is_some() || cron_err.is_some() || tz_err.is_some();
+        let has_errors = idle_err.is_some()
+            || max_err.is_some()
+            || monthly_budget_err.is_some()
+            || session_budget_err.is_some()
+            || alert_pct_err.is_some()
+            || cron_err.is_some()
+            || tz_err.is_some();
         state.set_safety_idle_error(idle_err.unwrap_or_default().into());
         state.set_safety_max_session_error(max_err.unwrap_or_default().into());
+        state.set_safety_monthly_budget_error(monthly_budget_err.unwrap_or_default().into());
+        state.set_safety_session_budget_error(session_budget_err.unwrap_or_default().into());
+        state.set_safety_budget_alert_error(alert_pct_err.unwrap_or_default().into());
         state.set_safety_cron_error(cron_err.unwrap_or_default().into());
         state.set_safety_timezone_error(tz_err.unwrap_or_default().into());
         state.set_safety_has_errors(has_errors);
@@ -6915,6 +7134,7 @@ impl AppController {
                 "Applies on Next Start — No existing VM detected yet; limits will apply automatically on launch.".into(),
             );
         }
+        self.sync_budget_progress(ui);
         self.save_entries(ui, "safety", "Safety settings", entries, false);
     }
 
@@ -7195,11 +7415,15 @@ impl AppController {
             ));
             state.set_game_idle_min(get("GAME_IDLE_MIN", "15").into());
             state.set_game_max_session_hours(get("GAME_MAX_SESSION_HOURS", "6").into());
+            state.set_monthly_budget_usd(get("MONTHLY_BUDGET_USD", "0").into());
+            state.set_session_budget_usd(get("SESSION_BUDGET_USD", "0").into());
+            state.set_budget_alert_pct(get("BUDGET_ALERT_PCT", "80").into());
             state.set_gcp_daily_stop_cron(get("GCP_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_gcp_timezone(get("GCP_TIMEZONE", "Asia/Kuala_Lumpur").into());
             state.set_aws_daily_stop_cron(get("AWS_DAILY_STOP_CRON", "0 4 * * *").into());
             state.set_aws_timezone(get("AWS_TIMEZONE", "Asia/Kuala_Lumpur").into());
             self.sync_safety_schedule_controls(ui);
+            self.sync_budget_progress(ui);
         }
         if !state.get_github_dirty() {
             let gh = updater::sanitize_token(&get("GITHUB_TOKEN", ""));
@@ -7231,7 +7455,36 @@ impl AppController {
                 return s.fx_rate;
             }
         }
+        if let Some(s) = &self.gcp_spend {
+            if s.fx_rate > 0.5 {
+                return s.fx_rate;
+            }
+        }
         DEFAULT_FX_RATE
+    }
+
+    fn fx_is_fallback(&self) -> bool {
+        if let Some(d) = &self.gcp_disc {
+            if d.usd_to_myr > 0.5 {
+                return d.fx_fallback;
+            }
+        }
+        if let Some(d) = &self.aws_disc {
+            if d.usd_to_myr > 0.5 {
+                return d.fx_fallback;
+            }
+        }
+        if let Some(s) = &self.aws_spend {
+            if s.fx_rate > 0.5 {
+                return s.fx_fallback;
+            }
+        }
+        if let Some(s) = &self.gcp_spend {
+            if s.fx_rate > 0.5 {
+                return s.fx_fallback;
+            }
+        }
+        false
     }
 
     fn format_money(&self, usd: f64) -> String {
@@ -7950,6 +8203,55 @@ impl AppController {
                 state.set_session_warning_level(self.session_warning_level as i32);
                 state.set_session_warning_text(banner_msg.into());
                 state.set_session_warning_dismissed(self.session_warning_dismissed);
+            }
+        }
+        if let Some(secs) = self.last_rendered_session_sec {
+            let session_usd = (secs as f64 / 3600.0) * self.active_target_hourly_usd();
+            self.enforce_session_budget(ui, session_usd);
+        }
+    }
+
+    fn enforce_session_budget(&mut self, ui: &AppWindow, session_usd: f64) {
+        let session_cap = self.session_budget_usd();
+        if session_cap <= 0.0 || session_usd <= 0.0 {
+            return;
+        }
+        let alert_pct = self.budget_alert_pct();
+        if !self.session_budget_alert_shown
+            && alert_pct > 0.0
+            && (session_usd / session_cap) * 100.0 >= alert_pct
+            && session_usd < session_cap
+        {
+            self.session_budget_alert_shown = true;
+            let warn = format!(
+                "Session budget alert: {} / {} ({:.0}% of session cap).",
+                self.format_money(session_usd),
+                self.format_money(session_cap),
+                (session_usd / session_cap) * 100.0
+            );
+            self.show_toast(ui, false, warn.clone());
+            self.push_ui_log(ui, "warn", warn);
+        }
+        if !self.session_budget_stop_triggered && session_usd >= session_cap {
+            self.session_budget_stop_triggered = true;
+            let target = self.active_vm_target();
+            let reason = format!(
+                "Session budget cap reached ({} / {}) — triggering automated VM stop for {}.",
+                self.format_money(session_usd),
+                self.format_money(session_cap),
+                target.name
+            );
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(reason.clone().into());
+            self.show_toast(ui, false, reason.clone());
+            self.push_ui_log(ui, "warn", reason);
+            if self.backend_ok && !self.is_action_busy() && self.pending_action.is_none() {
+                let p = self.provider.as_str().to_string();
+                let mut args = vec![p, "stop".into()];
+                self.append_target_flags(&mut args, &target);
+                let label = format!("Budget Auto-Stop ({})", target.name);
+                self.start_action(ui, args, &label);
             }
         }
     }
@@ -9057,9 +9359,23 @@ impl AppController {
             .into(),
         );
         state.set_monthly_total_text(self.format_total_money(total_usd).into());
+        let fx_fallback = self.fx_is_fallback();
+        state.set_fx_is_fallback(fx_fallback);
         let fx_sub = match self.currency {
-            Currency::Myr => format!("FX: 1 USD = RM {:.2}", fx),
-            Currency::Usd => "Display currency: USD".to_string(),
+            Currency::Myr => {
+                if fx_fallback {
+                    format!("FX: 1 USD = RM {:.2} (offline fallback estimate)", fx)
+                } else {
+                    format!("FX: 1 USD = RM {:.2}", fx)
+                }
+            }
+            Currency::Usd => {
+                if fx_fallback {
+                    "Display currency: USD (FX offline — fallback rate active)".to_string()
+                } else {
+                    "Display currency: USD".to_string()
+                }
+            }
         };
         state.set_fx_rate_sub(fx_sub.into());
         let tip = match self.provider {
@@ -9315,6 +9631,83 @@ impl AppController {
         self.start_action(ui, args, label);
     }
 
+    fn sync_gcp_spend(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let Some(rep) = &self.gcp_spend else {
+            state.set_has_gcp_spend(false);
+            let default_url = self
+                .config
+                .get("GCP_PROJECT")
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .map(|p| format!("https://console.cloud.google.com/billing?project={p}"))
+                .unwrap_or_else(|| "https://console.cloud.google.com/billing".to_string());
+            state.set_gcp_billing_url(default_url.into());
+            return;
+        };
+        state.set_has_gcp_spend(rep.available);
+        let myr_override = (rep.total_myr > 0.0).then_some(rep.total_myr);
+        let total = self.format_total_with_myr(rep.total_usd, myr_override);
+        state.set_gcp_spend_total(total.into());
+        state.set_gcp_spend_period(
+            format!("{} -> {} (Estimated)", rep.period_start, rep.period_end).into(),
+        );
+        let breakdown = format!(
+            "Compute: {} ({} session{})  ·  Storage MTD: {}  ·  Ongoing storage: {}/mo",
+            self.format_money(rep.compute_usd),
+            rep.session_count,
+            if rep.session_count == 1 { "" } else { "s" },
+            self.format_money(rep.storage_usd),
+            self.format_money(rep.monthly_storage_burn_usd),
+        );
+        state.set_gcp_spend_breakdown(breakdown.into());
+        state.set_gcp_spend_note(rep.note.clone().into());
+        let url = if rep.console_url.is_empty() {
+            "https://console.cloud.google.com/billing".to_string()
+        } else {
+            rep.console_url.clone()
+        };
+        state.set_gcp_billing_url(url.into());
+    }
+
+    fn sync_budget_progress(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let monthly_cap = self.monthly_budget_usd();
+        if monthly_cap <= 0.0 {
+            state.set_has_monthly_budget(false);
+            state.set_budget_progress(0.0);
+            state.set_budget_percent(0);
+            state.set_budget_progress_text(SharedString::default());
+            state.set_budget_progress_level("ok".into());
+            return;
+        }
+        let mtd_usd = self.current_provider_mtd_spend_usd().unwrap_or(0.0);
+        let ratio = (mtd_usd / monthly_cap).clamp(0.0, 1.0);
+        let pct_exact = (mtd_usd / monthly_cap) * 100.0;
+        let pct_int = pct_exact.round().clamp(0.0, 999.0) as i32;
+        let alert_pct = self.budget_alert_pct();
+        let level = if mtd_usd >= monthly_cap {
+            "error"
+        } else if alert_pct > 0.0 && pct_exact >= alert_pct {
+            "warn"
+        } else {
+            "ok"
+        };
+        state.set_has_monthly_budget(true);
+        state.set_budget_progress(ratio as f32);
+        state.set_budget_percent(pct_int.min(100));
+        state.set_budget_progress_text(
+            format!(
+                "{} / {} ({}%)",
+                self.format_money(mtd_usd),
+                self.format_money(monthly_cap),
+                pct_int
+            )
+            .into(),
+        );
+        state.set_budget_progress_level(level.into());
+    }
+
     fn sync_storage_models(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let aws_region = self
@@ -9322,6 +9715,8 @@ impl AppController {
             .get("AWS_REGION")
             .cloned()
             .unwrap_or_else(|| "ap-southeast-1".into());
+        let mut total_disk_usd = 0.0_f64;
+        let mut disk_count = 0_usize;
         let disk_rows: Vec<DiskRow> = match self.provider {
             Provider::Gcp => self
                 .gcp_disc
@@ -9329,14 +9724,30 @@ impl AppController {
                 .map(|d| {
                     d.disks
                         .iter()
-                        .map(|dk| DiskRow {
-                            name: dk.name.clone().into(),
-                            location: dk.zone.clone().into(),
-                            size_gb: dk.size_gb.trim().parse::<i32>().unwrap_or(0),
-                            disk_type: dk.r#type.clone().into(),
-                            status: dk.status.clone().into(),
-                            in_use: dk.in_use,
-                            can_delete: !dk.in_use,
+                        .map(|dk| {
+                            disk_count += 1;
+                            let gb = dk.size_gb.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                            let rate = settings::disk_rate_usd_for_type(Provider::Gcp, &dk.r#type);
+                            let monthly_usd = gb * rate;
+                            total_disk_usd += monthly_usd;
+                            DiskRow {
+                                summary: format!(
+                                    "{}  |  {} GB  |  {}  |  {}  |  ~{}/mo",
+                                    dk.name,
+                                    dk.size_gb,
+                                    dk.r#type,
+                                    dk.status,
+                                    self.format_money(monthly_usd)
+                                )
+                                .into(),
+                                name: dk.name.clone().into(),
+                                location: dk.zone.clone().into(),
+                                size_gb: dk.size_gb.trim().parse::<i32>().unwrap_or(0),
+                                disk_type: dk.r#type.clone().into(),
+                                status: dk.status.clone().into(),
+                                in_use: dk.in_use,
+                                can_delete: !dk.in_use,
+                            }
                         })
                         .collect()
                 })
@@ -9355,7 +9766,21 @@ impl AppController {
                             } else {
                                 aws_region.clone()
                             };
+                            disk_count += 1;
+                            let gb = dk.size_gb.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                            let rate = settings::disk_rate_usd_for_type(Provider::Aws, &dk.r#type);
+                            let monthly_usd = gb * rate;
+                            total_disk_usd += monthly_usd;
                             DiskRow {
+                                summary: format!(
+                                    "{}  |  {} GB  |  {}  |  {}  |  ~{}/mo",
+                                    dk.name,
+                                    dk.size_gb,
+                                    dk.r#type,
+                                    dk.status,
+                                    self.format_money(monthly_usd)
+                                )
+                                .into(),
                                 name: dk.name.clone().into(),
                                 location: loc.into(),
                                 size_gb: dk.size_gb.trim().parse::<i32>().unwrap_or(0),
@@ -9371,11 +9796,13 @@ impl AppController {
         };
         state.set_disk_rows(ModelRc::new(VecModel::from(disk_rows)));
 
+        let mut total_snap_usd = 0.0_f64;
         let provider_snaps: &[crate::state::SnapshotInfo] = match self.provider {
             Provider::Gcp => self
                 .gcp_disc
                 .as_ref()
                 .map(|d| d.snapshots.as_slice())
+                .filter(|s| !s.is_empty())
                 .unwrap_or(self.snapshots.as_slice()),
             Provider::Aws => self
                 .aws_disc
@@ -9383,9 +9810,25 @@ impl AppController {
                 .map(|d| d.snapshots.as_slice())
                 .unwrap_or(&[]),
         };
+        let snap_count = if self.provider == Provider::Gcp {
+            provider_snaps.len()
+        } else {
+            0
+        };
         let snap_rows: Vec<SnapshotRow> = provider_snaps
             .iter()
             .map(|s| {
+                let (stored_gb, size_label) = if s.storage_mb > 0 {
+                    let gb = s.storage_mb as f64 / 1024.0;
+                    (gb, format!("{gb:.1} GB stored"))
+                } else {
+                    let gb = s.disk_size_gb.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+                    (gb, format!("{} GB", s.disk_size_gb))
+                };
+                let monthly_usd = stored_gb * settings::GCP_SNAPSHOT_USD_PER_GB_MO;
+                if self.provider == Provider::Gcp {
+                    total_snap_usd += monthly_usd;
+                }
                 let storage_size_text = if s.storage_mb >= 1024 {
                     format!("{:.1} GB", s.storage_mb as f64 / 1024.0)
                 } else if s.storage_mb > 0 {
@@ -9394,6 +9837,15 @@ impl AppController {
                     String::new()
                 };
                 SnapshotRow {
+                    summary: format!(
+                        "{}  |  {}  |  {}  |  ~{}/mo  |  {}",
+                        s.name,
+                        size_label,
+                        s.status,
+                        self.format_money(monthly_usd),
+                        s.created_at
+                    )
+                    .into(),
                     name: s.name.clone().into(),
                     status: s.status.clone().into(),
                     disk_size_gb: s.disk_size_gb.trim().parse::<i32>().unwrap_or(0),
@@ -9404,6 +9856,32 @@ impl AppController {
             })
             .collect();
         state.set_snapshot_rows(ModelRc::new(VecModel::from(snap_rows)));
+
+        let total_storage_usd = total_disk_usd + total_snap_usd;
+        if disk_count > 0 || snap_count > 0 {
+            state.set_storage_burn_total_text(
+                format!(
+                    "Ongoing Monthly Storage Burn: {}/mo",
+                    self.format_total_money(total_storage_usd)
+                )
+                .into(),
+            );
+            let detail = match self.provider {
+                Provider::Gcp => format!(
+                    "{disk_count} disk{} · {snap_count} snapshot{}",
+                    if disk_count == 1 { "" } else { "s" },
+                    if snap_count == 1 { "" } else { "s" }
+                ),
+                Provider::Aws => format!(
+                    "{disk_count} EBS volume{}",
+                    if disk_count == 1 { "" } else { "s" }
+                ),
+            };
+            state.set_storage_burn_detail_text(detail.into());
+        } else {
+            state.set_storage_burn_total_text(SharedString::default());
+            state.set_storage_burn_detail_text(SharedString::default());
+        }
     }
 
     fn sync_deps_model(&self, ui: &AppWindow) {
@@ -11369,6 +11847,7 @@ exit /b 0\r\n",
                 snapshots: vec![SnapshotInfo {
                     name: "snap-old".into(),
                     disk_size_gb: "100".into(),
+                    storage_mb: 0,
                     status: "READY".into(),
                     created_at: "2026-01-01".into(),
                     ..Default::default()
@@ -11801,6 +12280,7 @@ exit /b 0\r\n",
                     total_usd: 12.34,
                     total_myr: 54.91,
                     fx_rate: 4.45,
+                    fx_fallback: false,
                     period_start: "2026-12-01".into(),
                     period_end: "2026-12-12".into(),
                     note: String::new(),
@@ -17907,6 +18387,45 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn safety_budget_validation_rejects_negative_and_malformed_inputs() {
+        run_on_slint_thread(|ui| {
+            let ctrl = AppController::new();
+            let state = ui.global::<AppState>();
+
+            state.set_game_idle_min("15".into());
+            state.set_game_max_session_hours("6".into());
+            state.set_gcp_daily_stop_cron("0 4 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+
+            // Negative monthly budget rejected
+            state.set_monthly_budget_usd("-5".into());
+            state.set_session_budget_usd("3.50".into());
+            state.set_budget_alert_pct("80".into());
+            assert!(!ctrl.validate_safety_inputs(&ui));
+            assert!(!state.get_safety_monthly_budget_error().is_empty());
+            assert!(state.get_safety_has_errors());
+
+            // Malformed session budget rejected
+            state.set_monthly_budget_usd("25".into());
+            state.set_session_budget_usd("abc".into());
+            assert!(!ctrl.validate_safety_inputs(&ui));
+            assert!(state.get_safety_monthly_budget_error().is_empty());
+            assert!(!state.get_safety_session_budget_error().is_empty());
+
+            // Alert pct > 100 rejected
+            state.set_session_budget_usd("4.50".into());
+            state.set_budget_alert_pct("105".into());
+            assert!(!ctrl.validate_safety_inputs(&ui));
+            assert!(!state.get_safety_budget_alert_error().is_empty());
+
+            // Valid budget inputs pass
+            state.set_budget_alert_pct("85".into());
+            assert!(ctrl.validate_safety_inputs(&ui));
+            assert!(!state.get_safety_has_errors());
+        });
+    }
+
+    #[test]
     fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -19056,6 +19575,97 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn storage_models_render_per_resource_monthly_cost_and_combined_burn() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+            ctrl.currency = Currency::Usd;
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                disks: vec![
+                    crate::state::GcpDiskInfo {
+                        name: "boot-disk".into(),
+                        zone: "asia-southeast1-a".into(),
+                        size_gb: "60".into(),
+                        r#type: "pd-balanced".into(), // 60 * 0.10 = $6.00/mo
+                        status: "READY".into(),
+                        in_use: true,
+                        attached_to: String::new(),
+                    },
+                    crate::state::GcpDiskInfo {
+                        name: "games-disk".into(),
+                        zone: "asia-southeast1-a".into(),
+                        size_gb: "100".into(),
+                        r#type: "pd-ssd".into(), // 100 * 0.17 = $17.00/mo
+                        status: "READY".into(),
+                        in_use: false,
+                        attached_to: String::new(),
+                    },
+                ],
+                usd_to_myr: 4.45,
+                fx_fallback: true,
+                ..Default::default()
+            });
+            ctrl.snapshots = vec![SnapshotInfo {
+                name: "games-snap-1".into(),
+                status: "READY".into(),
+                disk_size_gb: "100".into(),
+                storage_mb: 20480, // 20 GB * 0.026 = $0.52/mo
+                created_at: "2026-12-10".into(),
+                source_disk: String::new(),
+            }];
+
+            ctrl.sync_storage_models(&ui);
+            ctrl.sync_cost_estimator(&ui);
+
+            let state = ui.global::<AppState>();
+            let disks = state.get_disk_rows();
+            assert_eq!(disks.row_count(), 2);
+            assert!(disks.row_data(0).unwrap().summary.contains("$6.00/mo"));
+            assert!(disks.row_data(1).unwrap().summary.contains("$17.00/mo"));
+
+            let snaps = state.get_snapshot_rows();
+            assert_eq!(snaps.row_count(), 1);
+            let snap_summary = snaps.row_data(0).unwrap().summary.to_string();
+            assert!(
+                snap_summary.contains("20.0 GB stored"),
+                "got: {snap_summary}"
+            );
+            assert!(snap_summary.contains("$0.52/mo"), "got: {snap_summary}");
+
+            // Combined burn: $6.00 + $17.00 + $0.52 = $23.52/mo
+            assert!(
+                state
+                    .get_storage_burn_total_text()
+                    .as_str()
+                    .contains("$23.52/mo"),
+                "got: {}",
+                state.get_storage_burn_total_text()
+            );
+
+            // FX fallback indicator visible in USD mode without RM prefix
+            assert!(state.get_fx_is_fallback());
+            let fx_sub = state.get_fx_rate_sub().to_string();
+            assert!(
+                fx_sub.to_ascii_lowercase().contains("fallback"),
+                "got: {fx_sub}"
+            );
+            assert!(
+                !fx_sub.contains("RM "),
+                "unexpected RM in USD mode: {fx_sub}"
+            );
+
+            // FX fallback indicator visible in MYR mode
+            ctrl.currency = Currency::Myr;
+            ctrl.sync_cost_estimator(&ui);
+            let fx_sub_myr = state.get_fx_rate_sub().to_string();
+            assert!(
+                fx_sub_myr.to_ascii_lowercase().contains("fallback"),
+                "got: {fx_sub_myr}"
+            );
+        });
+    }
+
+    #[test]
     fn explicit_create_box_and_start_box_dispatch_correct_cli_subcommands() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -19098,6 +19708,82 @@ exit /b 0\r\n",
                     ],
                     label: "Start VM (cloudrig-box)".into(),
                 })
+            );
+        });
+    }
+
+    #[test]
+    fn gcp_spend_card_budget_gate_and_session_auto_stop() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+            ctrl.currency = Currency::Usd;
+            ctrl.backend_ok = true;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.config.insert("MONTHLY_BUDGET_USD".into(), "20".into());
+            ctrl.config
+                .insert("SESSION_BUDGET_USD".into(), "1.00".into());
+            ctrl.config.insert("BUDGET_ALERT_PCT".into(), "80".into());
+            ctrl.gcp_spend = Some(GcpSpendReport {
+                period_start: "2026-12-01".into(),
+                period_end: "2026-12-15".into(),
+                total_usd: 22.50,
+                total_myr: 100.13,
+                compute_usd: 12.50,
+                storage_usd: 10.00,
+                monthly_storage_burn_usd: 20.00,
+                fx_rate: 4.45,
+                fx_fallback: false,
+                available: true,
+                estimated: true,
+                session_count: 3,
+                note: "Estimated local ledger".into(),
+                console_url: "https://console.cloud.google.com/billing?project=demo".into(),
+            });
+
+            ctrl.sync_gcp_spend(&ui);
+            ctrl.sync_budget_progress(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(state.get_has_gcp_spend());
+            assert_eq!(state.get_gcp_spend_total().as_str(), "$22.50");
+            assert!(state.get_gcp_spend_period().contains("Estimated"));
+            assert!(state.get_has_monthly_budget());
+            assert_eq!(state.get_budget_progress_level().as_str(), "error");
+
+            // Launch blocked by monthly budget gate until confirmed
+            ctrl.status = BoxStatus {
+                exists: true,
+                name: "cloudrig-box".into(),
+                state: "TERMINATED".into(),
+                est_hourly_usd: 1.0,
+                ..Default::default()
+            };
+            ctrl.request_budget_checked_launch(
+                &ui,
+                vec!["gcp".into(), "open".into()],
+                "Start & Play (cloudrig-box)",
+                true,
+            );
+            assert!(state.get_budget_override_modal_open());
+            assert!(!ctrl.action_in_flight);
+
+            // Cancel closes modal without launching
+            ctrl.cancel_budget_override(&ui);
+            assert!(!state.get_budget_override_modal_open());
+            assert!(!ctrl.action_in_flight);
+
+            // Running session reaching SESSION_BUDGET_USD triggers automated VM stop and logs reason
+            ctrl.status.state = "RUNNING".into();
+            ctrl.enforce_session_budget(&ui, 1.05);
+            assert!(ctrl.session_budget_stop_triggered);
+            assert!(ctrl.action_in_flight);
+            assert!(
+                ctrl.logs
+                    .iter_texts()
+                    .any(|line| line.contains("Session budget cap reached")),
+                "expected session budget stop reason in logs"
             );
         });
     }

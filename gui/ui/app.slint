@@ -1346,4 +1346,86 @@ export component AppWindow inherits Window {
             AppLogic.confirm-close-with-session();
         }
     }
+
+    // Monthly Budget Cap Override Confirmation Modal
+    if AppState.budget-override-modal-open : budget-override-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                AppLogic.cancel-budget-override();
+                nav-home.focus-nav();
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #020617cc;
+
+            TouchArea { }
+
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: 480px;
+                        background: Theme.bg-card;
+                        border-color: Theme.accent-amber;
+                        border-width: 1px;
+                        border-radius: Theme.radius-lg;
+                        drop-shadow-blur: 24px;
+                        drop-shadow-color: #000000aa;
+
+                        VerticalLayout {
+                            padding: Theme.space-lg;
+                            spacing: Theme.space-md;
+
+                            Text {
+                                text: "Monthly Budget Cap Reached";
+                                color: Theme.accent-amber;
+                                font-size: Theme.font-title;
+                                font-weight: 700;
+                            }
+
+                            Text {
+                                text: AppState.budget-override-message;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-sm;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+                                alignment: end;
+
+                                ActionButton {
+                                    text: "Cancel Launch";
+                                    clicked => {
+                                        AppLogic.cancel-budget-override();
+                                        nav-home.focus-nav();
+                                    }
+                                }
+                                ActionButton {
+                                    text: "Launch Anyway (Override)";
+                                    variant: "danger";
+                                    clicked => {
+                                        AppLogic.confirm-budget-override();
+                                        nav-home.focus-nav();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

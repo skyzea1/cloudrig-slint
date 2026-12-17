@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 )
 
 const awsSpotCacheTTL = time.Hour
@@ -65,10 +67,14 @@ type DiscoveryResult struct {
 	Disks      []DiskInfo      `json:"disks"`
 	Snapshots  []SnapshotInfo  `json:"snapshots,omitempty"`
 	USDToMYR   float64         `json:"usd_to_myr,omitempty"`
+	FXFallback bool            `json:"fx_fallback,omitempty"`
 	Warnings   []string        `json:"warnings,omitempty"`
 }
 
-var fetchUSDToMYRFunc = fx.FetchUSDToMYR
+var (
+	fetchUSDToMYRFunc       func(context.Context, *http.Client) float64
+	fetchUSDToMYRStatusFunc = fx.FetchUSDToMYRWithStatus
+)
 
 // Discover fetches live AWS regions, dynamically offered GPU instance types,
 // live Spot prices, EC2 instances, and EBS volumes.
@@ -85,6 +91,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	var (
 		fxRate      float64
+		fxFallback  bool
 		rawReg      []byte
 		regErr      error
 		livePresets []MachineOption
@@ -99,7 +106,11 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	wg.Add(6)
 	go func() {
 		defer wg.Done()
-		fxRate = fetchUSDToMYRFunc(ctx, nil)
+		if fetchUSDToMYRFunc != nil {
+			fxRate = fetchUSDToMYRFunc(ctx, nil)
+		} else {
+			fxRate, fxFallback = fetchUSDToMYRStatusFunc(ctx, nil)
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -126,6 +137,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 
 	if regErr != nil {
 		res.SyncStatus = "failed"
@@ -176,6 +188,17 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		res.SyncStatus = "partial"
 	} else {
 		res.SyncStatus = "ok"
+	}
+
+	if len(disks) > 0 {
+		usages := make([]ledger.DiskUsage, 0, len(disks))
+		for _, d := range disks {
+			usages = append(usages, ledger.DiskUsage{
+				SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+				DiskType: d.Type,
+			})
+		}
+		ledger.UpdateStorageBestEffort("aws", usages, nil, time.Now().UTC())
 	}
 
 	return res

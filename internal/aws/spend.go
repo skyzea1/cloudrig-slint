@@ -20,6 +20,7 @@ type SpendReport struct {
 	TotalUSD    float64 `json:"total_usd"`
 	TotalMYR    float64 `json:"total_myr"`
 	FXRate      float64 `json:"fx_rate"`
+	FXFallback  bool    `json:"fx_fallback,omitempty"`
 	Available   bool    `json:"available"`
 	Note        string  `json:"note,omitempty"`
 	ConsoleURL  string  `json:"console_url"`
@@ -35,12 +36,13 @@ func GetMonthSpend(ctx context.Context, _ *config.Env) *SpendReport {
 		end = now.AddDate(0, 0, 2).Format("2006-01-02")
 	}
 
-	fxRate := fx.FetchUSDToMYR(ctx, nil)
+	fxRate, fxFallback := fx.FetchUSDToMYRWithStatus(ctx, nil)
 	rep := &SpendReport{
 		Provider:    "aws",
 		PeriodStart: start,
 		PeriodEnd:   end,
 		FXRate:      fxRate,
+		FXFallback:  fxFallback,
 		ConsoleURL:  "https://us-east-1.console.aws.amazon.com/costmanagement/home#/cost-explorer",
 	}
 

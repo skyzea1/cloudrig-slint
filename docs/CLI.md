@@ -14,10 +14,11 @@ cloudrig gcp discover [--json]
 cloudrig gcp machines [--json]
 cloudrig gcp regions [--json]
 cloudrig gcp quota [--json]
+cloudrig gcp spend [--json]
 cloudrig gcp test
 cloudrig gcp init [--on-demand]       # auto-retries eligible zones on Spot stockout
-cloudrig gcp start [--name <vm>] [--zone <zone>]
-cloudrig gcp open [--name <vm>] [--zone <zone>]   # starts VM, polls readiness, launches Moonlight, auto-stops on exit
+cloudrig gcp start [--name <vm>] [--zone <zone>] [--override-budget]
+cloudrig gcp open [--name <vm>] [--zone <zone>] [--override-budget] # starts VM, polls readiness, launches Moonlight, enforces budget & auto-stops on exit
 cloudrig gcp stop [--name <vm>] [--zone <zone>]
 cloudrig gcp destroy [--include-disks] [--name <vm>] [--zone <zone>]
 cloudrig gcp image create [--name <vm>] [--zone <zone>] [--image-name <image-name>]
@@ -40,8 +41,8 @@ cloudrig aws discover [--json]
 cloudrig aws quota [--json]
 cloudrig aws spend [--json]
 cloudrig aws init [--on-demand]       # duplicate guard + multi-AZ Spot fallback
-cloudrig aws start [--instance-id <id>]
-cloudrig aws open [--instance-id <id>]
+cloudrig aws start [--instance-id <id>] [--override-budget]
+cloudrig aws open [--instance-id <id>] [--override-budget]
 cloudrig aws stop [--instance-id <id>]
 cloudrig aws destroy [--include-disks] [--instance-id <id>]
 cloudrig aws watchdog                 # arms AWS EventBridge Scheduler daily stop

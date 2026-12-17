@@ -682,7 +682,7 @@ func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
 		"GAME_AUTO_STOP_ON_EXIT": "0",
 	}}
 	out, _ := newTestOut()
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, nil, nil, deps)
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, 0, nil, nil, nil, deps)
 	if rc != 0 {
 		t.Fatalf("openWithMoonlight rc=%d, want 0", rc)
 	}
@@ -720,7 +720,7 @@ func TestOpenWithMoonlightSkipsDefaultTailscaleForSecondaryVM(t *testing.T) {
 		"GAME_AUTO_STOP_ON_EXIT": "0",
 	}}
 	out, stderr := newTestOut()
-	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, nil, nil, deps)
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, 0, nil, nil, nil, deps)
 	if rc != 0 {
 		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 	}
@@ -928,11 +928,13 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			"GCP VM cloudrig",
 			streamingTarget{IsDefault: true, ExternalIP: "34.1.2.3"},
 			true,
+			0,
 			nil,
 			func(ctx context.Context) error {
 				stopCalled = true
 				return nil
 			},
+			nil,
 			deps,
 		)
 		if rc != 0 {
@@ -977,11 +979,13 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			"AWS EC2 VM",
 			streamingTarget{IsDefault: true, ExternalIP: "54.1.2.3"},
 			false,
+			0,
 			nil,
 			func(ctx context.Context) error {
 				stopCalled = true
 				return nil
 			},
+			nil,
 			deps,
 		)
 		if rc != 0 {
@@ -1029,7 +1033,7 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			IsDefault:  false,
 			VMName:     "secondary-vm",
 			ExternalIP: "34.124.99.88",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}
@@ -1065,7 +1069,7 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			IsDefault:  false,
 			VMName:     "secondary-vm",
 			ExternalIP: "34.124.99.88",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}
@@ -1099,7 +1103,7 @@ func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T)
 			VMName:        "secondary-vm",
 			TailscaleHost: "override-sec-ts",
 			ExternalIP:    "54.200.1.2",
-		}, false, nil, nil, deps)
+		}, false, 0, nil, nil, nil, deps)
 		if rc != 0 {
 			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
 		}

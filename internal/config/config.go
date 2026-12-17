@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
@@ -106,6 +107,9 @@ var Registry = []Setting{
 	{Key: "GAME_AUTO_STOP_ON_EXIT", Kind: "choice", Default: "1", Rule: "1,0", Label: "Auto-Stop on Moonlight Exit", Group: "Guards", Note: "1 = automatically stop cloud VM as soon as you close Moonlight (Layer 1 billing guard)."},
 	{Key: "GAME_IDLE_MIN", Kind: "number", Default: "15", Rule: "5", Label: "Auto-Stop Idle (min)", Group: "Guards", Note: "Power off VM automatically after N idle minutes."},
 	{Key: "GAME_MAX_SESSION_HOURS", Kind: "number", Default: "6", Rule: "0", Label: "Max Session (hours)", Group: "Guards", Note: "Hard session cap before forced shutdown (0 disables)."},
+	{Key: "MONTHLY_BUDGET_USD", Kind: "number", Default: "0", Rule: "0", Label: "Monthly Budget Cap (USD)", Group: "Guards", Note: "Client-side monthly cloud spend cap in USD (0 disables). Blocks new launches once exceeded unless overridden."},
+	{Key: "SESSION_BUDGET_USD", Kind: "number", Default: "0", Rule: "0", Label: "Session Budget Cap (USD)", Group: "Guards", Note: "Client-side single-session spend cap in USD (0 disables). Automatically stops the VM when reached."},
+	{Key: "BUDGET_ALERT_PCT", Kind: "number", Default: "80", Rule: "0-100", Label: "Budget Alert Threshold (%)", Group: "Guards", Note: "Warn when monthly or session spend reaches this percentage of the cap (0 disables, 1-100)."},
 }
 
 // Env holds resolved key/value configuration.
@@ -309,6 +313,15 @@ func (e *Env) Get(key string) string {
 func (e *Env) GetInt(key string, fallback int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(e.Values[key]))
 	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+// GetFloat returns a finite floating-point setting or fallback.
+func (e *Env) GetFloat(key string, fallback float64) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(e.Values[key]), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return fallback
 	}
 	return v
@@ -697,6 +710,19 @@ func Validate(key, value string) string {
 			return ""
 		}
 		return ValidateTimezone(value)
+	case "MONTHLY_BUDGET_USD", "SESSION_BUDGET_USD":
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return "must be a non-negative number (0 disables)"
+		}
+		f, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "must be a valid number (0 disables)"
+		}
+		if f < 0 {
+			return "must be 0 or greater"
+		}
+		return ""
 	}
 	for _, s := range Registry {
 		if s.Key != key {

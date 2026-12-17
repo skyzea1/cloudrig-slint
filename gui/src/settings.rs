@@ -132,12 +132,27 @@ pub fn disk_type_to_env(provider: Provider, index: i32) -> &'static str {
     }
 }
 
+pub const GCP_SNAPSHOT_USD_PER_GB_MO: f64 = 0.026;
+
 pub fn disk_rate_and_label(provider: Provider, index: i32) -> (f64, &'static str) {
     let opt = match provider {
         Provider::Gcp => disk_option(GCP_DISK_TYPES, index),
         Provider::Aws => disk_option(AWS_DISK_TYPES, index),
     };
     (opt.rate_usd, opt.env_value)
+}
+
+pub fn disk_rate_usd_for_type(provider: Provider, disk_type: &str) -> f64 {
+    let trimmed = disk_type.trim();
+    let options = match provider {
+        Provider::Gcp => GCP_DISK_TYPES,
+        Provider::Aws => AWS_DISK_TYPES,
+    };
+    options
+        .iter()
+        .find(|opt| opt.env_value.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(&options[0])
+        .rate_usd
 }
 
 pub fn disk_display_label(provider: Provider, index: i32) -> &'static str {
@@ -300,6 +315,9 @@ pub struct SafetySettings {
     pub auto_stop_on_exit: bool,
     pub idle_min: String,
     pub max_session_hours: String,
+    pub monthly_budget_usd: String,
+    pub session_budget_usd: String,
+    pub budget_alert_pct: String,
     pub gcp_daily_stop_cron: String,
     pub gcp_timezone: String,
     pub aws_daily_stop_cron: String,
@@ -436,6 +454,15 @@ pub fn serialize_safety_settings(
             "GAME_MAX_SESSION_HOURS".into(),
             s.max_session_hours.trim().into(),
         ),
+        (
+            "MONTHLY_BUDGET_USD".into(),
+            s.monthly_budget_usd.trim().into(),
+        ),
+        (
+            "SESSION_BUDGET_USD".into(),
+            s.session_budget_usd.trim().into(),
+        ),
+        ("BUDGET_ALERT_PCT".into(), s.budget_alert_pct.trim().into()),
     ];
     if include_gcp_schedule {
         entries.push((
@@ -751,6 +778,9 @@ mod tests {
             auto_stop_on_exit: false,
             idle_min: " 20 ".into(),
             max_session_hours: " 4 ".into(),
+            monthly_budget_usd: " 30 ".into(),
+            session_budget_usd: " 5.50 ".into(),
+            budget_alert_pct: " 80 ".into(),
             gcp_daily_stop_cron: " 0 3 * * * ".into(),
             gcp_timezone: " UTC ".into(),
             aws_daily_stop_cron: " 30 5 * * * ".into(),
@@ -762,6 +792,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
             ]
         );
         assert_eq!(
@@ -770,6 +803,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 3 * * *".into()),
                 ("GCP_TIMEZONE".into(), "UTC".into()),
             ]
@@ -780,6 +816,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "0".into()),
                 ("GAME_IDLE_MIN".into(), "20".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "4".into()),
+                ("MONTHLY_BUDGET_USD".into(), "30".into()),
+                ("SESSION_BUDGET_USD".into(), "5.50".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("AWS_DAILY_STOP_CRON".into(), "30 5 * * *".into()),
                 ("AWS_TIMEZONE".into(), "America/New_York".into()),
             ]
@@ -835,6 +874,9 @@ mod tests {
                 auto_stop_on_exit: true,
                 idle_min: " 15 ".into(),
                 max_session_hours: " 6 ".into(),
+                monthly_budget_usd: " 0 ".into(),
+                session_budget_usd: " 0 ".into(),
+                budget_alert_pct: " 80 ".into(),
                 gcp_daily_stop_cron: " 0 4 * * * ".into(),
                 gcp_timezone: " Asia/Kuala_Lumpur ".into(),
                 aws_daily_stop_cron: " 0 5 * * * ".into(),
@@ -882,6 +924,9 @@ mod tests {
                 ("GAME_AUTO_STOP_ON_EXIT".into(), "1".into()),
                 ("GAME_IDLE_MIN".into(), "15".into()),
                 ("GAME_MAX_SESSION_HOURS".into(), "6".into()),
+                ("MONTHLY_BUDGET_USD".into(), "0".into()),
+                ("SESSION_BUDGET_USD".into(), "0".into()),
+                ("BUDGET_ALERT_PCT".into(), "80".into()),
                 ("GCP_DAILY_STOP_CRON".into(), "0 4 * * *".into()),
                 ("GCP_TIMEZONE".into(), "Asia/Kuala_Lumpur".into()),
                 ("AWS_DAILY_STOP_CRON".into(), "0 5 * * *".into()),

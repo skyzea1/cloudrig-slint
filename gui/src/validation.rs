@@ -18,6 +18,27 @@ pub fn validate_max_session_hours(val: &str) -> Option<String> {
     }
 }
 
+pub fn validate_budget_usd(val: &str, label: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Some(format!("{label} must be a non-negative number (0 = off)"));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => None,
+        Ok(v) if v.is_finite() => Some(format!("{label} must be 0 or greater")),
+        _ => Some(format!("{label} must be a valid USD amount (0 = off)")),
+    }
+}
+
+pub fn validate_budget_alert_pct(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    match trimmed.parse::<i32>() {
+        Ok(n) if (0..=100).contains(&n) => None,
+        Ok(_) => Some("Budget alert threshold must be between 0 and 100%".to_string()),
+        Err(_) => Some("Budget alert threshold must be a whole number (0-100)".to_string()),
+    }
+}
+
 pub fn validate_cron(expr: &str, is_aws: bool) -> Option<String> {
     if expr.chars().any(|c| c < ' ' || c == '\x7f') {
         return Some("Must not contain control characters or newlines".to_string());

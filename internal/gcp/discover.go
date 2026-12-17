@@ -21,6 +21,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
 	"github.com/skyzea1/cloudrig-slint/internal/fx"
+	"github.com/skyzea1/cloudrig-slint/internal/ledger"
 	"github.com/skyzea1/cloudrig-slint/internal/toolpath"
 )
 
@@ -36,7 +37,8 @@ var (
 	projectsAPIEndpoint         = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
 	discoverComputeBaseURL      = ""
 	discoverAccessToken         = accessTokenWithExpiry
-	discoverFetchUSDToMYR       = fx.FetchUSDToMYR
+	discoverFetchUSDToMYR       func(context.Context, *http.Client) float64
+	discoverFetchUSDToMYRStatus = fx.FetchUSDToMYRWithStatus
 	discoverFetchProjectsGcloud = fetchProjectsGcloud
 	discoverNewHTTPClient       = func() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
 )
@@ -85,6 +87,7 @@ type DiscoveryResult struct {
 	Firewalls   []FirewallInfo  `json:"firewalls"`
 	Schedules   []ScheduleInfo  `json:"schedules"`
 	USDToMYR    float64         `json:"usd_to_myr,omitempty"`
+	FXFallback  bool            `json:"fx_fallback,omitempty"`
 	LivePricing bool            `json:"live_pricing,omitempty"`
 	Warnings    []string        `json:"warnings,omitempty"`
 }
@@ -135,19 +138,25 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	// Fetch FX rate in the background without blocking token-dependent GCP work.
 	var (
-		fxRate float64
-		fxWG   sync.WaitGroup
+		fxRate     float64
+		fxFallback bool
+		fxWG       sync.WaitGroup
 	)
 	fxWG.Add(1)
 	go func() {
 		defer fxWG.Done()
-		fxRate = discoverFetchUSDToMYR(ctx, httpClient)
+		if discoverFetchUSDToMYR != nil {
+			fxRate = discoverFetchUSDToMYR(ctx, httpClient)
+		} else {
+			fxRate, fxFallback = discoverFetchUSDToMYRStatus(ctx, httpClient)
+		}
 	}()
 
 	tok, tokExp, tokErr := discoverAccessToken(ctx, credFile)
 	if tokErr != nil {
 		fxWG.Wait()
 		res.USDToMYR = fxRate
+		res.FXFallback = fxFallback
 		res.SyncStatus = "failed"
 		res.FatalError = tokErr.Error()
 		res.Warnings = append(res.Warnings, tokErr.Error())
@@ -448,6 +457,23 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		} else {
 			res.Warnings = append(res.Warnings, "snapshots: "+snapsErr.Error())
 		}
+		if disksErr == nil || snapsErr == nil {
+			diskUsages := make([]ledger.DiskUsage, 0, len(res.Disks))
+			for _, d := range res.Disks {
+				diskUsages = append(diskUsages, ledger.DiskUsage{
+					SizeGB:   ledger.ParseSizeGB(d.SizeGB),
+					DiskType: d.Type,
+				})
+			}
+			snapUsages := make([]ledger.SnapshotUsage, 0, len(res.Snapshots))
+			for _, s := range res.Snapshots {
+				snapUsages = append(snapUsages, ledger.SnapshotUsage{
+					StorageMB:  s.StorageMB,
+					DiskSizeGB: ledger.ParseSizeGB(s.DiskSizeGB),
+				})
+			}
+			ledger.UpdateStorageBestEffort("gcp", diskUsages, snapUsages, time.Now().UTC())
+		}
 		res.Firewalls = firewalls
 		res.Schedules = schedules
 
@@ -475,6 +501,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 
 	fxWG.Wait()
 	res.USDToMYR = fxRate
+	res.FXFallback = fxFallback
 	res.Zones = sortedKeys(zoneSet)
 	return res
 }

@@ -64,7 +64,7 @@ type Command struct {
 
 // Registry lists every top-level command exposed by cloudrig.
 var Registry = []Command{
-	{Path: []string{"gcp"}, Summary: "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota", JSON: true},
+	{Path: []string{"gcp"}, Summary: "GCP Compute Engine Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, machines, regions, quota, spend", JSON: true},
 	{Path: []string{"aws"}, Summary: "AWS EC2 Spot GPU box: discover, init, start, stop, status, destroy, test, disk, snapshot, watchdog, quota, spend", JSON: true},
 	{Path: []string{"preflight"}, Summary: "verify cloud credentials, TAILSCALE_AUTH_KEY, local Tailscale login, and Moonlight readiness (--provider gcp|aws [--json])", JSON: true},
 	{Path: []string{"latency"}, Summary: "measure TCP round-trip latency across GCP or AWS regions (--provider gcp|aws [--regions r1,r2] [--json])", JSON: true},
