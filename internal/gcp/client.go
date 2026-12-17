@@ -107,11 +107,16 @@ type Client struct {
 	BaseURL       string                                // optional override for tests (defaults to computeBaseURL)
 	PollInterval  time.Duration                         // optional override for tests (defaults to 3s)
 	TokenProvider func(context.Context) (string, error) // optional override for tests
+	Env           *config.Env                           // optional .env config used to refresh watchdog metadata on start
 
 	tokenMu     sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
 }
+
+// WatchdogConfigMetadataKey is the GCP Compute Engine instance metadata key
+// storing Layer 2 watchdog JSON thresholds for live in-VM polling.
+const WatchdogConfigMetadataKey = "cloudrig-watchdog-config"
 
 // CreateOptions customizes GCP VM creation (e.g. one-shot On-Demand override and progress logging).
 type CreateOptions struct {
@@ -474,6 +479,7 @@ func NewClient(env *config.Env) (*Client, error) {
 		Region:   region,
 		CredFile: strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE")),
 		HTTP:     &http.Client{Timeout: 45 * time.Second},
+		Env:      env,
 	}, nil
 }
 
@@ -1282,7 +1288,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\nset -euo pipefail\numask 077\nexec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
 	b.WriteString("[ -f /root/.cloudrig-reinstall-started ] && exit 0\nLOCK_DIR=/run/cloudrig-reinstall.lock\nif ! mkdir \"$LOCK_DIR\" 2>/dev/null;then exit 0;fi\ntrap 'rmdir \"$LOCK_DIR\" 2>/dev/null||true' EXIT\n")
-	b.WriteString("echo '[cloudrig] Starting Windows 11 Pro reinstall...'\ncd /root\n")
+	b.WriteString("cd /root\n")
 
 	// Stage first-boot Windows handoff payloads before running reinstall.sh so both
 	// ISO ($OEM$/SetupComplete.cmd) and DD modes can inject them prior to reboot.
@@ -1327,25 +1333,13 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	b.WriteString(`stage_cloudrig_windows_handoff() {
 local t c d i=() p=ProgramData/CloudRig s=Setup/Scripts a='$OEM$/$1/'$p b='$OEM$/$$/'$s
-for t in /os/sources /mnt/sources /boot/reinstall/sources /reinstall/sources;do
-[ -d "$t" ]||continue
-mkdir -p "$t/$a" "$t/$b"
-cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/$a/"
-cp -f "$H"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} "$t/$b/"
-done
-for t in /os /mnt /mnt/windows;do
-[ -d "$t/Windows/System32" ]||continue
-mkdir -p "$t/$p" "$t/Windows/$s"
-cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/$p/"
-cp -f "$H/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd"
-done
-command -v cpio>/dev/null 2>&1||return 0
+for t in /{os,mnt,boot/reinstall,reinstall}/sources;do [ -d "$t" ]||continue;mkdir -p "$t/$a" "$t/$b";cp -f "$H"/*.ps1 "$t/$a/";cp -f "$H"/*.{cmd,ps1} "$t/$b/";done
+for t in /os /mnt /mnt/windows;do [ -d "$t/Windows/System32" ]||continue;mkdir -p "$t/$p" "$t/Windows/$s";cp -f "$H"/*.ps1 "$t/$p/";cp -f "$H/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd";done
+command -v cpio>/dev/null||return 0
 for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall;do [ -f "$c" ]&&i+=("$c");done
-[ "${#i[@]}" -gt 0 ]||return 0
-d="$(mktemp -d)";mkdir -p "$d/cloudrig-handoff"
-cp -f "$H"/{bootstrap.ps1,boot.ps1,SetupComplete.cmd} "$d/cloudrig-handoff/"
-for c in "${i[@]}";do (cd "$d"&&find cloudrig-handoff -print0|cpio --null -ov --format=newc 2>/dev/null|gzip -9)>>"$c";done
-rm -rf "$d"
+((${#i[@]}))||return 0
+d=$(mktemp -d);mkdir -p "$d/cloudrig-handoff";cp -f "$H"/*.{ps1,cmd} "$d/cloudrig-handoff/"
+for c in "${i[@]}";do (cd "$d"&&find cloudrig-handoff -print0|cpio --null -ov --format=newc 2>/dev/null|gzip -9)>>"$c";done;rm -rf "$d"
 }
 stage_cloudrig_windows_handoff
 touch /root/.cloudrig-reinstall-started
@@ -1373,34 +1367,31 @@ func BuildWindowsWatchdogConfig(env *config.Env) string {
 // 3-signal idle & max-session watchdog script (mirroring lib/bootstrap.sh).
 func BuildWindowsWatchdogScript() string {
 	return `$ErrorActionPreference='SilentlyContinue'
-$d='C:\ProgramData\CloudRig';$cp="$d\watchdog.json";$sd="$d\watchdog";$lp="$d\watchdog.log"
-New-Item -ItemType Directory -Force -Path $sd -EA 0|Out-Null
-$idleLimit=15;$maxH=6;$bootGrace = 20;$txThreshold = [int64]204800;$rxThreshold = [int64]10485760;$sq=10
-if(Test-Path $cp){try{$c=Get-Content $cp -Raw -EA Stop|ConvertFrom-Json;if($null -ne $c.IDLE_LIMIT){$idleLimit=[int]$c.IDLE_LIMIT};if($null -ne $c.MAX_SESSION_HOURS){$maxH=[int]$c.MAX_SESSION_HOURS};if($null -ne $c.BOOT_GRACE){$bootGrace=[int]$c.BOOT_GRACE}}catch{}}
-function WL([string]$m){Add-Content $lp "$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) [cloudrig-watchdog] $m" -Encoding UTF8 -EA 0}
-$us=[int64]0;try{$us=[int64]((Get-Date)-(Get-CimInstance Win32_OperatingSystem -EA Stop).LastBootUpTime).TotalSeconds}catch{$us=[int64]([Environment]::TickCount64/1000)}
-if($us -lt 0){$us=0};$um=[math]::Floor($us/60)
-if($maxH -gt 0 -and $us -ge ($maxH*3600)){WL "Max session (${maxH}h) reached.";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig max session cap";exit 0}
-if($um -lt $bootGrace){Set-Content "$sd\idle" '0' -Encoding Ascii -EA 0;exit 0}
-if($idleLimit -le 0){exit 0}
-function CD([string]$k,[int64]$n){$p="$sd\$k";$pr=$n;if(Test-Path $p){$r=Get-Content $p -Raw -EA 0;if($r -and $r.Trim()-match'^\d+$'){$pr=[int64]$r.Trim()}};Set-Content $p "$n" -Encoding Ascii -EA 0;$x=$n-$pr;if($x -lt 0){0}else{$x}}
-$tsTx=[int64]0;foreach($a in (Get-NetAdapter -EA 0|?{$_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*')})){$s=Get-NetAdapterStatistics -Name $a.Name -EA 0;if($s){$tsTx+=[int64]$s.SentBytes}}
-$wanRx=[int64]0;$wf=Get-NetRoute -DestinationPrefix '0.0.0.0/0' -EA 0|sort {$_.RouteMetric+$_.InterfaceMetric}|%{Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -EA 0}|?{$_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*'}|select -f 1
-if(!$wf){$wf=Get-NetAdapter -EA 0|?{$_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*'}|select -f 1}
-if($wf){$s=Get-NetAdapterStatistics -Name $wf.Name -EA 0;if($s){$wanRx=[int64]$s.ReceivedBytes}}
-function SW{
-$ls=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach($b in @('C:\Program Files (x86)\Steam','C:\Program Files\Steam')){if(Test-Path $b){[void]$ls.Add($b)};foreach($vf in @("$b\steamapps\libraryfolders.vdf","$b\config\libraryfolders.vdf")){if(Test-Path $vf){foreach($l in (Get-Content $vf -EA 0)){if($l -match '"path"\s*"([^"]+)"'){$p=$Matches[1]-replace'\\\\','\';if(Test-Path $p){[void]$ls.Add($p)}}}}}}
-foreach($dr in (Get-PSDrive -PSProvider FileSystem -EA 0)){foreach($sb in @('SteamLibrary','Games')){$c=Join-Path $dr.Root $sb;if(Test-Path "$c\steamapps"){[void]$ls.Add($c)}}}
-$co=(Get-Date).AddMinutes(-$sq)
-foreach($lb in $ls){$sa="$lb\steamapps";if(!(Test-Path $sa)){continue};foreach($mf in (Get-ChildItem $sa -Filter 'appmanifest_*.acf' -File -EA 0)){$ct=Get-Content $mf.FullName -Raw -EA 0;if($ct -match '"StateFlags"\s*"(\d+)"' -and (([int64]$Matches[1]) -band 1024) -ne 0){foreach($dn in @('downloading','common')){$dd="$sa\$dn";if((Test-Path $dd) -and (Get-ChildItem $dd -Recurse -File -EA 0|?{$_.LastWriteTime -ge $co}|select -f 1)){return $true}}}}}
-return $false
-}
-$td=CD 'tx' $tsTx;$rd=CD 'rx' $wanRx;$st=if($td -ge $txThreshold){1}else{0};$dl=if($rd -ge $rxThreshold){1}else{0};$in=if(SW){1}else{0}
-$ifp="$sd\idle";$idle=0;if(Test-Path $ifp){$ri=Get-Content $ifp -Raw -EA 0;if($ri -and $ri.Trim()-match'^\d+$'){$idle=[int]$ri.Trim()}}
-if($st -eq 1 -or $dl -eq 1 -or $in -eq 1){$idle=0}else{$idle+=1}
-Set-Content $ifp "$idle" -Encoding Ascii -EA 0;WL "tx=${td}B rx=${rd}B s=$st d=$dl i=$in idle=$idle/$idleLimit"
-if($idle -ge $idleLimit){WL "Idle limit (${idleLimit}m) reached.";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig idle watchdog"}
+$cr='C:\ProgramData\CloudRig';$confPath="$cr\watchdog.json";$sd="$cr\watchdog";$lp="$cr\watchdog.log";md -Force $sd|Out-Null
+$il=15;$mh=6;$bootGrace = 20;$txThreshold = [int64]204800;$rxThreshold = [int64]10485760
+function rd($o){if("$($o.IDLE_LIMIT)" -match '^\d+$'){$script:il=[int]$o.IDLE_LIMIT;$script:ms=$true};if("$($o.MAX_SESSION_HOURS)" -match '^\d+$'){$script:mh=[int]$o.MAX_SESSION_HOURS;$script:ms=$true};if("$($o.BOOT_GRACE)" -match '^\d+$'){$script:bootGrace=[int]$o.BOOT_GRACE}}
+if(Test-Path $confPath){try{rd(gc $confPath -Raw -EA Stop|ConvertFrom-Json)}catch{}}
+$ms=$false
+try{$r=irm -Headers @{'Metadata-Flavor'='Google'} -Uri 'http://169.254.169.254/computeMetadata/v1/instance/attributes/cloudrig-watchdog-config' -TimeoutSec 2 -EA Stop;$g=if($r -is [string]){$r|ConvertFrom-Json}else{$r};if($g){rd $g}}catch{}
+if(!$ms){try{$t=irm -Method Put -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='60'} -Uri 'http://169.254.169.254/latest/api/token' -TimeoutSec 2 -EA Stop;if($t){$h=@{'X-aws-ec2-metadata-token'="$t"};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$il=[int]$v;$ms=$true};$v="$(irm -Headers $h -Uri 'http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours' -TimeoutSec 2)".Trim();if($v -match '^\d+$'){$mh=[int]$v;$ms=$true}}}catch{}}
+if($ms){$refreshedJson=(@{IDLE_LIMIT=$il;MAX_SESSION_HOURS=$mh;BOOT_GRACE=$bootGrace}|ConvertTo-Json -Compress);Set-Content -Path $confPath -Value $refreshedJson -Encoding UTF8}
+function wl([string]$x){ac $lp "$((Get-Date).ToUniversalTime().ToString('s'))Z [cloudrig-watchdog] $x"}
+$up=[int64]0;try{$up=[int64]((Get-Date)-(Get-CimInstance Win32_OperatingSystem -EA Stop).LastBootUpTime).TotalSeconds}catch{$up=[int64]([Environment]::TickCount64/1000)}
+if($up -lt 0){$up=0}
+if($mh -gt 0 -and $up -ge ($mh*3600)){wl "Max session (${mh}h) reached";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig max session cap";exit 0}
+if([math]::Floor($up/60) -lt $bootGrace){sc "$sd\idle" '0' -Encoding Ascii;exit 0}
+if($il -le 0){exit 0}
+function cdlt([string]$k,[int64]$n){$p="$sd\$k";$pv=$n;if(Test-Path $p){$r=gc $p -Raw;if($r -and $r.Trim() -match '^\d+$'){$pv=[int64]$r.Trim()}};sc $p "$n" -Encoding Ascii;$d=$n-$pv;if($d -lt 0){0}else{$d}}
+$tsTx=[int64]0;foreach($a in (Get-NetAdapter|?{$_.Status -eq 'Up' -and ($_.Name -like '*Tailscale*' -or $_.InterfaceDescription -like '*Tailscale*')})){$s=Get-NetAdapterStatistics $a.Name;if($s){$tsTx+=[int64]$s.SentBytes}}
+$wanRx=[int64]0;$isWan={$_ -and $_.Status -eq 'Up' -and $_.Name -notlike '*Tailscale*' -and $_.InterfaceDescription -notlike '*Tailscale*' -and $_.Name -notlike '*Loopback*'}
+$wanIf=Get-NetRoute 0.0.0.0/0|sort{$_.RouteMetric+$_.InterfaceMetric}|%{Get-NetAdapter -ifIndex $_.ifIndex}|?$isWan|select -First 1
+if(!$wanIf){$wanIf=Get-NetAdapter|?$isWan|select -First 1};if($wanIf){$s=Get-NetAdapterStatistics $wanIf.Name;if($s){$wanRx=[int64]$s.ReceivedBytes}}
+function sw{$L=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($b in @('C:\Program Files (x86)\Steam','C:\Program Files\Steam')){if(Test-Path $b){[void]$L.Add($b)};foreach($vf in @("$b\steamapps\libraryfolders.vdf","$b\config\libraryfolders.vdf")){if(Test-Path $vf){foreach($l in (gc $vf)){if($l -match '"path"\s*"([^"]+)"'){$p=$Matches[1] -replace '\\\\','\';if(Test-Path $p){[void]$L.Add($p)}}}}}};foreach($dr in (gdr -PSProvider FileSystem)){foreach($sb in @('SteamLibrary','Games')){$x="$($dr.Root)$sb";if(Test-Path "$x\steamapps"){[void]$L.Add($x)}}};$cut=(Get-Date).AddMinutes(-10);foreach($lb in $L){$sa="$lb\steamapps";if(!(Test-Path $sa)){continue};foreach($mf in (gci $sa -Filter 'appmanifest_*.acf' -File)){if((gc $mf.FullName -Raw) -match '"StateFlags"\s*"(\d+)"' -and (([int64]$Matches[1] -band 1024) -ne 0)){foreach($dn in @('downloading','common')){$d="$sa\$dn";if((Test-Path $d) -and (gci $d -Recurse -File|?{$_.LastWriteTime -ge $cut}|select -First 1)){return $true}}}}};$false}
+$txD=cdlt 'tx' $tsTx;$rxD=cdlt 'rx' $wanRx;$st=if($txD -ge $txThreshold){1}else{0};$dl=if($rxD -ge $rxThreshold){1}else{0};$in=if(sw){1}else{0}
+$idleFile="$sd\idle";$idle=0;if(Test-Path $idleFile){$ri=gc $idleFile -Raw;if($ri -and $ri.Trim() -match '^\d+$'){$idle=[int]$ri.Trim()}}
+if($st -eq 1 -or $dl -eq 1 -or $in -eq 1){$idle=0}else{$idle++}
+sc $idleFile "$idle" -Encoding Ascii;wl "tx=${txD}B rx=${rxD}B st=${st} dl=${dl} in=${in} idle=${idle}/${il}"
+if($idle -ge $il){wl "Idle limit (${il}m) reached";& shutdown.exe /s /t 0 /f /d p:4:1 /c "cloudrig idle watchdog"}
 `
 }
 
@@ -1571,31 +1562,15 @@ func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
 	}
 
 	var xb strings.Builder
-	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
-	xb.WriteString("<vdd_settings>\n")
-	xb.WriteString("  <monitors><count>1</count></monitors>\n")
-	xb.WriteString("  <gpu><friendlyname>default</friendlyname></gpu>\n")
-	xb.WriteString("  <global>\n")
+	xb.WriteString("<?xml version=\"1.0\" encoding=\"utf-8\"?><vdd_settings><monitors><count>1</count></monitors><gpu><friendlyname>default</friendlyname></gpu><global>")
 	for _, hz := range rates {
-		fmt.Fprintf(&xb, "    <g_refresh_rate>%d</g_refresh_rate>\n", hz)
+		fmt.Fprintf(&xb, "<g_refresh_rate>%d</g_refresh_rate>", hz)
 	}
-	xb.WriteString("  </global>\n")
-	xb.WriteString("  <resolutions>\n")
+	xb.WriteString("</global><resolutions>")
 	for _, r := range resolutions {
-		fmt.Fprintf(&xb, "    <resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>\n", r.Width, r.Height)
+		fmt.Fprintf(&xb, "<resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>", r.Width, r.Height)
 	}
-	xb.WriteString("  </resolutions>\n")
-	xb.WriteString("  <options>\n")
-	xb.WriteString("    <CustomEdid>false</CustomEdid>\n")
-	xb.WriteString("    <PreventSpoof>false</PreventSpoof>\n")
-	xb.WriteString("    <EdidCeaOverride>false</EdidCeaOverride>\n")
-	xb.WriteString("    <HardwareCursor>true</HardwareCursor>\n")
-	xb.WriteString("    <SDR10bit>false</SDR10bit>\n")
-	xb.WriteString("    <HDRPlus>false</HDRPlus>\n")
-	xb.WriteString("    <logging>false</logging>\n")
-	xb.WriteString("    <debuglogging>false</debuglogging>\n")
-	xb.WriteString("  </options>\n")
-	xb.WriteString("</vdd_settings>\n")
+	xb.WriteString("</resolutions><options><CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride><HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>false</logging><debuglogging>false</debuglogging></options></vdd_settings>\n")
 
 	var ob strings.Builder
 	ob.WriteString("1\n")
@@ -1624,8 +1599,9 @@ $ws="$w";$hs="$h";$fs="$f"
 $hasRes=[bool](@($rt.resolutions.resolution)|?{$_.width -eq $ws -and $_.height -eq $hs})
 $hasFps=[bool](@($rt.global.g_refresh_rate)|?{"$_".Trim() -eq $fs})
 if($hasRes -and $hasFps){exit 0}
-if(!$hasRes){$rp=$rt.SelectSingleNode('resolutions');if(!$rp){$rp=$doc.CreateElement('resolutions');[void]$rt.AppendChild($rp)};$rn=$doc.CreateElement('resolution');foreach($kv in @(@('width',$ws),@('height',$hs),@('refresh_rate','60'))){$n=$doc.CreateElement($kv[0]);$n.InnerText=$kv[1];[void]$rn.AppendChild($n)};[void]$rp.AppendChild($rn)}
-if(!$hasFps){$gp=$rt.SelectSingleNode('global');if(!$gp){$gp=$doc.CreateElement('global');[void]$rt.AppendChild($gp)};$gn=$doc.CreateElement('g_refresh_rate');$gn.InnerText=$fs;[void]$gp.AppendChild($gn)}
+function E($p,$k,$v){$e=$doc.CreateElement($k);if($null -ne $v){$e.InnerText=$v};[void]$p.AppendChild($e);$e}
+if(!$hasRes){$rp=$rt.SelectSingleNode('resolutions');if(!$rp){$rp=E $rt 'resolutions' $null};$rn=E $rp 'resolution' $null;E $rn 'width' $ws|Out-Null;E $rn 'height' $hs|Out-Null;E $rn 'refresh_rate' '60'|Out-Null}
+if(!$hasFps){$gp=$rt.SelectSingleNode('global');if(!$gp){$gp=E $rt 'global' $null};E $gp 'g_refresh_rate' $fs|Out-Null}
 $tp="$xp.$PID.tmp"
 try{$doc.Save($tp);try{[IO.File]::Replace($tp,$xp,$null)}catch{mv $tp $xp -Force}}finally{rm $tp -Force -EA 0}
 ` + windowsVDDReloadLine + `
@@ -1682,31 +1658,17 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("if($RequireAuthenticode){$sig=Get-AuthenticodeSignature -FilePath $OutFile;if(!$sig -or $sig.Status -ne 'Valid'){rm $OutFile -Force -EA 0;throw \"Authenticode failed $Step\"};if($ExpectedSignerSubject){$sb=if($sig.SignerCertificate){$sig.SignerCertificate.Subject}else{''};if($sb -notlike $ExpectedSignerSubject){rm $OutFile -Force -EA 0;throw \"Signer mismatch $Step\"}}}\n")
 	b.WriteString("$script:LastExitCode=0\n}\n")
 
-	b.WriteString("function Invoke-CloudRigInstaller {\n")
-	b.WriteString("  param(\n")
-	b.WriteString("    [Parameter(Mandatory=$true)][string]$Step,\n")
-	b.WriteString("    [Parameter(Mandatory=$true)][string]$FilePath,\n")
-	b.WriteString("    [Parameter(Mandatory=$true)][string]$ArgumentList\n")
-	b.WriteString("  )\n")
-	b.WriteString("  $script:CurrentStep = $Step\n")
-	b.WriteString("  Write-CloudRigLog \"[cloudrig] Installing $Step...\"\n")
-	b.WriteString("  $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru\n")
-	b.WriteString("  $code = $proc.ExitCode\n")
-	b.WriteString("  if ($code -ne 0 -and $code -ne 3010) {\n")
-	b.WriteString("    $script:LastExitCode = $code\n")
-	b.WriteString("    throw \"Installer failed for $Step with exit code $code\"\n")
-	b.WriteString("  }\n")
-	b.WriteString("  if ($code -eq 3010) {\n")
-	b.WriteString("    $script:NeedsReboot = $true\n")
-	b.WriteString("  }\n")
-	b.WriteString("  $script:LastExitCode = 0\n")
-	b.WriteString("}\n\n")
+	b.WriteString("function Invoke-CloudRigInstaller([string]$Step,[string]$FilePath,[string]$ArgumentList){\n")
+	b.WriteString("$script:CurrentStep=$Step;Write-CloudRigLog \"[cloudrig] Installing $Step...\"\n")
+	b.WriteString("$code=(Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru).ExitCode\n")
+	b.WriteString("if($code -ne 0 -and $code -ne 3010){$script:LastExitCode=$code;throw \"$Step failed ($code)\"}\n")
+	b.WriteString("  if ($code -eq 3010) {\n    $script:NeedsReboot = $true\n  }\n$script:LastExitCode=0\n}\n")
 
 	vddXML, _ := buildVDDSettingsPayload(env)
 
 	b.WriteString("try {\n")
-	b.WriteString("Remove-Item -Path 'C:\\cloudrig-failed' -Force -EA 0\n")
-	b.WriteString("$tmpDir='C:\\Windows\\Temp\\cloudrig';New-Item -ItemType Directory -Force -Path $tmpDir|Out-Null\n")
+	b.WriteString("rm 'C:\\cloudrig-failed' -Force -EA 0\n")
+	b.WriteString("$tmpDir='C:\\Windows\\Temp\\cloudrig';md -Force $tmpDir|Out-Null\n")
 
 	b.WriteString("  $script:CurrentStep = 'power-plan'\n")
 	b.WriteString("  powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null;powercfg /change monitor-timeout-ac 0 2>$null;powercfg /change standby-timeout-ac 0 2>$null;powercfg /h off 2>$null\n")
@@ -1729,14 +1691,14 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'virtual-display-driver' -FilePath $vddExe -ArgumentList '/VERYSILENT /NORESTART'\n")
 	b.WriteString("    $script:NeedsReboot = $true\n")
 	b.WriteString("  }\n")
-	b.WriteString("  $script:CurrentStep='virtual-display-driver-config';New-Item -ItemType Directory -Force -Path 'C:\\VirtualDisplayDriver'|Out-Null\n")
+	b.WriteString("$script:CurrentStep='virtual-display-driver-config';md -Force 'C:\\VirtualDisplayDriver'|Out-Null\n")
 	b.WriteString("  $vddXml = @'\n")
 	b.WriteString(vddXML)
 	b.WriteString("'@\nSet-Content -Path 'C:\\VirtualDisplayDriver\\vdd_settings.xml' -Value $vddXml -Encoding UTF8\n")
 	b.WriteString("if(Test-Path 'C:\\IddSampleDriver'){[xml]$x=$vddXml;@('1')+(@($x.vdd_settings.resolutions.resolution)|%{foreach($f in $x.vdd_settings.global.g_refresh_rate){(\"$($_.width), $($_.height), $f\")}})|Set-Content 'C:\\IddSampleDriver\\option.txt' -Encoding Ascii}\n")
 	b.WriteString("# Reload Virtual Display Driver PnP device\n")
 	b.WriteString(windowsVDDReloadLine + "\n")
-	b.WriteString("New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\CloudRig'|Out-Null\n")
+	b.WriteString("md -Force 'C:\\ProgramData\\CloudRig'|Out-Null\n")
 	b.WriteString("$vddSyncScript = @'\n")
 	b.WriteString(windowsVDDSyncScript)
 	b.WriteString("'@\nSet-Content -Path 'C:\\ProgramData\\CloudRig\\vdd-sync.ps1' -Value $vddSyncScript -Encoding UTF8\n")
@@ -1780,9 +1742,9 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("    Invoke-CloudRigInstaller -Step 'tailscale' -FilePath 'msiexec.exe' -ArgumentList \"/i `\"$tsMsi`\" /qn /norestart\"\n  }\n")
 	b.WriteString("  $script:CurrentStep='tailscale';if(!(Test-Path 'C:\\Program Files\\Tailscale\\tailscale.exe')){$script:LastExitCode=1;throw 'Tailscale missing'};Start-Service -Name 'Tailscale' -EA 0\n")
 	if tsKey != "" {
-		b.WriteString("  $script:CurrentStep = 'tailscale-auth'\n  Stop-Transcript -ErrorAction SilentlyContinue | Out-Null\n")
+		b.WriteString("$script:CurrentStep = 'tailscale-auth'\nStop-Transcript -EA 0|Out-Null\n")
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, true)
-		b.WriteString("  Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -ErrorAction SilentlyContinue | Out-Null\n")
+		b.WriteString("Start-Transcript -Path 'C:\\cloudrig-bootstrap.log' -Append -EA 0|Out-Null\n")
 	}
 
 	b.WriteString("  if(!(Test-Path 'C:\\Program Files\\Sunshine\\sunshine.exe')){\n")
@@ -1906,7 +1868,12 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	}
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
-	var metadataItems []map[string]string
+	metadataItems := []map[string]string{
+		{
+			"key":   WatchdogConfigMetadataKey,
+			"value": BuildWindowsWatchdogConfig(env),
+		},
+	}
 	isWindowsConversion := false
 
 	if isWindows {
@@ -2219,7 +2186,85 @@ func (c *Client) rollbackCreatedGamesDisk(ctx context.Context, diskName, zone st
 	return nil
 }
 
-// StartInstance boots a stopped GCP VM.
+type gceMetadataItem struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type gceMetadata struct {
+	Fingerprint string            `json:"fingerprint"`
+	Items       []gceMetadataItem `json:"items,omitempty"`
+}
+
+type gceInstanceMetadataResp struct {
+	Status   string      `json:"status"`
+	Metadata gceMetadata `json:"metadata"`
+}
+
+// SyncWatchdogMetadata updates the cloudrig-watchdog-config instance metadata
+// item on a running or stopped GCP VM while preserving all existing metadata
+// items and using the instance's current metadata fingerprint.
+func (c *Client) SyncWatchdogMetadata(ctx context.Context, name string, env *config.Env) error {
+	if err := validateGCPName("instance", name); err != nil {
+		return err
+	}
+	_, found, err := c.resolveInstanceZone(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %s", name, c.Project)
+	}
+	wantVal := BuildWindowsWatchdogConfig(env)
+
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {"status,metadata"}}, "projects", c.Project, "zones", c.Zone, "instances", name)
+	if err != nil {
+		return err
+	}
+	setURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name, "setMetadata")
+	if err != nil {
+		return err
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var inst gceInstanceMetadataResp
+		if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &inst); err != nil {
+			return fmt.Errorf("fetch GCP instance %q metadata: %w", name, err)
+		}
+
+		items := make([]gceMetadataItem, 0, len(inst.Metadata.Items)+1)
+		updated := false
+		for _, item := range inst.Metadata.Items {
+			if item.Key == WatchdogConfigMetadataKey {
+				items = append(items, gceMetadataItem{Key: WatchdogConfigMetadataKey, Value: wantVal})
+				updated = true
+			} else {
+				items = append(items, item)
+			}
+		}
+		if !updated {
+			items = append(items, gceMetadataItem{Key: WatchdogConfigMetadataKey, Value: wantVal})
+		}
+
+		body := gceMetadata{
+			Fingerprint: inst.Metadata.Fingerprint,
+			Items:       items,
+		}
+		err = c.postAndWait(ctx, setURL, body, c.waitOp)
+		if err == nil {
+			return nil
+		}
+		var apiErr *APIError
+		if attempt == 0 && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusPreconditionFailed {
+			continue
+		}
+		return fmt.Errorf("update GCP instance %q watchdog metadata: %w", name, err)
+	}
+	return nil
+}
+
+// StartInstance boots a stopped GCP VM, refreshing Layer 2 watchdog metadata
+// first when client config is available so drifted VMs always boot with current limits.
 func (c *Client) StartInstance(ctx context.Context, name string) error {
 	if err := validateGCPName("instance", name); err != nil {
 		return err
@@ -2230,6 +2275,11 @@ func (c *Client) StartInstance(ctx context.Context, name string) error {
 	}
 	if !found {
 		return fmt.Errorf("GCP instance %q not found in project %s", name, c.Project)
+	}
+	if c.Env != nil {
+		if err := c.SyncWatchdogMetadata(ctx, name, c.Env); err != nil {
+			return err
+		}
 	}
 	reqURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", name, "start")
 	if err != nil {

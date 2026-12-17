@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4322,6 +4323,158 @@ func TestBuildStartupScriptNormalizesLF(t *testing.T) {
 	}
 	if strings.Contains(script, "\r\n") {
 		t.Fatalf("expected BuildStartupScript to normalize CRLF to LF, found \\r\\n in output")
+	}
+}
+
+func TestSyncWatchdogMetadataAndStartInstance(t *testing.T) {
+	var setCalls int
+	var gotFingerprint string
+	var gotItems []gceMetadataItem
+	var callOrder []string
+
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box":
+			callOrder = append(callOrder, "get")
+			fp := "fp-1"
+			if setCalls > 0 {
+				fp = "fp-2"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "TERMINATED",
+				"metadata": map[string]any{
+					"fingerprint": fp,
+					"items": []map[string]string{
+						{"key": "startup-script", "value": "#!/usr/bin/env bash\necho hi"},
+						{"key": WatchdogConfigMetadataKey, "value": `{"IDLE_LIMIT":15,"MAX_SESSION_HOURS":6,"BOOT_GRACE":20}`},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/setMetadata":
+			callOrder = append(callOrder, "setMetadata")
+			setCalls++
+			var body gceMetadata
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode setMetadata body: %v", err)
+			}
+			gotFingerprint = body.Fingerprint
+			gotItems = body.Items
+			if setCalls == 1 {
+				http.Error(w, "stale fingerprint", http.StatusPreconditionFailed)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-meta"})
+		case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/instances/cloudrig-box/start":
+			callOrder = append(callOrder, "start")
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-start"})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	})
+	c.Zone = "asia-southeast1-b"
+	c.Env = &config.Env{
+		Values: map[string]string{
+			"GAME_IDLE_MIN":          "10",
+			"GAME_MAX_SESSION_HOURS": "4",
+		},
+	}
+
+	if err := c.StartInstance(context.Background(), "cloudrig-box"); err != nil {
+		t.Fatalf("StartInstance() error = %v", err)
+	}
+	if setCalls != 2 {
+		t.Fatalf("expected 2 setMetadata calls (1 retry on 412), got %d", setCalls)
+	}
+	if gotFingerprint != "fp-2" {
+		t.Fatalf("expected retried fingerprint fp-2, got %q", gotFingerprint)
+	}
+	if len(gotItems) != 2 {
+		t.Fatalf("expected 2 preserved metadata items, got %+v", gotItems)
+	}
+	var sawStartup, sawWatchdog bool
+	for _, it := range gotItems {
+		if it.Key == "startup-script" && strings.Contains(it.Value, "echo hi") {
+			sawStartup = true
+		}
+		if it.Key == WatchdogConfigMetadataKey && it.Value == `{"IDLE_LIMIT":10,"MAX_SESSION_HOURS":4,"BOOT_GRACE":20}` {
+			sawWatchdog = true
+		}
+	}
+	if !sawStartup || !sawWatchdog {
+		t.Fatalf("expected both startup-script and updated watchdog config, got %+v", gotItems)
+	}
+	idxSet := slices.Index(callOrder, "setMetadata")
+	idxStart := slices.Index(callOrder, "start")
+	if idxSet < 0 || idxStart < 0 || idxSet > idxStart {
+		t.Fatalf("expected setMetadata before start, got order %v", callOrder)
+	}
+}
+
+func TestBuildWindowsWatchdogScriptPollsMetadataWithValidation(t *testing.T) {
+	script := BuildWindowsWatchdogScript()
+	for _, want := range []string{
+		"http://169.254.169.254/computeMetadata/v1/instance/attributes/cloudrig-watchdog-config",
+		"http://169.254.169.254/latest/api/token",
+		"http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin",
+		"http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours",
+		"-TimeoutSec 2",
+		`-match '^\d+$'`,
+		"Set-Content -Path $confPath -Value $refreshedJson",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("BuildWindowsWatchdogScript() missing expected snippet %q", want)
+		}
+	}
+}
+
+func TestBootstrapRefreshesWatchdogConfBeforeReadyExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash test runs on Unix")
+	}
+	script, err := BuildStartupScript(&config.Env{
+		Values: map[string]string{
+			"GAME_IDLE_MIN":          "10",
+			"GAME_MAX_SESSION_HOURS": "3",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	startIdx := strings.Index(script, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`)
+	endIdx := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	if startIdx == -1 || endIdx == -1 || startIdx >= endIdx {
+		t.Fatalf("failed to locate bootstrap guard section")
+	}
+	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+	confFile := filepath.Join(tmpDir, "cloudrig-watchdog.conf")
+	if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	section := strings.Replace(script[startIdx:endIdx], `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+	section = strings.Replace(section, "\n  mount_games_disk\n", "\n  :\n", 1)
+	cmd := exec.Command("bash", "-euo", "pipefail", "-c", section+"\necho SHOULD_NOT_RUN\n")
+	cmd.Env = append(os.Environ(),
+		"CLOUDRIG_WATCHDOG_CONF="+confFile,
+		"CLOUDRIG_IDLE_MIN=10",
+		"CLOUDRIG_MAX_SESSION_HOURS=3",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash guard failed: %v\noutput: %s", err, out)
+	}
+	if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+		t.Fatalf("expected early exit when ready file exists, got:\n%s", out)
+	}
+	gotConf, err := os.ReadFile(confFile)
+	if err != nil {
+		t.Fatalf("expected watchdog conf to be written before ready exit: %v", err)
+	}
+	confStr := string(gotConf)
+	if !strings.Contains(confStr, "IDLE_LIMIT='10'") || !strings.Contains(confStr, "MAX_SESSION_HOURS='3'") {
+		t.Fatalf("unexpected refreshed watchdog conf:\n%s", confStr)
 	}
 }
 

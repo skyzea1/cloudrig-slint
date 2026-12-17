@@ -336,6 +336,7 @@ enum PostSaveAction {
     None,
     RefreshCloud,
     CreateOrStartBox,
+    SyncWatchdogLimits,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1771,6 +1772,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_sync_watchdog_limits(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().trigger_watchdog_limits_sync(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_toggle_auto_stop(move |enabled| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
@@ -2625,6 +2636,16 @@ impl AppController {
                     {
                         self.post_save_action = PostSaveAction::None;
                     }
+                    if section == "safety"
+                        && self.post_save_action == PostSaveAction::SyncWatchdogLimits
+                    {
+                        self.post_save_action = PostSaveAction::None;
+                        state.set_watchdog_syncing(false);
+                        state.set_watchdog_sync_state("failed".into());
+                        state.set_watchdog_sync_message(
+                            format!("Save failed before VM sync: {message}").into(),
+                        );
+                    }
                 }
                 self.show_toast(ui, ok, message.clone());
                 logs_dirty |= self.append_log(format!(
@@ -2673,6 +2694,9 @@ impl AppController {
                         }
                         PostSaveAction::RefreshCloud => {
                             self.refresh_all(ui);
+                        }
+                        PostSaveAction::SyncWatchdogLimits => {
+                            self.sync_watchdog_limits(ui);
                         }
                         PostSaveAction::None => {
                             if refresh_cloud {
@@ -3182,6 +3206,57 @@ impl AppController {
             BackendEvent::LogLine(line) => {
                 logs_dirty |= self.append_log(line);
             }
+            BackendEvent::WatchdogLimitsSynced {
+                provider,
+                generation,
+                ok,
+                vm_name,
+                vm_running,
+                message,
+            } => {
+                if !self.is_current_provider_event(provider, generation) {
+                    return logs_dirty;
+                }
+                let state = ui.global::<AppState>();
+                state.set_watchdog_syncing(false);
+                if ok {
+                    if vm_running {
+                        state.set_watchdog_sync_state("synced".into());
+                        state.set_watchdog_sync_message(
+                            format!(
+                                "Synced to running VM ({vm_name}) — New limits apply within 2 minutes without restarting."
+                            )
+                            .into(),
+                        );
+                        let toast_msg = format!("Watchdog limits synced to running VM {vm_name}");
+                        self.show_toast(ui, true, toast_msg);
+                    } else {
+                        state.set_watchdog_sync_state("pending-start".into());
+                        state.set_watchdog_sync_message(
+                            format!("Synced to stopped VM ({vm_name}) — Applies on next start.")
+                                .into(),
+                        );
+                        let toast_msg =
+                            format!("Watchdog limits synced to stopped VM {vm_name} (applies on next start)");
+                        self.show_toast(ui, true, toast_msg);
+                    }
+                    logs_dirty |= self.append_log(format!("[OK] [WATCHDOG] {message}"));
+                } else {
+                    state.set_watchdog_sync_state("failed".into());
+                    state.set_watchdog_sync_message(
+                        format!("Sync failed for {vm_name}: {message} (saved locally to .env)")
+                            .into(),
+                    );
+                    self.show_toast(
+                        ui,
+                        false,
+                        format!("Saved locally, but VM watchdog sync failed: {message}"),
+                    );
+                    logs_dirty |= self.append_log(format!(
+                        "[ERROR] [WATCHDOG] Failed to sync limits to {vm_name}: {message}"
+                    ));
+                }
+            }
             BackendEvent::WarnEvent { action_id, message } => {
                 if self.is_active_action(action_id) {
                     let state = ui.global::<AppState>();
@@ -3508,6 +3583,9 @@ impl AppController {
         state.set_has_quota_report(false);
         state.set_checking_quota(false);
         self.reset_bootstrap_state(ui);
+        state.set_watchdog_syncing(false);
+        state.set_watchdog_sync_state(SharedString::default());
+        state.set_watchdog_sync_message(SharedString::default());
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -4897,7 +4975,75 @@ impl AppController {
         }
         let entries = self.collect_safety_entries(ui);
         self.apply_config_entries(&entries);
+        let has_existing_vm = self.cloud_synced && !self.active_vm_is_missing();
+        let state = ui.global::<AppState>();
+        if has_existing_vm && self.backend_ok {
+            let target = self.active_vm_target();
+            self.post_save_action = PostSaveAction::SyncWatchdogLimits;
+            state.set_watchdog_syncing(true);
+            state.set_watchdog_sync_state("syncing".into());
+            state.set_watchdog_sync_message(
+                format!("Syncing Layer 2 watchdog limits to {}...", target.name).into(),
+            );
+        } else {
+            state.set_watchdog_syncing(false);
+            state.set_watchdog_sync_state("pending-start".into());
+            state.set_watchdog_sync_message(
+                "Applies on Next Start — No existing VM detected yet; limits will apply automatically on launch.".into(),
+            );
+        }
         self.save_entries(ui, "safety", "Safety settings", entries, false);
+    }
+
+    fn trigger_watchdog_limits_sync(&mut self, ui: &AppWindow) {
+        if !self.validate_safety_inputs(ui) {
+            let msg = "Fix invalid Safety settings before syncing watchdog limits.";
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        let state = ui.global::<AppState>();
+        if state.get_safety_dirty() {
+            self.save_safety_settings(ui);
+            return;
+        }
+        self.sync_watchdog_limits(ui);
+    }
+
+    fn sync_watchdog_limits(&mut self, ui: &AppWindow) {
+        if !self.backend_ok {
+            return;
+        }
+        let state = ui.global::<AppState>();
+        if !self.cloud_synced || self.active_vm_is_missing() {
+            state.set_watchdog_syncing(false);
+            state.set_watchdog_sync_state("pending-start".into());
+            state.set_watchdog_sync_message(
+                "Applies on Next Start — No existing VM detected yet; limits will apply automatically on launch.".into(),
+            );
+            return;
+        }
+        let target = self.active_vm_target();
+        let vm_name = target.name.clone();
+        let vm_running = self.active_vm_is_running();
+        let mut target_args = Vec::new();
+        self.append_target_flags(&mut target_args, &target);
+
+        state.set_watchdog_syncing(true);
+        state.set_watchdog_sync_state("syncing".into());
+        state.set_watchdog_sync_message(
+            format!("Syncing Layer 2 watchdog limits to {vm_name}...").into(),
+        );
+        backend::sync_watchdog_limits(
+            self.tx.clone(),
+            self.provider,
+            self.provider_generation,
+            target_args,
+            vm_name,
+            vm_running,
+        );
     }
 
     fn arm_daily_stop(&mut self, ui: &AppWindow) {
@@ -12328,6 +12474,98 @@ exit /b 0\r\n",
                 !ctrl.action_in_flight,
                 "Backend action must not start when resize validation fails"
             );
+        });
+    }
+
+    fn save_safety_settings_syncs_watchdog_limits_for_existing_vm_and_handles_failure() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Case 1: No VM exists yet -> marks pending-start without queuing sync
+            ctrl.cloud_synced = true;
+            ctrl.status.state = "NOT_FOUND".into();
+            state.set_game_idle_min("10".into());
+            state.set_game_max_session_hours("4".into());
+            state.set_gcp_daily_stop_cron("0 4 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+
+            ctrl.save_safety_settings(&ui);
+            assert_eq!(ctrl.post_save_action, PostSaveAction::None);
+            assert_eq!(state.get_watchdog_sync_state().as_str(), "pending-start");
+            assert!(!state.get_watchdog_syncing());
+
+            // Drain saving_config_count
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::SettingsSaved {
+                section: "safety".into(),
+                ok: true,
+                message: "Safety settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            // Case 2: Running VM exists -> queues SyncWatchdogLimits and shows syncing
+            ctrl.status.exists = true;
+            ctrl.status.name = "cloudrig-gpu-01".into();
+            ctrl.status.zone = "asia-southeast1-b".into();
+            ctrl.status.state = "RUNNING".into();
+            ctrl.save_safety_settings(&ui);
+            assert_eq!(ctrl.post_save_action, PostSaveAction::SyncWatchdogLimits);
+            assert_eq!(state.get_watchdog_sync_state().as_str(), "syncing");
+            assert!(state.get_watchdog_syncing());
+
+            // Simulate WatchdogLimitsSynced failure
+            tx.send(BackendEvent::WatchdogLimitsSynced {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                ok: false,
+                vm_name: "cloudrig-gpu-01".into(),
+                vm_running: true,
+                message: "permission denied".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_watchdog_sync_state().as_str(), "failed");
+            assert!(!state.get_watchdog_syncing());
+            assert!(state
+                .get_watchdog_sync_message()
+                .as_str()
+                .contains("permission denied"));
+
+            // Simulate WatchdogLimitsSynced success for running VM
+            tx.send(BackendEvent::WatchdogLimitsSynced {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation,
+                ok: true,
+                vm_name: "cloudrig-gpu-01".into(),
+                vm_running: true,
+                message: "Synced".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_watchdog_sync_state().as_str(), "synced");
+            assert!(!state.get_watchdog_syncing());
+            assert!(state
+                .get_watchdog_sync_message()
+                .as_str()
+                .contains("cloudrig-gpu-01"));
+
+            // Stale provider generation event must be ignored
+            tx.send(BackendEvent::WatchdogLimitsSynced {
+                provider: Provider::Gcp,
+                generation: ctrl.provider_generation.wrapping_add(1),
+                ok: false,
+                vm_name: "cloudrig-gpu-01".into(),
+                vm_running: true,
+                message: "stale error".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_watchdog_sync_state().as_str(), "synced");
         });
     }
 }

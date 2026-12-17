@@ -281,6 +281,9 @@ export global AppState {
     in-out property <string> safety-cron-error: "";
     in-out property <string> safety-timezone-error: "";
     in-out property <bool> safety-has-errors: false;
+    in-out property <string> watchdog-sync-state: ""; // "" | "syncing" | "synced" | "pending-start" | "failed"
+    in-out property <string> watchdog-sync-message: "";
+    in-out property <bool> watchdog-syncing: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -421,6 +424,7 @@ export global AppLogic {
     callback update-schedule-preview();
     callback validate-safety-fields();
     callback save-safety-settings();
+    callback sync-watchdog-limits();
     callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();

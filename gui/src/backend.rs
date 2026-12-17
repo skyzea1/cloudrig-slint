@@ -2494,6 +2494,82 @@ pub fn save_config_batch(
     });
 }
 
+pub fn sync_watchdog_limits(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_args: Vec<String>,
+    vm_name: String,
+    vm_running: bool,
+) {
+    thread::spawn(move || {
+        let bin = find_backend();
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "watchdog".to_string(),
+            "--sync-limits".to_string(),
+        ];
+        owned_args.extend(target_args);
+
+        let output = hidden_command(&bin)
+            .args(&owned_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        match output {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let clean_err = extract_clean_stderr(&stderr);
+                if out.status.success() {
+                    let msg = if !stdout.is_empty() {
+                        stdout
+                    } else if !clean_err.is_empty() {
+                        clean_err
+                    } else {
+                        "Watchdog limits synced to cloud metadata.".to_string()
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: true,
+                        vm_name,
+                        vm_running,
+                        message: msg,
+                    });
+                } else {
+                    let reason = if !clean_err.is_empty() {
+                        clean_err
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("exit status {}", out.status)
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: false,
+                        vm_name,
+                        vm_running,
+                        message: reason,
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                    provider,
+                    generation,
+                    ok: false,
+                    vm_name,
+                    vm_running,
+                    message: format!("Could not run backend: {e}"),
+                });
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
