@@ -78,6 +78,8 @@ export global AppState {
 
     // Global busy & status banner
     in-out property <bool> backend-ok: true;
+    in-out property <bool> checking-backend: false;
+    in-out property <bool> backend-check-done: false;
     in-out property <bool> busy: false;
     in-out property <bool> saving-config: false;
     in-out property <bool> updating: false;
@@ -119,8 +121,14 @@ export global AppState {
     in-out property <bool> confirm-destroy-open: false;
     in-out property <bool> destroy-include-resources: false;
 
-    // Top-bar update badge
+    // Top-bar update badge & Tools & Updates state
     in-out property <bool> update-available: false;
+    in-out property <string> update-action-mode: "none"; // "none" | "one-click" | "manual"
+    in-out property <string> update-manual-reason: "";
+    in-out property <bool> update-failed: false;
+    in-out property <string> update-failure-text: "";
+    in-out property <string> github-auth-status: "checking"; // "checking" | "connected" | "auth-error" | "rate-limited" | "token-needed" | "offline"
+    in-out property <string> github-auth-text: "Checking GitHub connection...";
     in-out property <string> latest-version: "";
     in-out property <string> update-status-text: "Checking for updates...";
     in-out property <string> update-status-level: "info"; // "ok" | "warn" | "error" | "info"
@@ -339,6 +347,7 @@ export global AppLogic {
     callback unsaved-modal-discard();
     callback unsaved-modal-cancel();
     callback sync-cloud();
+    callback retry-backend();
     callback start-update();
     callback check-updates();
     callback open-releases();

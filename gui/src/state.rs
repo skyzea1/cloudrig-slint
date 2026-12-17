@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Deserializes JSON `null` as `T::default()` (Go encodes nil slices as `null`).
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -417,10 +418,46 @@ pub struct LatencyReport {
     pub regions: Vec<RegionLatency>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateCapability {
+    #[default]
+    UpToDate,
+    VerifiedOneClickReady,
+    ManualDownloadOnly {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateErrorKind {
+    AuthInvalid,
+    AuthForbidden,
+    RateLimited,
+    Network,
+    ReleaseInvalid,
+    VerifyFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateError {
+    pub kind: UpdateErrorKind,
+    pub message: String,
+}
+
+impl UpdateError {
+    pub fn new(kind: UpdateErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateInfo {
     pub latest_version: String,
     pub update_available: bool,
+    pub capability: UpdateCapability,
     pub release_url: String,
     pub release_notes: String,
     pub asset_name: String,
@@ -429,7 +466,7 @@ pub struct UpdateInfo {
     pub checksums_api_url: String,
     pub signature_api_url: String,
     pub private_hint: Option<String>,
-    pub error: Option<String>,
+    pub error: Option<UpdateError>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -449,11 +486,32 @@ pub enum ErrorRecovery {
     SpotStockout { exhausted_zones: Vec<String> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendSource {
+    EnvOverride,
+    Embedded,
+    Sibling,
+    PathLookup,
+}
+
+impl BackendSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env_override",
+            Self::Embedded => "embedded",
+            Self::Sibling => "sibling",
+            Self::PathLookup => "path",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum BackendEvent {
     BackendChecked {
         available: bool,
         bin_path: String,
+        source: BackendSource,
+        extract_error: Option<String>,
     },
     ClipboardCopied {
         ok: bool,
@@ -528,7 +586,8 @@ pub enum BackendEvent {
     UpdateApplied {
         ok: bool,
         message: String,
-        restart_exe: Option<String>,
+        error_kind: Option<UpdateErrorKind>,
+        restart_exe: Option<PathBuf>,
     },
     DepInstallProgress {
         tool_name: String,
