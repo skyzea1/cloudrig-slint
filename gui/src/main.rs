@@ -2,6 +2,7 @@
 
 mod backend;
 mod controller;
+mod display;
 mod redact;
 mod regions;
 mod settings;
@@ -249,6 +250,51 @@ mod a11y_tests {
                 !state.get_confirm_destroy_open(),
                 "Confirming destroy should close modal"
             );
+
+            // 5. Storage Confirmation & Resize modal FocusScope:
+            //    initial focus on Cancel for delete, Escape dismissal without backend call,
+            //    and Tab/Backtab focus trap to confirm button.
+            let storage_confirmed = Rc::new(Cell::new(0usize));
+            let storage_confirmed_cb = Rc::clone(&storage_confirmed);
+            let win_weak_cancel = ui.as_weak();
+            logic.on_cancel_storage_modal(move || {
+                if let Some(w) = win_weak_cancel.upgrade() {
+                    let s = w.global::<AppState>();
+                    s.set_storage_modal_open(false);
+                    s.set_storage_modal_error(slint::SharedString::default());
+                }
+            });
+            let win_weak_confirm = ui.as_weak();
+            logic.on_confirm_storage_modal(move || {
+                storage_confirmed_cb.set(storage_confirmed_cb.get() + 1);
+                if let Some(w) = win_weak_confirm.upgrade() {
+                    w.global::<AppState>().set_storage_modal_open(false);
+                }
+            });
+
+            state.set_storage_modal_mode("delete-disk".into());
+            state.set_storage_modal_name("old-games".into());
+            state.set_storage_modal_open(true);
+            send_key(win, Key::Escape);
+            assert!(
+                !state.get_storage_modal_open() && storage_confirmed.get() == 0,
+                "Escape should close storage delete modal without invoking backend"
+            );
+
+            state.set_storage_modal_open(true);
+            send_key(win, Key::Tab); // Cancel -> Yes, Delete Permanently
+            send_key(win, Key::Tab); // Yes, Delete Permanently -> Cancel (trapped)
+            send_key(win, Key::Backtab); // Cancel -> Yes, Delete Permanently
+            send_key(win, Key::Space);
+            assert_eq!(
+                storage_confirmed.get(),
+                1,
+                "Storage delete confirm button should activate via Space after focus trap traversal"
+            );
+            assert!(
+                !state.get_storage_modal_open(),
+                "Confirming storage delete should close modal"
+            );
         });
     }
 }
@@ -319,7 +365,13 @@ mod layout_tests {
                             || (rel == "components.slint" && context.contains("width: 3px;"))
                             || (rel == "components.slint"
                                 && context.contains("width: 20px;")
-                                && context.contains("show-alert-icon"));
+                                && context.contains("show-alert-icon"))
+                            || (rel == "tabs/home_tab.slint"
+                                && (context.contains("width: 20px;")
+                                    || context.contains("width: 22px;"))
+                                && lines
+                                    .get(i + 1)
+                                    .is_some_and(|next| next.contains("border-radius:")));
                         if !is_allowed_icon {
                             violations.push(format!(
                                 "{}:{}: fixed height {}px on non-icon control ({})",

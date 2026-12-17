@@ -69,15 +69,46 @@ func (r resolver) firstExisting(candidates []string) string {
 	return ""
 }
 
+func (r resolver) windowsNativeCandidates(key string) []string {
+	switch key {
+	case "aws":
+		return []string{
+			r.joinIfSet("ProgramFiles", "Amazon", "AWSCLIV2", "aws.exe"),
+			r.joinIfSet("ProgramFiles(x86)", "Amazon", "AWSCLIV2", "aws.exe"),
+		}
+	case "gcloud":
+		return []string{
+			r.joinIfSet("LocalAppData", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+			r.joinIfSet("ProgramFiles(x86)", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+			r.joinIfSet("ProgramFiles", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
+		}
+	case "tailscale":
+		return []string{
+			r.joinIfSet("ProgramFiles", "Tailscale", "tailscale.exe"),
+			r.joinIfSet("ProgramFiles(x86)", "Tailscale", "tailscale.exe"),
+		}
+	case "ssh":
+		return []string{
+			r.joinIfSet("SystemRoot", "System32", "OpenSSH", "ssh.exe"),
+		}
+	case "moonlight":
+		return []string{
+			r.joinIfSet("ProgramFiles", "Moonlight Game Streaming", "Moonlight.exe"),
+			r.joinIfSet("ProgramFiles(x86)", "Moonlight Game Streaming", "Moonlight.exe"),
+			r.joinIfSet("LocalAppData", "Programs", "Moonlight Game Streaming", "Moonlight.exe"),
+		}
+	default:
+		return nil
+	}
+}
+
 func (r resolver) resolve(name string) string {
 	key := strings.ToLower(strings.TrimSpace(name))
 
-	if r.goos == "windows" && key == "aws" {
-		// Always prefer the official native AWS CLI v2 binary over broken Python pip shims in PATH.
-		if p := r.firstExisting([]string{
-			r.joinIfSet("ProgramFiles", "Amazon", "AWSCLIV2", "aws.exe"),
-			r.joinIfSet("ProgramFiles(x86)", "Amazon", "AWSCLIV2", "aws.exe"),
-		}); p != "" {
+	if r.goos == "windows" {
+		// Prefer official native Windows installs over potentially broken shims
+		// or WindowsApps stubs earlier in PATH.
+		if p := r.firstExisting(r.windowsNativeCandidates(key)); p != "" {
 			return p
 		}
 	}
@@ -88,41 +119,11 @@ func (r resolver) resolve(name string) string {
 				return p
 			}
 		}
-		if r.goos == "windows" {
-			return r.firstExisting([]string{
-				r.joinIfSet("ProgramFiles", "Moonlight Game Streaming", "Moonlight.exe"),
-				r.joinIfSet("ProgramFiles(x86)", "Moonlight Game Streaming", "Moonlight.exe"),
-				r.joinIfSet("LocalAppData", "Programs", "Moonlight Game Streaming", "Moonlight.exe"),
-			})
-		}
 		return ""
 	}
 
 	if p, err := r.lookPath(name); err == nil && p != "" {
 		return p
 	}
-
-	if r.goos != "windows" {
-		return ""
-	}
-
-	var fallbacks []string
-	switch key {
-	case "gcloud":
-		fallbacks = []string{
-			r.joinIfSet("LocalAppData", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-			r.joinIfSet("ProgramFiles(x86)", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-			r.joinIfSet("ProgramFiles", "Google", "Cloud SDK", "google-cloud-sdk", "bin", "gcloud.cmd"),
-		}
-	case "tailscale":
-		fallbacks = []string{
-			r.joinIfSet("ProgramFiles", "Tailscale", "tailscale.exe"),
-			r.joinIfSet("ProgramFiles(x86)", "Tailscale", "tailscale.exe"),
-		}
-	case "ssh":
-		fallbacks = []string{
-			r.joinIfSet("SystemRoot", "System32", "OpenSSH", "ssh.exe"),
-		}
-	}
-	return r.firstExisting(fallbacks)
+	return ""
 }

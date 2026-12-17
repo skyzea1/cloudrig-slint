@@ -140,6 +140,35 @@ export component StatusPill inherits Rectangle {
     }
 }
 
+export component TargetBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+
+    min-height: 24px;
+    vertical-stretch: 0;
+    background: root.selected ? Theme.accent-sky-soft : Theme.bg-input;
+    border-color: root.selected ? Theme.accent-sky : Theme.border-strong;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.accent-sky : Theme.text-secondary;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
 component FocusRing inherits Rectangle {
     in property <bool> active: false;
     in property <length> radius: Theme.radius-sm;
