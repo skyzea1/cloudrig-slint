@@ -23,30 +23,40 @@ type SnapshotInfo struct {
 }
 
 type gceDiskResp struct {
-	Name   string   `json:"name"`
-	SizeGb string   `json:"sizeGb"`
-	Status string   `json:"status"`
-	Type   string   `json:"type"`
-	Users  []string `json:"users"`
+	Name   string            `json:"name"`
+	SizeGb string            `json:"sizeGb"`
+	Status string            `json:"status"`
+	Type   string            `json:"type"`
+	Users  []string          `json:"users"`
+	Labels map[string]string `json:"labels"`
 }
 
 // EnsureGamesDisk creates the persistent secondary games disk if it does not
 // already exist in the zone. It survives VM deletion (autoDelete: false).
-// If the disk already exists and sizeGB is larger than its current size, it is
-// automatically resized upward before being attached.
-func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, error) {
-	ref, _, err := c.ensureGamesDiskWithCreated(ctx, instanceName, sizeGB, diskType)
+// If the disk already exists and carries a conflicting os-mode label, an error
+// is returned without resizing or attaching. Otherwise, if sizeGB is larger
+// than its current size, it is automatically resized upward before being attached.
+func (c *Client) EnsureGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType, osMode string) (string, error) {
+	ref, _, err := c.ensureGamesDiskWithCreated(ctx, instanceName, sizeGB, diskType, osMode)
 	return ref, err
 }
 
-func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType string) (string, bool, error) {
+func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName string, sizeGB int, diskType, osMode string) (string, bool, error) {
 	diskName := cloudutil.GamesStorageName(instanceName)
-	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+	targetOS := strings.ToLower(strings.TrimSpace(osMode))
+	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSizeAndLabels}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 	if err != nil {
 		return "", false, err
 	}
 	var existing gceDiskResp
 	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err == nil {
+		existingOS := strings.ToLower(strings.TrimSpace(existing.Labels["os-mode"]))
+		if targetOS != "" && existingOS != "" && existingOS != targetOS {
+			return "", false, fmt.Errorf(
+				"existing persistent games disk %s is labeled os-mode=%s, which conflicts with target VM_OS_MODE=%s; snapshot or delete %s (or switch VM_OS_MODE back to %s) to avoid data loss",
+				diskName, existingOS, targetOS, diskName, existingOS,
+			)
+		}
 		curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 		if sizeGB > curGB && curGB > 0 {
 			if err := c.ResizeDisk(ctx, diskName, sizeGB); err != nil {
@@ -61,14 +71,18 @@ func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName st
 	if strings.TrimSpace(diskType) == "" {
 		diskType = "pd-balanced"
 	}
+	labels := map[string]string{
+		"managed-by": managedByLabelValue,
+		"role":       "games-library",
+	}
+	if targetOS != "" {
+		labels["os-mode"] = targetOS
+	}
 	payload := map[string]any{
 		"name":   diskName,
 		"sizeGb": strconv.Itoa(sizeGB),
 		"type":   fmt.Sprintf("zones/%s/diskTypes/%s", c.Zone, diskType),
-		"labels": map[string]string{
-			"managed-by": managedByLabelValue,
-			"role":       "games-library",
-		},
+		"labels": labels,
 	}
 	createURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks")
 	if err != nil {

@@ -522,8 +522,8 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 	c := newTestServerClient(srv, "us-central1-a", "us-central1")
 	ctx := context.Background()
 
-	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced")
-	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskSize {
+	ref, err := c.EnsureGamesDisk(ctx, "rig-1", 200, "pd-balanced", "linux")
+	if err != nil || ref != "zones/us-central1-a/disks/rig-1-games" || diskGetFields != fieldsDiskSizeAndLabels {
 		t.Fatalf("EnsureGamesDisk: ref=%q err=%v fields=%q", ref, err, diskGetFields)
 	}
 

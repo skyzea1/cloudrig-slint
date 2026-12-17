@@ -2747,7 +2747,7 @@ func TestZonalURLRejectsEmptyZone(t *testing.T) {
 	if _, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", "cloudrig-box"); err == nil {
 		t.Fatalf("expected error from computeURL with empty zone")
 	}
-	if _, err := c.EnsureGamesDisk(context.Background(), "cloudrig-box", 100, "pd-balanced"); err == nil {
+	if _, err := c.EnsureGamesDisk(context.Background(), "cloudrig-box", 100, "pd-balanced", "linux"); err == nil {
 		t.Fatalf("expected EnsureGamesDisk to reject empty zone")
 	}
 	if hits != 0 {
@@ -3124,7 +3124,7 @@ func TestReadAndDeleteCallersHandleTyped404(t *testing.T) {
 	if err != nil || st.Exists || st.Status != "NOT_FOUND" {
 		t.Fatalf("GetStatus on 404: st=%+v err=%v", st, err)
 	}
-	if _, err := c.EnsureGamesDisk(ctx, "box", 100, "pd-balanced"); err != nil || !createdDisk {
+	if _, err := c.EnsureGamesDisk(ctx, "box", 100, "pd-balanced", "linux"); err != nil || !createdDisk {
 		t.Fatalf("EnsureGamesDisk on 404: err=%v createdDisk=%v", err, createdDisk)
 	}
 	if _, err := c.EnsureDailyStopSchedule(ctx, "box", "0 4 * * *", "UTC"); err != nil || !createdPolicy {
@@ -4076,6 +4076,152 @@ func TestAggregatedLookupPaginationAndDisambiguation(t *testing.T) {
 			t.Fatalf("expected repeating token to stop after 2 requests, got %d", repeatCalls)
 		}
 	})
+}
+
+func assertWindowsDiskSetupScript(t *testing.T, name, script string) {
+	t.Helper()
+	required := []string{
+		`Get-Disk | Where-Object { $_.Number -gt 0 }`,
+		`Set-Disk -Number $_.Number -IsOffline $false`,
+		`Set-Disk -Number $_.Number -IsReadOnly $false`,
+		`Update-HostStorageCache`,
+		`[System.IO.FileStream]::new("\\.\PhysicalDrive$diskNum"`,
+		`New-Object byte[] 2048`,
+		`$buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF`,
+		`C:\cloudrig-disk.log`,
+		`Resize-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction Stop`,
+	}
+	for _, want := range required {
+		if !strings.Contains(script, want) {
+			t.Errorf("%s missing expected disk setup snippet %q", name, want)
+		}
+	}
+	if strings.Contains(script, "Resize-Partition") && strings.Contains(script, "-Size $max -ErrorAction SilentlyContinue") {
+		t.Errorf("%s must not swallow Resize-Partition errors with -ErrorAction SilentlyContinue", name)
+	}
+
+	ext4Idx := strings.Index(script, `$buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF`)
+	initIdx := strings.Index(script, `Initialize-Disk`)
+	if ext4Idx == -1 || initIdx == -1 || ext4Idx >= initIdx {
+		t.Errorf("%s must check ext4 magic bytes (idx %d) before Initialize-Disk (idx %d)", name, ext4Idx, initIdx)
+	}
+	cacheIdx := strings.Index(script, `Update-HostStorageCache`)
+	sizeIdx := strings.Index(script, `Get-PartitionSupportedSize`)
+	if cacheIdx == -1 || sizeIdx == -1 || cacheIdx >= sizeIdx {
+		t.Errorf("%s must call Update-HostStorageCache (idx %d) before Get-PartitionSupportedSize (idx %d)", name, cacheIdx, sizeIdx)
+	}
+}
+
+func TestBuildWindowsBootScriptDiskSetup(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+		},
+	}
+	script := BuildWindowsBootScript(env)
+	assertWindowsDiskSetupScript(t, "BuildWindowsBootScript", script)
+}
+
+func TestBuildWindowsBootstrapScriptDiskSetup(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-win",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "StrongPass123!",
+		},
+	}
+	script := BuildWindowsBootstrapScript(env)
+	assertWindowsDiskSetupScript(t, "BuildWindowsBootstrapScript", script)
+	if !strings.Contains(script, `resize failed: $($_.Exception.Message)`) {
+		t.Errorf("BuildWindowsBootstrapScript must log Resize-Partition failures with error message to C:\\cloudrig-disk.log")
+	}
+}
+
+func TestCreateInstanceWindowsCustomImageDiskWiring(t *testing.T) {
+	var (
+		diskCreatePayload     map[string]any
+		instanceCreatePayload map[string]any
+	)
+	c := newTestClient(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/aggregated/disks"):
+			return jsonResponse(http.StatusOK, `{"items":{}}`), nil
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/zones"):
+			return jsonResponse(http.StatusOK, `{"items":[{"name":"us-central1-a","status":"UP"}]}`), nil
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/aggregated/machineTypes"):
+			return jsonResponse(http.StatusOK, `{"items":{"zones/us-central1-a":{"machineTypes":[{"name":"g2-standard-4"}]}}}`), nil
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/win-rig-games"):
+			return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"message":"not found"}}`), nil
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/zones/us-central1-a/disks"):
+			if err := json.NewDecoder(req.Body).Decode(&diskCreatePayload); err != nil {
+				t.Errorf("decode disk create payload: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-disk","status":"DONE"}`), nil
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/zones/us-central1-a/instances"):
+			if err := json.NewDecoder(req.Body).Decode(&instanceCreatePayload); err != nil {
+				t.Errorf("decode instance create payload: %v", err)
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-inst","status":"DONE"}`), nil
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/operations/"):
+			return jsonResponse(http.StatusOK, `{"name":"op","status":"DONE"}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"message":"unexpected `+req.Method+` `+req.URL.Path+`"}}`), nil
+		}
+	})
+
+	env := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":         "windows",
+			"GCP_CUSTOM_IMAGE":   "my-win11-baked",
+			"GCP_INSTANCE_NAME":  "win-rig",
+			"GCP_MACHINE_TYPE":   "g2-standard-4",
+			"GCP_GPU_TYPE":       "nvidia-l4",
+			"GCP_DISK_GB":        "60",
+			"GCP_GAMES_DISK_GB":  "150",
+			"GCP_DISK_TYPE":      "pd-balanced",
+			"GCP_NETWORK_TIER":   "STANDARD",
+			"GCP_SPOT":           "1",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-win",
+			"TAILSCALE_HOSTNAME": "win-rig",
+			"SUNSHINE_PASS":      "StrongPass123!",
+			"WIN_PASSWORD":       "StrongWinPass123!",
+		},
+	}
+
+	if err := c.CreateInstance(context.Background(), env); err != nil {
+		t.Fatalf("CreateInstance failed: %v", err)
+	}
+
+	if diskCreatePayload == nil {
+		t.Fatalf("expected games disk creation request")
+	}
+	labels, ok := diskCreatePayload["labels"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected labels object on created disk, got %T %#v", diskCreatePayload["labels"], diskCreatePayload["labels"])
+	}
+	if labels["os-mode"] != "windows" {
+		t.Fatalf("created games disk labels[os-mode] = %v, want %q", labels["os-mode"], "windows")
+	}
+
+	if instanceCreatePayload == nil {
+		t.Fatalf("expected instance creation request")
+	}
+	meta, _ := instanceCreatePayload["metadata"].(map[string]any)
+	items, _ := meta["items"].([]any)
+	wantBoot := BuildWindowsBootScript(env)
+	var gotWinScript string
+	for _, raw := range items {
+		it, _ := raw.(map[string]any)
+		if it["key"] == "windows-startup-script-ps1" {
+			gotWinScript, _ = it["value"].(string)
+		}
+	}
+	if gotWinScript != wantBoot {
+		t.Fatalf("windows-startup-script-ps1 metadata did not match BuildWindowsBootScript")
+	}
+	assertWindowsDiskSetupScript(t, "CreateInstance(custom Windows image)", gotWinScript)
 }
 
 func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
