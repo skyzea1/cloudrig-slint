@@ -277,6 +277,22 @@ pub struct SafetySettings {
 }
 
 #[derive(Debug, Clone)]
+pub struct MachineSettings {
+    pub provider: Provider,
+    pub vm_os_mode_index: i32,
+    pub win_dd_image_url: String,
+    pub use_spot: bool,
+    pub gcp_disk_gb: String,
+    pub gcp_games_disk_gb: String,
+    pub gcp_disk_type_index: i32,
+    pub gcp_network_tier_index: i32,
+    pub gcp_gpu_count: String,
+    pub aws_disk_gb: String,
+    pub aws_games_disk_gb: String,
+    pub aws_disk_type_index: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct AllSettings {
     pub provider: Provider,
     pub gcp: GcpSettings,
@@ -404,6 +420,47 @@ pub fn serialize_safety_settings(
             s.aws_daily_stop_cron.trim().into(),
         ));
         entries.push(("AWS_TIMEZONE".into(), s.aws_timezone.trim().into()));
+    }
+    entries
+}
+
+pub fn serialize_machine_settings(s: &MachineSettings) -> Vec<(String, String)> {
+    let mut entries = vec![
+        (
+            "VM_OS_MODE".into(),
+            vm_os_mode_to_env(s.vm_os_mode_index).into(),
+        ),
+        ("WIN_DD_IMAGE_URL".into(), s.win_dd_image_url.trim().into()),
+        (spot_key(s.provider).into(), bool_to_env(s.use_spot).into()),
+    ];
+    match s.provider {
+        Provider::Gcp => {
+            entries.push(("GCP_DISK_GB".into(), s.gcp_disk_gb.trim().into()));
+            entries.push((
+                "GCP_GAMES_DISK_GB".into(),
+                s.gcp_games_disk_gb.trim().into(),
+            ));
+            entries.push((
+                "GCP_DISK_TYPE".into(),
+                gcp_disk_type_to_env(s.gcp_disk_type_index).into(),
+            ));
+            entries.push((
+                "GCP_NETWORK_TIER".into(),
+                gcp_network_tier_to_env(s.gcp_network_tier_index).into(),
+            ));
+            entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
+        }
+        Provider::Aws => {
+            entries.push(("AWS_DISK_GB".into(), s.aws_disk_gb.trim().into()));
+            entries.push((
+                "AWS_GAMES_DISK_GB".into(),
+                s.aws_games_disk_gb.trim().into(),
+            ));
+            entries.push((
+                "AWS_DISK_TYPE".into(),
+                aws_disk_type_to_env(s.aws_disk_type_index).into(),
+            ));
+        }
     }
     entries
 }
@@ -810,5 +867,72 @@ mod tests {
         assert!(gcp_entries.contains(&("CLOUD_PROVIDER".into(), "gcp".into())));
         assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
         assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
+    }
+
+    #[test]
+    fn serialize_machine_settings_emits_only_local_keys() {
+        let mut machine = MachineSettings {
+            provider: Provider::Gcp,
+            vm_os_mode_index: 1,
+            win_dd_image_url: " https://example.com/win.vhd.gz ".into(),
+            use_spot: false,
+            gcp_disk_gb: " 90 ".into(),
+            gcp_games_disk_gb: " 250 ".into(),
+            gcp_disk_type_index: 1,
+            gcp_network_tier_index: 1,
+            gcp_gpu_count: " 2 ".into(),
+            aws_disk_gb: " 120 ".into(),
+            aws_games_disk_gb: " 300 ".into(),
+            aws_disk_type_index: 2,
+        };
+
+        let gcp_entries = serialize_machine_settings(&machine);
+        assert_eq!(
+            gcp_entries,
+            vec![
+                ("VM_OS_MODE".into(), "windows".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.vhd.gz".into()
+                ),
+                ("GCP_SPOT".into(), "0".into()),
+                ("GCP_DISK_GB".into(), "90".into()),
+                ("GCP_GAMES_DISK_GB".into(), "250".into()),
+                ("GCP_DISK_TYPE".into(), "pd-ssd".into()),
+                ("GCP_NETWORK_TIER".into(), "PREMIUM".into()),
+                ("GCP_GPU_COUNT".into(), "2".into()),
+            ]
+        );
+        assert!(
+            !gcp_entries
+                .iter()
+                .any(|(k, _)| k == "GCP_PROJECT" || k == "WIN_PASSWORD" || k.starts_with("AWS_")),
+            "GCP machine serialization must not include non-machine or AWS keys"
+        );
+
+        machine.provider = Provider::Aws;
+        machine.vm_os_mode_index = 0;
+        machine.use_spot = true;
+        let aws_entries = serialize_machine_settings(&machine);
+        assert_eq!(
+            aws_entries,
+            vec![
+                ("VM_OS_MODE".into(), "linux".into()),
+                (
+                    "WIN_DD_IMAGE_URL".into(),
+                    "https://example.com/win.vhd.gz".into()
+                ),
+                ("AWS_SPOT".into(), "1".into()),
+                ("AWS_DISK_GB".into(), "120".into()),
+                ("AWS_GAMES_DISK_GB".into(), "300".into()),
+                ("AWS_DISK_TYPE".into(), "io2".into()),
+            ]
+        );
+        assert!(
+            !aws_entries.iter().any(|(k, _)| k == "AWS_INSTANCE_NAME"
+                || k == "WIN_PASSWORD"
+                || k.starts_with("GCP_")),
+            "AWS machine serialization must not include non-machine or GCP keys"
+        );
     }
 }

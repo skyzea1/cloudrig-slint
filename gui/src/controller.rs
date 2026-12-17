@@ -1850,6 +1850,40 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_select_gcp_network_tier(move |idx| {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let tier = settings::gcp_network_tier_to_env(idx);
+                    let norm_idx = settings::gcp_network_tier_from_env(tier);
+                    c.config.insert("GCP_NETWORK_TIER".into(), tier.into());
+                    ui.global::<AppState>().set_gcp_network_tier_index(norm_idx);
+                    c.push_ui_log(&ui, "ui", format!("GCP network tier set to {tier}"));
+                    c.sync_vm_specs(&ui);
+                    c.sync_cost_estimator(&ui);
+                    c.save_entries(
+                        &ui,
+                        "machine",
+                        "GCP Network Tier",
+                        vec![("GCP_NETWORK_TIER".into(), tier.into())],
+                        false,
+                    );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_save_machine_settings(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().save_machine_settings(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_save_all_settings(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().save_all_settings(&ui);
@@ -2927,6 +2961,7 @@ impl AppController {
                         }
                         "safety" => state.set_safety_dirty(false),
                         "github" => state.set_github_dirty(false),
+                        "machine" => self.reconcile_machine_dirty_flags(ui),
                         "all" => {
                             self.clear_all_dirty_flags(ui);
                             let saved_ts = self
@@ -5736,6 +5771,112 @@ impl AppController {
         let ok = err.is_none();
         state.set_own_mac_error(err.unwrap_or_default().into());
         ok
+    }
+
+    fn machine_settings_from_state(&self, state: &AppState<'_>) -> settings::MachineSettings {
+        settings::MachineSettings {
+            provider: self.provider,
+            vm_os_mode_index: state.get_vm_os_mode_index(),
+            win_dd_image_url: state.get_win_dd_image_url().to_string(),
+            use_spot: state.get_use_spot(),
+            gcp_disk_gb: state.get_gcp_disk_gb().to_string(),
+            gcp_games_disk_gb: state.get_gcp_games_disk_gb().to_string(),
+            gcp_disk_type_index: state.get_gcp_disk_type_index(),
+            gcp_network_tier_index: state.get_gcp_network_tier_index(),
+            gcp_gpu_count: Self::format_gpu_count(self.selected_gpu_count),
+            aws_disk_gb: state.get_aws_disk_gb().to_string(),
+            aws_games_disk_gb: state.get_aws_games_disk_gb().to_string(),
+            aws_disk_type_index: state.get_aws_disk_type_index(),
+        }
+    }
+
+    fn save_machine_settings(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let entries =
+            settings::serialize_machine_settings(&self.machine_settings_from_state(&state));
+        self.apply_config_entries(&entries);
+        self.sync_vm_specs(ui);
+        self.sync_cost_estimator(ui);
+        self.save_entries(ui, "machine", "Machine settings", entries, false);
+    }
+
+    fn reconcile_machine_dirty_flags(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let matches_config = |k: &str, default: &str, ui_val: &str| -> bool {
+            let ui_trim = ui_val.trim();
+            match self.config.get(k).map(|s| s.trim()) {
+                Some("") => ui_trim.is_empty() || ui_trim == default,
+                Some(saved) => ui_trim == saved,
+                None => ui_trim == default,
+            }
+        };
+        let config_or_default = |k: &str, default: &'static str| -> &str {
+            self.config
+                .get(k)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default)
+        };
+
+        if state.get_gcp_dirty() {
+            let gcp_vws_saved = matches!(
+                config_or_default("GCP_VWS_GPU", "0"),
+                "1" | "true" | "TRUE" | "yes"
+            );
+            let gcp_clean = matches_config(
+                "GCP_CREDENTIALS_FILE",
+                "",
+                &state.get_gcp_credentials_file(),
+            ) && matches_config("GCP_PROJECT", "", &state.get_gcp_project())
+                && matches_config(
+                    "GCP_INSTANCE_NAME",
+                    "cloudrig-box",
+                    &state.get_gcp_instance_name(),
+                )
+                && matches_config("GCP_CUSTOM_IMAGE", "", &state.get_gcp_custom_image())
+                && state.get_gcp_vws_gpu() == gcp_vws_saved
+                && state.get_gcp_network_tier_index()
+                    == settings::gcp_network_tier_from_env(config_or_default(
+                        "GCP_NETWORK_TIER",
+                        "STANDARD",
+                    ))
+                && matches_config("GCP_DISK_GB", "60", &state.get_gcp_disk_gb())
+                && matches_config("GCP_GAMES_DISK_GB", "100", &state.get_gcp_games_disk_gb())
+                && state.get_gcp_disk_type_index()
+                    == settings::gcp_disk_type_from_env(config_or_default(
+                        "GCP_DISK_TYPE",
+                        "pd-balanced",
+                    ));
+            if gcp_clean {
+                state.set_gcp_dirty(false);
+            }
+        }
+
+        if state.get_aws_dirty() {
+            let aws_clean = matches_config(
+                "AWS_INSTANCE_NAME",
+                "cloudrig-box",
+                &state.get_aws_instance_name(),
+            ) && matches_config("AWS_CUSTOM_AMI", "", &state.get_aws_windows_ami())
+                && matches_config("AWS_DISK_GB", "80", &state.get_aws_disk_gb())
+                && matches_config("AWS_GAMES_DISK_GB", "100", &state.get_aws_games_disk_gb())
+                && state.get_aws_disk_type_index()
+                    == settings::aws_disk_type_from_env(config_or_default("AWS_DISK_TYPE", "gp3"));
+            if aws_clean {
+                state.set_aws_dirty(false);
+            }
+        }
+
+        if state.get_windows_dirty() {
+            let windows_clean =
+                matches_config("WIN_DD_IMAGE_URL", "", &state.get_win_dd_image_url())
+                    && matches_config("WIN_PASSWORD", "", &state.get_win_password())
+                    && state.get_vm_os_mode_index()
+                        == settings::vm_os_mode_from_env(config_or_default("VM_OS_MODE", "linux"));
+            if windows_clean {
+                state.set_windows_dirty(false);
+            }
+        }
     }
 
     fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
@@ -15390,6 +15531,313 @@ exit /b 0\r\n",
             assert!(state.get_preflight_error().is_empty());
             assert!(ctrl.action_in_flight);
             assert!(state.get_boot_wait_active());
+        });
+    }
+
+    #[test]
+    fn select_gcp_network_tier_saves_locally_without_cloud_refresh() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            ctrl.borrow_mut().provider = Provider::Gcp;
+            AppController::bind_callbacks(&ui, &ctrl);
+            fake.clear_log();
+
+            ui.global::<AppLogic>().invoke_select_gcp_network_tier(1);
+
+            assert_eq!(ui.global::<AppState>().get_gcp_network_tier_index(), 1);
+            assert_eq!(
+                ctrl.borrow()
+                    .config
+                    .get("GCP_NETWORK_TIER")
+                    .map(String::as_str),
+                Some("PREMIUM")
+            );
+            assert_eq!(ctrl.borrow().post_save_action, PostSaveAction::None);
+
+            let _ = fake.wait_for_invocations(1, Duration::from_secs(10));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if ctrl.borrow().saving_config_count == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_cmds = fake.invocations();
+            assert_eq!(
+                all_cmds,
+                vec!["config set --json --stdin".to_string()],
+                "select_gcp_network_tier must run only config set and zero cloud refreshes, got: {all_cmds:?}"
+            );
+            assert_eq!(
+                ui.global::<AppState>().get_last_saved_section().as_str(),
+                "machine"
+            );
+            assert!(
+                !ctrl.borrow().config.contains_key("GCP_PROJECT"),
+                "select_gcp_network_tier must not touch non-machine keys"
+            );
+        });
+    }
+
+    #[test]
+    fn save_machine_settings_writes_local_keys_without_cloud_refresh() {
+        run_on_slint_thread(|ui| {
+            let fake = FakeBackend::new();
+
+            let ctrl = Rc::new(RefCell::new(new_test_controller()));
+            ctrl.borrow_mut().provider = Provider::Gcp;
+            AppController::bind_callbacks(&ui, &ctrl);
+
+            let state = ui.global::<AppState>();
+            state.set_vm_os_mode_index(1);
+            state.set_win_dd_image_url("https://example.com/win.vhd.gz".into());
+            state.set_use_spot(false);
+            state.set_gcp_disk_gb("90".into());
+            state.set_gcp_games_disk_gb("250".into());
+            state.set_gcp_disk_type_index(1);
+            state.set_gcp_network_tier_index(1);
+            state.set_gcp_project("unsaved-project".into());
+            state.set_win_password("unsaved-pw".into());
+            fake.clear_log();
+
+            ui.global::<AppLogic>().invoke_save_machine_settings();
+
+            assert_eq!(ctrl.borrow().post_save_action, PostSaveAction::None);
+            let _ = fake.wait_for_invocations(1, Duration::from_secs(10));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if ctrl.borrow().saving_config_count == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_cmds = fake.invocations();
+            assert_eq!(
+                all_cmds,
+                vec!["config set --json --stdin".to_string()],
+                "save_machine_settings (GCP) must run only config set and zero cloud refreshes, got: {all_cmds:?}"
+            );
+            assert_eq!(state.get_last_saved_section().as_str(), "machine");
+            {
+                let c = ctrl.borrow();
+                assert_eq!(
+                    c.config.get("VM_OS_MODE").map(String::as_str),
+                    Some("windows")
+                );
+                assert_eq!(
+                    c.config.get("WIN_DD_IMAGE_URL").map(String::as_str),
+                    Some("https://example.com/win.vhd.gz")
+                );
+                assert_eq!(c.config.get("GCP_SPOT").map(String::as_str), Some("0"));
+                assert_eq!(c.config.get("GCP_DISK_GB").map(String::as_str), Some("90"));
+                assert_eq!(
+                    c.config.get("GCP_GAMES_DISK_GB").map(String::as_str),
+                    Some("250")
+                );
+                assert_eq!(
+                    c.config.get("GCP_DISK_TYPE").map(String::as_str),
+                    Some("pd-ssd")
+                );
+                assert_eq!(
+                    c.config.get("GCP_NETWORK_TIER").map(String::as_str),
+                    Some("PREMIUM")
+                );
+                assert!(c.config.contains_key("GCP_GPU_COUNT"));
+                assert!(!c.config.contains_key("GCP_PROJECT"));
+                assert!(!c.config.contains_key("WIN_PASSWORD"));
+                assert!(!c.config.contains_key("AWS_DISK_GB"));
+            }
+
+            // Switch to AWS and verify only AWS local machine keys are written without refresh
+            ctrl.borrow_mut().provider = Provider::Aws;
+            state.set_aws_disk_gb("140".into());
+            state.set_aws_games_disk_gb("320".into());
+            state.set_aws_disk_type_index(2);
+            state.set_aws_instance_name("unsaved-aws-box".into());
+            state.set_use_spot(true);
+            fake.clear_log();
+
+            ui.global::<AppLogic>().invoke_save_machine_settings();
+
+            let _ = fake.wait_for_invocations(1, Duration::from_secs(10));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                ctrl.borrow_mut().poll_events(&ui);
+                if ctrl.borrow().saving_config_count == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            ctrl.borrow_mut().poll_events(&ui);
+
+            let all_aws_cmds = fake.invocations();
+            assert_eq!(
+                all_aws_cmds,
+                vec!["config set --json --stdin".to_string()],
+                "save_machine_settings (AWS) must run only config set and zero cloud refreshes, got: {all_aws_cmds:?}"
+            );
+            let c = ctrl.borrow();
+            assert_eq!(c.config.get("AWS_SPOT").map(String::as_str), Some("1"));
+            assert_eq!(c.config.get("AWS_DISK_GB").map(String::as_str), Some("140"));
+            assert_eq!(
+                c.config.get("AWS_GAMES_DISK_GB").map(String::as_str),
+                Some("320")
+            );
+            assert_eq!(
+                c.config.get("AWS_DISK_TYPE").map(String::as_str),
+                Some("io2")
+            );
+            assert!(!c.config.contains_key("AWS_INSTANCE_NAME"));
+        });
+    }
+
+    #[test]
+    fn machine_settings_saved_reconciles_dirty_flags_preserving_config_tab_edits() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Gcp;
+            ctrl.push_config_to_ui(&ui);
+
+            let state = ui.global::<AppState>();
+            // Edit only machine-local fields -> marks gcp_dirty and windows_dirty
+            state.set_gcp_disk_gb("110".into());
+            state.set_gcp_dirty(true);
+            state.set_win_dd_image_url("https://example.com/win.vhd.gz".into());
+            state.set_windows_dirty(true);
+
+            // Detach backend channel so we deliver SettingsSaved deterministically
+            let (tx, rx) = mpsc::channel();
+            ctrl.save_machine_settings(&ui);
+            ctrl.rx = Some(rx);
+
+            tx.send(BackendEvent::SettingsSaved {
+                section: "machine".into(),
+                ok: true,
+                message: "Machine settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                !state.get_gcp_dirty(),
+                "gcp_dirty should clear when only machine GCP fields changed"
+            );
+            assert!(
+                !state.get_windows_dirty(),
+                "windows_dirty should clear when only WIN_DD_IMAGE_URL changed"
+            );
+
+            // Now add unsaved ConfigTab edits alongside machine edits
+            state.set_gcp_project("unsaved-project".into());
+            state.set_gcp_disk_gb("120".into());
+            state.set_gcp_dirty(true);
+            state.set_win_password("unsaved-password".into());
+            state.set_windows_dirty(true);
+
+            let (tx2, rx2) = mpsc::channel();
+            ctrl.save_machine_settings(&ui);
+            ctrl.rx = Some(rx2);
+
+            tx2.send(BackendEvent::SettingsSaved {
+                section: "machine".into(),
+                ok: true,
+                message: "Machine settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                state.get_gcp_dirty(),
+                "gcp_dirty must stay true when ConfigTab GCP_PROJECT edit is unsaved"
+            );
+            assert!(
+                state.get_windows_dirty(),
+                "windows_dirty must stay true when ConfigTab WIN_PASSWORD edit is unsaved"
+            );
+
+            // Single-key machine save (e.g. network tier) must not clear gcp_dirty if gcp_disk_gb is still unsaved
+            state.set_gcp_project("".into());
+            state.set_gcp_disk_gb("150".into());
+            state.set_gcp_dirty(true);
+
+            let (tx3, rx3) = mpsc::channel();
+            ctrl.rx = Some(rx3);
+            ctrl.saving_config_count = 1;
+            tx3.send(BackendEvent::SettingsSaved {
+                section: "machine".into(),
+                ok: true,
+                message: "GCP Network Tier saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                state.get_gcp_dirty(),
+                "gcp_dirty must stay true when gcp_disk_gb still differs from saved config"
+            );
+
+            // AWS machine save clears aws_dirty when only AWS disk fields changed, preserves when AWS_INSTANCE_NAME differs
+            ctrl.provider = Provider::Aws;
+            state.set_aws_disk_gb("160".into());
+            state.set_aws_games_disk_gb("220".into());
+            state.set_aws_dirty(true);
+
+            let (tx4, rx4) = mpsc::channel();
+            ctrl.save_machine_settings(&ui);
+            ctrl.rx = Some(rx4);
+
+            tx4.send(BackendEvent::SettingsSaved {
+                section: "machine".into(),
+                ok: true,
+                message: "Machine settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                !state.get_aws_dirty(),
+                "aws_dirty should clear when only AWS machine disk fields changed"
+            );
+
+            state.set_aws_instance_name("unsaved-aws-instance".into());
+            state.set_aws_dirty(true);
+            let (tx5, rx5) = mpsc::channel();
+            ctrl.save_machine_settings(&ui);
+            ctrl.rx = Some(rx5);
+
+            tx5.send(BackendEvent::SettingsSaved {
+                section: "machine".into(),
+                ok: true,
+                message: "Machine settings saved to .env".into(),
+                detail: "Saved".into(),
+                refresh_cloud: false,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                state.get_aws_dirty(),
+                "aws_dirty must stay true when ConfigTab AWS_INSTANCE_NAME edit is unsaved"
+            );
         });
     }
 
