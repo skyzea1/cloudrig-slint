@@ -1475,6 +1475,64 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     if lower.contains("timed out after") || lower.contains("last completed stage") {
         return (Some(raw.trim().to_string()), None);
     }
+    if lower.contains("sunshine")
+        && (lower.contains("authentication failed")
+            || lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("unauthorized")
+            || lower.contains("sunshine_user")
+            || lower.contains("sunshine_pass"))
+    {
+        return (
+            Some(
+                "Sunshine rejected the pairing credentials. Verify SUNSHINE_USER and SUNSHINE_PASS in Config match the VM's Sunshine Web UI login."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("status=false")
+        || (lower.contains("sunshine")
+            && (lower.contains("pin rejected")
+                || lower.contains("expired pin")
+                || lower.contains("rejected pin")))
+    {
+        return (
+            Some(
+                "Sunshine rejected the PIN (it may have expired). Re-open the Moonlight PIN dialog and submit the new 4-digit PIN immediately."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if (lower.contains("sunshine") || lower.contains("47990") || lower.contains("/api/pin"))
+        && (lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("deadline exceeded")
+            || lower.contains("i/o timeout"))
+    {
+        return (
+            Some(
+                "Timed out connecting to Sunshine's pairing API (port 47990). Check that Tailscale is connected and Sunshine is running, then try pairing again."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("47990")
+        && (lower.contains("not listening")
+            || lower.contains("connection refused")
+            || lower.contains("unreachable")
+            || lower.contains("closed"))
+    {
+        return (
+            Some(
+                "Sunshine's pairing port (47990) is not reachable yet. Wait for VM bootstrap to finish or click 'Check Bootstrap', and ensure Tailscale is connected."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
         return (
             Some(
@@ -4457,5 +4515,56 @@ for ($i = 0; $i -lt 2048; $i++) {
             "https://[fd7a:115c:a1e0::1]:47990"
         );
         assert!(build_sunshine_web_ui_url("34.126.1.5").is_err());
+    }
+
+    fn translate_error_hint_classifies_sunshine_pairing_errors_and_preserves_cloud_iam() {
+        // Sunshine 401 -> Sunshine credentials hint (not cloud IAM)
+        let hint_401 = translate_error_hint(
+            "sunshine authentication failed (HTTP 401): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 401 should produce hint");
+        assert!(hint_401.contains("SUNSHINE_USER"));
+        assert!(hint_401.contains("SUNSHINE_PASS"));
+        assert!(!hint_401.contains("IAM"));
+
+        // Sunshine 403 -> Sunshine credentials hint (not cloud IAM)
+        let hint_403 = translate_error_hint(
+            "sunshine authentication failed (HTTP 403): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 403 should produce hint");
+        assert!(hint_403.contains("SUNSHINE_USER"));
+        assert!(!hint_403.contains("Compute Admin"));
+
+        // Sunshine status=false -> rejected/expired PIN hint
+        let hint_false = translate_error_hint(
+            "sunshine pairing returned status=false (PIN rejected or expired; ensure Moonlight is waiting on the PIN screen)",
+        )
+        .expect("status=false should produce hint");
+        assert!(hint_false.contains("PIN"));
+        assert!(hint_false.contains("Moonlight"));
+
+        // Port 47990 unreachable -> bootstrap / Tailscale hint
+        let hint_port = translate_error_hint(
+            "Sunshine is not listening on port 47990 at 100.64.0.10 yet. First-boot VM setup may still be finishing.",
+        )
+        .expect("port 47990 error should produce hint");
+        assert!(hint_port.contains("47990"));
+        assert!(hint_port.contains("Check Bootstrap"));
+
+        // Pairing timeout -> Sunshine pairing timeout hint
+        let hint_timeout = translate_error_hint(
+            "connect to Sunshine at https://100.64.0.10:47990/api/pin: net/http: TLS handshake timeout",
+        )
+        .expect("pairing timeout should produce hint");
+        assert!(hint_timeout.contains("47990"));
+        assert!(hint_timeout.contains("Tailscale"));
+
+        // Cloud IAM 403 still maps to GCP/AWS permissions hint
+        let hint_iam = translate_error_hint(
+            "googleapi: Error 403: Required 'compute.instances.create' permission",
+        )
+        .expect("cloud 403 should produce IAM hint");
+        assert!(hint_iam.contains("Compute Admin"));
+        assert!(hint_iam.contains("AWS IAM"));
     }
 }

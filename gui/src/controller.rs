@@ -32,6 +32,11 @@ const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_TOAST_TIMEOUT_SECS: u64 = 4;
 const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
 
+pub(crate) fn is_valid_pair_pin(pin: &str) -> bool {
+    let trimmed = pin.trim();
+    trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) fn status_poll_interval(boot_wait_active: bool, status: &BoxStatus) -> Duration {
     if boot_wait_active {
         return FAST_POLL_INTERVAL;
@@ -1275,7 +1280,7 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let trimmed = pin.trim().to_string();
                     let mut c = ctrl.borrow_mut();
-                    if trimmed.len() == 4 {
+                    if is_valid_pair_pin(&trimmed) {
                         let provider = c.provider.as_str().to_string();
                         c.start_action(
                             &ui,
@@ -11274,5 +11279,21 @@ exit /b 0\r\n",
             assert!(ctrl_rc.borrow().action_in_flight);
             assert_eq!(state.get_banner_text().as_str(), "Running Pair Own PC...");
         });
+    }
+
+    fn valid_pair_pin_requires_four_ascii_digits() {
+        assert!(is_valid_pair_pin("0000"));
+        assert!(is_valid_pair_pin("1234"));
+        assert!(is_valid_pair_pin(" 9876 "));
+
+        assert!(!is_valid_pair_pin(""));
+        assert!(!is_valid_pair_pin("123"));
+        assert!(!is_valid_pair_pin("12345"));
+        assert!(!is_valid_pair_pin("abcd"));
+        assert!(!is_valid_pair_pin("12a4"));
+        assert!(!is_valid_pair_pin("12 4"));
+        // 4 UTF-8 bytes, non-ASCII characters
+        assert!(!is_valid_pair_pin("éé"));
+        assert!(!is_valid_pair_pin("１2"));
     }
 }
