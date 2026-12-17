@@ -450,6 +450,148 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	}
 }
 
+func TestRunStartOrOpenVM(t *testing.T) {
+	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
+		out, stderr := newTestOut()
+		startCalled := false
+		fetchCount := 0
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			VMLabel:          "GCP VM rig-1",
+			NotExistsMsg:     "missing",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				fetchCount++
+				if fetchCount == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "TERMINATED", Zone: "us-central1-a"}, nil
+				}
+				return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: "34.1.2.3", Zone: "us-central1-a"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				startCalled = true
+				return nil
+			},
+		})
+		if rc != 0 || !startCalled {
+			t.Fatalf("rc=%d startCalled=%v stderr=%s", rc, startCalled, stderr.String())
+		}
+		events := parseEvents(t, stderr)
+		if len(events) < 4 || events[0].ID != "vm-start" || events[1].ID != "vm-start" || events[2].ID != "ip-refresh" || events[3].ID != "ip-refresh" {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+	})
+
+	t.Run("already running skips StartVM and invokes OpenSession", func(t *testing.T) {
+		out, stderr := newTestOut()
+		startCalled := false
+		var gotLabel, gotIP string
+		var gotStarted bool
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			Open:             true,
+			VMLabel:          "AWS EC2 VM",
+			NotExistsMsg:     "missing",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: "54.1.2.3", VMLabel: "AWS EC2 VM my-rig"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				startCalled = true
+				return nil
+			},
+			OpenSession: func(_ context.Context, _ *config.Env, _ *output.Out, vmLabel, fallbackIP string, startedVM bool, _ func(context.Context) (string, error), _ func(context.Context) error) int {
+				gotLabel, gotIP, gotStarted = vmLabel, fallbackIP, startedVM
+				return 0
+			},
+		})
+		if rc != 0 || startCalled || gotLabel != "AWS EC2 VM my-rig" || gotIP != "54.1.2.3" || gotStarted {
+			t.Fatalf("unexpected result: rc=%d startCalled=%v label=%q ip=%q started=%v stderr=%s", rc, startCalled, gotLabel, gotIP, gotStarted, stderr.String())
+		}
+	})
+
+	t.Run("cancellation during StartVM auto-stops with detached context and returns 130", func(t *testing.T) {
+		out, _ := newTestOut()
+		ctx, cancel := context.WithCancel(context.Background())
+		stopCalled := false
+		var stopCtxErr error
+
+		rc := runStartOrOpenVM(ctx, &config.Env{Values: map[string]string{"GAME_AUTO_STOP_ON_EXIT": "1"}}, out, startOrOpenVMConfig{
+			Open:        true,
+			VMLabel:     "GCP VM rig-1",
+			StopTimeout: time.Second,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				return vmStatusSnapshot{Exists: true, Status: "TERMINATED", Zone: "us-central1-a"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				cancel()
+				return context.Canceled
+			},
+			StopVM: func(stopCtx context.Context) error {
+				stopCalled = true
+				stopCtxErr = stopCtx.Err()
+				return nil
+			},
+		})
+		if rc != 130 || !stopCalled || stopCtxErr != nil {
+			t.Fatalf("rc=%d stopCalled=%v stopCtxErr=%v", rc, stopCalled, stopCtxErr)
+		}
+	})
+
+	t.Run("cancellation during IP refresh auto-stops newly started VM and returns 130", func(t *testing.T) {
+		out, _ := newTestOut()
+		ctx, cancel := context.WithCancel(context.Background())
+		stopCalled := false
+		calls := 0
+
+		rc := runStartOrOpenVM(ctx, &config.Env{Values: map[string]string{"GAME_AUTO_STOP_ON_EXIT": "1"}}, out, startOrOpenVMConfig{
+			Open:             true,
+			VMLabel:          "AWS EC2 VM rig-2",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: time.Second,
+			StopTimeout:      time.Second,
+			FetchStatus: func(fctx context.Context) (vmStatusSnapshot, error) {
+				calls++
+				if calls == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "STOPPED"}, nil
+				}
+				cancel()
+				return vmStatusSnapshot{}, context.Canceled
+			},
+			StartVM: func(ctx context.Context) error { return nil },
+			StopVM: func(stopCtx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+		if rc != 130 || !stopCalled {
+			t.Fatalf("rc=%d stopCalled=%v", rc, stopCalled)
+		}
+	})
+
+	t.Run("IP refresh failure returns 1", func(t *testing.T) {
+		out, stderr := newTestOut()
+		calls := 0
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			VMLabel:          "GCP VM rig-1",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				calls++
+				if calls == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "RUNNING", Zone: "us-central1-a"}, nil
+				}
+				return vmStatusSnapshot{}, errors.New("api unreachable")
+			},
+		})
+		if rc != 1 || !strings.Contains(stderr.String(), "api unreachable") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
 func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 	t.Parallel()
 
