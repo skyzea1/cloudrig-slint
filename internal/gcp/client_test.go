@@ -26,6 +26,7 @@ import (
 
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
 
 type rewriteTransport struct {
@@ -1947,7 +1948,7 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 		`export CLOUDRIG_GAME_RES='1920x1080'`,
 		`export CLOUDRIG_GAME_FPS='120'`,
 		`options nvidia-drm modeset=0`,
-		`VertRefresh     30.0 - 240.0`,
+		`VertRefresh     24.0 - 240.0`,
 		`VIRTUAL_W=7680`,
 		`VIRTUAL_H=4320`,
 		`CLOUDRIG_PREP_ENTRY='{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}'`,
@@ -7406,4 +7407,69 @@ func TestWindowsWatchdogGraceWarnings(t *testing.T) {
 	if strings.Contains(body, "/t 0 /f") {
 		t.Errorf("BuildWindowsWatchdogScript must not use immediate '/t 0 /f' shutdown")
 	}
+}
+
+func TestBuildVDDSettingsPayloadAutoAndExpandedPresets(t *testing.T) {
+	t.Run("expanded default catalog includes modern laptop, tall, and ultrawide presets", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "1920x1080",
+			"GAME_FPS": "60",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			t.Fatalf("detect should not be called when GAME_RES and GAME_FPS are explicit")
+			return stream.DisplayMode{}, errors.New("unavailable")
+		})
+		for _, want := range []string{
+			`<width>2880</width><height>1800</height>`,
+			`<width>3024</width><height>1964</height>`,
+			`<width>3840</width><height>2400</height>`,
+			`<width>5120</width><height>1440</height>`,
+			`<width>5120</width><height>2880</height>`,
+		} {
+			if !strings.Contains(xmlOut, want) {
+				t.Errorf("vdd_settings.xml missing expanded preset %q", want)
+			}
+		}
+		if !strings.Contains(optOut, "3024, 1964, 60") || !strings.Contains(optOut, "5120, 2880, 60") {
+			t.Errorf("option.txt missing expanded presets")
+		}
+	})
+
+	t.Run("GAME_RES=auto with explicit GAME_FPS seeds detected resolution without overriding FPS", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "60",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2256, Height: 1504, RefreshHz: 75}, nil
+		})
+		if !strings.Contains(xmlOut, `<width>2256</width><height>1504</height>`) {
+			t.Errorf("expected detected 2256x1504 seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(optOut, "2256, 1504, 60") {
+			t.Errorf("expected detected 2256x1504 seeded in option.txt")
+		}
+		if strings.Contains(xmlOut, `<g_refresh_rate>75</g_refresh_rate>`) {
+			t.Errorf("did not expect detected 75 Hz refresh rate when GAME_FPS is explicit 60")
+		}
+	})
+
+	t.Run("GAME_RES=auto with GAME_FPS=auto seeds both detected resolution and refresh rate", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		xmlOut, optOut := buildVDDSettingsPayload(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2256, Height: 1504, RefreshHz: 75}, nil
+		})
+		if !strings.Contains(xmlOut, `<width>2256</width><height>1504</height>`) {
+			t.Errorf("expected detected 2256x1504 seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(xmlOut, `<g_refresh_rate>75</g_refresh_rate>`) {
+			t.Errorf("expected detected 75 Hz refresh rate seeded in vdd_settings.xml")
+		}
+		if !strings.Contains(optOut, "2256, 1504, 75") {
+			t.Errorf("expected detected 2256x1504@75 seeded in option.txt")
+		}
+	})
 }

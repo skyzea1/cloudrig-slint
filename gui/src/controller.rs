@@ -1,4 +1,5 @@
 use crate::backend;
+use crate::display;
 use crate::regions::{
     aws_region_label, format_region_label_with_latency, gcp_region_from_zone, gcp_region_label,
     gcp_zone_label, latency_tier, sort_regions_by_latency,
@@ -647,6 +648,7 @@ pub struct AppController {
     gcp_latency: Option<LatencyReport>,
     aws_latency: Option<LatencyReport>,
     update_info: Option<UpdateInfo>,
+    detected_display: Option<display::DisplayMode>,
 
     gcp_all_zones: Vec<String>,
     region_codes: Vec<String>,
@@ -742,6 +744,7 @@ impl AppController {
             gcp_latency: None,
             aws_latency: None,
             update_info: None,
+            detected_display: display::detect_primary_display(),
             gcp_all_zones: Vec::new(),
             region_codes: Vec::new(),
             zone_codes: Vec::new(),
@@ -2334,12 +2337,12 @@ impl AppController {
                     if let Some(val) = Self::fps_preset_from_index(idx) {
                         state.set_game_fps(val.into());
                         c.config.insert("GAME_FPS".into(), val.into());
-                        let label = if val == "auto" {
-                            "Auto (Match Client)".to_string()
+                        let log_label = if val.eq_ignore_ascii_case("auto") {
+                            "Frame rate preset selected: Auto (Match Client)".to_string()
                         } else {
-                            format!("{val} FPS")
+                            format!("Frame rate preset selected: {val} FPS")
                         };
-                        c.push_ui_log(&ui, "ui", format!("Frame rate preset selected: {label}"));
+                        c.push_ui_log(&ui, "ui", log_label);
                         c.sync_vm_specs(&ui);
                         c.save_entries(
                             &ui,
@@ -2352,6 +2355,30 @@ impl AppController {
                         c.push_ui_log(&ui, "ui", "Frame rate set to Custom");
                         c.sync_vm_specs(&ui);
                     }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_redetect_display(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.detected_display = display::detect_primary_display();
+                    c.sync_display_preview(&ui);
+                    let summary = display::format_local_monitor(c.detected_display);
+                    c.push_ui_log(&ui, "ui", format!("Re-detected local display: {summary}"));
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_update_display_preview(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().sync_display_preview(&ui);
                 }
             });
         }
@@ -6972,7 +6999,7 @@ impl AppController {
         };
         let raw_fps = state.get_game_fps();
         let fps_label = if raw_fps.trim().eq_ignore_ascii_case("auto") {
-            "Auto FPS".to_string()
+            "Auto (Match Client)".to_string()
         } else {
             format!("{} FPS", raw_fps.trim())
         };
@@ -6993,6 +7020,23 @@ impl AppController {
         state.set_spec_machine_text(machine_text.into());
         state.set_spec_storage_text(storage_text.into());
         state.set_spec_stream_text(stream_text.into());
+        self.sync_display_preview(ui);
+    }
+
+    fn sync_display_preview(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let raw_res = state.get_game_res();
+        let raw_fps = state.get_game_fps();
+        state
+            .set_detected_display_text(display::format_local_monitor(self.detected_display).into());
+        state.set_effective_launch_target_text(
+            display::format_launch_target(
+                raw_res.as_str(),
+                raw_fps.as_str(),
+                self.detected_display,
+            )
+            .into(),
+        );
     }
 
     fn build_active_vm_rows(
@@ -9989,6 +10033,62 @@ exit /b 0\r\n",
         assert_eq!(AppController::res_index_from_value("1920x1080"), 2);
         assert_eq!(AppController::res_index_from_value("3440x1440"), 6);
         assert_eq!(AppController::res_index_from_value("1920x1200"), 7);
+    }
+
+    #[test]
+    fn fps_preset_index_roundtrip_includes_auto_and_custom() {
+        assert_eq!(AppController::fps_preset_from_index(0), Some("auto"));
+        assert_eq!(AppController::fps_preset_from_index(1), Some("30"));
+        assert_eq!(AppController::fps_preset_from_index(2), Some("60"));
+        assert_eq!(AppController::fps_preset_from_index(3), Some("90"));
+        assert_eq!(AppController::fps_preset_from_index(4), Some("120"));
+        assert_eq!(AppController::fps_preset_from_index(5), Some("144"));
+        assert_eq!(AppController::fps_preset_from_index(6), None);
+
+        assert_eq!(AppController::fps_index_from_value("auto"), 0);
+        assert_eq!(AppController::fps_index_from_value("AUTO"), 0);
+        assert_eq!(AppController::fps_index_from_value("30"), 1);
+        assert_eq!(AppController::fps_index_from_value("60"), 2);
+        assert_eq!(AppController::fps_index_from_value("120"), 4);
+        assert_eq!(AppController::fps_index_from_value("75"), 6);
+    }
+
+    #[test]
+    fn sync_vm_specs_formats_auto_and_explicit_fps_and_display_preview() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.detected_display = Some(display::DisplayMode {
+                width: 3024,
+                height: 1964,
+                refresh_hz: 120,
+            });
+            let state = ui.global::<AppState>();
+
+            state.set_game_res("auto".into());
+            state.set_game_fps("60".into());
+            ctrl.sync_vm_specs(&ui);
+            assert!(state
+                .get_spec_stream_text()
+                .contains("Auto (Match Client) @ 60 FPS"));
+            assert_eq!(
+                state.get_detected_display_text().as_str(),
+                "3024x1964 @ 120 Hz"
+            );
+            assert_eq!(
+                state.get_effective_launch_target_text().as_str(),
+                "3024x1964 @ 60 FPS"
+            );
+
+            state.set_game_fps("auto".into());
+            ctrl.sync_vm_specs(&ui);
+            assert!(state
+                .get_spec_stream_text()
+                .contains("Auto (Match Client) @ Auto (Match Client)"));
+            assert_eq!(
+                state.get_effective_launch_target_text().as_str(),
+                "3024x1964 @ 120 FPS"
+            );
+        });
     }
 
     #[test]
