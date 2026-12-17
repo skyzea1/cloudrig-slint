@@ -463,18 +463,88 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	provider, _, rest, err := parseProviderFlag(env, args)
+	provider, explicitProvider, rest, err := parseProviderFlag(env, args)
 	if err != nil {
 		out.Die(err.Error())
 		return 1
+	}
+	if !explicitProvider && strings.EqualFold(strings.TrimSpace(env.Get("CLOUD_PROVIDER")), "own") {
+		provider = "own"
 	}
 	if len(rest) < 1 {
 		out.Die("usage: cloudrig pair [--provider <gcp|aws>] <4-digit-PIN>")
 		return 1
 	}
-	host := resolveActiveHost(ctx, env, provider, deps)
+	pin, err := stream.ValidatePairPIN(rest[0])
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+
+	var host string
+	if strings.EqualFold(provider, "own") {
+		rawOwn := strings.TrimSpace(env.Get("OWN_HOST"))
+		if rawOwn == "" {
+			out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
+			return 1
+		}
+		if err := stream.ValidateHost(rawOwn); err != nil {
+			out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
+			return 1
+		}
+		tsCtx, cancel := context.WithTimeout(ctx, defaultTCPProbeTimeout)
+		resolved := strings.TrimSpace(deps.ResolveTailscaleIP(tsCtx, rawOwn))
+		cancel()
+		if resolved != "" {
+			host = resolved
+		} else {
+			host = rawOwn
+		}
+	} else {
+		tsHost := strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
+		if tsHost == "" {
+			out.Die("TAILSCALE_HOSTNAME is not set — configure Tailscale in Config before pairing Moonlight with Sunshine.")
+			return 1
+		}
+		tsCtx, cancel := context.WithTimeout(ctx, defaultTCPProbeTimeout)
+		tsIP := strings.TrimSpace(deps.ResolveTailscaleIP(tsCtx, tsHost))
+		cancel()
+		if ctx.Err() != nil {
+			out.Fail(ctx.Err())
+			return 130
+		}
+		if tsIP == "" {
+			if tsKey == "" {
+				out.Die(fmt.Sprintf(
+					"Tailscale peer %q is not online yet and TAILSCALE_AUTH_KEY is not set. Add a Tailscale Auth Key in Config, wait for bootstrap, or click 'Check Bootstrap' to monitor progress.",
+					tsHost,
+				))
+				return 1
+			}
+			out.Die(fmt.Sprintf(
+				"Tailscale peer %q is not online yet. Ensure your VM is running and Tailscale is connected — first-boot setup takes ~4-6 min (click 'Check Bootstrap' to monitor progress).",
+				tsHost,
+			))
+			return 1
+		}
+		host = tsIP
+	}
+
+	if !deps.ProbeTCP(ctx, host, "47990", defaultTCPProbeTimeout) {
+		if ctx.Err() != nil {
+			out.Fail(ctx.Err())
+			return 130
+		}
+		out.Die(fmt.Sprintf(
+			"Sunshine is not listening on port 47990 at %s yet. First-boot VM setup may still be finishing — wait for bootstrap or click 'Check Bootstrap' to monitor progress.",
+			host,
+		))
+		return 1
+	}
+
 	out.Step("pair", fmt.Sprintf("Submitting Moonlight PIN to Sunshine on %s...", host))
-	if err := deps.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), rest[0]); err != nil {
+	if err := deps.PairSunshine(ctx, host, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"), pin); err != nil {
 		out.Fail(err)
 		return 1
 	}

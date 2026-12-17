@@ -18,15 +18,36 @@ import (
 )
 
 const (
-	maxPairResponseBytes = 1 << 20 // 1 MiB
-	sunshinePairPort     = "47990"
+	maxPairResponseBytes        = 1 << 20 // 1 MiB
+	sunshinePairPort            = "47990"
+	defaultPairDialTimeout      = 3 * time.Second
+	defaultPairTLSHandshakeWait = 4 * time.Second
+	defaultPairAttemptTimeout   = 8 * time.Second
+	defaultPairTotalTimeout     = 25 * time.Second
+	defaultPairMaxAttempts      = 3
 )
 
 var (
 	tailscaleCGNAT        = netip.MustParsePrefix("100.64.0.0/10")
 	tailscaleIPv6         = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 	errRedirectNotAllowed = errors.New("redirects are not allowed for Sunshine pairing")
+	defaultPairBackoffs   = []time.Duration{500 * time.Millisecond, 1 * time.Second}
 )
+
+// ValidatePairPIN trims surrounding whitespace and verifies that pin consists
+// of exactly 4 ASCII digits.
+func ValidatePairPIN(pin string) (string, error) {
+	trimmed := strings.TrimSpace(pin)
+	if len(trimmed) != 4 {
+		return "", fmt.Errorf("moonlight PIN must be 4 digits (got %q)", trimmed)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return "", fmt.Errorf("moonlight PIN must be 4 digits (got %q)", trimmed)
+		}
+	}
+	return trimmed, nil
+}
 
 func isAllowedIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
@@ -37,15 +58,20 @@ func isAllowedIP(addr netip.Addr) bool {
 		tailscaleIPv6.Contains(addr)
 }
 
-func dialAllowedSunshine(ctx context.Context, network, addr string) (net.Conn, error) {
+func newAllowedSunshineDialer(timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialAllowedSunshine(ctx, dialer, network, addr)
+	}
+}
+
+func dialAllowedSunshine(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Sunshine dial address %q: %w", addr, err)
-	}
-
-	dialer := &net.Dialer{
-		Timeout:   15 * time.Second,
-		KeepAlive: 30 * time.Second,
 	}
 
 	if ip, err := netip.ParseAddr(host); err == nil {
@@ -219,16 +245,98 @@ func isPrivateOrTailscaleHost(host string) bool {
 	return ok
 }
 
+type pairOptions struct {
+	dialTimeout         time.Duration
+	tlsHandshakeTimeout time.Duration
+	attemptTimeout      time.Duration
+	totalTimeout        time.Duration
+	maxAttempts         int
+	backoffs            []time.Duration
+	dialContext         func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func defaultPairOptions() pairOptions {
+	return pairOptions{
+		dialTimeout:         defaultPairDialTimeout,
+		tlsHandshakeTimeout: defaultPairTLSHandshakeWait,
+		attemptTimeout:      defaultPairAttemptTimeout,
+		totalTimeout:        defaultPairTotalTimeout,
+		maxAttempts:         defaultPairMaxAttempts,
+		backoffs:            defaultPairBackoffs,
+	}
+}
+
+func (o pairOptions) withDefaults() pairOptions {
+	d := defaultPairOptions()
+	if o.dialTimeout <= 0 {
+		o.dialTimeout = d.dialTimeout
+	}
+	if o.tlsHandshakeTimeout <= 0 {
+		o.tlsHandshakeTimeout = d.tlsHandshakeTimeout
+	}
+	if o.attemptTimeout <= 0 {
+		o.attemptTimeout = d.attemptTimeout
+	}
+	if o.totalTimeout <= 0 {
+		o.totalTimeout = d.totalTimeout
+	}
+	if o.maxAttempts <= 0 {
+		o.maxAttempts = d.maxAttempts
+	}
+	if o.backoffs == nil {
+		o.backoffs = d.backoffs
+	}
+	return o
+}
+
+func isTransientPairError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || errors.Is(err, errRedirectNotAllowed) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "forcibly closed") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "tls handshake timeout") ||
+		strings.Contains(lower, "unexpected eof") ||
+		strings.Contains(lower, "i/o timeout")
+}
+
+func sleepPairBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // PairSunshine submits a 4-digit Moonlight pairing PIN directly to Sunshine's
 // HTTPS API over Tailscale or private LAN (port 47990) using Basic Auth.
 func PairSunshine(ctx context.Context, host, user, pass, pin string) error {
-	return pairSunshine(ctx, host, sunshinePairPort, user, pass, pin)
+	return pairSunshineWithOptions(ctx, host, sunshinePairPort, user, pass, pin, defaultPairOptions())
 }
 
 func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error {
-	pin = strings.TrimSpace(pin)
-	if len(pin) != 4 {
-		return fmt.Errorf("moonlight PIN must be 4 digits (got %q)", pin)
+	return pairSunshineWithOptions(ctx, host, port, user, pass, pin, defaultPairOptions())
+}
+
+func pairSunshineWithOptions(ctx context.Context, host, port, user, pass, pin string, rawOpts pairOptions) error {
+	pin, err := ValidatePairPIN(pin)
+	if err != nil {
+		return err
 	}
 	host = strings.TrimSpace(host)
 	if host == "" {
@@ -238,6 +346,10 @@ func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error
 	if !ok {
 		return fmt.Errorf("refusing to send Sunshine credentials over unverified TLS to public host %q; connect via Tailscale or private LAN", host)
 	}
+
+	opts := rawOpts.withDefaults()
+	pairCtx, cancel := context.WithTimeout(ctx, opts.totalTimeout)
+	defer cancel()
 
 	endpointURL := url.URL{
 		Scheme: "https",
@@ -250,45 +362,103 @@ func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error
 		return fmt.Errorf("encode Sunshine PIN payload: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
+	dialFn := opts.dialContext
+	if dialFn == nil {
+		dialFn = newAllowedSunshineDialer(opts.dialTimeout)
 	}
-	req.SetBasicAuth(user, pass)
-	req.Header.Set("Content-Type", "application/json")
+	transport := &http.Transport{
+		// Validate every resolved IP before dialing and connect to the validated IP
+		// literal directly so DNS rebinding cannot bypass isAllowedIP.
+		DialContext:         dialFn,
+		TLSHandshakeTimeout: opts.tlsHandshakeTimeout,
+		// Sunshine uses a self-signed cert; host and resolved IPs are restricted to
+		// loopback, private LAN, or Tailscale addresses above.
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout: opts.attemptTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return errRedirectNotAllowed
 		},
-		Transport: &http.Transport{
-			// Validate every resolved IP before dialing and connect to the validated IP
-			// literal directly so DNS rebinding cannot bypass isAllowedIP.
-			DialContext: dialAllowedSunshine,
-			// Sunshine uses a self-signed cert; host and resolved IPs are restricted to
-			// loopback, private LAN, or Tailscale addresses above.
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+		Transport: transport,
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPairResponseBytes))
-	if err != nil {
-		return fmt.Errorf("read Sunshine response: %w", err)
+	var lastErr error
+	for attempt := 0; attempt < opts.maxAttempts; attempt++ {
+		if pairCtx.Err() != nil {
+			if lastErr != nil {
+				return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, lastErr)
+			}
+			return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, pairCtx.Err())
+		}
+
+		req, err := http.NewRequestWithContext(pairCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth(user, pass)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt+1 < opts.maxAttempts && isTransientPairError(pairCtx, err) {
+				backoff := time.Duration(0)
+				if attempt < len(opts.backoffs) {
+					backoff = opts.backoffs[attempt]
+				} else if len(opts.backoffs) > 0 {
+					backoff = opts.backoffs[len(opts.backoffs)-1]
+				}
+				if sleepErr := sleepPairBackoff(pairCtx, backoff); sleepErr != nil {
+					return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, sleepErr)
+				}
+				continue
+			}
+			return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, err)
+		}
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPairResponseBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt+1 < opts.maxAttempts && isTransientPairError(pairCtx, readErr) {
+				backoff := time.Duration(0)
+				if attempt < len(opts.backoffs) {
+					backoff = opts.backoffs[attempt]
+				} else if len(opts.backoffs) > 0 {
+					backoff = opts.backoffs[len(opts.backoffs)-1]
+				}
+				if sleepErr := sleepPairBackoff(pairCtx, backoff); sleepErr != nil {
+					return fmt.Errorf("read Sunshine response: %w", sleepErr)
+				}
+				continue
+			}
+			return fmt.Errorf("read Sunshine response: %w", readErr)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("sunshine authentication failed (HTTP %d): check SUNSHINE_USER and SUNSHINE_PASS in Config", resp.StatusCode)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("sunshine pairing failed (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+
+		var parsed struct {
+			Status *bool `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return fmt.Errorf("parse Sunshine pairing response JSON: %w", err)
+		}
+		if parsed.Status == nil {
+			return fmt.Errorf("parse Sunshine pairing response JSON: missing status field")
+		}
+		if !*parsed.Status {
+			return fmt.Errorf("sunshine pairing returned status=false (PIN rejected or expired; ensure Moonlight is waiting on the PIN screen)")
+		}
+		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("sunshine rejected PIN (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var parsed struct {
-		Status bool `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err == nil && !parsed.Status {
-		return fmt.Errorf("sunshine pairing returned status=false (ensure Moonlight is waiting on the PIN screen)")
-	}
-	return nil
+
+	return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, lastErr)
 }

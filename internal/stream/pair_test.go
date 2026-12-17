@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -205,6 +206,41 @@ func TestPairSunshineValidHostSuccess(t *testing.T) {
 	}
 }
 
+func TestValidatePairPIN(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"0000", "0000"},
+		{"1234", "1234"},
+		{" 9876 ", "9876"},
+	}
+	for _, tc := range valid {
+		got, err := ValidatePairPIN(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ValidatePairPIN(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"123",
+		"12345",
+		"abcd",
+		"12a4",
+		"12 4",
+		"éé",    // 4 UTF-8 bytes, 2 chars, non-ASCII
+		"１2",    // fullwidth digit + ASCII digit = 4 UTF-8 bytes
+		"123\n", // trimmed len 3
+	}
+	for _, pin := range invalid {
+		if got, err := ValidatePairPIN(pin); err == nil {
+			t.Errorf("ValidatePairPIN(%q) = (%q, nil), want error", pin, got)
+		}
+	}
+}
+
 func TestPairSunshineValidationErrors(t *testing.T) {
 	t.Parallel()
 
@@ -236,56 +272,251 @@ func TestPairSunshineValidationErrors(t *testing.T) {
 	}
 }
 
-func TestPairSunshineHTTPAndResponseErrors(t *testing.T) {
-	t.Parallel()
+func TestPairSunshineRejectsNonDigitPINWithoutHTTP(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":true}`))
+	}))
+	defer srv.Close()
 
-	cases := []struct {
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split test server host:port: %v", err)
+	}
+
+	for _, badPIN := range []string{"", "abcd", "12a4", "éé", "123", "12345"} {
+		err := pairSunshine(context.Background(), host, portStr, "cloudrig", "secret", badPIN)
+		if err == nil || !strings.Contains(err.Error(), "4 digits") {
+			t.Fatalf("pin %q: expected 4-digit PIN error, got %v", badPIN, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid PINs, got %d", hits.Load())
+	}
+}
+
+func TestPairSunshineRetriesTransientConnectionResetAndSucceeds(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack failed: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":true}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server URL: %v", err)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split test server host:port: %v", err)
+	}
+
+	opts := pairOptions{
+		dialTimeout:         time.Second,
+		tlsHandshakeTimeout: time.Second,
+		attemptTimeout:      2 * time.Second,
+		totalTimeout:        5 * time.Second,
+		maxAttempts:         3,
+		backoffs:            []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+	}
+	if err := pairSunshineWithOptions(context.Background(), host, portStr, "cloudrig", "secret", "1234", opts); err != nil {
+		t.Fatalf("expected transient reset on attempt 1 to recover on attempt 2, got %v", err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts, got %d", got)
+	}
+}
+
+func TestPairSunshineDialTimeoutRetriesAndStopsAtMaxAttempts(t *testing.T) {
+	var dialCalls atomic.Int32
+	opts := pairOptions{
+		dialTimeout:         40 * time.Millisecond,
+		tlsHandshakeTimeout: 40 * time.Millisecond,
+		attemptTimeout:      120 * time.Millisecond,
+		totalTimeout:        2 * time.Second,
+		maxAttempts:         3,
+		backoffs:            []time.Duration{10 * time.Millisecond, 10 * time.Millisecond},
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCalls.Add(1)
+			return nil, &net.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+		},
+	}
+
+	err := pairSunshineWithOptions(context.Background(), "127.0.0.1", "47990", "cloudrig", "secret", "1234", opts)
+	if err == nil {
+		t.Fatal("expected dial timeout error, got nil")
+	}
+	if got := dialCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 dial attempts, got %d", got)
+	}
+}
+
+func TestPairSunshineTLSHandshakeTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				<-done
+			}(conn)
+		}
+	}()
+
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener addr: %v", err)
+	}
+
+	opts := pairOptions{
+		dialTimeout:         500 * time.Millisecond,
+		tlsHandshakeTimeout: 80 * time.Millisecond,
+		attemptTimeout:      500 * time.Millisecond,
+		totalTimeout:        2 * time.Second,
+		maxAttempts:         2,
+		backoffs:            []time.Duration{10 * time.Millisecond},
+	}
+	start := time.Now()
+	err = pairSunshineWithOptions(context.Background(), host, portStr, "cloudrig", "secret", "1234", opts)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected TLS handshake timeout error, got nil")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("TLS handshake timeout took too long: %v", elapsed)
+	}
+	if got := accepted.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts against stalled TLS listener, got %d", got)
+	}
+}
+
+func TestPairSunshineHonorsContextCancelDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var dialCalls atomic.Int32
+	opts := pairOptions{
+		dialTimeout:         50 * time.Millisecond,
+		tlsHandshakeTimeout: 50 * time.Millisecond,
+		attemptTimeout:      100 * time.Millisecond,
+		totalTimeout:        5 * time.Second,
+		maxAttempts:         3,
+		backoffs:            []time.Duration{2 * time.Second, 2 * time.Second},
+		dialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			dialCalls.Add(1)
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				cancel()
+			}()
+			return nil, io.ErrUnexpectedEOF
+		},
+	}
+
+	start := time.Now()
+	err := pairSunshineWithOptions(ctx, "127.0.0.1", "47990", "cloudrig", "secret", "1234", opts)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected fast cancellation during backoff, took %v", elapsed)
+	}
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 attempt before cancellation, got %d", got)
+	}
+}
+
+func TestPairSunshineNoRetryOnAuthAndClientErrors(t *testing.T) {
+	tests := []struct {
 		name       string
 		statusCode int
 		body       string
-		wantErr    bool
 		wantSubstr string
 	}{
 		{
-			name:       "http 400 bad request",
-			statusCode: http.StatusBadRequest,
-			body:       "invalid pin format",
-			wantErr:    true,
-			wantSubstr: "sunshine rejected PIN (400): invalid pin format",
-		},
-		{
-			name:       "http 401 unauthorized",
+			name:       "http 401 sunshine auth failure",
 			statusCode: http.StatusUnauthorized,
 			body:       "Unauthorized",
-			wantErr:    true,
-			wantSubstr: "sunshine rejected PIN (401): Unauthorized",
+			wantSubstr: "sunshine authentication failed (HTTP 401)",
+		},
+		{
+			name:       "http 403 sunshine auth failure",
+			statusCode: http.StatusForbidden,
+			body:       "Forbidden",
+			wantSubstr: "sunshine authentication failed (HTTP 403)",
+		},
+		{
+			name:       "http 400 bad request",
+			statusCode: http.StatusBadRequest,
+			body:       "bad pin",
+			wantSubstr: "sunshine pairing failed (HTTP 400)",
 		},
 		{
 			name:       "http 500 internal server error",
 			statusCode: http.StatusInternalServerError,
 			body:       "server crash",
-			wantErr:    true,
-			wantSubstr: "sunshine rejected PIN (500): server crash",
+			wantSubstr: "sunshine pairing failed (HTTP 500)",
 		},
 		{
-			name:       "status false payload",
+			name:       "status false rejected pin",
 			statusCode: http.StatusOK,
 			body:       `{"status":false}`,
-			wantErr:    true,
 			wantSubstr: "status=false",
 		},
 		{
-			name:       "malformed json on 200 tolerated",
+			name:       "malformed non-json 200 response",
 			statusCode: http.StatusOK,
-			body:       `not-json`,
-			wantErr:    false,
+			body:       `<html>not json</html>`,
+			wantSubstr: "parse Sunshine pairing response JSON",
+		},
+		{
+			name:       "missing status field in json 200 response",
+			statusCode: http.StatusOK,
+			body:       `{"ok":true}`,
+			wantSubstr: "missing status field",
 		},
 	}
 
-	for _, tc := range cases {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			var hits atomic.Int32
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
 				w.WriteHeader(tc.statusCode)
 				_, _ = w.Write([]byte(tc.body))
 			}))
@@ -293,23 +524,26 @@ func TestPairSunshineHTTPAndResponseErrors(t *testing.T) {
 
 			u, err := url.Parse(srv.URL)
 			if err != nil {
-				t.Fatalf("parse server URL: %v", err)
+				t.Fatalf("parse test server URL: %v", err)
 			}
 			host, portStr, err := net.SplitHostPort(u.Host)
 			if err != nil {
-				t.Fatalf("split host/port: %v", err)
+				t.Fatalf("split test server host:port: %v", err)
 			}
 
-			err = pairSunshine(context.Background(), host, portStr, "cloudrig", "secret", "1234")
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tc.wantSubstr)
-				}
-				if !strings.Contains(err.Error(), tc.wantSubstr) {
-					t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantSubstr)
-				}
-			} else if err != nil {
-				t.Fatalf("expected nil error, got %v", err)
+			secretPass := "super-secret-sunshine-pass"
+			err = pairSunshine(context.Background(), host, portStr, "cloudrig", secretPass, "1234")
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+			if strings.Contains(err.Error(), secretPass) {
+				t.Fatalf("error leaked SUNSHINE_PASS: %q", err.Error())
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 attempt (no retries), got %d", got)
 			}
 		})
 	}

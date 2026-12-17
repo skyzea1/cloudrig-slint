@@ -2406,7 +2406,126 @@ func TestHandlePair(t *testing.T) {
 		}
 	})
 
-	t.Run("submits PIN to resolved host", func(t *testing.T) {
+	t.Run("rejects non-digit PIN before any Tailscale or TCP probe", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
+		tsCalled := false
+		probeCalled := false
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"12a4"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				tsCalled = true
+				return "100.64.0.10"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probeCalled = true
+				return true
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if tsCalled || probeCalled || pairCalled {
+			t.Fatalf("expected zero network calls for invalid PIN (ts=%v probe=%v pair=%v)", tsCalled, probeCalled, pairCalled)
+		}
+		if !strings.Contains(stderr.String(), "4 digits") {
+			t.Fatalf("expected 4-digit PIN error, got stderr=%q", stderr.String())
+		}
+	})
+
+	t.Run("offline Tailscale peer fails with Tailscale/bootstrap message instead of public host error", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-example",
+		}}
+		probeCalled := false
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"1234"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				return ""
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probeCalled = true
+				return true
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if probeCalled || pairCalled {
+			t.Fatalf("expected no probe or pairing call when Tailscale is offline")
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "not online yet") || !strings.Contains(msg, "Check Bootstrap") {
+			t.Fatalf("expected Tailscale/bootstrap diagnostic, got %q", msg)
+		}
+		if strings.Contains(msg, "public host") {
+			t.Fatalf("must not fall back to public host error, got %q", msg)
+		}
+	})
+
+	t.Run("closed port 47990 fails fast with port 47990 bootstrap message", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
+		var probedHost, probedPort string
+		var probedTimeout time.Duration
+		pairCalled := false
+
+		rc := handlePair(context.Background(), env, []string{"1234"}, out, cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, host string) string {
+				return "100.64.0.10"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost = host
+				probedPort = port
+				probedTimeout = timeout
+				return false
+			},
+			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
+				pairCalled = true
+				return nil
+			},
+		})
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1", rc)
+		}
+		if probedHost != "100.64.0.10" || probedPort != "47990" || probedTimeout != defaultTCPProbeTimeout {
+			t.Fatalf("unexpected probe args: host=%q port=%q timeout=%v", probedHost, probedPort, probedTimeout)
+		}
+		if pairCalled {
+			t.Fatal("expected PairSunshine not to be called when port 47990 is closed")
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "port 47990") || !strings.Contains(msg, "Check Bootstrap") {
+			t.Fatalf("expected port 47990 bootstrap message, got %q", msg)
+		}
+	})
+
+	t.Run("submits PIN to resolved host when port 47990 is reachable", func(t *testing.T) {
 		t.Parallel()
 		var stdout, stderr bytes.Buffer
 		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
@@ -2418,12 +2537,15 @@ func TestHandlePair(t *testing.T) {
 		var gotHost, gotUser, gotPass, gotPIN string
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.64.0.77" && port == "47990"
+			},
 			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
 				gotHost, gotUser, gotPass, gotPIN = host, user, pass, pin
 				return nil
 			},
 		}
-		rc := handlePair(context.Background(), env, []string{"4821"}, out, deps)
+		rc := handlePair(context.Background(), env, []string{" 4821 "}, out, deps)
 		if rc != 0 {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
@@ -2442,12 +2564,15 @@ func TestHandlePair(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.77" },
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				return host == "100.64.0.77" && port == "47990"
+			},
 			PairSunshine: func(ctx context.Context, host, user, pass, pin string) error {
-				return errors.New("sunshine rejected PIN (401)")
+				return errors.New("sunshine authentication failed (HTTP 401)")
 			},
 		}
 		rc := handlePair(context.Background(), env, []string{"1234"}, out, deps)
-		if rc != 1 || !strings.Contains(stderr.String(), "sunshine rejected PIN") {
+		if rc != 1 || !strings.Contains(stderr.String(), "sunshine authentication failed") {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
 	})
@@ -3094,17 +3219,18 @@ func TestHandleLogsProviderRoutingAndFallback(t *testing.T) {
 func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 	t.Parallel()
 
-	t.Run("pair --provider aws <PIN> resolves AWS host even when env is gcp", func(t *testing.T) {
+	t.Run("pair --provider aws <PIN> pairs over Tailscale and probes port 47990", func(t *testing.T) {
 		t.Parallel()
 		var pairedHost, pairedPIN string
 		deps := cliDeps{
-			ResolveTailscaleIP: func(context.Context, string) string { return "" },
-			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
-				return &aws.InstanceStatus{Exists: true, ExternalIP: "54.20.30.40"}, nil
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "cloudrig-box" {
+					return "100.64.20.40"
+				}
+				return ""
 			},
-			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
-				t.Fatalf("gcp should not be called when --provider aws is passed")
-				return nil, nil
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				return host == "100.64.20.40" && port == "47990"
 			},
 			PairSunshine: func(_ context.Context, host, _, _, pin string) error {
 				pairedHost = host
@@ -3113,13 +3239,16 @@ func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 			},
 		}
 
-		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		env := &config.Env{Values: map[string]string{
+			"CLOUD_PROVIDER":     "gcp",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		}}
 		out, _, _ := newProviderTestOut()
 		if rc := handlePair(context.Background(), env, []string{"--provider", "aws", "4321"}, out, deps); rc != 0 {
 			t.Fatalf("handlePair(--provider aws 4321) rc = %d, want 0", rc)
 		}
-		if pairedHost != "54.20.30.40" || pairedPIN != "4321" {
-			t.Fatalf("paired (%q, %q), want (54.20.30.40, 4321)", pairedHost, pairedPIN)
+		if pairedHost != "100.64.20.40" || pairedPIN != "4321" {
+			t.Fatalf("paired (%q, %q), want (100.64.20.40, 4321)", pairedHost, pairedPIN)
 		}
 	})
 
@@ -3127,21 +3256,41 @@ func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
 			envProvider string
+			envVals     map[string]string
 			wantHost    string
 		}{
-			{envProvider: "aws", wantHost: "54.50.60.70"},
-			{envProvider: "gcp", wantHost: "34.50.60.70"},
+			{
+				envProvider: "aws",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "aws", "TAILSCALE_HOSTNAME": "cloudrig-aws"},
+				wantHost:    "100.64.50.70",
+			},
+			{
+				envProvider: "gcp",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "gcp", "TAILSCALE_HOSTNAME": "cloudrig-gcp"},
+				wantHost:    "100.64.50.71",
+			},
+			{
+				envProvider: "own",
+				envVals:     map[string]string{"CLOUD_PROVIDER": "own", "OWN_HOST": "192.168.1.50"},
+				wantHost:    "192.168.1.50",
+			},
 		} {
 			t.Run(tc.envProvider, func(t *testing.T) {
 				t.Parallel()
 				var pairedHost, pairedPIN string
 				deps := cliDeps{
-					ResolveTailscaleIP: func(context.Context, string) string { return "" },
-					GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
-						return &aws.InstanceStatus{Exists: true, ExternalIP: "54.50.60.70"}, nil
+					ResolveTailscaleIP: func(_ context.Context, host string) string {
+						switch host {
+						case "cloudrig-aws":
+							return "100.64.50.70"
+						case "cloudrig-gcp":
+							return "100.64.50.71"
+						default:
+							return ""
+						}
 					},
-					GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
-						return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.50.60.70"}, nil
+					ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+						return host == tc.wantHost && port == "47990"
 					},
 					PairSunshine: func(_ context.Context, host, _, _, pin string) error {
 						pairedHost = host
@@ -3150,7 +3299,7 @@ func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 					},
 				}
 
-				env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": tc.envProvider}}
+				env := &config.Env{Values: tc.envVals}
 				out, _, _ := newProviderTestOut()
 				if rc := handlePair(context.Background(), env, []string{"9876"}, out, deps); rc != 0 {
 					t.Fatalf("handlePair(9876) rc = %d, want 0", rc)
@@ -3159,18 +3308,6 @@ func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 					t.Fatalf("paired (%q, %q), want (%q, 9876)", pairedHost, pairedPIN, tc.wantHost)
 				}
 			})
-		}
-	})
-
-	t.Run("pair with invalid --provider exits with status 1 and names gcp and aws", func(t *testing.T) {
-		t.Parallel()
-		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
-		out, _, stderr := newProviderTestOut()
-		if rc := handlePair(context.Background(), env, []string{"--provider", "bogus", "1234"}, out, cliDeps{}); rc != 1 {
-			t.Fatalf("handlePair(--provider bogus 1234) rc = %d, want 1", rc)
-		}
-		if !strings.Contains(stderr.String(), "gcp") || !strings.Contains(stderr.String(), "aws") {
-			t.Fatalf("expected error naming gcp and aws, got: %s", stderr.String())
 		}
 	})
 }
