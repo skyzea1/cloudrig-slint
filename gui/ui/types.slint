@@ -189,6 +189,8 @@ export global AppState {
     in-out property <string> pair-pin: "";
     in-out property <bool> checking-bootstrap: false;
     in-out property <bool> bootstrap-ready: false;
+    in-out property <bool> bootstrap-failed: false;
+    in-out property <bool> bootstrap-polling: false;
     in-out property <[string]> bootstrap-lines: [];
     in-out property <[LogRow]> all-logs: [];
     in-out property <int> log-filter-index: 0; // 0=All, 1=Warn/Error, 2=UI, 3=Backend
