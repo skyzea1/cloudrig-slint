@@ -52,6 +52,7 @@ var (
 	reInstanceType = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$`)
 	reAMIID        = regexp.MustCompile(`^ami-[0-9a-f]{8,17}$`)
 	reVolumeID     = regexp.MustCompile(`^vol-[0-9a-f]{8,17}$`)
+	reSnapshotID   = regexp.MustCompile(`^snap-[0-9a-f]{8,17}$`)
 )
 
 type ec2Filter struct {
@@ -165,6 +166,14 @@ func ValidateInstanceName(name string) error {
 func ValidateVolumeID(volID string) error {
 	if volID == "" || strings.HasPrefix(volID, "-") || !reVolumeID.MatchString(volID) {
 		return fmt.Errorf("invalid EBS volume ID: must match vol-[0-9a-f]{8,17}")
+	}
+	return nil
+}
+
+// ValidateSnapshotID checks that snapID is a valid EBS snapshot ID (snap-...).
+func ValidateSnapshotID(snapID string) error {
+	if snapID == "" || strings.HasPrefix(snapID, "-") || !reSnapshotID.MatchString(snapID) {
+		return fmt.Errorf("invalid EBS snapshot ID: must match snap-[0-9a-f]{8,17}")
 	}
 	return nil
 }

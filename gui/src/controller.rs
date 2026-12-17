@@ -1900,11 +1900,132 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_create_gcp_snapshot(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
-                        &ui,
-                        vec!["gcp".into(), "snapshot".into(), "create".into()],
-                        "Create GCP Snapshot",
-                    );
+                    let args = ctrl.borrow().build_gcp_snapshot_create_args(None, None);
+                    ctrl.borrow_mut()
+                        .start_action(&ui, args, "Create GCP Snapshot");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_snapshot_disk(move |disk_name, location| {
+                if let Some(ui) = weak.upgrade() {
+                    let disk_name = disk_name.trim().to_string();
+                    let location = location.trim().to_string();
+                    let (args, label) = ctrl
+                        .borrow()
+                        .build_snapshot_disk_args(&disk_name, &location);
+                    ctrl.borrow_mut().start_action(&ui, args, label);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_resize_disk_modal(move |name, location, current_size_gb, disk_type| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    let suggested = if current_size_gb > 0 {
+                        current_size_gb.saturating_add(50)
+                    } else {
+                        100
+                    };
+                    state.set_storage_modal_mode("resize".into());
+                    state.set_storage_modal_name(name);
+                    state.set_storage_modal_location(location);
+                    state.set_storage_modal_current_size_gb(current_size_gb);
+                    state.set_storage_modal_new_size_gb(suggested.to_string().into());
+                    state.set_storage_modal_detail(disk_type);
+                    state.set_storage_modal_error(SharedString::default());
+                    state.set_storage_modal_open(true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_delete_disk_modal(move |name, location, detail| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_storage_modal_mode("delete-disk".into());
+                    state.set_storage_modal_name(name);
+                    state.set_storage_modal_location(location);
+                    state.set_storage_modal_current_size_gb(0);
+                    state.set_storage_modal_new_size_gb(SharedString::default());
+                    state.set_storage_modal_detail(detail);
+                    state.set_storage_modal_error(SharedString::default());
+                    state.set_storage_modal_open(true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_delete_snapshot_modal(move |name, detail| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_storage_modal_mode("delete-snapshot".into());
+                    state.set_storage_modal_name(name);
+                    state.set_storage_modal_location(SharedString::default());
+                    state.set_storage_modal_current_size_gb(0);
+                    state.set_storage_modal_new_size_gb(SharedString::default());
+                    state.set_storage_modal_detail(detail);
+                    state.set_storage_modal_error(SharedString::default());
+                    state.set_storage_modal_open(true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_open_restore_snapshot_modal(move |name, disk_size_gb| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_storage_modal_mode("restore-snapshot".into());
+                    state.set_storage_modal_name(name);
+                    state.set_storage_modal_location(SharedString::default());
+                    state.set_storage_modal_current_size_gb(disk_size_gb);
+                    state.set_storage_modal_new_size_gb(SharedString::default());
+                    state.set_storage_modal_detail(format!("{disk_size_gb} GB").into());
+                    state.set_storage_modal_error(SharedString::default());
+                    state.set_storage_modal_open(true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_validate_storage_resize(move |raw| {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    let cur = state.get_storage_modal_current_size_gb();
+                    match validate_disk_resize_input(raw.as_str(), cur) {
+                        Ok(_) => state.set_storage_modal_error(SharedString::default()),
+                        Err(msg) => state.set_storage_modal_error(msg.into()),
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_storage_modal(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().confirm_storage_modal(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            logic.on_cancel_storage_modal(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let state = ui.global::<AppState>();
+                    state.set_storage_modal_open(false);
+                    state.set_storage_modal_error(SharedString::default());
                 }
             });
         }
@@ -2815,6 +2936,7 @@ impl AppController {
                     let clean = backend::clean_log_message(w);
                     logs_dirty |= self.append_log(format!("[WARN] [BACKEND] {clean}"));
                 }
+                self.snapshots = disc.snapshots.clone();
                 self.aws_disc = Some(disc);
                 self.update_setup_incomplete(ui);
                 self.discovery_synced = true;
@@ -2830,9 +2952,10 @@ impl AppController {
                 self.sync_storage_models(ui);
                 if let Some(d) = &self.aws_disc {
                     let summary = format!(
-                        "AWS discovery synced: {} VM(s), {} volume(s), {} GPU preset(s).",
+                        "AWS discovery synced: {} VM(s), {} volume(s), {} snapshot(s), {} GPU preset(s).",
                         d.instances.len(),
                         d.disks.len(),
+                        d.snapshots.len(),
                         d.presets.len()
                     );
                     logs_dirty |= self.append_ui_log("ui", summary);
@@ -3113,7 +3236,9 @@ impl AppController {
                         state.set_error_hint_ondemand_label(SharedString::default());
                     }
                 }
-                if was_dep_install {
+                if was_dep_install
+                    || (ok && (message.contains("resized") || message.contains("Resize")))
+                {
                     self.show_toast(ui, ok, message.clone());
                 }
                 let log_prefix = if cancelled {
@@ -3141,7 +3266,11 @@ impl AppController {
                 if ok
                     && (message.contains("Custom")
                         || message.contains("Create")
-                        || message.contains("On-Demand"))
+                        || message.contains("On-Demand")
+                        || message.contains("Resize")
+                        || message.contains("resized")
+                        || message.contains("Restore")
+                        || message.contains("Restored"))
                 {
                     backend::fetch_config(self.tx.clone());
                 }
@@ -6343,48 +6472,67 @@ impl AppController {
                         res_rows.push(ResourceRow {
                             kind: "Disk".into(),
                             name: d.name.clone().into(),
+                            location: d.zone.clone().into(),
                             detail: format!("{} GB · {} · {}", d.size_gb, d.r#type, d.zone).into(),
                             status: status_lbl.into(),
                             warn: !d.in_use,
+                            can_delete: !d.in_use,
                         });
                     }
-                    for s in &self.snapshots {
+                    for s in &disc.snapshots {
                         res_rows.push(ResourceRow {
                             kind: "Snapshot".into(),
                             name: s.name.clone().into(),
+                            location: SharedString::default(),
                             detail: format!("{} GB · {}", s.disk_size_gb, s.created_at).into(),
                             status: s.status.clone().into(),
                             warn: false,
+                            can_delete: true,
                         });
                     }
                     for fw in &disc.firewalls {
                         res_rows.push(ResourceRow {
                             kind: "Firewall".into(),
                             name: fw.name.clone().into(),
+                            location: SharedString::default(),
                             detail: format!("Network: {} · {}", fw.network, fw.ports).into(),
                             status: "Active".into(),
                             warn: false,
+                            can_delete: false,
                         });
                     }
                     for sc in &disc.schedules {
                         res_rows.push(ResourceRow {
                             kind: "Schedule".into(),
                             name: sc.name.clone().into(),
+                            location: SharedString::default(),
                             detail: format!("{} · {} ({})", sc.region, sc.schedule, sc.time_zone)
                                 .into(),
                             status: "Armed".into(),
                             warn: false,
+                            can_delete: false,
                         });
                     }
                 }
             }
             Provider::Aws => {
                 if let Some(disc) = &self.aws_disc {
+                    let aws_region = self
+                        .config
+                        .get("AWS_REGION")
+                        .cloned()
+                        .unwrap_or_else(|| "ap-southeast-1".into());
                     for d in &disc.disks {
                         let unattached = d.status.eq_ignore_ascii_case("available");
+                        let loc = if !d.zone.is_empty() {
+                            d.zone.clone()
+                        } else {
+                            aws_region.clone()
+                        };
                         res_rows.push(ResourceRow {
                             kind: "EBS".into(),
                             name: d.name.clone().into(),
+                            location: loc.into(),
                             detail: format!("{} GB · {}", d.size_gb, d.r#type).into(),
                             status: if unattached {
                                 "Unattached (Billed)".into()
@@ -6392,6 +6540,18 @@ impl AppController {
                                 d.status.clone().into()
                             },
                             warn: unattached,
+                            can_delete: unattached,
+                        });
+                    }
+                    for s in &disc.snapshots {
+                        res_rows.push(ResourceRow {
+                            kind: "Snapshot".into(),
+                            name: s.name.clone().into(),
+                            location: aws_region.clone().into(),
+                            detail: format!("{} GB · {}", s.disk_size_gb, s.created_at).into(),
+                            status: s.status.clone().into(),
+                            warn: false,
+                            can_delete: true,
                         });
                     }
                 }
@@ -6637,8 +6797,165 @@ impl AppController {
         state.set_aws_billing_url(rep.console_url.clone().into());
     }
 
+    fn build_gcp_snapshot_create_args(
+        &self,
+        disk_override: Option<&str>,
+        zone_override: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec!["gcp".into(), "snapshot".into(), "create".into()];
+        if let Some(disk) = disk_override.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--disk".into());
+            args.push(disk.to_string());
+            if let Some(zone) = zone_override.map(str::trim).filter(|s| !s.is_empty()) {
+                args.push("--zone".into());
+                args.push(zone.to_string());
+            }
+            return args;
+        }
+        let target = self.active_vm_target();
+        if !target.name.trim().is_empty() {
+            args.push("--name".into());
+            args.push(target.name);
+        }
+        let zone = zone_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(target.location);
+        if !zone.trim().is_empty() {
+            args.push("--zone".into());
+            args.push(zone);
+        }
+        args
+    }
+
+    fn build_snapshot_disk_args(
+        &self,
+        disk_name: &str,
+        location: &str,
+    ) -> (Vec<String>, &'static str) {
+        match self.provider {
+            Provider::Gcp => (
+                self.build_gcp_snapshot_create_args(Some(disk_name), Some(location)),
+                "Create GCP Disk Snapshot",
+            ),
+            Provider::Aws => (
+                vec![
+                    "aws".into(),
+                    "snapshot".into(),
+                    "create".into(),
+                    disk_name.to_string(),
+                ],
+                "Create AWS EBS Snapshot",
+            ),
+        }
+    }
+
+    fn confirm_storage_modal(&mut self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        let mode = state.get_storage_modal_mode().to_string();
+        let name = state.get_storage_modal_name().trim().to_string();
+        let location = state.get_storage_modal_location().trim().to_string();
+        let current_size_gb = state.get_storage_modal_current_size_gb();
+        let new_size_raw = state.get_storage_modal_new_size_gb().to_string();
+
+        if name.is_empty() {
+            state.set_storage_modal_open(false);
+            return;
+        }
+
+        let (args, label): (Vec<String>, &str) = match mode.as_str() {
+            "resize" => {
+                let new_size = match validate_disk_resize_input(&new_size_raw, current_size_gb) {
+                    Ok(sz) => sz,
+                    Err(msg) => {
+                        state.set_storage_modal_error(msg.into());
+                        return;
+                    }
+                };
+                match self.provider {
+                    Provider::Gcp => {
+                        let mut a = vec![
+                            "gcp".into(),
+                            "disk".into(),
+                            "resize".into(),
+                            new_size.to_string(),
+                            "--name".into(),
+                            name,
+                        ];
+                        if !location.is_empty() {
+                            a.push("--zone".into());
+                            a.push(location);
+                        }
+                        (a, "Resize GCP Disk")
+                    }
+                    Provider::Aws => (
+                        vec![
+                            "aws".into(),
+                            "disk".into(),
+                            "resize".into(),
+                            name,
+                            new_size.to_string(),
+                        ],
+                        "Resize AWS EBS Volume",
+                    ),
+                }
+            }
+            "delete-disk" => match self.provider {
+                Provider::Gcp => {
+                    let mut a = vec!["gcp".into(), "disk".into(), "delete".into(), name];
+                    if !location.is_empty() {
+                        a.push("--zone".into());
+                        a.push(location);
+                    }
+                    (a, "Delete GCP Disk")
+                }
+                Provider::Aws => (
+                    vec!["aws".into(), "disk".into(), "delete".into(), name],
+                    "Delete AWS EBS Volume",
+                ),
+            },
+            "delete-snapshot" => match self.provider {
+                Provider::Gcp => (
+                    vec!["gcp".into(), "snapshot".into(), "delete".into(), name],
+                    "Delete GCP Snapshot",
+                ),
+                Provider::Aws => (
+                    vec!["aws".into(), "snapshot".into(), "delete".into(), name],
+                    "Delete AWS EBS Snapshot",
+                ),
+            },
+            "restore-snapshot" => {
+                let target = self.active_vm_target();
+                let mut a = vec!["gcp".into(), "disk".into(), "restore".into(), name];
+                if !target.name.trim().is_empty() {
+                    a.push("--name".into());
+                    a.push(target.name);
+                }
+                if !target.location.trim().is_empty() {
+                    a.push("--zone".into());
+                    a.push(target.location);
+                }
+                (a, "Restore GCP Games Disk")
+            }
+            _ => {
+                state.set_storage_modal_open(false);
+                return;
+            }
+        };
+
+        state.set_storage_modal_open(false);
+        state.set_storage_modal_error(SharedString::default());
+        self.start_action(ui, args, label);
+    }
+
     fn sync_storage_models(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
+        let aws_region = self
+            .config
+            .get("AWS_REGION")
+            .cloned()
+            .unwrap_or_else(|| "ap-southeast-1".into());
         let disk_rows: Vec<DiskRow> = match self.provider {
             Provider::Gcp => self
                 .gcp_disc
@@ -6647,11 +6964,13 @@ impl AppController {
                     d.disks
                         .iter()
                         .map(|dk| DiskRow {
-                            summary: format!(
-                                "{}  |  {} GB  |  {}  |  {}",
-                                dk.name, dk.size_gb, dk.r#type, dk.status
-                            )
-                            .into(),
+                            name: dk.name.clone().into(),
+                            location: dk.zone.clone().into(),
+                            size_gb: dk.size_gb.trim().parse::<i32>().unwrap_or(0),
+                            disk_type: dk.r#type.clone().into(),
+                            status: dk.status.clone().into(),
+                            in_use: dk.in_use,
+                            can_delete: !dk.in_use,
                         })
                         .collect()
                 })
@@ -6662,12 +6981,23 @@ impl AppController {
                 .map(|d| {
                     d.disks
                         .iter()
-                        .map(|dk| DiskRow {
-                            summary: format!(
-                                "{}  |  {} GB  |  {}  |  {}",
-                                dk.name, dk.size_gb, dk.r#type, dk.status
-                            )
-                            .into(),
+                        .map(|dk| {
+                            let in_use = dk.status.eq_ignore_ascii_case("in-use");
+                            let can_delete = dk.status.eq_ignore_ascii_case("available");
+                            let loc = if !dk.zone.is_empty() {
+                                dk.zone.clone()
+                            } else {
+                                aws_region.clone()
+                            };
+                            DiskRow {
+                                name: dk.name.clone().into(),
+                                location: loc.into(),
+                                size_gb: dk.size_gb.trim().parse::<i32>().unwrap_or(0),
+                                disk_type: dk.r#type.clone().into(),
+                                status: dk.status.clone().into(),
+                                in_use,
+                                can_delete,
+                            }
                         })
                         .collect()
                 })
@@ -6675,15 +7005,36 @@ impl AppController {
         };
         state.set_disk_rows(ModelRc::new(VecModel::from(disk_rows)));
 
-        let snap_rows: Vec<SnapshotRow> = self
-            .snapshots
+        let provider_snaps: &[crate::state::SnapshotInfo] = match self.provider {
+            Provider::Gcp => self
+                .gcp_disc
+                .as_ref()
+                .map(|d| d.snapshots.as_slice())
+                .unwrap_or(self.snapshots.as_slice()),
+            Provider::Aws => self
+                .aws_disc
+                .as_ref()
+                .map(|d| d.snapshots.as_slice())
+                .unwrap_or(&[]),
+        };
+        let snap_rows: Vec<SnapshotRow> = provider_snaps
             .iter()
-            .map(|s| SnapshotRow {
-                summary: format!(
-                    "{}  |  {} GB  |  {}  |  {}",
-                    s.name, s.disk_size_gb, s.status, s.created_at
-                )
-                .into(),
+            .map(|s| {
+                let storage_size_text = if s.storage_mb >= 1024 {
+                    format!("{:.1} GB", s.storage_mb as f64 / 1024.0)
+                } else if s.storage_mb > 0 {
+                    format!("{} MB", s.storage_mb)
+                } else {
+                    String::new()
+                };
+                SnapshotRow {
+                    name: s.name.clone().into(),
+                    status: s.status.clone().into(),
+                    disk_size_gb: s.disk_size_gb.trim().parse::<i32>().unwrap_or(0),
+                    storage_size_text: storage_size_text.into(),
+                    created_at: s.created_at.clone().into(),
+                    source_disk: s.source_disk.clone().into(),
+                }
             })
             .collect();
         state.set_snapshot_rows(ModelRc::new(VecModel::from(snap_rows)));
@@ -7434,6 +7785,25 @@ fn format_schedule_preview_for_provider(
     format!("Schedule preview: Custom schedule ({trimmed}) in {tz_display}.")
 }
 
+pub(crate) fn validate_disk_resize_input(raw: &str, current_size_gb: i32) -> Result<i32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a new size in GB.".to_string());
+    }
+    let parsed = trimmed
+        .parse::<i32>()
+        .map_err(|_| "Enter a whole number of GB (e.g. 200).".to_string())?;
+    if parsed <= 0 {
+        return Err("Disk size must be greater than 0 GB.".to_string());
+    }
+    if current_size_gb > 0 && parsed <= current_size_gb {
+        return Err(format!(
+            "New size must be larger than the current {current_size_gb} GB (cloud disks cannot be shrunk)."
+        ));
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 fn format_schedule_preview(cron: &str, tz: &str) -> String {
     format_schedule_preview_for_provider(cron, tz, "GCP", false)
@@ -8147,6 +8517,7 @@ exit /b 0\r\n",
                     disk_size_gb: "100".into(),
                     status: "READY".into(),
                     created_at: "2026-01-01".into(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             };
@@ -11719,5 +12090,244 @@ exit /b 0\r\n",
         // 4 UTF-8 bytes, non-ASCII characters
         assert!(!is_valid_pair_pin("éé"));
         assert!(!is_valid_pair_pin("１2"));
+    }
+
+    fn validate_disk_resize_input_blocks_shrink_and_invalid_values() {
+        assert!(validate_disk_resize_input("", 100).is_err());
+        assert!(validate_disk_resize_input("abc", 100).is_err());
+        assert!(validate_disk_resize_input("0", 100).is_err());
+        assert!(validate_disk_resize_input("-50", 100).is_err());
+        assert!(validate_disk_resize_input("100", 100).is_err());
+        assert!(validate_disk_resize_input("99", 100).is_err());
+        assert_eq!(validate_disk_resize_input("101", 100), Ok(101));
+        assert_eq!(validate_disk_resize_input(" 250 ", 100), Ok(250));
+    }
+
+    fn gcp_snapshot_create_targets_selected_non_default_vm() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+            ctrl.config
+                .insert("GCP_INSTANCE_NAME".into(), "default-vm".into());
+            ctrl.config
+                .insert("GCP_ZONE".into(), "us-central1-a".into());
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                instances: vec![
+                    CloudVmInfo {
+                        name: "default-vm".into(),
+                        zone: "us-central1-a".into(),
+                        status: "TERMINATED".into(),
+                        machine_type: "g2-standard-4".into(),
+                        ..Default::default()
+                    },
+                    CloudVmInfo {
+                        name: "games-rig-2".into(),
+                        zone: "asia-southeast1-b".into(),
+                        status: "RUNNING".into(),
+                        machine_type: "g2-standard-8".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            ctrl.selected_vm_name = Some("games-rig-2".into());
+
+            let args = ctrl.build_gcp_snapshot_create_args(None, None);
+            assert_eq!(
+                args,
+                vec![
+                    "gcp",
+                    "snapshot",
+                    "create",
+                    "--name",
+                    "games-rig-2",
+                    "--zone",
+                    "asia-southeast1-b",
+                ]
+            );
+
+            // Explicit disk row snapshot passes --disk and --zone
+            let (disk_args, label) =
+                ctrl.build_snapshot_disk_args("games-rig-2-games", "asia-southeast1-b");
+            assert_eq!(label, "Create GCP Disk Snapshot");
+            assert_eq!(
+                disk_args,
+                vec![
+                    "gcp",
+                    "snapshot",
+                    "create",
+                    "--disk",
+                    "games-rig-2-games",
+                    "--zone",
+                    "asia-southeast1-b",
+                ]
+            );
+
+            // Switching to AWS builds aws snapshot create <vol-id>
+            ctrl.provider = Provider::Aws;
+            let (aws_args, aws_label) =
+                ctrl.build_snapshot_disk_args("vol-0123456789abcdef0", "ap-southeast-1a");
+            assert_eq!(aws_label, "Create AWS EBS Snapshot");
+            assert_eq!(
+                aws_args,
+                vec!["aws", "snapshot", "create", "vol-0123456789abcdef0"]
+            );
+
+            // Keep ui referenced so closure signature stays consistent
+            let _ = ui.global::<AppState>().get_provider_index();
+        });
+    }
+
+    fn sync_storage_and_inventory_models_mark_deletable_resources_safely() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.provider = Provider::Gcp;
+            ctrl.gcp_disc = Some(GcpDiscovery {
+                disks: vec![
+                    crate::state::GcpDiskInfo {
+                        name: "rig-boot".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "60".into(),
+                        r#type: "pd-balanced".into(),
+                        status: "READY".into(),
+                        in_use: true,
+                    },
+                    crate::state::GcpDiskInfo {
+                        name: "old-games".into(),
+                        zone: "asia-southeast1-b".into(),
+                        size_gb: "200".into(),
+                        r#type: "pd-ssd".into(),
+                        status: "READY".into(),
+                        in_use: false,
+                    },
+                ],
+                snapshots: vec![SnapshotInfo {
+                    name: "old-games-20260601".into(),
+                    status: "READY".into(),
+                    disk_size_gb: "200".into(),
+                    storage_mb: 2048,
+                    created_at: "2026-06-01T00:00:00Z".into(),
+                    source_disk: "old-games".into(),
+                }],
+                firewalls: vec![crate::state::FirewallInfo {
+                    name: "cloudrig-fw".into(),
+                    network: "default".into(),
+                    ports: "47989".into(),
+                }],
+                ..Default::default()
+            });
+            ctrl.sync_multi_vm_and_inventory(&ui);
+            ctrl.sync_storage_models(&ui);
+
+            let state = ui.global::<AppState>();
+            let disks = state.get_disk_rows();
+            assert_eq!(disks.row_count(), 2);
+            let d0 = disks.row_data(0).unwrap();
+            assert_eq!(d0.name.as_str(), "rig-boot");
+            assert!(d0.in_use);
+            assert!(!d0.can_delete);
+            let d1 = disks.row_data(1).unwrap();
+            assert_eq!(d1.name.as_str(), "old-games");
+            assert_eq!(d1.size_gb, 200);
+            assert!(!d1.in_use);
+            assert!(d1.can_delete);
+
+            let snaps = state.get_snapshot_rows();
+            assert_eq!(snaps.row_count(), 1);
+            let s0 = snaps.row_data(0).unwrap();
+            assert_eq!(s0.name.as_str(), "old-games-20260601");
+            assert_eq!(s0.disk_size_gb, 200);
+            assert_eq!(s0.storage_size_text.as_str(), "2.0 GB");
+
+            let inv = state.get_resource_inventory();
+            assert_eq!(inv.row_count(), 4);
+            assert!(!inv.row_data(0).unwrap().can_delete); // attached Disk
+            assert!(inv.row_data(1).unwrap().can_delete); // unattached Disk
+            assert!(inv.row_data(2).unwrap().can_delete); // Snapshot
+            assert!(!inv.row_data(3).unwrap().can_delete); // Firewall
+
+            // AWS provider: in-use EBS protected, available EBS + Snapshot deletable
+            ctrl.provider = Provider::Aws;
+            ctrl.config
+                .insert("AWS_REGION".into(), "ap-southeast-1".into());
+            ctrl.aws_disc = Some(AwsDiscovery {
+                disks: vec![
+                    crate::state::AwsDiskInfo {
+                        name: "vol-01111111111111111".into(),
+                        zone: "ap-southeast-1a".into(),
+                        size_gb: "100".into(),
+                        r#type: "gp3".into(),
+                        status: "in-use".into(),
+                    },
+                    crate::state::AwsDiskInfo {
+                        name: "vol-02222222222222222".into(),
+                        zone: "ap-southeast-1b".into(),
+                        size_gb: "150".into(),
+                        r#type: "gp3".into(),
+                        status: "available".into(),
+                    },
+                ],
+                snapshots: vec![SnapshotInfo {
+                    name: "snap-0123456789abcdef0".into(),
+                    status: "completed".into(),
+                    disk_size_gb: "150".into(),
+                    created_at: "2026-06-02T00:00:00Z".into(),
+                    source_disk: "vol-02222222222222222".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            ctrl.sync_multi_vm_and_inventory(&ui);
+            ctrl.sync_storage_models(&ui);
+
+            let aws_disks = state.get_disk_rows();
+            assert_eq!(aws_disks.row_count(), 2);
+            assert!(aws_disks.row_data(0).unwrap().in_use);
+            assert!(!aws_disks.row_data(0).unwrap().can_delete);
+            assert!(!aws_disks.row_data(1).unwrap().in_use);
+            assert!(aws_disks.row_data(1).unwrap().can_delete);
+
+            let aws_snaps = state.get_snapshot_rows();
+            assert_eq!(aws_snaps.row_count(), 1);
+            assert_eq!(
+                aws_snaps.row_data(0).unwrap().name.as_str(),
+                "snap-0123456789abcdef0"
+            );
+
+            let aws_inv = state.get_resource_inventory();
+            assert_eq!(aws_inv.row_count(), 3);
+            assert!(!aws_inv.row_data(0).unwrap().can_delete); // in-use EBS
+            assert!(aws_inv.row_data(1).unwrap().can_delete); // available EBS
+            assert!(aws_inv.row_data(2).unwrap().can_delete); // AWS Snapshot
+        });
+    }
+
+    fn confirm_storage_modal_blocks_shrink_before_invoking_backend() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
+            ctrl.backend_ok = true;
+            let state = ui.global::<AppState>();
+            state.set_storage_modal_open(true);
+            state.set_storage_modal_mode("resize".into());
+            state.set_storage_modal_name("cloudrig-box-games".into());
+            state.set_storage_modal_location("asia-southeast1-b".into());
+            state.set_storage_modal_current_size_gb(100);
+            state.set_storage_modal_new_size_gb("80".into());
+
+            ctrl.confirm_storage_modal(&ui);
+
+            assert!(
+                state.get_storage_modal_open(),
+                "Modal must stay open when resize shrink validation fails"
+            );
+            assert!(
+                !state.get_storage_modal_error().is_empty(),
+                "Shrink attempt must display inline validation error"
+            );
+            assert!(
+                !ctrl.action_in_flight,
+                "Backend action must not start when resize validation fails"
+            );
+        });
     }
 }

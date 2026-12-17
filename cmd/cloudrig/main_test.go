@@ -3311,3 +3311,35 @@ func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleAWSStorageValidation(t *testing.T) {
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION": "ap-southeast-1",
+	}}
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "disk missing action", args: []string{"disk"}},
+		{name: "disk resize missing size", args: []string{"disk", "resize", "vol-0123456789abcdef0"}},
+		{name: "disk resize non-positive size", args: []string{"disk", "resize", "vol-0123456789abcdef0", "0"}},
+		{name: "disk resize invalid volume id", args: []string{"disk", "resize", "bad-vol", "200"}},
+		{name: "disk delete missing volume id", args: []string{"disk", "delete"}},
+		{name: "disk delete invalid volume id", args: []string{"disk", "delete", "bad-vol"}},
+		{name: "snapshot create missing volume id", args: []string{"snapshot", "create"}},
+		{name: "snapshot create invalid volume id", args: []string{"snapshot", "create", "bad-vol"}},
+		{name: "snapshot delete missing snapshot id", args: []string{"snapshot", "delete"}},
+		{name: "snapshot delete invalid snapshot id", args: []string{"snapshot", "delete", "bad-snap"}},
+		{name: "snapshot unknown action", args: []string{"snapshot", "unknown"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+			code := handleAWS(context.Background(), env, tc.args, out)
+			if code == 0 {
+				t.Fatalf("handleAWS(%v) returned 0, want non-zero error exit code", tc.args)
+			}
+		})
+	}
+}

@@ -47,6 +47,7 @@ type VMInfo struct {
 // DiskInfo summarizes an existing EBS volume.
 type DiskInfo struct {
 	Name   string `json:"name"`
+	Zone   string `json:"zone,omitempty"`
 	SizeGB string `json:"size_gb"`
 	Type   string `json:"type"`
 	Status string `json:"status"`
@@ -59,6 +60,7 @@ type DiscoveryResult struct {
 	Presets   []MachineOption `json:"presets"`
 	Instances []VMInfo        `json:"instances"`
 	Disks     []DiskInfo      `json:"disks"`
+	Snapshots []SnapshotInfo  `json:"snapshots,omitempty"`
 	USDToMYR  float64         `json:"usd_to_myr,omitempty"`
 	Warnings  []string        `json:"warnings,omitempty"`
 }
@@ -86,9 +88,10 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		gpuWarnings []string
 		instances   []VMInfo
 		disks       []DiskInfo
+		snapshots   []SnapshotInfo
 		wg          sync.WaitGroup
 	)
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		fxRate = fetchUSDToMYRFunc(ctx, nil)
@@ -111,6 +114,10 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	go func() {
 		defer wg.Done()
 		disks = listVolumes(discoverCtx, region)
+	}()
+	go func() {
+		defer wg.Done()
+		snapshots = listSnapshots(discoverCtx, region)
 	}()
 	wg.Wait()
 	res.USDToMYR = fxRate
@@ -145,6 +152,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	}
 	res.Instances = instances
 	res.Disks = disks
+	res.Snapshots = snapshots
 
 	return res
 }
@@ -205,10 +213,11 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	}
 	var vResp struct {
 		Volumes []struct {
-			VolumeId   string `json:"VolumeId"`
-			Size       int    `json:"Size"`
-			VolumeType string `json:"VolumeType"`
-			State      string `json:"State"`
+			VolumeId         string `json:"VolumeId"`
+			AvailabilityZone string `json:"AvailabilityZone"`
+			Size             int    `json:"Size"`
+			VolumeType       string `json:"VolumeType"`
+			State            string `json:"State"`
 		} `json:"Volumes"`
 	}
 	if json.Unmarshal(raw, &vResp) != nil {
@@ -218,6 +227,7 @@ func listVolumes(ctx context.Context, region string) []DiskInfo {
 	for _, v := range vResp.Volumes {
 		out = append(out, DiskInfo{
 			Name:   v.VolumeId,
+			Zone:   v.AvailabilityZone,
 			SizeGB: strconv.Itoa(v.Size),
 			Type:   v.VolumeType,
 			Status: v.State,
