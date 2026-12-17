@@ -282,6 +282,8 @@ pub struct CloudVmInfo {
     #[serde(default)]
     pub gpu_type: String,
     #[serde(default)]
+    pub gpu_count: u32,
+    #[serde(default)]
     pub external_ip: String,
     #[serde(default)]
     pub spot: bool,
