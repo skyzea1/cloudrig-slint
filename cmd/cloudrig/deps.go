@@ -19,14 +19,17 @@ import (
 type cliDeps struct {
 	ResolveTailscaleIP     func(ctx context.Context, hostname string) string
 	ProbeTCP               func(ctx context.Context, host, port string, timeout time.Duration) bool
-	DetectPrimaryDisplay   func() (stream.DisplayMode, bool)
+	DetectPrimaryDisplay   func() (stream.DisplayMode, error)
 	LaunchMoonlight        func(ctx context.Context, opts stream.LaunchOptions) error
+	LaunchMoonlightGUI     func() error
 	PairSunshine           func(ctx context.Context, host, user, pass, pin string) error
+	CheckSunshinePairing   func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error)
 	FetchBootstrapLog      func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error)
-	OpenSSH                func(ctx context.Context, host string) error
+	OpenSSH                func(ctx context.Context, host, osMode string) error
 	CheckDeps              func(ctx context.Context) []stream.DepStatus
 	GetGCPStatus           func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error)
 	GetGCPSerialPortOutput func(ctx context.Context, env *config.Env, name, zone string) (string, error)
+	NewGCPClient           func(env *config.Env) (*gcp.Client, error)
 	GetAWSStatus           func(ctx context.Context, env *config.Env) (*aws.InstanceStatus, error)
 	GetAWSStatusByID       func(ctx context.Context, region, instanceID string) (*aws.InstanceStatus, error)
 	GetAWSConsoleOutput    func(ctx context.Context, region, instanceID string) (string, error)
@@ -50,8 +53,14 @@ func (d cliDeps) withDefaults() cliDeps {
 	if d.LaunchMoonlight == nil {
 		d.LaunchMoonlight = stream.LaunchMoonlightWithContext
 	}
+	if d.LaunchMoonlightGUI == nil {
+		d.LaunchMoonlightGUI = stream.LaunchMoonlightGUI
+	}
 	if d.PairSunshine == nil {
 		d.PairSunshine = stream.PairSunshine
+	}
+	if d.CheckSunshinePairing == nil {
+		d.CheckSunshinePairing = stream.CheckSunshinePairing
 	}
 	if d.FetchBootstrapLog == nil {
 		d.FetchBootstrapLog = stream.FetchBootstrapLog
@@ -62,27 +71,28 @@ func (d cliDeps) withDefaults() cliDeps {
 	if d.CheckDeps == nil {
 		d.CheckDeps = stream.CheckDeps
 	}
+	if d.NewGCPClient == nil {
+		d.NewGCPClient = newGCPClient
+	}
 	if d.GetGCPStatus == nil {
+		newClient := d.NewGCPClient
 		d.GetGCPStatus = func(ctx context.Context, env *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
-			c, err := gcp.NewClient(env)
+			c, err := newClient(env)
 			if err != nil {
 				return nil, err
 			}
-			if zone != "" {
-				c.Zone = zone
-			}
+			applyGCPZoneFlag(c, zone)
 			return c.GetStatus(ctx, name)
 		}
 	}
 	if d.GetGCPSerialPortOutput == nil {
+		newClient := d.NewGCPClient
 		d.GetGCPSerialPortOutput = func(ctx context.Context, env *config.Env, name, zone string) (string, error) {
-			c, err := gcp.NewClient(env)
+			c, err := newClient(env)
 			if err != nil {
 				return "", err
 			}
-			if zone != "" {
-				c.Zone = zone
-			}
+			applyGCPZoneFlag(c, zone)
 			return c.GetSerialPortOutput(ctx, name)
 		}
 	}

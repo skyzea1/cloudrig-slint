@@ -85,6 +85,9 @@ func TestStartInstanceWaitsForRunning(t *testing.T) {
 			describeCalls++
 			return mockDescribePayload("i-0123456789abcdef0", states[idx].state, states[idx].ip), nil
 		}
+		if len(args) >= 2 && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[1] == "describe-spot-price-history" {
 			return []byte(`{"SpotPriceHistory":[]}`), nil
 		}
@@ -598,6 +601,9 @@ func TestStartInstanceWaitsUntilRunning(t *testing.T) {
 	states := []string{"stopped", "pending", "pending", "running"}
 
 	stubExecAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			startCalls++
 			return []byte(`{}`), nil
@@ -644,6 +650,9 @@ func TestStartInstanceRespectsContextCancel(t *testing.T) {
 
 	describeCalls := 0
 	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
 		}
@@ -675,6 +684,9 @@ func TestStartInstanceTimesOutIfNeverRunning(t *testing.T) {
 	startWaitTimeout = 30 * time.Millisecond
 
 	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
 		}
@@ -1181,18 +1193,14 @@ func stubAWS(t *testing.T, fn func(ctx context.Context, region string, args ...s
 	volumeDetachTimeout = 40 * time.Millisecond
 	volumeDetachPollInterval = 5 * time.Millisecond
 
-	terminatedVolumesMu.Lock()
-	terminatedVolumes = map[string][]string{}
-	terminatedVolumesMu.Unlock()
+	resetTerminatedState()
 
 	t.Cleanup(func() {
 		runAWSFunc = origFn
 		startWaitInterval = origStartPoll
 		volumeDetachTimeout = origTimeout
 		volumeDetachPollInterval = origPoll
-		terminatedVolumesMu.Lock()
-		terminatedVolumes = map[string][]string{}
-		terminatedVolumesMu.Unlock()
+		resetTerminatedState()
 	})
 }
 
@@ -1522,6 +1530,7 @@ func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: "cloudrig-box"},
 	}
 	wantSpecs := []tagSpecification{
 		{ResourceType: "instance", Tags: wantTags},
@@ -1569,6 +1578,7 @@ func TestCreateInstanceTagSpecificationsOnDemand(t *testing.T) {
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: "cloudrig-box"},
 	}
 	wantSpecs := []tagSpecification{
 		{ResourceType: "instance", Tags: wantTags},
@@ -1992,6 +2002,7 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 	commonTags := []ec2Tag{
 		{Key: "Name", Value: injectedName},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), injectedName)},
 	}
 	expectedTags, _ := json.Marshal([]tagSpecification{
 		{ResourceType: "instance", Tags: commonTags},
@@ -2199,9 +2210,10 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			wantGzip:   true,
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
-				s, err := gcp.BuildStartupScript(env)
+				tsHost := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), env.Get("AWS_INSTANCE_NAME"))
+				s, err := gcp.BuildStartupScriptWithHostname(env, tsHost)
 				if err != nil {
-					t.Fatalf("BuildStartupScript: %v", err)
+					t.Fatalf("BuildStartupScriptWithHostname: %v", err)
 				}
 				return s
 			},
@@ -2236,7 +2248,8 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			wantAMI:    "ami-0fedcba9876543210",
 			wantScheme: "file://",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
-				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+				tsHost := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), env.Get("AWS_INSTANCE_NAME"))
+				return "<powershell>\n" + gcp.BuildWindowsBootScriptWithHostname(env, tsHost) + "</powershell>\n"
 			},
 			wantPrefix: "<powershell>\n",
 		},
@@ -2450,6 +2463,294 @@ func TestRedactAWSArgs(t *testing.T) {
 	if inline[2] != "--user-data=secret-inline-payload" {
 		t.Fatalf("redactAWSArgs mutated original inline slice: %v", inline)
 	}
+}
+
+func TestSyncWatchdogMetadataRunningInstance(t *testing.T) {
+	var calls []awsCall
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "running", "54.169.10.20"), nil
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "10",
+		"GAME_MAX_SESSION_HOURS": "4",
+	})
+	if err := SyncWatchdogMetadata(context.Background(), env); err != nil {
+		t.Fatalf("SyncWatchdogMetadata() error = %v", err)
+	}
+
+	var sawCreateTags, sawMetaOpts, sawModifyAttr bool
+	for _, c := range calls {
+		if len(c.args) < 2 || c.args[0] != "ec2" {
+			continue
+		}
+		switch c.args[1] {
+		case "create-tags":
+			sawCreateTags = true
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, `"Key":"CloudRigIdleMin","Value":"10"`) ||
+				!strings.Contains(joined, `"Key":"CloudRigMaxSessionHours","Value":"4"`) {
+				t.Fatalf("create-tags missing expected watchdog tags: %s", joined)
+			}
+		case "modify-instance-metadata-options":
+			sawMetaOpts = true
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, "--instance-metadata-tags enabled") {
+				t.Fatalf("modify-instance-metadata-options missing enabled flag: %s", joined)
+			}
+		case "modify-instance-attribute":
+			sawModifyAttr = true
+		}
+	}
+	if !sawCreateTags || !sawMetaOpts {
+		t.Fatalf("expected create-tags (%v) and modify-instance-metadata-options (%v)", sawCreateTags, sawMetaOpts)
+	}
+	if sawModifyAttr {
+		t.Fatalf("running instance must not call modify-instance-attribute for user-data")
+	}
+}
+
+func TestSyncWatchdogMetadataStoppedInstanceRefreshesUserData(t *testing.T) {
+	var sawModifyAttr bool
+	var userDataLen int
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "stopped", ""), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "modify-instance-attribute" {
+			sawModifyAttr = true
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--user-data" {
+					path := strings.TrimPrefix(args[i+1], "fileb://")
+					b, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("read refreshed user-data temp file: %v", err)
+					}
+					userDataLen = len(b)
+				}
+			}
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "12",
+		"GAME_MAX_SESSION_HOURS": "5",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"SUNSHINE_PASS":          "StrongPass123!",
+	})
+	if err := SyncWatchdogMetadata(context.Background(), env); err != nil {
+		t.Fatalf("SyncWatchdogMetadata(stopped) error = %v", err)
+	}
+	if !sawModifyAttr {
+		t.Fatalf("expected stopped instance to refresh user-data via modify-instance-attribute")
+	}
+	if userDataLen == 0 || userDataLen > maxUserDataBytes {
+		t.Fatalf("unexpected refreshed user-data size: %d bytes", userDataLen)
+	}
+}
+
+func TestStartInstanceSyncsWatchdogMetadataBeforeStart(t *testing.T) {
+	origInterval := startWaitInterval
+	t.Cleanup(func() { startWaitInterval = origInterval })
+	startWaitInterval = 5 * time.Millisecond
+
+	var order []string
+	describeCalls := 0
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" {
+			order = append(order, args[1])
+			if args[1] == "describe-instances" {
+				describeCalls++
+				if describeCalls == 1 {
+					return makeDescribeResponse("i-0123456789abcdef0", "stopped", ""), nil
+				}
+				return makeDescribeResponse("i-0123456789abcdef0", "running", "54.169.10.20"), nil
+			}
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "9",
+		"GAME_MAX_SESSION_HOURS": "3",
+	})
+	if err := StartInstance(context.Background(), env); err != nil {
+		t.Fatalf("StartInstance() error = %v", err)
+	}
+
+	idxTags := slices.Index(order, "create-tags")
+	idxMeta := slices.Index(order, "modify-instance-metadata-options")
+	idxStart := slices.Index(order, "start-instances")
+	if idxTags < 0 || idxMeta < 0 || idxStart < 0 {
+		t.Fatalf("missing expected EC2 calls in order: %v", order)
+	}
+	if !(idxTags < idxStart && idxMeta < idxStart) {
+		t.Fatalf("expected create-tags and modify-instance-metadata-options before start-instances, got order %v", order)
+	}
+}
+
+func TestCreateInstancePerVMTailscaleHostnames(t *testing.T) {
+	provision := func(t *testing.T, vmName, osMode, customAMI string) (tagHost string, userData string) {
+		t.Helper()
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+				return []byte(`{"Reservations":[]}`), nil
+			}
+			if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
+				return []byte("ami-0123456789abcdef0\n"), nil
+			}
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+				return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+			}
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
+				specs := tagSpecsFromArgs(t, args)
+				for _, tag := range specs[0].Tags {
+					if tag.Key == tailscaleHostnameTagKey {
+						tagHost = tag.Value
+					}
+				}
+				udIdx := slices.Index(args, "--user-data")
+				if udIdx < 0 || udIdx+1 >= len(args) {
+					t.Fatalf("missing --user-data in args: %v", args)
+				}
+				udArg := args[udIdx+1]
+				isBin := strings.HasPrefix(udArg, "fileb://")
+				path := strings.TrimPrefix(strings.TrimPrefix(udArg, "fileb://"), "file://")
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read user-data: %v", err)
+				}
+				if isBin {
+					gz, err := gzip.NewReader(bytes.NewReader(raw))
+					if err != nil {
+						t.Fatalf("gunzip user-data: %v", err)
+					}
+					defer gz.Close()
+					unpacked, err := io.ReadAll(gz)
+					if err != nil {
+						t.Fatalf("read gunzipped user-data: %v", err)
+					}
+					userData = string(unpacked)
+				} else {
+					userData = string(raw)
+				}
+				return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0"}]}`), nil
+			}
+			return []byte(`{}`), nil
+		})
+
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  vmName,
+			"VM_OS_MODE":         osMode,
+			"AWS_CUSTOM_AMI":     customAMI,
+			"AWS_GAMES_DISK_GB":  "0",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"SUNSHINE_PASS":      "StrongPass123!@#",
+			"WIN_PASSWORD":       "StrongWin123!@#",
+		})
+		if err := CreateInstance(context.Background(), env); err != nil {
+			t.Fatalf("CreateInstance(%s, %s) failed: %v", vmName, osMode, err)
+		}
+		return tagHost, userData
+	}
+
+	// Linux: two distinct VMs get distinct tags and distinct CLOUDRIG_TS_HOSTNAME values.
+	tag1, ud1 := provision(t, "rig-alpha", "linux", "")
+	tag2, ud2 := provision(t, "rig-beta", "linux", "")
+	if tag1 != "cloudrig-box-rig-alpha" || tag2 != "cloudrig-box-rig-beta" {
+		t.Fatalf("unexpected Linux TailscaleHostname tags: got (%q, %q)", tag1, tag2)
+	}
+	if !strings.Contains(ud1, "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-alpha'") {
+		t.Fatalf("Linux VM1 user-data missing derived hostname")
+	}
+	if !strings.Contains(ud2, "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-beta'") {
+		t.Fatalf("Linux VM2 user-data missing derived hostname")
+	}
+
+	// Windows custom AMI: distinct tags and base64-encoded hostnames in PowerShell boot script.
+	wtag1, wud1 := provision(t, "win-alpha", "windows", "ami-0123456789abcdef0")
+	wtag2, wud2 := provision(t, "win-beta", "windows", "ami-0123456789abcdef0")
+	if wtag1 != "cloudrig-box-win-alpha" || wtag2 != "cloudrig-box-win-beta" {
+		t.Fatalf("unexpected Windows TailscaleHostname tags: got (%q, %q)", wtag1, wtag2)
+	}
+	if !strings.Contains(wud1, base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-alpha"))) {
+		t.Fatalf("Windows VM1 boot script missing derived hostname")
+	}
+	if !strings.Contains(wud2, base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-beta"))) {
+		t.Fatalf("Windows VM2 boot script missing derived hostname")
+	}
+}
+
+func TestGetStatusTailscaleHostnameTagAndLegacyFallback(t *testing.T) {
+	t.Run("reads TailscaleHostname tag", func(t *testing.T) {
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef0",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.10",
+						"State": {"Name": "running"},
+						"Tags": [
+							{"Key": "Name", "Value": "rig-beta"},
+							{"Key": "TailscaleHostname", "Value": "cloudrig-box-rig-beta"}
+						]
+					}]
+				}]
+			}`), nil
+		})
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  "rig-beta",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "cloudrig-box-rig-beta" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "cloudrig-box-rig-beta")
+		}
+		stByID, err := GetStatusByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0")
+		if err != nil {
+			t.Fatalf("GetStatusByID failed: %v", err)
+		}
+		if stByID.TailscaleHostname != "cloudrig-box-rig-beta" {
+			t.Fatalf("GetStatusByID TailscaleHostname = %q, want %q", stByID.TailscaleHostname, "cloudrig-box-rig-beta")
+		}
+	})
+
+	t.Run("falls back to global TAILSCALE_HOSTNAME when tag is absent", func(t *testing.T) {
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef1",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.11",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "legacy-rig"}]
+					}]
+				}]
+			}`), nil
+		})
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  "legacy-rig",
+			"TAILSCALE_HOSTNAME": "legacy-tailscale-host",
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "legacy-tailscale-host" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "legacy-tailscale-host")
+		}
+	})
 }
 
 func TestCreateInstanceRollbackOnPostLaunchErrorDeletesNewVolume(t *testing.T) {
@@ -3265,7 +3566,8 @@ func TestLifecycleOperationsSkipPricingSubprocesses(t *testing.T) {
 					return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
 				case "ec2 run-instances":
 					return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
-				case "ec2 start-instances", "ec2 stop-instances", "ec2 terminate-instances", "ec2 cancel-spot-instance-requests":
+				case "ec2 start-instances", "ec2 stop-instances", "ec2 terminate-instances", "ec2 cancel-spot-instance-requests",
+					"ec2 create-tags", "ec2 modify-instance-metadata-options", "ec2 modify-instance-attribute":
 					return []byte(`{}`), nil
 				case "scheduler delete-schedule":
 					return []byte(`{}`), nil
@@ -3636,4 +3938,195 @@ func TestSubprocessLatencyMultiPollAndRepeatedErrorStatus(t *testing.T) {
 			t.Fatalf("expected negative-cached GetStatus (%v) to be faster than uncached (%v)", afterElapsed, beforeElapsed)
 		}
 	})
+}
+
+func TestDeleteInstanceByIDDeletesScheduleAndScopedVolumesOnly(t *testing.T) {
+	const (
+		targetInstID       = "i-0123456789abcdef9"
+		targetInstName     = "cloudrig-secondary"
+		targetAttachedVol  = "vol-0000000000000011"
+		targetGamesVol     = "vol-0000000000000012"
+		siblingGamesVol    = "vol-0000000000000099"
+		expectedSchedName  = "cloudrig-secondary-daily-stop"
+		expectedGamesTagNm = "cloudrig-secondary-games"
+	)
+
+	var (
+		deletedSchedules []string
+		deletedVols      []string
+		capturedFilters  []ec2Filter
+	)
+
+	stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances":
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "` + targetInstID + `",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "` + targetInstName + `"}],
+						"BlockDeviceMappings": [{"Ebs": {"VolumeId": "` + targetAttachedVol + `"}}]
+					}]
+				}]
+			}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "terminate-instances":
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "scheduler" && args[1] == "delete-schedule":
+			name, ok := findArgValue(args, "--name")
+			if !ok {
+				t.Fatalf("missing --name in scheduler delete-schedule: %v", args)
+			}
+			deletedSchedules = append(deletedSchedules, name)
+			return []byte(`{}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--volume-ids"):
+			volID, _ := findArgValue(args, "--volume-ids")
+			return []byte(`{"Volumes":[{"VolumeId":"` + volID + `","State":"available"}]}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-volumes" && slices.Contains(args, "--filters"):
+			rawFilters, ok := findArgValue(args, "--filters")
+			if !ok {
+				t.Fatalf("missing --filters in describe-volumes: %v", args)
+			}
+			if err := json.Unmarshal([]byte(rawFilters), &capturedFilters); err != nil {
+				t.Fatalf("unmarshal filters: %v", err)
+			}
+			// Simulate AWS EC2 filtering by tag:Name; sibling volume would be returned if filter were missing!
+			hasNameFilter := false
+			for _, f := range capturedFilters {
+				if f.Name == "tag:Name" && slices.Equal(f.Values, []string{expectedGamesTagNm}) {
+					hasNameFilter = true
+				}
+			}
+			if hasNameFilter {
+				return []byte(`{"Volumes":[{"VolumeId":"` + targetGamesVol + `"}]}`), nil
+			}
+			return []byte(`{"Volumes":[{"VolumeId":"` + targetGamesVol + `"},{"VolumeId":"` + siblingGamesVol + `"}]}`), nil
+		case len(args) >= 2 && args[0] == "ec2" && args[1] == "delete-volume":
+			volID, _ := findArgValue(args, "--volume-id")
+			deletedVols = append(deletedVols, volID)
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected AWS command: %v", args)
+			return nil, nil
+		}
+	})
+
+	if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", targetInstID, false); err != nil {
+		t.Fatalf("DeleteInstanceByID() error: %v", err)
+	}
+	if !slices.Equal(deletedSchedules, []string{expectedSchedName}) {
+		t.Fatalf("deleted schedules = %v, want [%s]", deletedSchedules, expectedSchedName)
+	}
+
+	// Default env points to a DIFFERENT primary VM name ("cloudrig-box").
+	env := testAWSEnv(map[string]string{"AWS_INSTANCE_NAME": "cloudrig-box"})
+	n, err := DeleteRelatedVolumes(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DeleteRelatedVolumes() error: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted count = %d, want 2 (deletedVols=%v)", n, deletedVols)
+	}
+	if slices.Contains(deletedVols, siblingGamesVol) {
+		t.Fatalf("sibling volume %s must NOT be deleted! deletedVols=%v", siblingGamesVol, deletedVols)
+	}
+	wantDeleted := []string{targetAttachedVol, targetGamesVol}
+	if !slices.Equal(deletedVols, wantDeleted) {
+		t.Fatalf("deletedVols = %v, want %v", deletedVols, wantDeleted)
+	}
+	hasNameFilter := false
+	for _, f := range capturedFilters {
+		if f.Name == "tag:Name" && slices.Equal(f.Values, []string{expectedGamesTagNm}) {
+			hasNameFilter = true
+		}
+	}
+	if !hasNameFilter {
+		t.Fatalf("expected tag:Name=%s filter in describe-volumes, got %+v", expectedGamesTagNm, capturedFilters)
+	}
+}
+
+func TestTestConnection(t *testing.T) {
+	origRunner := runAWSFunc
+	t.Cleanup(func() { runAWSFunc = origRunner })
+
+	t.Run("succeeds with caller identity", func(t *testing.T) {
+		var gotRegion string
+		var gotArgs []string
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			gotRegion = region
+			gotArgs = append([]string(nil), args...)
+			return []byte(`{"UserId":"AIDAEXAMPLE","Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/cloudrig"}`), nil
+		}
+
+		env := testStartAWSEnv(t)
+		id, err := TestConnection(context.Background(), env)
+		if err != nil {
+			t.Fatalf("TestConnection() error: %v", err)
+		}
+		if gotRegion != "ap-southeast-1" {
+			t.Fatalf("region = %q, want ap-southeast-1", gotRegion)
+		}
+		if !slices.Equal(gotArgs, []string{"sts", "get-caller-identity"}) {
+			t.Fatalf("args = %v, want [sts get-caller-identity]", gotArgs)
+		}
+		if id.Account != "123456789012" || id.ARN != "arn:aws:iam::123456789012:user/cloudrig" {
+			t.Fatalf("unexpected identity: %+v", id)
+		}
+	})
+
+	t.Run("falls back to us-east-1 when AWS_REGION is empty", func(t *testing.T) {
+		var gotRegion string
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			gotRegion = region
+			return []byte(`{"Account":"123456789012","Arn":"arn:aws:iam::123456789012:root"}`), nil
+		}
+		env := &config.Env{Values: map[string]string{}}
+		if _, err := TestConnection(context.Background(), env); err != nil {
+			t.Fatalf("TestConnection() error: %v", err)
+		}
+		if gotRegion != "us-east-1" {
+			t.Fatalf("region = %q, want us-east-1", gotRegion)
+		}
+	})
+
+	t.Run("redacts secret values on error", func(t *testing.T) {
+		runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return nil, errors.New("InvalidClientTokenId AWS_SECRET_ACCESS_KEY=SuperSecretKey999")
+		}
+		env := testStartAWSEnv(t)
+		_, err := TestConnection(context.Background(), env)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "SuperSecretKey999") {
+			t.Fatalf("error leaked secret: %v", err)
+		}
+	})
+}
+
+func TestLinuxUserDataWatchdogGraceWithinLimit(t *testing.T) {
+	env := baseAWSEnv(map[string]string{
+		"VM_OS_MODE":             "linux",
+		"GAME_IDLE_MIN":          "15",
+		"GAME_MAX_SESSION_HOURS": "6",
+	})
+	script, err := gcp.BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	compressed, err := gzipUserData(script)
+	if err != nil {
+		t.Fatalf("gzipUserData: %v", err)
+	}
+	if len(compressed) > maxUserDataBytes {
+		t.Fatalf("gzipped Linux user-data is %d bytes, exceeds maxUserDataBytes (%d)", len(compressed), maxUserDataBytes)
+	}
+	for _, want := range []string{"/sbin/shutdown -h +2", "/sbin/shutdown -c", "notify-send", "DISPLAY=:0"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Linux startup script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "/sbin/shutdown -h now") {
+		t.Errorf("Linux startup script must not use immediate '/sbin/shutdown -h now'")
+	}
 }
