@@ -2,13 +2,30 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2) — 2026-12-16
+## [v1.0.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.3) — 2026-12-17
 - **Structured CLI/GUI Contract Metadata, Golden Round-Trip Tests & Startup Handshake:**
   - Expanded `internal/contract/contract.go` with structured metadata (`Flag`, `Arg`, `EventField`, `EventSchema`, `Payload`, `GlobalFlags`, `EventSchemas`) covering all 14 top-level commands plus every GUI-invoked subcommand, alias, flag, positional argument, JSON output type, and NDJSON stderr event schema (`bootstrap-log`, `gcp image create`, `gcp/aws open`, `gcp/aws create`, `config path`, `config list`/`get --reveal-secrets`, `config set --stdin` / batch `KEY=VALUE`, `--include-disks`, `--on-demand`, `--name`, `--zone`, `--instance-id`, `--image-name`), keeping `go.mod` dependency-free and preserving `printHelp()` and `--version` output.
   - Updated top-level `status` and `open` shortcut dispatch in `cmd/cloudrig/main.go` to forward trailing arguments (`rest`) alongside `stop` and `destroy`, with unit tests in `cmd/cloudrig/main_test.go`.
   - Generated 14 deterministic golden JSON/NDJSON fixtures under `testdata/contract/` from real Go structs and `internal/output.Out` and added comprehensive Go verification tests in `internal/contract/contract_test.go`.
   - Extended `NdjsonEvent` in `gui/src/state.rs` with `rc` and `ts`, added `ContractPayload` / `EXPECTED_EVENTS_VERSION`, and added `gui/src/contract_tests.rs` to round-trip decode every golden fixture with strict non-default assertions and validate every GUI CLI invocation against `testdata/contract/contract.json`.
   - Replaced the silent `cloudrig --version` startup check in `gui/src/backend.rs` with a `--contract` handshake (`check_backend_contract`) that verifies `events_version` and surfaces an actionable mismatch banner in `gui/src/controller.rs` when `backend_ok` is false.
+
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2)
+
+### Wave 3A: Backend Performance, Storage Safety & Provisioning Guardrails (#107, #116, #117, #118, #119, #120, #121, #126, #127, #128, #130, #134, #135, #137, #142, #144, #148, #149, #170, #182)
+
+- **Cloud Backend Performance & CLI Consolidation (#107, #116, #117, #118, #119, #120, #121, #126):**
+  - Parallelized GCP discovery dependency pipelines (#116), single-pass billing SKU classification with deferred price parsing (#120), filtered paginated aggregated GCP lookups with matched-resource reuse (#118), and concurrent independent AWS EC2 launch/post-launch stages (#117).
+  - Decoupled AWS status lookups from pricing subprocesses (`GetStatusWithoutPricing` / `GetStatusByIDWithoutPricing`) with retry backoff and caching (#119), skipped firewalled public IP probes while bounding Tailscale lookups (#107), scoped config validation per command with per-region schedule auto-zone caching (#126), and consolidated shared VM start/open, bootstrap log, and target-flag helpers (#121).
+- **Persistent Games Disk & Snapshot Safety (#127, #130, #148, #149, #170, #182):**
+  - Added `READY` and active-attachment preflight guards before reusing, resizing, or deleting GCP disks, plus detached failed-create disk rollback with joined error reporting (#127, #149, #182).
+  - Hardened Windows and Linux persistent games disk setup: OS-mode label checks (`os-mode`), raw-disk header & ext4/partition-table (`PTTYPE`) refusal guards, UUID `/etc/fstab` mounting with reboot `resize2fs`, and snapshot restore preflight validation (#130, #148, #149).
+  - Pinned GCP Spot zone fallback to the existing persistent games disk's zone by default (requiring explicit `--allow-new-games-disk` to create a new empty disk in another zone) and surfaced `WarnEvent` toasts and disk-zone recovery guidance in the Slint GUI (#170).
+  - Made GCP snapshot deletion strictly opt-in (`--include-snapshots`) during `destroy --all` and updated the GUI destroy confirmation modal to clarify that global snapshots are preserved (#182).
+- **Bootstrap, Reinstall & Streaming Tool Hardening (#128, #134, #135, #137, #142, #144):**
+  - Hardened AWS EC2 launch block-device mappings, NVMe EBS sysfs filtering (`Amazon Elastic Block Store` vs ephemeral instance storage), `CLOUDRIG_EXPECT_GAMES_DISK` readiness polling, and volume rollback (#142).
+  - Hardened Windows `reinstall.sh` conversion guardrails, deferred games-disk attach (`cloudrig gcp disk attach`), custom-image pre-stop checks (#137), one-time driver-install reboot ordering, `C:\cloudrig-ready` guards, and Sunshine config preservation (#144), while compacting embedded PowerShell handoff payloads to stay safely under EC2's 16 KiB user-data limit.
+  - Hardened Linux `i386` Sunshine installs and SSH failure handling (#128), Windows tool path precedence & Moonlight health checks (#134), and extracted `BuildMoonlightArgs` with strict `GAME_BITRATE_KBPS` bounds (#135).
 
 ## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
 
