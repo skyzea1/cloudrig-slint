@@ -1444,6 +1444,7 @@ mod tests {
         assert!(preset_by_flag.effective_built_in());
     }
 
+    #[test]
     fn bootstrap_status_deserializes_failed_flag_and_defaults_false() {
         let failed_raw = r#"{
             "ready": false,
@@ -1470,6 +1471,7 @@ mod tests {
         assert_eq!(ready_status.last_lines, vec!["__READY__"]);
     }
 
+    #[test]
     fn bootstrap_status_deserializes_legacy_and_structured_json() {
         let legacy = r#"{"host":"100.64.0.1","ready":true,"lines":["line 1","line 2"]}"#;
         let parsed_legacy: BootstrapStatus =

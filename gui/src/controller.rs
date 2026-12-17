@@ -71,6 +71,7 @@ pub(crate) fn is_vm_stopped_or_deleted_state(state: &str) -> bool {
 pub(crate) fn is_valid_pair_pin(pin: &str) -> bool {
     let trimmed = pin.trim();
     trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
 
 const SESSION_WARN_10M_SECS: u64 = 10 * 60;
 const SESSION_WARN_2M_SECS: u64 = 2 * 60;
@@ -3102,9 +3103,7 @@ impl AppController {
                     .find(|l| !l.trim().is_empty())
                     .map(|l| l.to_string());
                 state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
-                if is_failed {
-                    self.stop_bootstrap_polling(ui);
-                } else if is_ready || overall_state == "degraded" {
+                if is_failed || is_ready || overall_state == "degraded" {
                     self.stop_bootstrap_polling(ui);
                 }
 
@@ -4361,6 +4360,7 @@ impl AppController {
             self.pending_pairing_recovery = None;
             state.set_pairing_status("paired".into());
             state.set_pairing_recovery_text(SharedString::default());
+        }
 
         let is_ok = step_state.eq_ignore_ascii_case("ok");
         match id {
@@ -10667,63 +10667,64 @@ exit /b 0\r\n",
 
     #[test]
     fn test_controller_session_timer_restoration() {
-        let ui = AppWindow::new().expect("create AppWindow");
-        let mut ctrl = AppController::new();
+        run_on_slint_thread(|ui| {
+            let mut ctrl = AppController::new();
 
-        // Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
-        ctrl.currency = Currency::Usd;
-        ctrl.discovery_synced = true;
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let one_hour_ago = now_unix - 3600;
-        let days = one_hour_ago.div_euclid(86_400);
-        let rem = one_hour_ago.rem_euclid(86_400);
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = (yoe as i64) + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = y + if m <= 2 { 1 } else { 0 };
-        let h = rem / 3600;
-        let min = (rem % 3600) / 60;
-        let sec = rem % 60;
-        let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
+            // Verify StatusLoaded restores elapsed session timer & accumulated cost from last_start_time
+            ctrl.currency = Currency::Usd;
+            ctrl.discovery_synced = true;
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let one_hour_ago = now_unix - 3600;
+            let days = one_hour_ago.div_euclid(86_400);
+            let rem = one_hour_ago.rem_euclid(86_400);
+            let z = days + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let y = (yoe as i64) + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = y + if m <= 2 { 1 } else { 0 };
+            let h = rem / 3600;
+            let min = (rem % 3600) / 60;
+            let sec = rem % 60;
+            let ts = format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z");
 
-        let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
-            provider: ctrl.provider,
-            generation: ctrl.provider_generation,
-            target_generation: ctrl.target_generation,
-            status: BoxStatus {
-                exists: true,
-                state: "RUNNING".into(),
-                machine_type: "g2-standard-4".into(),
-                zone: "asia-southeast1-b".into(),
-                region: "asia-southeast1".into(),
-                external_ip: "34.1.2.3".into(),
-                tailscale_ip: String::new(),
-                sunshine_ready: false,
-                est_hourly_usd: 0.40,
-                last_start_time: ts,
-                ..Default::default()
-            },
+            let _ = ctrl.tx.send(BackendEvent::StatusLoaded {
+                provider: ctrl.provider,
+                generation: ctrl.provider_generation,
+                target_generation: ctrl.target_generation,
+                status: BoxStatus {
+                    exists: true,
+                    state: "RUNNING".into(),
+                    machine_type: "g2-standard-4".into(),
+                    zone: "asia-southeast1-b".into(),
+                    region: "asia-southeast1".into(),
+                    external_ip: "34.1.2.3".into(),
+                    tailscale_ip: String::new(),
+                    sunshine_ready: false,
+                    est_hourly_usd: 0.40,
+                    last_start_time: ts,
+                    ..Default::default()
+                },
+            });
+            ctrl.poll_events(&ui);
+
+            let timer_text = ui.global::<AppState>().get_vm_session_timer().to_string();
+            assert!(
+                timer_text.starts_with("01:00:"),
+                "expected restored ~1h session timer, got {timer_text}"
+            );
+            assert!(
+                timer_text.contains("$0.40"),
+                "expected accumulated session cost ~$0.40, got {timer_text}"
+            );
         });
-        ctrl.poll_events(&ui);
-
-        let timer_text = ui.global::<AppState>().get_vm_session_timer().to_string();
-        assert!(
-            timer_text.starts_with("01:00:"),
-            "expected restored ~1h session timer, got {timer_text}"
-        );
-        assert!(
-            timer_text.contains("$0.40"),
-            "expected accumulated session cost ~$0.40, got {timer_text}"
-        );
     }
 
     #[test]
@@ -12080,7 +12081,7 @@ exit /b 0\r\n",
             assert_eq!(AppController::fps_index_from_value("75"), 6);
             assert!(state
                 .get_spec_stream_text()
-                .contains("Auto (Match Client) @ Auto FPS"));
+                .contains("Auto (Match Client) @ Auto (Match Client)"));
         });
     }
 
@@ -12622,6 +12623,7 @@ exit /b 0\r\n",
                     ready: false,
                     failed: false,
                     last_lines: vec!["Installing NVIDIA driver...".into()],
+                    ..BootstrapStatus::default()
                 }),
             );
             assert!(!state.get_checking_bootstrap());
@@ -12676,6 +12678,7 @@ exit /b 0\r\n",
                         "Installing Tailscale...".into(),
                         "ERROR: Tailscale auth key rejected".into(),
                     ],
+                    ..BootstrapStatus::default()
                 }),
             );
             if logs_dirty {
@@ -12718,6 +12721,7 @@ exit /b 0\r\n",
                     ready: true,
                     failed: false,
                     last_lines: vec!["__READY__".into()],
+                    ..BootstrapStatus::default()
                 }),
             );
             assert!(!ctrl.bootstrap_polling);
@@ -12735,6 +12739,7 @@ exit /b 0\r\n",
                 BackendEvent::StatusLoaded {
                     provider: Provider::Gcp,
                     generation: gen,
+                    target_generation: ctrl.target_generation,
                     status: BoxStatus {
                         exists: true,
                         name: "cloudrig-box".into(),
@@ -13366,6 +13371,7 @@ exit /b 0\r\n",
         assert_eq!(fallback_rows[0].location.as_str(), "ap-southeast-1");
     }
 
+    #[test]
     fn backend_checked_defers_probes_and_config_loaded_restores_aws_provider() {
         run_on_slint_thread(|ui| {
             let mut ctrl = AppController::new();
@@ -13393,6 +13399,7 @@ exit /b 0\r\n",
             incoming.insert("CLOUD_PROVIDER".into(), "AWS".into());
             incoming.insert("AWS_ACCESS_KEY_ID".into(), "AKIA_TEST_KEY".into());
             incoming.insert("AWS_SECRET_ACCESS_KEY".into(), "secret_test_key".into());
+            incoming.insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test".into());
             tx.send(BackendEvent::ConfigLoaded(incoming)).unwrap();
             ctrl.poll_events(&ui);
 
@@ -13403,10 +13410,14 @@ exit /b 0\r\n",
             assert!(!state.get_setup_incomplete());
             // GCP probe slot remains untouched; AWS status probe was fired once
             assert_eq!(ctrl.status_in_flight_gen[0], None);
-            assert_eq!(ctrl.status_in_flight_gen[1], Some(ctrl.provider_generation));
+            assert_eq!(
+                ctrl.status_in_flight_gen[1],
+                Some((ctrl.provider_generation, ctrl.target_generation))
+            );
         });
     }
 
+    #[test]
     fn select_provider_persists_cloud_provider_and_refreshes_after_save() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -13443,10 +13454,14 @@ exit /b 0\r\n",
 
             assert_eq!(ctrl.saving_config_count, 0);
             assert!(state.get_streaming_dirty());
-            assert_eq!(ctrl.status_in_flight_gen[1], Some(ctrl.provider_generation));
+            assert_eq!(
+                ctrl.status_in_flight_gen[1],
+                Some((ctrl.provider_generation, ctrl.target_generation))
+            );
         });
     }
 
+    #[test]
     fn merge_config_respecting_dirty_preserves_aws_games_disk_gb_when_aws_dirty() {
         let mut current = BTreeMap::new();
         current.insert("AWS_GAMES_DISK_GB".into(), "250".into());
@@ -13472,6 +13487,7 @@ exit /b 0\r\n",
         assert_eq!(current.get("GCP_DISK_GB").map(String::as_str), Some("90"));
     }
 
+    #[test]
     fn sunshine_credentials_hydrate_and_respect_streaming_dirty() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -13504,6 +13520,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn remote_access_guards_block_public_ips_and_linux_rdp_without_leaking_secrets() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -13543,6 +13560,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn own_pc_status_updates_online_offline_and_waking_pills() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -13617,6 +13635,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn own_pc_mac_validation_blocks_invalid_save_and_allows_valid() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -13645,6 +13664,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn pair_own_pc_validates_four_digit_pin_and_starts_action() {
         run_on_slint_thread(|ui| {
             let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
@@ -13666,6 +13686,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn valid_pair_pin_requires_four_ascii_digits() {
         assert!(is_valid_pair_pin("0000"));
         assert!(is_valid_pair_pin("1234"));
@@ -13682,6 +13703,7 @@ exit /b 0\r\n",
         assert!(!is_valid_pair_pin("１2"));
     }
 
+    #[test]
     fn validate_disk_resize_input_blocks_shrink_and_invalid_values() {
         assert!(validate_disk_resize_input("", 100).is_err());
         assert!(validate_disk_resize_input("abc", 100).is_err());
@@ -13693,6 +13715,7 @@ exit /b 0\r\n",
         assert_eq!(validate_disk_resize_input(" 250 ", 100), Ok(250));
     }
 
+    #[test]
     fn gcp_snapshot_create_targets_selected_non_default_vm() {
         run_on_slint_thread(|ui| {
             let mut ctrl = AppController::new();
@@ -13768,6 +13791,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn sync_storage_and_inventory_models_mark_deletable_resources_safely() {
         run_on_slint_thread(|ui| {
             let mut ctrl = AppController::new();
@@ -13892,6 +13916,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn confirm_storage_modal_blocks_shrink_before_invoking_backend() {
         run_on_slint_thread(|ui| {
             let mut ctrl = AppController::new();
@@ -13921,6 +13946,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn save_safety_settings_syncs_watchdog_limits_for_existing_vm_and_handles_failure() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -14013,6 +14039,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn pairing_status_and_recovery_banner_lifecycle() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -14085,6 +14112,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn text_copied_event_shows_confirmation_toast() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -14109,6 +14137,7 @@ exit /b 0\r\n",
         });
     }
 
+    #[test]
     fn bootstrap_loaded_populates_stages_and_sets_banner_error_on_failure() {
         run_on_slint_thread(|ui| {
             use crate::state::BootstrapStage;

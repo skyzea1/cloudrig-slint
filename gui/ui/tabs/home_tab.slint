@@ -1,6 +1,97 @@
 import { Theme } from "../theme.slint";
-import { AppState, AppLogic } from "../types.slint";
+import { AppState, AppLogic, BootstrapStageRow } from "../types.slint";
 import { Card, SectionHeading, Divider, StatusPill, TargetBadge, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+
+component BootstrapStageItem inherits Rectangle {
+    in property <BootstrapStageRow> stage;
+
+    property <bool> is-failed: root.stage.state == "failed";
+    property <bool> is-running: root.stage.state == "running";
+    property <bool> is-ok: root.stage.state == "ok";
+    property <bool> is-warn: root.stage.state == "warn";
+
+    property <color> badge-color:
+        root.is-failed ? Theme.accent-red
+        : root.is-running ? Theme.accent-sky
+        : root.is-warn ? Theme.accent-amber
+        : root.is-ok ? Theme.accent-green
+        : Theme.text-muted;
+
+    property <string> icon-glyph:
+        root.is-failed ? "×"
+        : root.is-ok ? "✓"
+        : root.is-warn ? "!"
+        : root.is-running ? "●"
+        : "○";
+
+    background: root.is-failed ? Theme.accent-red-soft
+        : root.is-running ? Theme.accent-sky-soft
+        : transparent;
+    border-color: root.is-failed ? Theme.accent-red
+        : root.is-running ? Theme.accent-sky
+        : transparent;
+    border-width: (root.is-failed || root.is-running) ? 1px : 0px;
+    border-radius: Theme.radius-sm;
+    vertical-stretch: 0;
+
+    accessible-role: list-item;
+    accessible-label: "\{root.stage.index}. \{root.stage.name}";
+    accessible-description: root.stage.state-label;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: root.badge-color;
+                background: transparent;
+                vertical-stretch: 0;
+
+                Text {
+                    text: root.icon-glyph;
+                    color: root.badge-color;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: "\{root.stage.index}. \{root.stage.name}";
+                color: root.is-failed ? #FFDAD6
+                    : (root.is-ok || root.is-running || root.is-warn) ? Theme.text-primary
+                    : Theme.text-muted;
+                font-size: Theme.font-sm;
+                font-weight: (root.is-failed || root.is-running) ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            text: root.stage.state-label;
+            color: root.badge-color;
+            font-size: Theme.font-xs;
+            font-family: "Consolas";
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+}
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;

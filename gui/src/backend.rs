@@ -2348,8 +2348,6 @@ pub fn fetch_pairing_status(tx: Sender<BackendEvent>, generation: u64) {
     );
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
-
 fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String> {
     let mut owned_args: Vec<String> = vec![
         "bootstrap-log".into(),
@@ -4679,6 +4677,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         );
     }
 
+    #[test]
     fn validate_remote_host_accepts_safe_hosts_and_rejects_injection() {
         assert_eq!(validate_remote_host("100.64.0.10").unwrap(), "100.64.0.10");
         assert_eq!(validate_remote_host(" 34.126.1.5 ").unwrap(), "34.126.1.5");
@@ -4712,6 +4711,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         }
     }
 
+    #[test]
     fn validate_private_or_tailscale_host_enforces_private_boundary() {
         for ok in [
             "100.64.0.10",
@@ -4743,6 +4743,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         }
     }
 
+    #[test]
     fn remote_launcher_builders_produce_safe_targets_and_urls() {
         assert_eq!(
             build_rdp_args("100.64.0.10").unwrap(),
@@ -4786,6 +4787,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         assert!(build_sunshine_web_ui_url("34.126.1.5").is_err());
     }
 
+    #[test]
     fn translate_error_hint_classifies_sunshine_pairing_errors_and_preserves_cloud_iam() {
         // Sunshine 401 -> Sunshine credentials hint (not cloud IAM)
         let hint_401 = translate_error_hint(
