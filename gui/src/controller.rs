@@ -363,6 +363,36 @@ enum PostSaveAction {
     SyncWatchdogLimits,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryKind {
+    None,
+    Stockout,
+    Bootstrap,
+    Auth,
+    Generic,
+}
+
+impl RecoveryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Stockout => "stockout",
+            Self::Bootstrap => "bootstrap",
+            Self::Auth => "auth",
+            Self::Generic => "generic",
+        }
+    }
+
+    fn from_error_str(raw: &str) -> Self {
+        match backend::classify_error_kind(raw) {
+            "stockout" => Self::Stockout,
+            "bootstrap" => Self::Bootstrap,
+            "auth" => Self::Auth,
+            _ => Self::Generic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingAction {
     args: Vec<String>,
@@ -3064,10 +3094,9 @@ impl AppController {
                     return;
                 }
                 self.consecutive_status_errors = self.consecutive_status_errors.saturating_add(1);
-                let msg = format!("{} status sync failed: {error}", provider.short_label());
-                let state = ui.global::<AppState>();
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
+                let clean = backend::clean_log_message(&error);
+                let msg = format!("{} status sync failed: {clean}", provider.short_label());
+                self.set_banner_status(ui, "error", msg.clone());
                 self.apply_classified_error(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
@@ -3266,7 +3295,7 @@ impl AppController {
                     self.stop_bootstrap_polling(ui);
                 }
 
-                let (banner_ok, log_level, status_msg) = if is_failed {
+                let (_banner_ok, log_level, status_msg) = if is_failed {
                     let detail = if !self.bootstrap.failed_stage.is_empty() {
                         self.bootstrap.failed_stage.clone()
                     } else if let Some(line) = last_non_empty {
@@ -3302,8 +3331,17 @@ impl AppController {
                         ),
                     )
                 };
-                state.set_banner_ok(banner_ok);
-                state.set_banner_text(status_msg.clone().into());
+                self.set_banner_status(
+                    ui,
+                    if is_failed {
+                        "error"
+                    } else if overall_state == "degraded" {
+                        "warn"
+                    } else {
+                        "ok"
+                    },
+                    status_msg.clone(),
+                );
                 if is_failed {
                     self.show_toast(ui, false, status_msg.clone());
                 }
@@ -3317,9 +3355,10 @@ impl AppController {
                     let msg = format!("Transient bootstrap poll error (will retry): {err}");
                     self.push_ui_log_deferred(ui, "warn", msg);
                 } else {
-                    let msg = format!("Bootstrap check failed: {err}");
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
+                    let clean = backend::clean_log_message(&err);
+                    let msg = format!("Bootstrap check failed: {clean}");
+                    self.set_banner_status(ui, "error", msg.clone());
+                    self.set_recovery_banner(ui, RecoveryKind::Bootstrap, msg.clone(), None, false);
                     self.show_toast(ui, false, msg.clone());
                     self.push_ui_log_deferred(ui, "warn", msg);
                 }
@@ -3331,7 +3370,10 @@ impl AppController {
                 if !self.is_current_provider_event(Provider::Gcp, generation) {
                     return;
                 }
-                for w in &disc.warnings {
+                let sync_status = disc.effective_sync_status();
+                let fatal_error = disc.fatal_error.clone();
+                let warnings = disc.warnings.clone();
+                for w in &warnings {
                     let clean = backend::clean_log_message(w);
                     self.push_log_deferred(ui, format!("[WARN] [BACKEND] {clean}"));
                 }
@@ -3351,17 +3393,25 @@ impl AppController {
                 self.sync_storage_models(ui);
                 if let Some(d) = &self.gcp_disc {
                     let summary = format!(
-                            "GCP discovery synced: {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
-                            d.instances.len(),
-                            d.disks.len(),
-                            self.snapshots.len(),
-                            d.presets.len()
-                        );
-                    self.push_ui_log_deferred(ui, "ui", summary);
+                        "GCP discovery synced ({sync_status}): {} VM(s), {} disk(s), {} snapshot(s), {} GPU preset(s).",
+                        d.instances.len(),
+                        d.disks.len(),
+                        self.snapshots.len(),
+                        d.presets.len()
+                    );
+                    self.push_ui_log_deferred(
+                        ui,
+                        if sync_status == "ok" { "ui" } else { "warn" },
+                        summary,
+                    );
                 }
-                let state = ui.global::<AppState>();
-                state.set_banner_ok(true);
-                state.set_banner_text("GCP cloud state & live Spot pricing synced.".into());
+                self.apply_discovery_status(
+                    ui,
+                    Provider::Gcp,
+                    sync_status,
+                    &fatal_error,
+                    &warnings,
+                );
             }
             BackendEvent::GcpDiscoverError { generation, error } => {
                 if !self.is_current_provider_event(Provider::Gcp, generation) {
@@ -3371,11 +3421,9 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let msg = format!("GCP sync failed: {error}");
-                let state = ui.global::<AppState>();
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
-                self.apply_classified_error(ui, &error);
+                let clean = backend::clean_log_message(&error);
+                let msg = format!("GCP sync failed: {clean}");
+                self.apply_discovery_error(ui, Provider::Gcp, &error, &clean);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3386,7 +3434,10 @@ impl AppController {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
                     return;
                 }
-                for w in &disc.warnings {
+                let sync_status = disc.effective_sync_status();
+                let fatal_error = disc.fatal_error.clone();
+                let warnings = disc.warnings.clone();
+                for w in &warnings {
                     let clean = backend::clean_log_message(w);
                     self.push_log_deferred(ui, format!("[WARN] [BACKEND] {clean}"));
                 }
@@ -3406,17 +3457,25 @@ impl AppController {
                 self.sync_storage_models(ui);
                 if let Some(d) = &self.aws_disc {
                     let summary = format!(
-                        "AWS discovery synced: {} VM(s), {} volume(s), {} snapshot(s), {} GPU preset(s).",
+                        "AWS discovery synced ({sync_status}): {} VM(s), {} volume(s), {} snapshot(s), {} GPU preset(s).",
                         d.instances.len(),
                         d.disks.len(),
                         d.snapshots.len(),
                         d.presets.len()
                     );
-                    self.push_ui_log_deferred(ui, "ui", summary);
+                    self.push_ui_log_deferred(
+                        ui,
+                        if sync_status == "ok" { "ui" } else { "warn" },
+                        summary,
+                    );
                 }
-                let state = ui.global::<AppState>();
-                state.set_banner_ok(true);
-                state.set_banner_text("AWS cloud state & live Spot pricing synced.".into());
+                self.apply_discovery_status(
+                    ui,
+                    Provider::Aws,
+                    sync_status,
+                    &fatal_error,
+                    &warnings,
+                );
             }
             BackendEvent::AwsDiscoverError { generation, error } => {
                 if !self.is_current_provider_event(Provider::Aws, generation) {
@@ -3427,11 +3486,9 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let msg = format!("AWS sync failed: {error}");
-                let state = ui.global::<AppState>();
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
-                self.apply_classified_error(ui, &error);
+                let clean = backend::clean_log_message(&error);
+                let msg = format!("AWS sync failed: {clean}");
+                self.apply_discovery_error(ui, Provider::Aws, &error, &clean);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3457,10 +3514,17 @@ impl AppController {
                 }
                 let state = ui.global::<AppState>();
                 state.set_checking_quota(false);
-                let msg = format!("{} quota check failed: {error}", provider.short_label());
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
-                self.apply_classified_error(ui, &error);
+                let clean = backend::clean_log_message(&error);
+                let msg = format!("{} quota check failed: {clean}", provider.short_label());
+                self.set_banner_status(ui, "error", msg.clone());
+                let (hint, recovery) = backend::classify_error_hint(&error);
+                let hint = hint.unwrap_or_else(|| {
+                    format!(
+                        "{} quota check failed: {clean}. Verify credentials in Setup or retry.",
+                        provider.short_label()
+                    )
+                });
+                self.set_error_hint_with_recovery(ui, Some(hint), recovery);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3473,10 +3537,16 @@ impl AppController {
             BackendEvent::AwsSpendError(error) => {
                 let state = ui.global::<AppState>();
                 state.set_checking_spend(false);
-                let msg = format!("AWS spend check failed: {error}");
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
-                self.apply_classified_error(ui, &error);
+                let clean = backend::clean_log_message(&error);
+                let msg = format!("AWS spend check failed: {clean}");
+                self.set_banner_status(ui, "error", msg.clone());
+                let (hint, recovery) = backend::classify_error_hint(&error);
+                let hint = hint.unwrap_or_else(|| {
+                    format!(
+                        "AWS spend check failed: {clean}. Verify AWS Cost Explorer permissions in Setup."
+                    )
+                });
+                self.set_error_hint_with_recovery(ui, Some(hint), recovery);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3523,11 +3593,12 @@ impl AppController {
                 self.testing_latency = false;
                 let state = ui.global::<AppState>();
                 state.set_testing_latency(false);
-                let msg = format!("Latency test failed: {err}");
+                let clean = backend::clean_log_message(&err);
+                let msg = format!("Latency test failed: {clean}");
                 if !self.is_action_busy() {
-                    state.set_banner_ok(false);
-                    state.set_banner_text(msg.clone().into());
+                    self.set_banner_status(ui, "error", msg.clone());
                 }
+                self.clear_error_hint(ui);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3804,12 +3875,14 @@ impl AppController {
                 state.set_dep_install_text(SharedString::default());
                 if let Some(recovery_msg) = pairing_recovery {
                     state.set_pairing_recovery_text(recovery_msg.clone().into());
-                    state.set_banner_ok(false);
-                    state.set_banner_text(recovery_msg.clone().into());
+                    self.set_banner_status(ui, "error", recovery_msg.clone());
                     self.show_toast(ui, false, recovery_msg);
                 } else {
-                    state.set_banner_ok(ok || cancelled);
-                    state.set_banner_text(message.clone().into());
+                    self.set_banner_status(
+                        ui,
+                        if ok || cancelled { "ok" } else { "error" },
+                        message.clone(),
+                    );
                 }
                 if ok || cancelled {
                     self.clear_error_hint(ui);
@@ -4178,6 +4251,7 @@ impl AppController {
         state.set_cloud_synced(false);
         state.set_cloud_syncing(self.backend_ok);
         self.sync_busy_state(ui);
+        self.set_cloud_sync_state(ui, "syncing", "");
         state.set_provider_index(provider.to_index());
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
@@ -4240,13 +4314,14 @@ impl AppController {
         let state = ui.global::<AppState>();
         state.set_cloud_syncing(true);
         self.sync_busy_state(ui);
-        state.set_banner_ok(true);
-        state.set_banner_text(
+        self.set_cloud_sync_state(ui, "syncing", "");
+        self.set_banner_status(
+            ui,
+            "ok",
             format!(
                 "Syncing {} cloud status & live Spot pricing...",
                 self.provider.short_label()
-            )
-            .into(),
+            ),
         );
         self.sync_hero_metrics(ui);
         self.request_status_poll();
@@ -4990,6 +5065,9 @@ impl AppController {
         state.set_error_hint_secondary_label(SharedString::default());
         state.set_error_hint_primary_action(SharedString::default());
         state.set_error_hint_secondary_action(SharedString::default());
+        state.set_error_hint_kind(RecoveryKind::None.as_str().into());
+        state.set_error_hint_severity("error".into());
+        state.set_error_hint_ondemand_label(SharedString::default());
     }
 
     fn apply_classified_error(&mut self, ui: &AppWindow, raw_error: &str) {
@@ -5248,6 +5326,165 @@ impl AppController {
                 backend::open_url("https://apps.microsoft.com/detail/9NBLGGH4NNS1");
             }
             _ => {}
+        }
+    }
+
+    fn set_banner_status(&self, ui: &AppWindow, level: &str, text: impl Into<String>) {
+        let state = ui.global::<AppState>();
+        let normalized = match level {
+            "warn" => "warn",
+            "error" => "error",
+            _ => "ok",
+        };
+        state.set_banner_level(normalized.into());
+        state.set_banner_ok(normalized == "ok");
+        state.set_banner_text(text.into().into());
+    }
+
+    fn set_cloud_sync_state(
+        &self,
+        ui: &AppWindow,
+        sync_state: &str,
+        error_summary: impl Into<String>,
+    ) {
+        let state = ui.global::<AppState>();
+        state.set_cloud_sync_state(sync_state.into());
+        state.set_cloud_sync_error(error_summary.into().into());
+    }
+
+    fn set_recovery_banner(
+        &mut self,
+        ui: &AppWindow,
+        kind: RecoveryKind,
+        message: impl Into<String>,
+        ondemand_label: Option<String>,
+        is_warning: bool,
+    ) {
+        let msg = message.into();
+        if kind == RecoveryKind::None || msg.trim().is_empty() {
+            self.clear_error_hint(ui);
+            return;
+        }
+        let recovery = match kind {
+            RecoveryKind::Stockout => Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: Vec::new(),
+            }),
+            RecoveryKind::Bootstrap => Some(ErrorRecovery::BootTimeout),
+            RecoveryKind::Auth => Some(ErrorRecovery::CloudPermissionDenied),
+            RecoveryKind::Generic | RecoveryKind::None => None,
+        };
+        self.set_error_hint_with_recovery(ui, Some(msg), recovery);
+        let state = ui.global::<AppState>();
+        state.set_error_hint_kind(kind.as_str().into());
+        state.set_error_hint_severity(if is_warning { "warn" } else { "error" }.into());
+        if kind == RecoveryKind::Stockout {
+            if let Some(lbl) = ondemand_label {
+                state.set_error_hint_primary_label(lbl.clone().into());
+                state.set_error_hint_ondemand_label(lbl.into());
+            }
+        } else if is_warning && state.get_error_hint_primary_label().is_empty() {
+            state.set_error_hint_primary_label("Retry Sync".into());
+            state.set_error_hint_primary_action("retry_sync".into());
+        }
+    }
+
+    fn apply_discovery_error(
+        &mut self,
+        ui: &AppWindow,
+        provider: Provider,
+        raw_error: &str,
+        clean_error: &str,
+    ) {
+        let short = provider.short_label();
+        let kind = match RecoveryKind::from_error_str(raw_error) {
+            RecoveryKind::Auth => RecoveryKind::Auth,
+            _ => RecoveryKind::Generic,
+        };
+        let hint = if kind == RecoveryKind::Auth {
+            format!(
+                "{short} credentials expired or missing. Re-authenticate in Setup, then retry cloud sync."
+            )
+        } else {
+            backend::translate_error_hint(raw_error)
+                .unwrap_or_else(|| format!("{short} sync failed: {clean_error}"))
+        };
+        let inline_err = if kind == RecoveryKind::Auth {
+            format!(
+                "Could not load {short} VMs because authentication failed. Your running instances are not hidden or deleted."
+            )
+        } else {
+            format!(
+                "Could not load {short} VMs: {clean_error}. Your running instances are not hidden or deleted."
+            )
+        };
+        self.set_cloud_sync_state(ui, "error", inline_err);
+        self.set_banner_status(ui, "error", format!("{short} sync failed: {clean_error}"));
+        self.set_recovery_banner(ui, kind, hint, None, false);
+    }
+
+    fn apply_discovery_status(
+        &mut self,
+        ui: &AppWindow,
+        provider: Provider,
+        sync_status: &str,
+        fatal_error: &str,
+        warnings: &[String],
+    ) {
+        let short = provider.short_label();
+        match sync_status {
+            "failed" => {
+                let raw = if !fatal_error.trim().is_empty() {
+                    fatal_error
+                } else {
+                    warnings
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("cloud discovery failed")
+                };
+                let clean = backend::clean_log_message(raw);
+                self.apply_discovery_error(ui, provider, raw, &clean);
+            }
+            "partial" => {
+                let summary = warnings
+                    .iter()
+                    .take(2)
+                    .map(|w| backend::clean_log_message(w))
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let summary = if summary.is_empty() {
+                    format!("Some {short} cloud data could not be refreshed.")
+                } else {
+                    summary
+                };
+                self.set_cloud_sync_state(ui, "partial", summary.clone());
+                self.set_banner_status(
+                    ui,
+                    "warn",
+                    format!("{short} synced with warnings: {summary}"),
+                );
+                self.set_recovery_banner(
+                    ui,
+                    RecoveryKind::Generic,
+                    format!("{short} partial sync: {summary}"),
+                    None,
+                    true,
+                );
+            }
+            _ => {
+                self.set_cloud_sync_state(ui, "ok", "");
+                self.set_banner_status(
+                    ui,
+                    "ok",
+                    format!("{short} cloud state & live Spot pricing synced."),
+                );
+                let state = ui.global::<AppState>();
+                let kind = state.get_error_hint_kind();
+                let sev = state.get_error_hint_severity();
+                if kind == "auth" || sev == "warn" {
+                    self.clear_error_hint(ui);
+                }
+            }
         }
     }
 
@@ -16704,6 +16941,81 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn non_stockout_errors_clear_stale_spot_stockout_immediately() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            let gen = ctrl.provider_generation;
+
+            // 1. Trigger SpotStockout via ActionFinished
+            let action_id = ctrl.begin_action();
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: false,
+                    message: "Create GCP VM failed".into(),
+                    error_hint: Some("Spot capacity exhausted.".into()),
+                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec!["asia-southeast1-a".into()],
+                    }),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_error_hint_kind().as_str(), "stockout");
+            assert!(!state.get_error_hint_ondemand_label().is_empty());
+
+            // 2. Trigger QuotaError while on SafetyTab (tab 3) -> must clear stale stockout immediately
+            state.set_active_tab(3);
+            ctrl.tx
+                .send(BackendEvent::QuotaError {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    error: "quota API unavailable".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_ne!(state.get_error_hint_kind().as_str(), "stockout");
+            assert_eq!(state.get_error_hint_kind().as_str(), "generic");
+            assert!(state.get_error_hint_ondemand_label().is_empty());
+            assert!(!state.get_error_hint().is_empty());
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_banner_level().as_str(), "error");
+
+            // 3. Re-arm stockout and verify StatusError clears it even without a specific hint
+            let action_id2 = ctrl.begin_action();
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id: action_id2,
+                    ok: false,
+                    cancelled: false,
+                    message: "Create GCP VM failed".into(),
+                    error_hint: Some("Spot capacity exhausted.".into()),
+                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec![],
+                    }),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_kind().as_str(), "stockout");
+
+            ctrl.tx
+                .send(BackendEvent::StatusError {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    target_generation: ctrl.target_generation,
+                    error: "transient network reset".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_kind().as_str(), "none");
+            assert!(state.get_error_hint_ondemand_label().is_empty());
+        });
+    }
+
+    #[test]
     fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -17412,7 +17724,7 @@ exit /b 0\r\n",
             assert!(state.get_error_hint().is_empty());
             assert_ne!(
                 state.get_error_hint_primary_action().as_str(),
-                "launch-on-demand"
+                "launch_on_demand"
             );
             let ok_cmds = fake.wait_for_invocations(5, Duration::from_secs(10));
             assert!(
@@ -17442,7 +17754,7 @@ exit /b 0\r\n",
             assert_eq!(state.get_error_hint().as_str(), "Check GCP credentials");
             assert_ne!(
                 state.get_error_hint_primary_action().as_str(),
-                "launch-on-demand"
+                "launch_on_demand"
             );
             let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
@@ -17469,7 +17781,7 @@ exit /b 0\r\n",
             assert!(!state.get_banner_ok());
             assert_eq!(
                 state.get_error_hint_primary_action().as_str(),
-                "launch-on-demand"
+                "launch_on_demand"
             );
             assert!(!state.get_error_hint().is_empty());
             assert!(!state.get_error_hint_primary_label().is_empty());
@@ -17498,11 +17810,172 @@ exit /b 0\r\n",
             assert!(state.get_error_hint().is_empty());
             assert_ne!(
                 state.get_error_hint_primary_action().as_str(),
-                "launch-on-demand"
+                "launch_on_demand"
             );
             let _ = fake.wait_for_invocations(3, Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
             ctrl.poll_events(&ui);
+        });
+    }
+
+    #[test]
+    fn non_bootstrap_errors_never_use_bootstrap_kind_and_winget_populates_global_banner() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            state.set_vm_running(true);
+            state.set_active_tab(5); // ConfigTab
+
+            // Failed winget install via ActionFinished
+            let action_id = ctrl.begin_action();
+            ctrl.dep_installing = true;
+            ctrl.tx
+                .send(BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: false,
+                    message: "winget install for Moonlight failed: exit 1".into(),
+                    error_hint: Some(
+                        "Try running `winget install -e --id MoonlightGameStreamingProject.Moonlight` in Windows Terminal."
+                            .into(),
+                    ),
+                    error_recovery: None,
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_error_hint_kind().as_str(), "generic");
+            assert!(state.get_error_hint().as_str().contains("winget install"));
+
+            // AwsSpendError while on SpendingTab with vm_running=true
+            state.set_active_tab(4);
+            ctrl.tx
+                .send(BackendEvent::AwsSpendError("Cost Explorer denied".into()))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_ne!(state.get_error_hint_kind().as_str(), "bootstrap");
+            assert!(!state.get_error_hint().is_empty());
+
+            // Actual bootstrap failure sets "bootstrap"
+            ctrl.tx
+                .send(BackendEvent::BootstrapError(
+                    "serial console unreachable".into(),
+                ))
+                .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_kind().as_str(), "bootstrap");
+        });
+    }
+
+    #[test]
+    fn gcp_discovered_failed_oauth2_sets_error_banner_auth_kind_and_sync_state() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            let gen = ctrl.provider_generation;
+            state.set_active_tab(4); // SpendingTab
+
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered {
+                    generation: gen,
+                    discovery: GcpDiscovery {
+                        sync_status: "failed".into(),
+                        fatal_error: "oauth2: token expired".into(),
+                        warnings: vec!["oauth2: token expired".into()],
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_cloud_sync_state().as_str(), "error");
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_banner_level().as_str(), "error");
+            assert_eq!(state.get_error_hint_kind().as_str(), "auth");
+            assert_eq!(state.get_error_hint_severity().as_str(), "error");
+            assert!(state
+                .get_cloud_sync_error()
+                .as_str()
+                .contains("authentication failed"));
+        });
+    }
+
+    #[test]
+    fn partial_discovery_preserves_vms_and_disks_with_amber_warning_state() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+            let state = ui.global::<AppState>();
+            let gen = ctrl.provider_generation;
+
+            ctrl.status_synced = true;
+            ctrl.tx
+                .send(BackendEvent::GcpDiscovered {
+                    generation: gen,
+                    discovery: GcpDiscovery {
+                        sync_status: "partial".into(),
+                        instances: vec![CloudVmInfo {
+                            name: "cloudrig-box".into(),
+                            zone: "asia-southeast1-a".into(),
+                            status: "RUNNING".into(),
+                            machine_type: "g2-standard-4".into(),
+                            gpu_type: "nvidia-l4".into(),
+                            spot: true,
+                            ..Default::default()
+                        }],
+                        disks: vec![crate::state::GcpDiskInfo {
+                            name: "cloudrig-games".into(),
+                            zone: "asia-southeast1-a".into(),
+                            size_gb: "100".into(),
+                            r#type: "pd-balanced".into(),
+                            status: "READY".into(),
+                            in_use: true,
+                        }],
+                        warnings: vec!["live pricing: Cloud Billing API 403".into()],
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_cloud_sync_state().as_str(), "partial");
+            assert_eq!(state.get_banner_level().as_str(), "warn");
+            assert!(!state.get_banner_ok());
+            assert_eq!(state.get_error_hint_kind().as_str(), "generic");
+            assert_eq!(state.get_error_hint_severity().as_str(), "warn");
+            assert!(state
+                .get_error_hint()
+                .as_str()
+                .contains("Cloud Billing API 403"));
+            assert_eq!(state.get_active_vms().row_count(), 1);
+            assert_eq!(state.get_disk_rows().row_count(), 1);
+
+            // Switch to AWS and verify partial AWS discovery preserves disks and sets warn banner
+            assert!(ctrl.switch_provider_state(Provider::Aws));
+            let aws_gen = ctrl.provider_generation;
+            ctrl.status_synced = true;
+            ctrl.tx
+                .send(BackendEvent::AwsDiscovered {
+                    generation: aws_gen,
+                    discovery: AwsDiscovery {
+                        sync_status: "partial".into(),
+                        disks: vec![crate::state::AwsDiskInfo {
+                            name: "vol-123".into(),
+                            zone: String::new(),
+                            size_gb: "100".into(),
+                            r#type: "gp3".into(),
+                            status: "in-use".into(),
+                        }],
+                        warnings: vec!["instances: AccessDenied".into()],
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_cloud_sync_state().as_str(), "partial");
+            assert_eq!(state.get_banner_level().as_str(), "warn");
+            assert_eq!(state.get_disk_rows().row_count(), 1);
+            assert!(state.get_error_hint().as_str().contains("AccessDenied"));
         });
     }
 
@@ -17534,6 +18007,7 @@ exit /b 0\r\n",
                 state.get_error_hint_primary_action().as_str(),
                 "launch_on_demand"
             );
+            assert_eq!(state.get_error_hint_kind().as_str(), "stockout");
             assert!(state
                 .get_error_hint_primary_label()
                 .as_str()

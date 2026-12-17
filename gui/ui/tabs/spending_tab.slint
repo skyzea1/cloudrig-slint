@@ -105,11 +105,27 @@ export component SpendingTab inherits VerticalLayout {
                     level: 3;
                 }
                 StatusPill {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.active-vm-count} Running";
-                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
-                        : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
-                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
-                        : (AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input);
+                    text: AppState.cloud-sync-state == "syncing"
+                        ? "Syncing..."
+                        : AppState.cloud-sync-state == "error"
+                            ? "● Sync Failed"
+                            : AppState.cloud-sync-state == "partial"
+                                ? "● Partial Sync"
+                                : "\{AppState.active-vm-count} Running";
+                    accent: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber
+                                : (AppState.active-vm-count > 0 ? Theme.accent-green : Theme.text-muted);
+                    bg: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky-soft
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red-soft
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber-soft
+                                : (AppState.active-vm-count > 0 ? Theme.accent-green-soft : Theme.bg-input);
                 }
             }
 
@@ -121,14 +137,80 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+        if AppState.cloud-sync-state == "syncing" : Text {
             text: "Syncing \{AppState.provider-short} cloud VMs...";
             color: Theme.accent-sky;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.active-vms.length == 0 : Text {
+        if AppState.cloud-sync-state == "error" : Rectangle {
+            vertical-stretch: 0;
+            background: Theme.bg-input;
+            border-color: Theme.accent-red;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? AppState.cloud-sync-error
+                        : "Could not load \{AppState.provider-short} VMs. Your running instances are not hidden or deleted.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "partial" : Rectangle {
+            vertical-stretch: 0;
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? "Partial sync: \{AppState.cloud-sync-error}"
+                        : "Some \{AppState.provider-short} cloud data could not be refreshed. Showing available resources.";
+                    color: #FDE68A;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.active-vms.length == 0 : Text {
             text: "No cloud VMs found in your \{AppState.provider-short} account. Create a VM from Home or click Sync Cloud in the top bar.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
@@ -362,7 +444,14 @@ export component SpendingTab inherits VerticalLayout {
             }
         }
 
-        if AppState.disk-rows.length == 0 : Text {
+        if AppState.cloud-sync-state == "error" && AppState.disk-rows.length == 0 : Text {
+            text: "Pricing and disk inventory paused until cloud sync succeeds.";
+            color: Theme.accent-red;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.disk-rows.length == 0 : Text {
             text: AppState.provider-index == 0 ? "No GCP disks discovered yet." : "No AWS EBS volumes discovered yet.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;

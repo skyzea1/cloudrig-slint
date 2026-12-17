@@ -467,7 +467,7 @@ export component AppWindow inherits Window {
                 background: Theme.bg-card;
                 accessible-role: region;
                 accessible-label: "Application status";
-                accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                accessible-live-region: (AppState.banner-ok && AppState.banner-level == "ok") ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
 
                 HorizontalLayout {
                     padding-left: Theme.space-lg;
@@ -482,17 +482,21 @@ export component AppWindow inherits Window {
                         border-radius: 4px;
                         background: (AppState.vm-action-busy || AppState.cloud-sync-busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend || AppState.testing-latency || AppState.checking-backend)
                             ? Theme.accent-sky
-                            : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
+                            : (AppState.banner-level == "warn"
+                                ? Theme.accent-amber
+                                : ((AppState.banner-ok && AppState.banner-level == "ok") ? Theme.accent-green : Theme.accent-red));
                     }
 
                     Text {
                         text: AppState.banner-text;
-                        color: AppState.banner-ok ? Theme.text-secondary : Theme.accent-red;
+                        color: AppState.banner-level == "warn"
+                            ? Theme.accent-amber
+                            : ((AppState.banner-ok && AppState.banner-level == "ok") ? Theme.text-secondary : Theme.accent-red);
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
-                        accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                        accessible-live-region: (AppState.banner-ok && AppState.banner-level == "ok") ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
                     }
 
                     if !AppState.backend-ok && AppState.backend-check-done : VerticalLayout {
@@ -554,9 +558,9 @@ export component AppWindow inherits Window {
                     action-ghost: true;
                     actions-enabled: !AppState.vm-action-busy && AppState.backend-ok;
                     show-alert-icon: true;
-                    accent: Theme.accent-red;
-                    text-color: #FFDAD6;
-                    bg: Theme.accent-red-soft;
+                    accent: AppState.error-hint-severity == "warn" ? Theme.accent-amber : Theme.accent-red;
+                    text-color: AppState.error-hint-severity == "warn" ? Theme.accent-amber : #FFDAD6;
+                    bg: AppState.error-hint-severity == "warn" ? Theme.accent-amber-soft : Theme.accent-red-soft;
                     secondary-action-clicked => {
                         AppLogic.invoke-error-recovery(AppState.error-hint-secondary-action);
                     }

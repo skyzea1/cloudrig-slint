@@ -73,6 +73,8 @@ type FirewallInfo struct {
 // DiscoveryResult holds live account metadata for GUI dropdown selectors.
 type DiscoveryResult struct {
 	Provider    string          `json:"provider"`
+	SyncStatus  string          `json:"sync_status"` // "ok" | "partial" | "failed"
+	FatalError  string          `json:"fatal_error,omitempty"`
 	Projects    []string        `json:"projects"`
 	Zones       []string        `json:"zones"`
 	Presets     []MachinePreset `json:"presets"`
@@ -145,6 +147,8 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 	if tokErr != nil {
 		fxWG.Wait()
 		res.USDToMYR = fxRate
+		res.SyncStatus = "failed"
+		res.FatalError = tokErr.Error()
 		res.Warnings = append(res.Warnings, tokErr.Error())
 		res.Projects = sortedKeys(projSet)
 		res.Zones = sortedKeys(zoneSet)
@@ -435,12 +439,29 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		}
 		if disksErr == nil {
 			res.Disks = disks
+		} else {
+			res.Warnings = append(res.Warnings, "disks: "+disksErr.Error())
 		}
 		if snapsErr == nil {
 			res.Snapshots = snaps
+		} else {
+			res.Warnings = append(res.Warnings, "snapshots: "+snapsErr.Error())
 		}
 		res.Firewalls = firewalls
 		res.Schedules = schedules
+
+		if vmsErr != nil && disksErr != nil && len(res.Presets) == 0 {
+			res.SyncStatus = "failed"
+			res.FatalError = vmsErr.Error()
+		} else if vmsErr != nil || disksErr != nil || snapsErr != nil || billingErr != nil || len(res.Warnings) > 0 {
+			res.SyncStatus = "partial"
+		} else {
+			res.SyncStatus = "ok"
+		}
+	} else {
+		res.SyncStatus = "failed"
+		res.FatalError = "no GCP project configured or discovered"
+		res.Warnings = append(res.Warnings, res.FatalError)
 	}
 
 	if configuredProj != "" {

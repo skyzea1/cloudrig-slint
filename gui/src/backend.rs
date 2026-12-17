@@ -2059,6 +2059,31 @@ pub fn classify_error_hint_for_action(
             Some(ErrorRecovery::BootTimeout),
         );
     }
+    if lower.contains("oauth2")
+        || lower.contains("invalid_grant")
+        || lower.contains("token expired")
+        || lower.contains("expiredtoken")
+        || lower.contains("expired token")
+        || lower.contains("unauthenticated")
+        || lower.contains("no credentials")
+        || lower.contains("unable to locate credentials")
+        || lower.contains("invalidclienttokenid")
+        || lower.contains("signaturedoesnotmatch")
+        || (lower.contains("credentials")
+            && (lower.contains("expired")
+                || lower.contains("missing")
+                || lower.contains("invalid")
+                || lower.contains("parse")
+                || lower.contains("read")))
+    {
+        return (
+            Some(
+                "Cloud credentials expired or missing. Re-authenticate in Setup, then retry cloud sync."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("accessdenied") || lower.contains("unauthorized") || lower.contains("403") {
         return (
             Some(
@@ -2071,8 +2096,53 @@ pub fn classify_error_hint_for_action(
     (None, None)
 }
 
-#[cfg(test)]
-fn translate_error_hint(raw: &str) -> Option<String> {
+pub fn classify_error_kind(raw: &str) -> &'static str {
+    let lower = raw.to_lowercase();
+    if lower.contains("zone_resource_pool_exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("stockout")
+        || lower.contains("insufficientinstancecapacity")
+        || lower.contains("insufficient instance capacity")
+        || lower.contains("insufficientcapacity")
+        || lower.contains("spotmaxpricetoolow")
+        || lower.contains("spot capacity exhausted")
+    {
+        return "stockout";
+    }
+    if lower.contains("not listening on port 47989")
+        || lower.contains("not online yet")
+        || lower.contains("bootstrap")
+        || lower.contains("timed out after")
+        || lower.contains("last completed stage")
+    {
+        return "bootstrap";
+    }
+    if lower.contains("oauth2")
+        || lower.contains("invalid_grant")
+        || lower.contains("token expired")
+        || lower.contains("expiredtoken")
+        || lower.contains("expired token")
+        || lower.contains("unauthenticated")
+        || lower.contains("no credentials")
+        || lower.contains("unable to locate credentials")
+        || lower.contains("invalidclienttokenid")
+        || lower.contains("signaturedoesnotmatch")
+        || lower.contains("accessdenied")
+        || lower.contains("unauthorized")
+        || lower.contains("403")
+        || (lower.contains("credentials")
+            && (lower.contains("expired")
+                || lower.contains("missing")
+                || lower.contains("invalid")
+                || lower.contains("parse")
+                || lower.contains("read")))
+    {
+        return "auth";
+    }
+    "generic"
+}
+
+pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
 

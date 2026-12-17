@@ -613,11 +613,27 @@ export component SafetyTab inherits VerticalLayout {
                     level: 3;
                 }
                 StatusPill {
-                    text: (!AppState.cloud-synced || AppState.cloud-syncing) ? "Syncing..." : "\{AppState.resource-inventory.length} Items";
-                    accent: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky
-                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
-                    bg: (!AppState.cloud-synced || AppState.cloud-syncing) ? Theme.accent-sky-soft
-                        : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
+                    text: AppState.cloud-sync-state == "syncing"
+                        ? "Syncing..."
+                        : AppState.cloud-sync-state == "error"
+                            ? "● Sync Failed"
+                            : AppState.cloud-sync-state == "partial"
+                                ? "● Partial Sync"
+                                : "\{AppState.resource-inventory.length} Items";
+                    accent: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber
+                                : (AppState.resource-inventory.length > 0 ? Theme.accent-sky : Theme.text-muted);
+                    bg: AppState.cloud-sync-state == "syncing"
+                        ? Theme.accent-sky-soft
+                        : AppState.cloud-sync-state == "error"
+                            ? Theme.accent-red-soft
+                            : AppState.cloud-sync-state == "partial"
+                                ? Theme.accent-amber-soft
+                                : (AppState.resource-inventory.length > 0 ? Theme.accent-sky-soft : Theme.bg-input);
                 }
             }
 
@@ -629,14 +645,80 @@ export component SafetyTab inherits VerticalLayout {
             }
         }
 
-        if !AppState.cloud-synced || AppState.cloud-syncing : Text {
+        if AppState.cloud-sync-state == "syncing" : Text {
             text: "Syncing \{AppState.provider-short} disks, snapshots, firewalls, and schedules...";
             color: Theme.accent-sky;
             font-size: Theme.font-sm;
             wrap: word-wrap;
         }
 
-        if AppState.cloud-synced && !AppState.cloud-syncing && AppState.resource-inventory.length == 0 : Text {
+        if AppState.cloud-sync-state == "error" : Rectangle {
+            vertical-stretch: 0;
+            background: Theme.bg-input;
+            border-color: Theme.accent-red;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? AppState.cloud-sync-error
+                        : "Could not load \{AppState.provider-short} cloud resources. Existing disks, snapshots, firewalls, or schedules may still exist.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "partial" : Rectangle {
+            vertical-stretch: 0;
+            background: Theme.accent-amber-soft;
+            border-color: Theme.accent-amber;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                Text {
+                    text: AppState.cloud-sync-error != ""
+                        ? "Partial sync: \{AppState.cloud-sync-error}"
+                        : "Some \{AppState.provider-short} resource inventory queries failed. Showing available items.";
+                    color: #FDE68A;
+                    font-size: Theme.font-sm;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                ActionButton {
+                    text: "Retry Sync";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.sync-cloud(); }
+                }
+            }
+        }
+
+        if AppState.cloud-sync-state == "ok" && AppState.resource-inventory.length == 0 : Text {
             text: "No remaining disks, snapshots, custom firewall rules, or schedules detected.";
             color: Theme.text-muted;
             font-size: Theme.font-sm;
