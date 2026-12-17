@@ -2817,6 +2817,7 @@ func TestMutatorsFailImmediatelyOn404(t *testing.T) {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"name":   "box-games",
 					"sizeGb": "100",
+					"status": "READY",
 				})
 				return
 			}
@@ -5217,4 +5218,399 @@ func TestBootstrapDownloadsPinnedAndVerified(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestEnsureGamesDiskPreFlightGuards(t *testing.T) {
+	t.Run("rejects non-READY disk status", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			status     string
+			wantStatus string
+		}{
+			{name: "creating", status: "CREATING", wantStatus: "CREATING"},
+			{name: "restoring", status: "RESTORING", wantStatus: "RESTORING"},
+			{name: "empty", status: "", wantStatus: "UNKNOWN"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var postCalled bool
+				c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost {
+						postCalled = true
+					}
+					if r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/rig-1-games" {
+						writeJSON(w, http.StatusOK, map[string]any{
+							"sizeGb": "200",
+							"status": tc.status,
+						})
+						return
+					}
+					http.Error(w, "unexpected request", http.StatusNotFound)
+				})
+				c.Zone = "us-central1-a"
+
+				_, err := c.EnsureGamesDisk(context.Background(), "rig-1", 200, "pd-balanced", "linux")
+				if err == nil {
+					t.Fatalf("expected error for status %q, got nil", tc.status)
+				}
+				if postCalled {
+					t.Fatalf("expected fail-fast without POST when status is %q", tc.status)
+				}
+				for _, want := range []string{"rig-1-games", "us-central1-a", tc.wantStatus} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q missing expected %q", err.Error(), want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("rejects already-attached disk and lists short instance names", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				postCalled = true
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/rig-1-games" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"sizeGb": "200",
+					"status": "READY",
+					"users": []string{
+						"https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/instances/other-vm",
+						"zones/us-central1-a/instances/backup-vm",
+					},
+				})
+				return
+			}
+			http.Error(w, "unexpected request", http.StatusNotFound)
+		})
+		c.Zone = "us-central1-a"
+
+		_, err := c.EnsureGamesDisk(context.Background(), "rig-1", 200, "pd-balanced", "linux")
+		if err == nil {
+			t.Fatalf("expected error for attached disk, got nil")
+		}
+		if postCalled {
+			t.Fatalf("expected fail-fast without POST when disk is attached")
+		}
+		for _, want := range []string{"rig-1-games", "us-central1-a", "other-vm", "backup-vm"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "https://www.googleapis.com") {
+			t.Fatalf("expected short instance names in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("rejects disk shrink request with grow-only error", func(t *testing.T) {
+		var postCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				postCalled = true
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/rig-1-games" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"sizeGb": "250",
+					"status": "READY",
+				})
+				return
+			}
+			http.Error(w, "unexpected request", http.StatusNotFound)
+		})
+		c.Zone = "us-central1-a"
+
+		_, err := c.EnsureGamesDisk(context.Background(), "rig-1", 100, "pd-balanced", "linux")
+		if err == nil {
+			t.Fatalf("expected grow-only error for shrink request, got nil")
+		}
+		if postCalled {
+			t.Fatalf("expected fail-fast without POST on shrink request")
+		}
+		for _, want := range []string{"rig-1-games", "us-central1-a", "250", "100"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected %q", err.Error(), want)
+			}
+		}
+	})
+}
+
+func TestCreateInstanceRollbackOnCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu          sync.Mutex
+		createdDisk bool
+		deletedDisk bool
+	)
+	c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/disks":
+			writeJSON(w, http.StatusOK, map[string]any{"items": map[string]any{}})
+		case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+			writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{{"name": "us-central1-a", "status": "UP"}}})
+		case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
+			mu.Lock()
+			createdDisk = true
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
+		case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/instances":
+			// Simulate caller canceling context right as VM creation runs.
+			cancel()
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-inst-create", "status": "RUNNING"})
+		case r.Method == http.MethodDelete && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+			mu.Lock()
+			deletedDisk = true
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-delete", "status": "DONE"})
+		case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+			writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+		default:
+			http.Error(w, "unexpected request: "+r.Method+" "+p, http.StatusNotFound)
+		}
+	})
+	c.Region = "us-central1"
+	c.Zone = "us-central1-a"
+
+	env := &config.Env{
+		Values: map[string]string{
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_MACHINE_TYPE":  "g2-standard-4",
+			"GCP_DISK_GB":       "60",
+			"GCP_GAMES_DISK_GB": "100",
+			"GCP_DISK_TYPE":     "pd-balanced",
+			"GCP_NETWORK_TIER":  "STANDARD",
+			"GCP_SPOT":          "1",
+		},
+	}
+
+	err := c.CreateInstanceWithOptions(ctx, env, CreateOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !createdDisk {
+		t.Fatalf("expected newly created games disk before cancellation")
+	}
+	if !deletedDisk {
+		t.Fatalf("expected detached rollback DeleteDisk to run even after caller context canceled")
+	}
+}
+
+func TestCreateInstanceRollbackFailureReporting(t *testing.T) {
+	t.Run("warns via OnWarn on zone fallback after stockout", func(t *testing.T) {
+		var (
+			mu           sync.Mutex
+			deleteCalled bool
+		)
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/disks":
+				writeJSON(w, http.StatusOK, map[string]any{"items": map[string]any{}})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{
+						{"name": "us-central1-a", "status": "UP"},
+						{"name": "us-central1-b", "status": "UP"},
+					},
+				})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/machineTypes":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/us-central1-a": map[string]any{"machineTypes": []map[string]any{{"name": "g2-standard-4"}}},
+						"zones/us-central1-b": map[string]any{"machineTypes": []map[string]any{{"name": "g2-standard-4"}}},
+					},
+				})
+			case r.Method == http.MethodGet && strings.Contains(p, "/disks/cloudrig-box-games"):
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/disks"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
+			case r.Method == http.MethodDelete && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				mu.Lock()
+				deleteCalled = true
+				mu.Unlock()
+				http.Error(w, "disk busy during rollback", http.StatusConflict)
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/instances":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-stockout-a", "status": "RUNNING"})
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-b/instances":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-ok-b", "status": "DONE"})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/operations/op-stockout-a":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "op-stockout-a",
+					"status": "DONE",
+					"error": map[string]any{
+						"errors": []map[string]string{{
+							"code":    "ZONE_RESOURCE_POOL_EXHAUSTED",
+							"message": "out of stock",
+						}},
+					},
+				})
+			case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected request: "+r.Method+" "+p, http.StatusNotFound)
+			}
+		})
+		c.Region = "us-central1"
+		c.Zone = ""
+
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_INSTANCE_NAME": "cloudrig-box",
+				"GCP_MACHINE_TYPE":  "g2-standard-4",
+				"GCP_DISK_GB":       "60",
+				"GCP_GAMES_DISK_GB": "100",
+				"GCP_DISK_TYPE":     "pd-balanced",
+				"GCP_NETWORK_TIER":  "STANDARD",
+				"GCP_SPOT":          "1",
+			},
+		}
+
+		var warnings []string
+		err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{
+			OnWarn: func(msg string) { warnings = append(warnings, msg) },
+		})
+		if err != nil {
+			t.Fatalf("expected fallback zone to succeed, got %v", err)
+		}
+		if c.Zone != "us-central1-b" {
+			t.Fatalf("expected winning zone us-central1-b, got %q", c.Zone)
+		}
+		mu.Lock()
+		gotDelete := deleteCalled
+		mu.Unlock()
+		if !gotDelete {
+			t.Fatalf("expected DeleteDisk rollback call in us-central1-a")
+		}
+		if len(warnings) == 0 {
+			t.Fatalf("expected rollback failure warning via OnWarn, got none")
+		}
+		joinedWarn := strings.Join(warnings, "\n")
+		for _, want := range []string{"cloudrig-box-games", "us-central1-a", "disk busy during rollback"} {
+			if !strings.Contains(joinedWarn, want) {
+				t.Fatalf("OnWarn %q missing expected %q", joinedWarn, want)
+			}
+		}
+	})
+
+	t.Run("joins rollback error with terminal build error", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/disks":
+				writeJSON(w, http.StatusOK, map[string]any{"items": map[string]any{}})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+				writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{{"name": "us-central1-a", "status": "UP"}}})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/instances":
+				http.Error(w, "quota exceeded", http.StatusForbidden)
+			case r.Method == http.MethodDelete && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				http.Error(w, "delete permission denied", http.StatusForbidden)
+			case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected request: "+r.Method+" "+p, http.StatusNotFound)
+			}
+		})
+		c.Region = "us-central1"
+		c.Zone = "us-central1-a"
+
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_INSTANCE_NAME": "cloudrig-box",
+				"GCP_MACHINE_TYPE":  "g2-standard-4",
+				"GCP_DISK_GB":       "60",
+				"GCP_GAMES_DISK_GB": "100",
+				"GCP_DISK_TYPE":     "pd-balanced",
+				"GCP_NETWORK_TIER":  "STANDARD",
+				"GCP_SPOT":          "1",
+			},
+		}
+
+		err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		for _, want := range []string{"quota exceeded", "cloudrig-box-games", "us-central1-a", "delete permission denied"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("returned error %q missing expected %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("joins rollback error on terminal all-zones-exhausted stockout", func(t *testing.T) {
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/disks":
+				writeJSON(w, http.StatusOK, map[string]any{"items": map[string]any{}})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+				writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{{"name": "us-central1-a", "status": "UP"}}})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/machineTypes":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/us-central1-a": map[string]any{"machineTypes": []map[string]any{{"name": "g2-standard-4"}}},
+					},
+				})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/disks":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk-create", "status": "DONE"})
+			case r.Method == http.MethodPost && p == "/projects/test-proj/zones/us-central1-a/instances":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-stockout-a", "status": "RUNNING"})
+			case r.Method == http.MethodDelete && p == "/projects/test-proj/zones/us-central1-a/disks/cloudrig-box-games":
+				http.Error(w, "disk cleanup failed", http.StatusInternalServerError)
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones/us-central1-a/operations/op-stockout-a":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "op-stockout-a",
+					"status": "DONE",
+					"error": map[string]any{
+						"errors": []map[string]string{{
+							"code":    "ZONE_RESOURCE_POOL_EXHAUSTED",
+							"message": "out of stock",
+						}},
+					},
+				})
+			case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected request: "+r.Method+" "+p, http.StatusNotFound)
+			}
+		})
+		c.Region = "us-central1"
+		c.Zone = "us-central1-a"
+
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_INSTANCE_NAME": "cloudrig-box",
+				"GCP_MACHINE_TYPE":  "g2-standard-4",
+				"GCP_DISK_GB":       "60",
+				"GCP_GAMES_DISK_GB": "100",
+				"GCP_DISK_TYPE":     "pd-balanced",
+				"GCP_NETWORK_TIER":  "STANDARD",
+				"GCP_SPOT":          "1",
+			},
+		}
+
+		err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{})
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if !IsStockoutError(err) {
+			t.Fatalf("expected stockout error to remain detectable, got %v", err)
+		}
+		for _, want := range []string{"cloudrig-box-games", "us-central1-a", "disk cleanup failed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("returned error %q missing expected %q", err.Error(), want)
+			}
+		}
+	})
 }

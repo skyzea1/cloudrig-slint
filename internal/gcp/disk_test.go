@@ -14,8 +14,8 @@ func TestEnsureGamesDiskOSLabelGuard(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
 			switch {
 			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/rig-games"):
-				if got := req.URL.Query().Get("fields"); got != fieldsDiskSizeAndLabels {
-					t.Errorf("GET disk fields = %q, want %q", got, fieldsDiskSizeAndLabels)
+				if got := req.URL.Query().Get("fields"); got != fieldsDiskState {
+					t.Errorf("GET disk fields = %q, want %q", got, fieldsDiskState)
 				}
 				return jsonResponse(http.StatusNotFound, `{"error":{"code":404,"message":"not found"}}`), nil
 			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/zones/us-central1-a/disks"):
@@ -54,7 +54,7 @@ func TestEnsureGamesDiskOSLabelGuard(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
 			switch {
 			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/rig-games"):
-				return jsonResponse(http.StatusOK, `{"sizeGb":"100","labels":{"os-mode":"windows","managed-by":"cloudrig-slint"}}`), nil
+				return jsonResponse(http.StatusOK, `{"status":"READY","sizeGb":"100","labels":{"os-mode":"windows","managed-by":"cloudrig-slint"}}`), nil
 			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/disks/rig-games/resize"):
 				if err := json.NewDecoder(req.Body).Decode(&resizePayload); err != nil {
 					t.Fatalf("decode resize payload: %v", err)
@@ -84,7 +84,7 @@ func TestEnsureGamesDiskOSLabelGuard(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
 			switch {
 			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/rig-games"):
-				return jsonResponse(http.StatusOK, `{"sizeGb":"100","labels":{"os-mode":"linux"}}`), nil
+				return jsonResponse(http.StatusOK, `{"status":"READY","sizeGb":"100","labels":{"os-mode":"linux"}}`), nil
 			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/disks/rig-games/resize"):
 				resizeCalled = true
 				return jsonResponse(http.StatusOK, `{"name":"op-resize","status":"DONE"}`), nil
@@ -110,7 +110,7 @@ func TestEnsureGamesDiskOSLabelGuard(t *testing.T) {
 	t.Run("legacy_unlabeled_disk_is_allowed_to_attach", func(t *testing.T) {
 		c := newTestClient(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/rig-games") {
-				return jsonResponse(http.StatusOK, `{"sizeGb":"100"}`), nil
+				return jsonResponse(http.StatusOK, `{"status":"READY","sizeGb":"100"}`), nil
 			}
 			return jsonResponse(http.StatusInternalServerError, `{"error":{"code":500,"message":"unexpected request"}}`), nil
 		})
