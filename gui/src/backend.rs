@@ -1,10 +1,14 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, Provider};
+#[cfg(any(all(windows, has_bundled_backend), test))]
+use sha2::{Digest, Sha256};
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +17,10 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+#[cfg(windows)]
+const AWS_CONFIGURE_RAW_ARG: &str = r#"/K ""%CLOUDRIG_AWS_BIN%" configure""#;
 
 /// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -68,104 +76,235 @@ impl ActiveProcess {
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if let Ok(taskkill) = crate::sysbin::resolve_system_binary("taskkill.exe") {
+            let mut cmd = hidden_command(&taskkill);
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(kill_bin) = crate::sysbin::resolve_system_binary("kill") {
+            let _ = Command::new(&kill_bin)
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
-static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg_attr(not(any(all(windows, has_bundled_backend), test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendExtractStage {
+    EmptyPayload,
+    CreateDir,
+    WriteTemp,
+    Rename,
+}
+
+impl BackendExtractStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyPayload => "empty_payload",
+            Self::CreateDir => "create_dir",
+            Self::WriteTemp => "write_temp",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BackendExtractError {
+    pub stage: BackendExtractStage,
+    pub target_path: PathBuf,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for BackendExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stage={} path={} error={}",
+            self.stage.as_str(),
+            self.target_path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for BackendExtractError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+struct BackendResolution {
+    path: PathBuf,
+    source: BackendSource,
+    extract_error: Option<BackendExtractError>,
+}
+
+static BACKEND_RESOLUTION: Mutex<Option<(PathBuf, BackendSource)>> = Mutex::new(None);
 
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
+#[cfg(all(windows, has_bundled_backend))]
+static EMBEDDED_BACKEND_SHA256: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
 fn hidden_command(program: &Path) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    cmd.env("CLOUDRIG_ENV", crate::updater::env_file_path());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
 #[cfg(any(all(windows, has_bundled_backend), test))]
-fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn embedded_backend_sha256() -> [u8; 32] {
+    *EMBEDDED_BACKEND_SHA256.get_or_init(|| sha256_bytes(EMBEDDED_BACKEND))
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn file_matches_sha256(path: &Path, expected_len: u64, expected_digest: &[u8; 32]) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() == expected_len => m,
+        _ => return false,
+    };
+    let _ = meta;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().as_slice() == expected_digest.as_slice()
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn extract_backend_to_dir_with_digest(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+    expected_digest: [u8; 32],
+) -> Result<PathBuf, BackendExtractError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    if bytes.is_empty() {
-        return None;
-    }
-    std::fs::create_dir_all(dir).ok()?;
-
     let target_name = format!("cloudrig-{version}.exe");
     let target = dir.join(&target_name);
+
+    if bytes.is_empty() {
+        return Err(BackendExtractError {
+            stage: BackendExtractStage::EmptyPayload,
+            target_path: target,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded backend payload is empty",
+            ),
+        });
+    }
+
+    std::fs::create_dir_all(dir).map_err(|source| BackendExtractError {
+        stage: BackendExtractStage::CreateDir,
+        target_path: dir.to_path_buf(),
+        source,
+    })?;
+
     let expected_len = bytes.len() as u64;
 
-    let is_size_matched = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.len() == expected_len)
-            .unwrap_or(false)
-    };
-
-    if !is_size_matched(&target) {
+    if !file_matches_sha256(&target, expected_len, &expected_digest) {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(
             ".cloudrig-{version}.exe.tmp.{}.{seq}",
             std::process::id()
         ));
 
-        let write_ok = std::fs::File::create(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(bytes)?;
-                f.flush()
-            })
-            .is_ok();
-        if !write_ok {
+        let write_res = std::fs::File::create(&tmp_path).and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.flush()
+        });
+        if let Err(source) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            return None;
+            return Err(BackendExtractError {
+                stage: BackendExtractStage::WriteTemp,
+                target_path: tmp_path,
+                source,
+            });
         }
 
-        if std::fs::rename(&tmp_path, &target).is_err() {
+        if let Err(replace_err) = crate::updater::replace_file_atomic(&tmp_path, &target) {
             let _ = std::fs::remove_file(&tmp_path);
             // Another GUI instance may have raced and extracted the exact same version.
-            if !is_size_matched(&target) {
-                return None;
+            if !file_matches_sha256(&target, expected_len, &expected_digest) {
+                return Err(BackendExtractError {
+                    stage: BackendExtractStage::Rename,
+                    target_path: target,
+                    source: std::io::Error::other(replace_err),
+                });
             }
         }
     }
 
     // Best-effort pruning of older versioned binaries; ignore locked-file errors on Windows.
+    let target_name_lower = target_name.to_ascii_lowercase();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             if let Some(name) = file_name.to_str() {
-                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("cloudrig-")
+                    && lower.ends_with(".exe")
+                    && lower != target_name_lower
+                {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
 
-    Some(target)
+    Ok(target)
+}
+
+#[cfg(test)]
+fn extract_backend_to_dir(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, BackendExtractError> {
+    let expected_digest = sha256_bytes(bytes);
+    extract_backend_to_dir_with_digest(dir, version, bytes, expected_digest)
 }
 
 #[cfg(all(windows, has_bundled_backend))]
-fn extract_embedded_backend() -> Option<PathBuf> {
+fn extract_embedded_backend() -> Result<PathBuf, BackendExtractError> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("CloudRig").join("bin");
-    extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
+    extract_backend_to_dir_with_digest(
+        &dir,
+        crate::APP_VERSION,
+        EMBEDDED_BACKEND,
+        embedded_backend_sha256(),
+    )
 }
 
 #[cfg(test)]
@@ -176,42 +315,110 @@ pub fn set_test_backend_override(path: Option<PathBuf>) {
     *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
 }
 
-fn resolve_backend_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "cloudrig.exe"
+fn backend_path_from_env_value(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = val?;
+    match raw.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
             } else {
-                "cloudrig"
-            });
-            if sibling.exists() {
-                return sibling;
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => {
+            if raw.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(raw))
             }
         }
     }
-    #[cfg(all(windows, has_bundled_backend))]
-    if let Some(extracted) = extract_embedded_backend() {
-        return extracted;
+}
+
+fn resolve_backend_with<F>(
+    env_override: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    extract_bundled: Option<F>,
+    bin_name: &str,
+) -> BackendResolution
+where
+    F: FnOnce() -> Result<PathBuf, BackendExtractError>,
+{
+    if let Some(override_path) = env_override {
+        return BackendResolution {
+            path: override_path,
+            source: BackendSource::EnvOverride,
+            extract_error: None,
+        };
     }
-    PathBuf::from(if cfg!(windows) {
+
+    if let Some(extract_fn) = extract_bundled {
+        return match extract_fn() {
+            Ok(extracted) => BackendResolution {
+                path: extracted,
+                source: BackendSource::Embedded,
+                extract_error: None,
+            },
+            Err(err) => BackendResolution {
+                path: err.target_path.clone(),
+                source: BackendSource::Embedded,
+                extract_error: Some(err),
+            },
+        };
+    }
+
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return BackendResolution {
+                path: sibling,
+                source: BackendSource::Sibling,
+                extract_error: None,
+            };
+        }
+    }
+
+    BackendResolution {
+        path: PathBuf::from(bin_name),
+        source: BackendSource::PathLookup,
+        extract_error: None,
+    }
+}
+
+fn resolve_backend_path() -> BackendResolution {
+    let env_override = backend_path_from_env_value(std::env::var_os("CLOUDRIG_BACKEND_PATH"));
+    let current_exe = std::env::current_exe().ok();
+    let exe_dir = current_exe.as_deref().and_then(Path::parent);
+    let bin_name = if cfg!(windows) {
         "cloudrig.exe"
     } else {
         "cloudrig"
-    })
-}
+    };
 
-pub fn find_backend() -> PathBuf {
-    #[cfg(test)]
-    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
-        return override_path;
+    #[cfg(all(windows, has_bundled_backend))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            Some(extract_embedded_backend),
+            bin_name,
+        )
     }
-    BACKEND_PATH.get_or_init(resolve_backend_path).clone()
+
+    #[cfg(not(all(windows, has_bundled_backend)))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            bin_name,
+        )
+    }
 }
 
-#[allow(dead_code)]
-pub fn backend_is_available() -> bool {
-    let bin = find_backend();
-    hidden_command(&bin)
+fn probe_backend(bin: &Path) -> bool {
+    hidden_command(bin)
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -220,28 +427,107 @@ pub fn backend_is_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Clears any cached backend path so the next check or retry re-extracts and re-probes.
+pub fn reset_backend_cache() {
+    let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+fn cache_verified_backend(bin: PathBuf, source: BackendSource) {
+    #[cfg(test)]
+    let is_override = TEST_BACKEND_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    #[cfg(not(test))]
+    let is_override = false;
+
+    if !is_override {
+        let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((bin, source));
+    }
+}
+
+pub fn find_backend() -> PathBuf {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+        return override_path;
+    }
+    if let Some((cached, _)) = BACKEND_RESOLUTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return cached;
+    }
+    resolve_backend_path().path
+}
+
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        let bin = find_backend();
-        let bin_path = bin.display().to_string();
-        let available = hidden_command(&bin)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        #[cfg(test)]
+        if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+            let bin_path = override_path.display().to_string();
+            let available = probe_backend(&override_path);
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available,
+                bin_path,
+                source: BackendSource::EnvOverride,
+                extract_error: None,
+            });
+            return;
+        }
+
+        let (path, source, extract_error) = if let Some((cached_path, cached_source)) =
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            (cached_path, cached_source, None)
+        } else {
+            let res = resolve_backend_path();
+            (res.path, res.source, res.extract_error)
+        };
+
+        let bin_path = path.display().to_string();
+        if let Some(err) = extract_error {
+            reset_backend_cache();
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available: false,
+                bin_path,
+                source,
+                extract_error: Some(err.to_string()),
+            });
+            return;
+        }
+
+        let available = probe_backend(&path);
+        if available {
+            cache_verified_backend(path, source);
+        } else {
+            reset_backend_cache();
+        }
         let _ = tx.send(BackendEvent::BackendChecked {
             available,
             bin_path,
+            source,
+            extract_error: None,
         });
     });
+}
+
+/// Resets the cached backend path, re-resolves/re-extracts, and re-probes asynchronously.
+pub fn retry_backend_async(tx: Sender<BackendEvent>) {
+    reset_backend_cache();
+    check_backend_async(tx);
 }
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("clip");
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let clip_path = crate::sysbin::resolve_system_binary("clip.exe")
+            .map_err(|e| format!("failed to locate trusted clip.exe: {e}"))?;
+        let mut cmd = hidden_command(&clip_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -273,7 +559,10 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             ("xclip", &["-selection", "clipboard"][..]),
             ("pbcopy", &[][..]),
         ] {
-            if let Ok(mut child) = Command::new(bin)
+            let Ok(bin_path) = crate::sysbin::resolve_system_binary(bin) else {
+                continue;
+            };
+            if let Ok(mut child) = Command::new(&bin_path)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -388,7 +677,9 @@ pub fn open_url(url: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(valid_url).spawn();
+        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
+            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        }
     }
 }
 
@@ -499,9 +790,40 @@ fn parse_winget_progress(line: &str, current_pct: u8, tool_name: &str) -> Option
     None
 }
 
+fn build_winget_install_args(winget_id: &str, force_reinstall: bool) -> Vec<&str> {
+    let mut args: Vec<&str> = vec![
+        "install",
+        "-e",
+        "--id",
+        winget_id,
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+    ];
+    if force_reinstall {
+        args.push("--force");
+    }
+    args
+}
+
 pub fn run_winget_install(
     tx: Sender<BackendEvent>,
     action_id: u64,
+    winget_id: String,
+    tool_name: String,
+    force_reinstall: bool,
+) {
+    let args = build_winget_install_args(&winget_id, force_reinstall);
+    let mut cmd = Command::new("winget");
+    cmd.args(&args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    run_winget_install_with_command(tx, action_id, cmd, winget_id, tool_name, force_reinstall);
+}
+
+fn run_winget_install_with_command(
+    tx: Sender<BackendEvent>,
+    action_id: u64,
+    mut cmd: Command,
     winget_id: String,
     tool_name: String,
     force_reinstall: bool,
@@ -521,22 +843,6 @@ pub fn run_winget_install(
             stage: format!("{verb} {tool_name} via winget..."),
         });
 
-        let mut args: Vec<&str> = vec![
-            "install",
-            "-e",
-            "--id",
-            &winget_id,
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ];
-        if force_reinstall {
-            args.push("--force");
-        }
-
-        let mut cmd = Command::new("winget");
-        cmd.args(&args);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = match cmd.spawn() {
@@ -694,38 +1000,73 @@ pub fn run_winget_install(
     });
 }
 
+#[cfg(any(windows, test))]
+fn resolve_aws_cli_bin_from(
+    program_files: Option<OsString>,
+    program_files_x86: Option<OsString>,
+) -> PathBuf {
+    [program_files, program_files_x86]
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            PathBuf::from(p)
+                .join("Amazon")
+                .join("AWSCLIV2")
+                .join("aws.exe")
+        })
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("aws"))
+}
+
+#[cfg(windows)]
+fn build_aws_configure_command(cmd_path: &Path, aws_bin: &Path) -> Command {
+    let mut cmd = Command::new(cmd_path);
+    cmd.creation_flags(CREATE_NEW_CONSOLE)
+        .env("CLOUDRIG_AWS_BIN", aws_bin)
+        .raw_arg(AWS_CONFIGURE_RAW_ARG);
+    cmd
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         #[cfg(windows)]
         {
-            let aws_cmd = [
-                std::env::var("ProgramFiles").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-                std::env::var("ProgramFiles(x86)").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.exists())
-            .map(|p| format!("\"{}\" configure", p.display()))
-            .unwrap_or_else(|| "aws configure".to_string());
-
-            let _ = Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", &aws_cmd])
-                .spawn();
+            let aws_bin = resolve_aws_cli_bin_from(
+                std::env::var_os("ProgramFiles"),
+                std::env::var_os("ProgramFiles(x86)"),
+            );
+            let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Could not open terminal for `aws configure`: {e}"
+                    )));
+                    return;
+                }
+            };
+            let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+            match cmd.spawn() {
+                Ok(_) => {
+                    let _ = tx.send(BackendEvent::LogLine(
+                        "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Failed to launch terminal for `aws configure` ({}): {e}",
+                        aws_bin.display()
+                    )));
+                }
+            }
         }
-        let _ = tx.send(BackendEvent::LogLine(
-            "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                .to_string(),
-        ));
+        #[cfg(not(windows))]
+        {
+            let _ = tx.send(BackendEvent::LogLine(
+                "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            ));
+        }
     });
 }
 
@@ -834,7 +1175,6 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     (None, None)
 }
 
-#[allow(dead_code)]
 pub fn translate_error_hint(raw: &str) -> Option<String> {
     classify_error_hint(raw).0
 }
@@ -1067,7 +1407,7 @@ pub fn run_action(
     proc_handle
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_action_with_command(
     tx: Sender<BackendEvent>,
     action_id: u64,
@@ -1359,6 +1699,71 @@ enum JsonFetchErrorPolicy {
     Silent,
 }
 
+enum JsonFetchFailure {
+    Parse(serde_json::Error),
+    Command(String),
+}
+
+impl JsonFetchFailure {
+    fn format_typed(&self, parse_prefix: &str) -> String {
+        match self {
+            Self::Parse(e) => format!("{parse_prefix}: {e}"),
+            Self::Command(e) => clean_log_message(e),
+        }
+    }
+}
+
+impl JsonFetchErrorPolicy {
+    fn into_event(self, failure: JsonFetchFailure) -> Option<BackendEvent> {
+        match self {
+            Self::Error {
+                parse_prefix,
+                cmd_prefix,
+            } => {
+                let line = match failure {
+                    JsonFetchFailure::Parse(e) => format!("[ERROR] [BACKEND] {parse_prefix}: {e}"),
+                    JsonFetchFailure::Command(e) => format!("[ERROR] [BACKEND] {cmd_prefix}: {e}"),
+                };
+                Some(BackendEvent::LogLine(line))
+            }
+            Self::Status {
+                provider,
+                generation,
+            } => Some(BackendEvent::StatusError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse status JSON"),
+            }),
+            Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse GCP discovery JSON"),
+            }),
+            Self::AwsDiscover { generation } => Some(BackendEvent::AwsDiscoverError {
+                generation,
+                error: failure.format_typed("Could not parse AWS discovery JSON"),
+            }),
+            Self::Quota {
+                provider,
+                generation,
+            } => Some(BackendEvent::QuotaError {
+                provider,
+                generation,
+                error: failure.format_typed("Could not parse quota JSON"),
+            }),
+            Self::AwsSpend => Some(BackendEvent::AwsSpendError(
+                failure.format_typed("Could not parse AWS spend JSON"),
+            )),
+            Self::Bootstrap => Some(BackendEvent::BootstrapError(
+                failure.format_typed("Could not parse bootstrap status"),
+            )),
+            Self::Latency => Some(BackendEvent::LatencyError(
+                failure.format_typed("Could not parse latency JSON"),
+            )),
+            Self::Silent => None,
+        }
+    }
+}
+
 fn dispatch_json_result<T, F>(
     tx: &Sender<BackendEvent>,
     result: Result<String, String>,
@@ -1368,116 +1773,18 @@ fn dispatch_json_result<T, F>(
     T: serde::de::DeserializeOwned,
     F: FnOnce(T) -> BackendEvent,
 {
-    match result {
+    let failure = match result {
         Ok(raw) => match serde_json::from_str::<T>(&raw) {
             Ok(parsed) => {
                 let _ = tx.send(on_ok(parsed));
+                return;
             }
-            Err(e) => match error_policy {
-                JsonFetchErrorPolicy::Error { parse_prefix, .. } => {
-                    let _ = tx.send(BackendEvent::LogLine(format!(
-                        "[ERROR] [BACKEND] {parse_prefix}: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Status {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::StatusError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse status JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::GcpDiscoverError {
-                        generation,
-                        error: format!("Could not parse GCP discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                    let _ = tx.send(BackendEvent::AwsDiscoverError {
-                        generation,
-                        error: format!("Could not parse AWS discovery JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::Quota {
-                    provider,
-                    generation,
-                } => {
-                    let _ = tx.send(BackendEvent::QuotaError {
-                        provider,
-                        generation,
-                        error: format!("Could not parse quota JSON: {e}"),
-                    });
-                }
-                JsonFetchErrorPolicy::AwsSpend => {
-                    let _ = tx.send(BackendEvent::AwsSpendError(format!(
-                        "Could not parse AWS spend JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Bootstrap => {
-                    let _ = tx.send(BackendEvent::BootstrapError(format!(
-                        "Could not parse bootstrap status: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Latency => {
-                    let _ = tx.send(BackendEvent::LatencyError(format!(
-                        "Could not parse latency JSON: {e}"
-                    )));
-                }
-                JsonFetchErrorPolicy::Silent => {}
-            },
+            Err(e) => JsonFetchFailure::Parse(e),
         },
-        Err(e) => match error_policy {
-            JsonFetchErrorPolicy::Error { cmd_prefix, .. } => {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] [BACKEND] {cmd_prefix}: {e}"
-                )));
-            }
-            JsonFetchErrorPolicy::Status {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::StatusError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::GcpDiscover { generation } => {
-                let _ = tx.send(BackendEvent::GcpDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsDiscover { generation } => {
-                let _ = tx.send(BackendEvent::AwsDiscoverError {
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::Quota {
-                provider,
-                generation,
-            } => {
-                let _ = tx.send(BackendEvent::QuotaError {
-                    provider,
-                    generation,
-                    error: clean_log_message(&e),
-                });
-            }
-            JsonFetchErrorPolicy::AwsSpend => {
-                let _ = tx.send(BackendEvent::AwsSpendError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Bootstrap => {
-                let _ = tx.send(BackendEvent::BootstrapError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Latency => {
-                let _ = tx.send(BackendEvent::LatencyError(clean_log_message(&e)));
-            }
-            JsonFetchErrorPolicy::Silent => {}
-        },
+        Err(e) => JsonFetchFailure::Command(e),
+    };
+    if let Some(event) = error_policy.into_event(failure) {
+        let _ = tx.send(event);
     }
 }
 
@@ -1629,6 +1936,10 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+fn config_list_args() -> &'static [&'static str] {
+    &["config", "list", "--json", "--reveal-secrets"]
+}
+
 pub fn fetch_config(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         if let Ok(path) = run_json_cmd(&["config", "path"]) {
@@ -1637,7 +1948,7 @@ pub fn fetch_config(tx: Sender<BackendEvent>) {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(&["config", "list", "--json"]);
+        let result = run_json_cmd(config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -2034,12 +2345,79 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[cfg(windows)]
+    fn encode_powershell_command(script: &str) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     #[cfg(unix)]
+    fn shell_command(unix_script: &str, _windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", unix_script]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn shell_command(_unix_script: &str, windows_ps_script: &str) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encode_powershell_command(windows_ps_script),
+        ]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("sleep");
+        cmd.arg(secs.to_string());
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn sleep_command(secs: u32) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Start-Sleep -Seconds {secs}"),
+        ]);
+        cmd
+    }
+
     #[test]
     fn run_action_drains_over_128kib_stdout_while_stderr_open() {
         let (tx, rx) = mpsc::channel();
         // Write >160 KiB to stdout while keeping stderr open, then emit a stderr line and exit 0.
-        let script = r#"
+        let unix_script = r#"
 i=0
 chunk="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 while [ "$i" -lt 2600 ]; do
@@ -2048,12 +2426,17 @@ while [ "$i" -lt 2600 ]; do
 done
 printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 "#;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script]);
+        let ps_script = r#"
+$chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+[Console]::Out.Write(($chunk + "`n") * 2600)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"ok","state":"ok","text":"done"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
         let _proc =
-            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(10));
+            run_action_with_command(tx, 1, cmd, "Large Output Test", Duration::from_secs(20));
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut finished = None;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
@@ -2070,17 +2453,15 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ok, "expected ok=true, got message: {message}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_timeout_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let _proc = run_action_with_command(tx, 2, cmd, "Timeout Test", Duration::from_millis(150));
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished { ok, message, .. }) => {
                     finished = Some((ok, message));
@@ -2099,12 +2480,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_cancel_kills_child_and_emits_failure() {
         let (tx, rx) = mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 5"]);
+        let cmd = sleep_command(30);
         let proc_handle =
             run_action_with_command(tx, 3, cmd, "Cancel Test", Duration::from_secs(10));
 
@@ -2113,7 +2492,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
 
         let started = Instant::now();
         let mut finished = None;
-        while started.elapsed() < Duration::from_secs(3) {
+        while started.elapsed() < Duration::from_secs(5) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BackendEvent::ActionFinished {
                     ok,
@@ -2390,21 +2769,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(handle.is_cancelled());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sh");
         // Emit >128 KiB to stdout AND NDJSON to stderr so sequential reading would deadlock.
-        cmd.args([
-            "-c",
-            "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2",
-        ]);
-        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(10));
+        let unix_script = "i=0; while [ $i -lt 2048 ]; do printf 'stdout-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf '{\"t\":\"step\",\"id\":\"vm-start\",\"state\":\"ok\",\"text\":\"VM ready\"}\\n' >&2";
+        let ps_script = r#"
+$sb = [System.Text.StringBuilder]::new(200000)
+for ($i = 0; $i -lt 2048; $i++) {
+  [void]$sb.AppendFormat("stdout-line-{0:D4}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`n", $i)
+}
+[Console]::Out.Write($sb.ToString())
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"step","id":"vm-start","state":"ok","text":"VM ready"}')
+"#;
+        let cmd = shell_command(unix_script, ps_script);
+        let _handle = run_action_with_command(tx, 7, cmd, "LargePipeTest", Duration::from_secs(20));
 
         let mut saw_stage = false;
         let mut finished = None;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2435,12 +2819,10 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert_eq!(finished, Some((7, true, false)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_enforces_bounded_timeout() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cmd = Command::new("/bin/sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
         let _handle =
             run_action_with_command(tx, 9, cmd, "TimeoutTest", Duration::from_millis(150));
 
@@ -2633,8 +3015,220 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             .expect("re-extraction should replace size-mismatched file");
         assert_eq!(std::fs::read(&re_extracted).unwrap(), payload);
 
-        // Empty payload returns None
-        assert!(extract_backend_to_dir(&dir, "v0.5.1", b"").is_none());
+        // Empty payload returns structured empty_payload error
+        let empty_err = extract_backend_to_dir(&dir, "v0.5.1", b"")
+            .expect_err("empty payload should fail with structured error");
+        assert_eq!(empty_err.stage, BackendExtractStage::EmptyPayload);
+        assert_eq!(empty_err.target_path, dir.join("cloudrig-v0.5.1.exe"));
+        assert!(empty_err.to_string().contains("stage=empty_payload"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_length_corrupted_cache_triggers_reextraction() {
+        let dir = make_temp_dir("sha256-cache");
+        let payload = b"valid-cloudrig-embedded-binary-payload-v0.9.0";
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.9.0", payload).expect("initial extract should pass");
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+
+        // Overwrite cached file with different bytes of the exact same length
+        let mut corrupted = payload.to_vec();
+        let last = corrupted.len() - 1;
+        corrupted[0] ^= 0xFF;
+        corrupted[last] ^= 0x55;
+        assert_eq!(corrupted.len(), payload.len());
+        assert_ne!(corrupted.as_slice(), payload);
+        std::fs::write(&extracted, &corrupted).unwrap();
+
+        let restored = extract_backend_to_dir(&dir, "v0.9.0", payload)
+            .expect("SHA-256 mismatch should trigger re-extraction");
+        assert_eq!(restored, extracted);
+        assert_eq!(std::fs::read(&restored).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_reports_structured_errors_for_invalid_dir_and_rename_failure() {
+        let dir = make_temp_dir("extract-errors");
+
+        // 1. create_dir failure: cache dir path points to an existing regular file
+        let file_as_dir = dir.join("not-a-directory");
+        std::fs::write(&file_as_dir, b"blocker").unwrap();
+        let create_err = extract_backend_to_dir(&file_as_dir, "v0.9.0", b"payload")
+            .expect_err("file blocking cache directory should fail at create_dir");
+        assert_eq!(create_err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(create_err.target_path, file_as_dir);
+        let msg = create_err.to_string();
+        assert!(msg.contains("stage=create_dir"), "got: {msg}");
+        assert!(msg.contains("not-a-directory"), "got: {msg}");
+
+        // 2. rename failure: target binary path is a non-empty directory
+        let rename_dir = dir.join("rename-case");
+        let blocking_target = rename_dir.join("cloudrig-v0.9.0.exe");
+        std::fs::create_dir_all(&blocking_target).unwrap();
+        std::fs::write(blocking_target.join("nested"), b"occupied").unwrap();
+        let rename_err = extract_backend_to_dir(&rename_dir, "v0.9.0", b"payload")
+            .expect_err("non-empty directory at target path should fail at rename");
+        assert_eq!(rename_err.stage, BackendExtractStage::Rename);
+        assert_eq!(rename_err.target_path, blocking_target);
+        assert!(rename_err.to_string().contains("stage=rename"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_prefers_embedded_over_sibling_and_preserves_sibling() {
+        let dir = make_temp_dir("resolve-embedded-first");
+        let exe_dir = dir.join("portable");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let sibling = exe_dir.join("cloudrig.exe");
+        let stale_sibling_bytes = b"stale-sibling-v0.1.0";
+        std::fs::write(&sibling, stale_sibling_bytes).unwrap();
+
+        let embedded_payload = b"embedded-backend-v0.9.0";
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&cache_dir, "v0.9.0", embedded_payload)),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, cache_dir.join("cloudrig-v0.9.0.exe"));
+        assert_eq!(std::fs::read(&res.path).unwrap(), embedded_payload);
+        // Existing user sibling binary on disk must remain untouched
+        assert_eq!(std::fs::read(&sibling).unwrap(), stale_sibling_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_bundled_extraction_error_does_not_fall_back_to_sibling() {
+        let dir = make_temp_dir("resolve-bundled-err");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"stale-sibling").unwrap();
+
+        let invalid_cache_dir = dir.join("blocked-cache");
+        std::fs::write(&invalid_cache_dir, b"file-not-dir").unwrap();
+
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&invalid_cache_dir, "v0.9.0", b"embedded-payload")),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        let err = res
+            .extract_error
+            .expect("bundled extraction failure must be surfaced");
+        assert_eq!(err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(res.path, invalid_cache_dir);
+        assert_ne!(res.path, sibling);
+        assert_ne!(res.path, PathBuf::from("cloudrig.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_env_override_takes_precedence_over_embedded_and_sibling() {
+        let dir = make_temp_dir("resolve-env-override");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("cloudrig.exe"), b"sibling").unwrap();
+
+        let custom = dir.join("custom-cloudrig.exe");
+        let env_val = backend_path_from_env_value(Some(std::ffi::OsString::from(format!(
+            "  {}  ",
+            custom.display()
+        ))));
+        assert_eq!(env_val.as_ref(), Some(&custom));
+        assert_eq!(
+            backend_path_from_env_value(Some(std::ffi::OsString::from("   "))),
+            None
+        );
+
+        let res = resolve_backend_with(
+            env_val,
+            Some(&exe_dir),
+            Some(|| -> Result<PathBuf, BackendExtractError> {
+                panic!("embedded extraction should not run when CLOUDRIG_BACKEND_PATH is set");
+            }),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::EnvOverride);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, custom);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_unbundled_uses_sibling_then_path_fallback() {
+        let dir = make_temp_dir("resolve-unbundled");
+        let exe_dir = dir.join("dev");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // Without sibling -> PATH lookup
+        let path_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(path_res.source, BackendSource::PathLookup);
+        assert!(path_res.extract_error.is_none());
+        assert_eq!(path_res.path, PathBuf::from("cloudrig.exe"));
+
+        // With sibling -> Sibling
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"dev-build").unwrap();
+        let sibling_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(sibling_res.source, BackendSource::Sibling);
+        assert!(sibling_res.extract_error.is_none());
+        assert_eq!(sibling_res.path, sibling);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_skips_unremovable_stale_entries_and_keeps_cleaning() {
+        let dir = make_temp_dir("extract-locked");
+        // A directory named like a stale binary cannot be removed by fs::remove_file on any OS,
+        // simulating a locked/in-use older binary during pruning.
+        let locked_stale = dir.join("cloudrig-v0.3.0.exe");
+        std::fs::create_dir_all(&locked_stale).unwrap();
+        let removable_stale = dir.join("cloudrig-v0.4.0.exe");
+        std::fs::write(&removable_stale, b"old-binary").unwrap();
+
+        let payload = b"fake-cloudrig-binary-v0.5.0-payload";
+        let extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
+            .expect("extraction should succeed even when one stale entry cannot be removed");
+
+        assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
+        assert!(extracted.exists(), "active binary should exist");
+        assert!(
+            !removable_stale.exists(),
+            "other removable stale binaries should still be pruned"
+        );
+        assert!(
+            locked_stale.exists(),
+            "unremovable entry should be skipped without failing extraction"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2667,32 +3261,36 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(ACTION_TIMEOUT > JSON_CMD_TIMEOUT);
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_drains_large_stdout_and_stderr_without_deadlock() {
-        // Emit >256 KB to stdout (exceeding Linux 64 KB pipe buffer) before stderr closes,
+        // Emit >256 KB to stdout (exceeding OS pipe buffer) before stderr closes,
         // alongside NDJSON stderr lines. Sequential stderr-then-stdout draining would deadlock.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args([
-            "-c",
-            r#"
+        let unix_script = r#"
             printf '{"t":"info","state":"ok","text":"starting job"}\n' >&2
             yes "stdout-line-0123456789abcdef0123456789abcdef" | head -n 6000
             printf '{"t":"warn","state":"","text":"almost done"}\n' >&2
-            "#,
-        ]);
+            "#;
+        let ps_script = r#"
+[Console]::Error.WriteLine('{"t":"info","state":"ok","text":"starting job"}')
+[Console]::Error.Flush()
+[Console]::Out.Write(("stdout-line-0123456789abcdef0123456789abcdef`n") * 6000)
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('{"t":"warn","state":"","text":"almost done"}')
+[Console]::Error.Flush()
+"#;
+        let cmd = shell_command(unix_script, ps_script);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
         let _handle =
-            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(10));
+            run_action_with_command(tx, 101, cmd, "Large output test", Duration::from_secs(20));
 
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
         let mut saw_warn_ndjson = false;
         let mut finished = None;
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
                 match ev {
@@ -2719,7 +3317,7 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
             }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(20),
             "should finish quickly without pipe deadlock"
         );
 
@@ -2732,11 +3330,9 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_action_terminates_stalled_subprocess_on_timeout() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("30");
+        let cmd = sleep_command(30);
 
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
@@ -2769,24 +3365,26 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(error_hint.is_some());
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_command_with_timeout_drains_large_output_and_enforces_timeout() {
         // Large output succeeds without deadlock
-        let mut large_cmd = Command::new("/bin/sh");
-        large_cmd.args([
-            "-c",
-            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2",
-        ]);
-        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10))
+        let unix_script =
+            "yes '0123456789abcdef0123456789abcdef' | head -n 8000; yes 'err-line' | head -n 4000 >&2";
+        let ps_script = r#"
+[Console]::Out.Write(("0123456789abcdef0123456789abcdef`n") * 8000)
+[Console]::Out.Flush()
+[Console]::Error.Write(("err-line`n") * 4000)
+[Console]::Error.Flush()
+"#;
+        let large_cmd = shell_command(unix_script, ps_script);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(20))
             .expect("large output command should succeed");
         assert!(out.status.success());
         assert!(out.stdout.len() > 256 * 1024);
         assert!(out.stderr.len() > 32 * 1024);
 
         // Stalled command times out and is terminated
-        let mut slow_cmd = Command::new("sleep");
-        slow_cmd.arg("30");
+        let slow_cmd = sleep_command(30);
         let start = Instant::now();
         let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200))
             .expect_err("stalled command should time out");
@@ -2794,6 +3392,556 @@ printf '{"t":"ok","state":"ok","text":"done"}\n' >&2
         assert!(
             err.contains("timed out"),
             "expected timeout error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn hidden_command_forwards_resolved_cloudrig_env() {
+        let cmd = hidden_command(Path::new("cloudrig"));
+        let expected = crate::updater::env_file_path();
+        assert!(expected.is_absolute());
+        let forwarded = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("CLOUDRIG_ENV"))
+            .and_then(|(_, v)| v.map(PathBuf::from));
+        assert_eq!(forwarded, Some(expected));
+    }
+
+    #[test]
+    fn strip_ansi_codes_removes_csi_sequences_and_preserves_plain_text() {
+        assert_eq!(strip_ansi_codes(""), "");
+        assert_eq!(strip_ansi_codes("plain text 123"), "plain text 123");
+        assert_eq!(
+            strip_ansi_codes("\x1b[32mSuccessfully installed\x1b[0m"),
+            "Successfully installed"
+        );
+        assert_eq!(
+            strip_ansi_codes("\x1b[2K\x1b[1GDownloading \x1b[1;36mMoonlight\x1b[0m... 68%"),
+            "Downloading Moonlight... 68%"
+        );
+        // Bare ESC not followed by '[' is stripped while keeping following text.
+        assert_eq!(strip_ansi_codes("\x1babc"), "abc");
+    }
+
+    #[test]
+    fn parse_size_bytes_supports_units_and_rejects_invalid() {
+        assert_eq!(parse_size_bytes("512", "B"), Some(512.0));
+        assert_eq!(parse_size_bytes("2", "KB"), Some(2048.0));
+        assert_eq!(parse_size_bytes("2.5", "kib"), Some(2.5 * 1024.0));
+        assert_eq!(
+            parse_size_bytes(" 10 ", " MB "),
+            Some(10.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(parse_size_bytes("1", "MiB"), Some(1024.0 * 1024.0));
+        assert_eq!(
+            parse_size_bytes("1.5", "GB"),
+            Some(1.5 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(
+            parse_size_bytes("2", "GiB"),
+            Some(2.0 * 1024.0 * 1024.0 * 1024.0)
+        );
+        assert_eq!(parse_size_bytes("abc", "MB"), None);
+        assert_eq!(parse_size_bytes("10", "TB"), None);
+        assert_eq!(parse_size_bytes("10", ""), None);
+    }
+
+    #[test]
+    fn parse_winget_progress_handles_percent_ratios_stages_and_monotonicity() {
+        // Explicit download percentage: 15 + (68 * 65 / 100) = 59
+        assert_eq!(
+            parse_winget_progress("  ██████░░ 68%", 5, "Moonlight"),
+            Some((59, "Downloading Moonlight... 68%".to_string()))
+        );
+        // 0% maps to 15, 100% maps to 80
+        assert_eq!(
+            parse_winget_progress("0%", 5, "AWS CLI"),
+            Some((15, "Downloading AWS CLI... 0%".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("100%", 5, "AWS CLI"),
+            Some((80, "Downloading AWS CLI... 100%".to_string()))
+        );
+        // Out-of-range percentage ignored
+        assert_eq!(parse_winget_progress("150%", 5, "AWS CLI"), None);
+
+        // Byte ratio progress: 12.4 / 31.2 = 39.74% -> 39 * 65 / 100 = 25 -> 15 + 25 = 40
+        assert_eq!(
+            parse_winget_progress("  ███░░░ 12.4 MB / 31.2 MB", 5, "Tailscale"),
+            Some((40, "Downloading Tailscale (12.4 MB / 31.2 MB)".to_string()))
+        );
+        // Mixed units: 512 KB / 1 MB = 50% -> 15 + 32 = 47
+        assert_eq!(
+            parse_winget_progress("512 KB / 1 MB", 5, "Tailscale"),
+            Some((47, "Downloading Tailscale (512 KB / 1 MB)".to_string()))
+        );
+        // Zero total denominator ignored
+        assert_eq!(parse_winget_progress("10 MB / 0 MB", 5, "Tailscale"), None);
+
+        // Stage transitions
+        assert_eq!(
+            parse_winget_progress("Found Moonlight [Moonlight.Moonlight]", 5, "Moonlight"),
+            Some((10, "Found Moonlight, preparing download...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Downloading https://example.com/setup.exe", 10, "Moonlight"),
+            Some((15, "Downloading Moonlight...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully verified installer hash", 80, "Moonlight"),
+            Some((82, "Verified Moonlight installer hash...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("Starting package install...", 82, "Moonlight"),
+            Some((
+                88,
+                "Installing Moonlight... (approve UAC prompt if shown)".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_winget_progress("Successfully installed", 88, "Moonlight"),
+            Some((98, "Verifying Moonlight installation...".to_string()))
+        );
+
+        // Monotonic clamping: never regresses below current_pct
+        assert_eq!(
+            parse_winget_progress("Downloading https://example.com/setup.exe", 90, "Moonlight"),
+            Some((90, "Downloading Moonlight...".to_string()))
+        );
+        assert_eq!(
+            parse_winget_progress("10%", 75, "Moonlight"),
+            Some((75, "Downloading Moonlight... 10%".to_string()))
+        );
+
+        // Unrecognized line returns None
+        assert_eq!(
+            parse_winget_progress("No available upgrade found.", 10, "Moonlight"),
+            None
+        );
+    }
+
+    #[test]
+    fn backend_cache_only_stores_verified_paths_and_resets_on_retry() {
+        // Seed a fake cached path, verify reset clears it.
+        {
+            let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((
+                PathBuf::from("/nonexistent/cached-cloudrig"),
+                BackendSource::PathLookup,
+            ));
+        }
+        reset_backend_cache();
+        assert!(
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "reset_backend_cache must clear cached path"
+        );
+
+        // Failed probe must not poison BACKEND_RESOLUTION.
+        let missing = PathBuf::from("/definitely/missing/cloudrig-binary");
+        assert!(!probe_backend(&missing));
+        assert!(BACKEND_RESOLUTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none());
+    }
+
+    #[test]
+    fn build_winget_install_args_toggles_force_flag() {
+        let normal = build_winget_install_args("Amazon.AWSCLI", false);
+        assert_eq!(
+            normal,
+            vec![
+                "install",
+                "-e",
+                "--id",
+                "Amazon.AWSCLI",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ]
+        );
+        let forced = build_winget_install_args("Amazon.AWSCLI", true);
+        assert_eq!(forced.last(), Some(&"--force"));
+        assert_eq!(forced.len(), normal.len() + 1);
+    }
+
+    fn collect_winget_events(rx: &mpsc::Receiver<BackendEvent>) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+                let done = matches!(ev, BackendEvent::ActionFinished { .. });
+                events.push(ev);
+                if done {
+                    return events;
+                }
+            }
+        }
+        panic!("timed out waiting for ActionFinished from run_winget_install");
+    }
+
+    fn mock_winget_command(unix_script: &str, windows_ps: &str) -> Command {
+        #[cfg(unix)]
+        {
+            let _ = windows_ps;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", unix_script]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let _ = unix_script;
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", windows_ps]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        }
+    }
+
+    #[test]
+    fn run_winget_install_emits_progress_and_succeeds() {
+        let cmd = mock_winget_command(
+            r#"
+            printf '\033[36mFound Moonlight [MoonlightGameStreamingProject.Moonlight]\033[0m\n'
+            printf '-\r\\\r|\r/\r'
+            printf 'Downloading https://example.invalid/MoonlightSetup.exe\n'
+            printf '  ████░░ 50%%\r'
+            printf '  12.5 MB / 25.0 MB\r'
+            printf 'Successfully verified installer hash\n'
+            printf 'Starting package install...\n'
+            printf '\033[32mSuccessfully installed\033[0m\n'
+            "#,
+            r#"
+            $esc = [char]27
+            [Console]::Out.Write("${esc}[36mFound Moonlight [MoonlightGameStreamingProject.Moonlight]${esc}[0m`n")
+            [Console]::Out.Write("-`r\`r|`r/`r")
+            [Console]::Out.Write("Downloading https://example.invalid/MoonlightSetup.exe`n")
+            [Console]::Out.Write("  50%`r")
+            [Console]::Out.Write("  12.5 MB / 25.0 MB`r")
+            [Console]::Out.Write("Successfully verified installer hash`n")
+            [Console]::Out.Write("Starting package install...`n")
+            [Console]::Out.Write("${esc}[32mSuccessfully installed${esc}[0m`n")
+            exit 0
+            "#,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            201,
+            cmd,
+            "MoonlightGameStreamingProject.Moonlight".to_string(),
+            "Moonlight".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        let pcts: Vec<u8> = events
+            .iter()
+            .filter_map(|e| match e {
+                BackendEvent::DepInstallProgress { percent, .. } => Some(*percent),
+                _ => None,
+            })
+            .collect();
+        assert!(pcts.contains(&5), "expected initial 5% progress: {pcts:?}");
+        assert!(pcts.contains(&10), "expected Found 10% progress: {pcts:?}");
+        assert!(
+            pcts.contains(&15),
+            "expected Downloading 15% progress: {pcts:?}"
+        );
+        assert!(pcts.contains(&47), "expected 50% -> 47 progress: {pcts:?}");
+        assert!(
+            pcts.contains(&82),
+            "expected verified 82% progress: {pcts:?}"
+        );
+        assert!(
+            pcts.contains(&88),
+            "expected installing 88% progress: {pcts:?}"
+        );
+        assert!(
+            pcts.contains(&98),
+            "expected verifying 98% progress: {pcts:?}"
+        );
+        assert_eq!(
+            pcts.last(),
+            Some(&100),
+            "expected final 100% progress: {pcts:?}"
+        );
+
+        // Spinner characters should never be logged as raw log lines
+        for ev in &events {
+            if let BackendEvent::LogLine(line) = ev {
+                assert!(
+                    !matches!(line.as_str(), "-" | "\\" | "|" | "/"),
+                    "spinner artifact leaked into logs: {line:?}"
+                );
+            }
+        }
+
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                cancelled,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 201);
+                assert!(*ok);
+                assert!(!*cancelled);
+                assert_eq!(message, "Installed Moonlight. Refreshing tool check...");
+                assert!(error_hint.is_none());
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_detects_already_installed() {
+        let cmd = mock_winget_command(
+            r#"
+            printf 'Found an existing package already installed. Trying to upgrade the installed package...\n'
+            printf 'No available upgrade found.\n'
+            printf 'No newer package versions are available from the configured sources.\n'
+            "#,
+            r#"
+            [Console]::Out.Write("Found an existing package already installed. Trying to upgrade the installed package...`n")
+            [Console]::Out.Write("No available upgrade found.`n")
+            [Console]::Out.Write("No newer package versions are available from the configured sources.`n")
+            exit 0
+            "#,
+        );
+
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            202,
+            cmd,
+            "Tailscale.Tailscale".to_string(),
+            "Tailscale".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        let saw_100 = events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::DepInstallProgress { percent: 100, .. }));
+        assert!(
+            !saw_100,
+            "already-installed path should not emit 100% installed progress"
+        );
+
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                ..
+            }) => {
+                assert_eq!(*action_id, 202);
+                assert!(*ok);
+                assert_eq!(
+                    message,
+                    "Tailscale is already installed via winget. Refreshing tool check..."
+                );
+            }
+            other => panic!("expected ActionFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_reports_stderr_and_stdout_errors() {
+        // 1. ANSI stderr error with force_reinstall=true
+        let cmd_stderr = mock_winget_command(
+            r#"printf '\033[31mInstaller failed with exit code 1603\033[0m\n' >&2; exit 1"#,
+            r#"$esc = [char]27; [Console]::Error.WriteLine("${esc}[31mInstaller failed with exit code 1603${esc}[0m"); exit 1"#,
+        );
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            203,
+            cmd_stderr,
+            "Amazon.AWSCLI".to_string(),
+            "AWS CLI".to_string(),
+            true,
+        );
+        let events = collect_winget_events(&rx);
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 203);
+                assert!(!*ok);
+                assert!(
+                    message.contains("Installer failed with exit code 1603"),
+                    "expected stripped stderr in message: {message}"
+                );
+                assert!(
+                    !message.contains('\x1b'),
+                    "ANSI escape leaked into error message: {message:?}"
+                );
+                let hint = error_hint.as_deref().unwrap_or_default();
+                assert!(
+                    hint.contains("winget install -e --id Amazon.AWSCLI --force"),
+                    "expected --force hint, got: {hint}"
+                );
+            }
+            other => panic!("expected ActionFinished error, got {other:?}"),
+        }
+
+        // 2. Empty stderr falls back to last logged stdout line
+        let cmd_stdout = mock_winget_command(
+            r#"printf 'Installer hash does not match.\n'; exit 1"#,
+            r#"[Console]::Out.Write("Installer hash does not match.`n"); exit 1"#,
+        );
+        let (tx2, rx2) = mpsc::channel();
+        run_winget_install_with_command(
+            tx2,
+            204,
+            cmd_stdout,
+            "Unknown.Pkg".to_string(),
+            "Unknown".to_string(),
+            false,
+        );
+        let events2 = collect_winget_events(&rx2);
+        match events2.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 204);
+                assert!(!*ok);
+                assert!(
+                    message.contains("Installer hash does not match."),
+                    "expected stdout fallback detail, got: {message}"
+                );
+                let hint = error_hint.as_deref().unwrap_or_default();
+                assert!(
+                    !hint.contains("--force"),
+                    "hint should not include --force when force_reinstall=false: {hint}"
+                );
+            }
+            other => panic!("expected ActionFinished error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_winget_install_reports_spawn_failure() {
+        let cmd = Command::new("/nonexistent-cloudrig-winget-binary-xyz");
+        let (tx, rx) = mpsc::channel();
+        run_winget_install_with_command(
+            tx,
+            205,
+            cmd,
+            "Amazon.AWSCLI".to_string(),
+            "AWS CLI".to_string(),
+            false,
+        );
+
+        let events = collect_winget_events(&rx);
+        match events.last() {
+            Some(BackendEvent::ActionFinished {
+                action_id,
+                ok,
+                message,
+                error_hint,
+                ..
+            }) => {
+                assert_eq!(*action_id, 205);
+                assert!(!*ok);
+                assert!(
+                    message.starts_with("Could not run winget:"),
+                    "expected spawn error message, got: {message}"
+                );
+                assert!(error_hint.is_some());
+            }
+            other => panic!("expected ActionFinished spawn error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_aws_cli_bin_prefers_program_files_with_spaces_and_falls_back() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cloudrig-aws-bin-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let pf = root.join("Program Files");
+        let pf86 = root.join("Program Files (x86)");
+        let aws64 = pf.join("Amazon").join("AWSCLIV2").join("aws.exe");
+        let aws32 = pf86.join("Amazon").join("AWSCLIV2").join("aws.exe");
+
+        // Fallback when neither exists.
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            PathBuf::from("aws")
+        );
+
+        // Falls back to Program Files (x86) when only x86 exists.
+        std::fs::create_dir_all(aws32.parent().unwrap()).unwrap();
+        std::fs::write(&aws32, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws32
+        );
+
+        // Prefers Program Files over Program Files (x86).
+        std::fs::create_dir_all(aws64.parent().unwrap()).unwrap();
+        std::fs::write(&aws64, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws64
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_aws_configure_command_sets_cmd_env_and_raw_arg() {
+        use std::ffi::OsStr;
+
+        let cmd_path = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let aws_bin = PathBuf::from(r"C:\Program Files\Amazon\AWSCLIV2\aws.exe");
+        let cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+
+        assert_eq!(cmd.get_program(), cmd_path.as_os_str());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![OsStr::new(AWS_CONFIGURE_RAW_ARG)]);
+        let env_val = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("CLOUDRIG_AWS_BIN"))
+            .and_then(|(_, v)| v);
+        assert_eq!(env_val, Some(aws_bin.as_os_str()));
+    }
+
+    #[test]
+    fn config_list_args_requests_revealed_secrets() {
+        assert_eq!(
+            config_list_args(),
+            &["config", "list", "--json", "--reveal-secrets"]
         );
     }
 }

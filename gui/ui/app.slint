@@ -423,7 +423,7 @@ export component AppWindow inherits Window {
                         spacing: Theme.space-sm;
                         alignment: end;
 
-                        if AppState.update-available : ActionButton {
+                        if AppState.update-action-mode == "one-click" : ActionButton {
                             text: AppState.updating
                                 ? (AppState.update-progress-percent > 0
                                     ? "Updating \{AppState.update-progress-percent}%"
@@ -434,6 +434,16 @@ export component AppWindow inherits Window {
                             compact: true;
                             enabled: !AppState.updating;
                             clicked => { AppLogic.start-update(); }
+                        }
+
+                        if AppState.update-action-mode == "manual" : ActionButton {
+                            text: AppState.latest-version != ""
+                                ? "Download \{AppState.latest-version} Manually"
+                                : "Download Manually";
+                            variant: "secondary";
+                            min-height: 36px;
+                            compact: true;
+                            clicked => { AppLogic.open-releases(); }
                         }
 
                         ActionButton {
@@ -573,7 +583,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if AppState.update-available : HorizontalLayout {
+                    if AppState.update-action-mode == "one-click" : HorizontalLayout {
                         alignment: start;
                         ActionButton {
                             text: AppState.updating
@@ -588,6 +598,18 @@ export component AppWindow inherits Window {
                             clicked => { AppLogic.start-update(); }
                         }
                     }
+
+                    if AppState.update-action-mode == "manual" : HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            text: AppState.latest-version != ""
+                                ? "Download \{AppState.latest-version} Manually"
+                                : "Download Manually";
+                            variant: "secondary";
+                            compact: true;
+                            clicked => { AppLogic.open-releases(); }
+                        }
+                    }
                 }
                 }
             }
@@ -596,7 +618,7 @@ export component AppWindow inherits Window {
 
             // Live Status Banner Strip
             Rectangle {
-                min-height: 34px;
+                min-height: 38px;
                 vertical-stretch: 0;
                 background: Theme.bg-card;
                 accessible-role: region;
@@ -609,7 +631,6 @@ export component AppWindow inherits Window {
                     padding-top: 6px;
                     padding-bottom: 6px;
                     spacing: Theme.space-sm;
-                    alignment: start;
 
                     VerticalLayout {
                         alignment: center;
@@ -618,7 +639,7 @@ export component AppWindow inherits Window {
                             width: 8px;
                             height: 8px;
                             border-radius: 4px;
-                            background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                            background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend || AppState.checking-backend)
                                 ? Theme.accent-sky
                                 : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
                         }
@@ -632,6 +653,19 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                         horizontal-stretch: 1;
                         accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                    }
+
+                    if !AppState.backend-ok && AppState.backend-check-done : VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            text: AppState.checking-backend ? "Retrying..." : "Retry Backend";
+                            accessible-name: "Retry Backend";
+                            variant: "outline";
+                            min-height: 26px;
+                            compact: true;
+                            enabled: !AppState.checking-backend;
+                            clicked => { AppLogic.retry-backend(); }
+                        }
                     }
 
                     if AppState.updating || AppState.dep-installing : HorizontalLayout {
@@ -661,7 +695,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend) : Text {
+                    if !AppState.updating && !AppState.dep-installing && !(!AppState.backend-ok && AppState.backend-check-done) && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend || AppState.checking-backend) : Text {
                         text: "Working...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;

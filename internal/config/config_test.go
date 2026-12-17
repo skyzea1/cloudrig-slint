@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -314,15 +313,7 @@ func TestGeneratePasswordAndEnsureCredentials(t *testing.T) {
 		t.Fatalf("expected distinct strong passwords, got sun=%q win=%q", sunPass, winPass)
 	}
 
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(envPath)
-		if err != nil {
-			t.Fatalf("stat saved .env: %v", err)
-		}
-		if mode := info.Mode().Perm(); mode != 0o600 {
-			t.Fatalf("expected .env mode 0600, got %o", mode)
-		}
-	}
+	assertOwnerOnlyPermissions(t, envPath)
 
 	// Reloading preserves generated credentials without regenerating.
 	reloaded := Load(envPath)
@@ -501,45 +492,30 @@ func TestLoadEnforcesValidationFromFileAndEnv(t *testing.T) {
 }
 
 func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix file mode check is not applicable on Windows")
-	}
-
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 
-	// Pre-create a loose 0644 .env file to ensure Save tightens it to 0600.
+	// Pre-create a loose .env file to ensure Save tightens it to owner-only permissions.
 	if err := os.WriteFile(envPath, []byte("SUNSHINE_PASS=old\n"), 0o644); err != nil {
 		t.Fatalf("seed loose .env: %v", err)
 	}
-	if err := os.Chmod(envPath, 0o644); err != nil {
-		t.Fatalf("chmod loose .env: %v", err)
-	}
+	makeLoosePermissions(t, envPath)
 
-	// Pre-create a predictable .env.tmp symlink pointing to a decoy file.
+	// Pre-create a predictable .env.tmp target pointing to (or containing) a decoy file.
 	decoyPath := filepath.Join(dir, "decoy.txt")
 	if err := os.WriteFile(decoyPath, []byte("untouched"), 0o644); err != nil {
 		t.Fatalf("write decoy: %v", err)
 	}
-	tmpLink := envPath + ".tmp"
-	if err := os.Symlink(decoyPath, tmpLink); err != nil {
-		t.Fatalf("create symlink %s: %v", tmpLink, err)
-	}
+	checkPath := createPredictableTmpTarget(t, envPath, decoyPath)
 
 	env := Load(envPath)
 	if err := env.Set("SUNSHINE_PASS", "MARKER_SECRET"); err != nil {
 		t.Fatalf("env.Set failed: %v", err)
 	}
 
-	info, err := os.Stat(envPath)
-	if err != nil {
-		t.Fatalf("stat .env: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected .env mode 0600, got %04o", perm)
-	}
+	assertOwnerOnlyPermissions(t, envPath)
 
-	decoyData, err := os.ReadFile(decoyPath)
+	decoyData, err := os.ReadFile(checkPath)
 	if err != nil {
 		t.Fatalf("read decoy: %v", err)
 	}
@@ -552,17 +528,380 @@ func TestSavePermissionsAndPredictableTmpNotFollowed(t *testing.T) {
 	if err := os.WriteFile(loosePath, []byte("SECRET=1\n"), 0o644); err != nil {
 		t.Fatalf("write fallback.env: %v", err)
 	}
-	if err := os.Chmod(loosePath, 0o644); err != nil {
-		t.Fatalf("chmod fallback.env: %v", err)
-	}
+	makeLoosePermissions(t, loosePath)
 	if err := restrictFilePath(loosePath); err != nil {
 		t.Fatalf("restrictFilePath failed: %v", err)
 	}
-	fbInfo, err := os.Stat(loosePath)
+	assertOwnerOnlyPermissions(t, loosePath)
+}
+
+func TestDefaultEnvPath(t *testing.T) {
+	origExe := executablePathFunc
+	t.Cleanup(func() {
+		executablePathFunc = origExe
+	})
+
+	t.Run("CLOUDRIG_ENV takes precedence", func(t *testing.T) {
+		custom := filepath.Join(t.TempDir(), "custom config", ".env")
+		t.Setenv("CLOUDRIG_ENV", custom)
+		if got := DefaultEnvPath(); got != custom {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, custom)
+		}
+	})
+
+	cfgDir, err := os.UserConfigDir()
 	if err != nil {
-		t.Fatalf("stat fallback.env: %v", err)
+		t.Fatalf("UserConfigDir: %v", err)
 	}
-	if perm := fbInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected fallback.env mode 0600, got %04o", perm)
+	wantDefault := filepath.Join(cfgDir, "CloudRig", ".env")
+
+	t.Run("cwd .env is ignored in favor of per-user config dir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GCP_PROJECT=demo\n"), 0o600); err != nil {
+			t.Fatalf("write cwd .env: %v", err)
+		}
+		t.Chdir(dir)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, wantDefault)
+		}
+	})
+
+	t.Run("executable directory .env used when present", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		exeDir := filepath.Join(t.TempDir(), "CloudRig Install")
+		if err := os.MkdirAll(exeDir, 0o755); err != nil {
+			t.Fatalf("mkdir exeDir: %v", err)
+		}
+		exeEnv := filepath.Join(exeDir, ".env")
+		if err := os.WriteFile(exeEnv, []byte("GCP_PROJECT=portable\n"), 0o600); err != nil {
+			t.Fatalf("write exe .env: %v", err)
+		}
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(exeDir, "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != exeEnv {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, exeEnv)
+		}
+	})
+
+	t.Run("ignores .env inside CloudRig/bin cache directory", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		cacheDir := filepath.Join(t.TempDir(), "AppData", "Local", "CloudRig", "bin")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatalf("mkdir cacheDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, ".env"), []byte("GCP_PROJECT=cached\n"), 0o600); err != nil {
+			t.Fatalf("write cache .env: %v", err)
+		}
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(cacheDir, "cloudrig-v0.9.7.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q (must ignore CloudRig/bin cache)", got, wantDefault)
+		}
+	})
+
+	t.Run("falls back to per-user config dir when no file exists anywhere", func(t *testing.T) {
+		emptyWD := t.TempDir()
+		t.Chdir(emptyWD)
+		t.Setenv("CLOUDRIG_ENV", "")
+		executablePathFunc = func() (string, error) {
+			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
+		}
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, wantDefault)
+		}
+	})
+}
+
+func TestLoadAndSavePathsWithSpacesAndNonASCII(t *testing.T) {
+	nestedDir := filepath.Join(t.TempDir(), "CloudRig User Config", "日本語 профиль café")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir nested non-ASCII path: %v", err)
+	}
+	envPath := filepath.Join(nestedDir, ".env")
+
+	env := Load(envPath)
+	if err := env.SetBatch([][2]string{
+		{"GCP_PROJECT", "demo-unicode-proj"},
+		{"OWN_HOST", "home-rig.tailnet.ts.net"},
+		{"GAME_RES", "2560x1440"},
+		{"GAME_FPS", "120"},
+		{"SUNSHINE_PASS", "StrongPass_2026_NoQuotes"},
+	}); err != nil {
+		t.Fatalf("SetBatch on space/non-ASCII path failed: %v", err)
+	}
+
+	// Overwrite existing file to exercise atomic rename + permission restriction on Unicode paths.
+	if err := env.Set("GITHUB_TOKEN", "github_pat_unicode_test_123"); err != nil {
+		t.Fatalf("Set overwrite on space/non-ASCII path failed: %v", err)
+	}
+
+	reloaded, err := LoadValidated(envPath)
+	if err != nil {
+		t.Fatalf("LoadValidated on space/non-ASCII path failed: %v", err)
+	}
+	if got := reloaded.Get("GCP_PROJECT"); got != "demo-unicode-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want demo-unicode-proj", got)
+	}
+	if got := reloaded.Get("GAME_RES"); got != "2560x1440" {
+		t.Fatalf("GAME_RES = %q, want 2560x1440", got)
+	}
+	if got := reloaded.Get("SUNSHINE_PASS"); got != "StrongPass_2026_NoQuotes" {
+		t.Fatalf("SUNSHINE_PASS = %q, want StrongPass_2026_NoQuotes", got)
+	}
+	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_unicode_test_123" {
+		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_unicode_test_123", got)
+	}
+}
+
+func TestResolveEnvPathPrecedenceAndPortableMode(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "AppData Roaming", "José Müller テスト")
+	exeDir := filepath.Join(base, "Portable Folder", "CloudRig アプリ")
+	if err := os.MkdirAll(exeDir, 0o700); err != nil {
+		t.Fatalf("mkdir exeDir: %v", err)
+	}
+	exePath := filepath.Join(exeDir, "cloudrig.exe")
+
+	// 1. Default falls back to per-user OS config directory (never relative ".env"),
+	// even if a stray .env exists in CWD.
+	cwdDir := filepath.Join(base, "some working dir")
+	if err := os.MkdirAll(cwdDir, 0o700); err != nil {
+		t.Fatalf("mkdir cwdDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, ".env"), []byte("GCP_PROJECT=stray\n"), 0o600); err != nil {
+		t.Fatalf("write stray .env: %v", err)
+	}
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origCwd) }()
+
+	wantDefault := filepath.Join(cfgDir, "CloudRig", ".env")
+	if got := resolveEnvPath("   ", exePath, cfgDir); got != wantDefault {
+		t.Fatalf("default resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+	if !filepath.IsAbs(wantDefault) {
+		t.Fatalf("expected absolute default path, got %q", wantDefault)
+	}
+
+	// 2. Portable mode via .portable marker next to executable.
+	portableMarker := filepath.Join(exeDir, ".portable")
+	if err := os.WriteFile(portableMarker, []byte(""), 0o600); err != nil {
+		t.Fatalf("write .portable: %v", err)
+	}
+	wantPortable := filepath.Join(exeDir, ".env")
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.portable) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 3. CLOUDRIG_ENV override takes highest precedence over portable mode and trims whitespace.
+	overridePath := filepath.Join(base, "Custom Override", "Ümlaut 空間", "custom.env")
+	if got := resolveEnvPath("  "+overridePath+"  ", exePath, cfgDir); got != overridePath {
+		t.Fatalf("CLOUDRIG_ENV override = %q, want %q", got, overridePath)
+	}
+
+	// 4. Portable mode via .env next to executable (without .portable marker).
+	if err := os.Remove(portableMarker); err != nil {
+		t.Fatalf("remove .portable: %v", err)
+	}
+	if err := os.WriteFile(wantPortable, []byte("GCP_PROJECT=portable\n"), 0o600); err != nil {
+		t.Fatalf("write portable .env: %v", err)
+	}
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.env) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 5. Extracted backend cache inside CloudRig/bin is excluded from portable detection.
+	extractedDir := filepath.Join(base, "LocalAppData", "CloudRig", "bin")
+	if err := os.MkdirAll(extractedDir, 0o700); err != nil {
+		t.Fatalf("mkdir extractedDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".portable"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write extracted .portable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".env"), []byte("GCP_PROJECT=bad\n"), 0o600); err != nil {
+		t.Fatalf("write extracted .env: %v", err)
+	}
+	extractedExe := filepath.Join(extractedDir, "cloudrig-v1.0.0.exe")
+	if got := resolveEnvPath("", extractedExe, cfgDir); got != wantDefault {
+		t.Fatalf("extracted cloudrig/bin resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+}
+
+func TestDefaultEnvPathUsesCloudrigEnvOverride(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "folder with spaces", "日本語", ".env")
+	t.Setenv("CLOUDRIG_ENV", "  "+target+"  ")
+	if got := DefaultEnvPath(); got != target {
+		t.Fatalf("DefaultEnvPath() = %q, want %q", got, target)
+	}
+}
+
+func TestEnvSaveCreatesMissingParentDirectoriesWithSpacesAndUnicode(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "User Config", "José テスト", "CloudRig", ".env")
+	env := Load(target)
+	if err := env.Set("GCP_PROJECT", "first-run-proj"); err != nil {
+		t.Fatalf("first-run env.Set failed: %v", err)
+	}
+	reloaded := Load(target)
+	if got := reloaded.Get("GCP_PROJECT"); got != "first-run-proj" {
+		t.Fatalf("reloaded GCP_PROJECT = %q, want first-run-proj", got)
+	}
+	assertOwnerOnlyPermissions(t, target)
+}
+
+func TestValidateSafetySettings(t *testing.T) {
+	var nilEnv *Env
+	if err := nilEnv.ValidateSafetySettings(); err == nil {
+		t.Fatal("expected error for nil Env")
+	}
+
+	tests := []struct {
+		name    string
+		values  map[string]string
+		wantErr string
+	}{
+		{
+			name:   "empty map passes",
+			values: map[string]string{},
+		},
+		{
+			name: "blank and whitespace values skipped",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "   ",
+				"GAME_MAX_SESSION_HOURS": "\t\n",
+			},
+		},
+		{
+			name: "valid values pass",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "6",
+			},
+		},
+		{
+			name: "invalid GAME_IDLE_MIN returns expected format",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "abc",
+				"GAME_MAX_SESSION_HOURS": "6",
+			},
+			wantErr: "invalid safety setting GAME_IDLE_MIN: ",
+		},
+		{
+			name: "invalid GAME_MAX_SESSION_HOURS returns expected format",
+			values: map[string]string{
+				"GAME_IDLE_MIN":          "25",
+				"GAME_MAX_SESSION_HOURS": "-1",
+			},
+			wantErr: "invalid safety setting GAME_MAX_SESSION_HOURS: ",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &Env{Values: tc.values}
+			err := env.ValidateSafetySettings()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateSafetySettings() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidateSafetySettings() = nil, want error prefix %q", tc.wantErr)
+			}
+			if !strings.HasPrefix(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateSafetySettings() error = %q, want prefix %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSaveCreatesMissingNestedParentDirectories(t *testing.T) {
+	nestedPath := filepath.Join(t.TempDir(), "nested", "cloudrig", "config", ".env")
+	env := Load(nestedPath)
+	if err := env.Set("GCP_PROJECT", "nested-proj"); err != nil {
+		t.Fatalf("env.Set with missing nested parent dirs failed: %v", err)
+	}
+
+	reloaded := Load(nestedPath)
+	if got := reloaded.Get("GCP_PROJECT"); got != "nested-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want nested-proj", got)
+	}
+}
+
+func TestEnvQuoteRoundTripAndLegacyQuotedLoad(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+
+	cases := [][2]string{
+		{"GITHUB_TOKEN", "github_pat_plain_123"},
+		{"GCP_PROJECT", "plain-project"},
+		{"GCP_CREDENTIALS_FILE", `C:\Users\Alice Smith\keys\sa.json`},
+		{"SUNSHINE_PASS", `  "quoted"#pass\with'chars  `},
+		{"WIN_PASSWORD", `'single-quoted-value'`},
+		{"AWS_INSTANCE_NAME", `"double-quoted-value"`},
+		{"WIN_DD_IMAGE_URL", `trailing-backslash\`},
+	}
+	if err := env.SetBatch(cases); err != nil {
+		t.Fatalf("SetBatch failed: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read saved .env: %v", err)
+	}
+	raw := string(rawBytes)
+	if !strings.Contains(raw, "GITHUB_TOKEN=github_pat_plain_123\n") {
+		t.Fatalf("expected plain GITHUB_TOKEN to stay unquoted, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, "GCP_PROJECT=plain-project\n") {
+		t.Fatalf("expected plain GCP_PROJECT to stay unquoted, got:\n%s", raw)
+	}
+
+	reloaded := Load(envPath)
+	for _, tc := range cases {
+		if got := reloaded.Get(tc[0]); got != tc[1] {
+			t.Errorf("round-trip %s = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// Verify legacy manually quoted .env files still parse cleanly.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.env")
+	legacyContent := strings.Join([]string{
+		`GITHUB_TOKEN=ghp_unquoted_token`,
+		`GCP_PROJECT="double-quoted-proj"`,
+		`AWS_REGION='ap-southeast-1'`,
+		`GCP_CREDENTIALS_FILE="C:\Program Files\CloudRig\key.json"`,
+		`SUNSHINE_PASS=legacy#unquoted`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyContent), 0o600); err != nil {
+		t.Fatalf("write legacy .env: %v", err)
+	}
+	legacy := Load(legacyPath)
+	wantLegacy := map[string]string{
+		"GITHUB_TOKEN":         "ghp_unquoted_token",
+		"GCP_PROJECT":          "double-quoted-proj",
+		"AWS_REGION":           "ap-southeast-1",
+		"GCP_CREDENTIALS_FILE": `C:\Program Files\CloudRig\key.json`,
+		"SUNSHINE_PASS":        "legacy#unquoted",
+	}
+	for k, want := range wantLegacy {
+		if got := legacy.Get(k); got != want {
+			t.Errorf("legacy Load %s = %q, want %q", k, got, want)
+		}
 	}
 }

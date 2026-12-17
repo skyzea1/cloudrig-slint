@@ -198,6 +198,7 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "danger" ? Theme.accent-red-soft
+        : root.variant == "outline" ? transparent
         : root.variant == "ghost" ? transparent
         : Theme.bg-card-alt;
 
@@ -205,6 +206,7 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
         : root.variant == "danger" ? Theme.danger-hover-bg
+        : root.variant == "outline" ? Theme.accent-sky-soft
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
 
@@ -212,12 +214,14 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : root.variant == "ghost" ? transparent
         : Theme.border-strong;
 
     property <color> label-col:
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : Theme.text-primary;
 
     background: !root.enabled ? Theme.bg-input
@@ -621,6 +625,124 @@ export component CalloutBanner inherits Rectangle {
     }
 }
 
+component FieldLabelBlock inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <bool> required: false;
+    in property <bool> show-hint: true;
+    in property <color> label-color: Theme.text-secondary;
+    in property <length> label-font-size: Theme.font-sm;
+    in property <int> label-font-weight: 600;
+    in property <string> label-trailing: "";
+    in property <color> label-trailing-color: Theme.text-muted;
+    in property <bool> stacked: false;
+
+    spacing: 2px;
+    alignment: root.stacked ? start : center;
+
+    HorizontalLayout {
+        alignment: root.stacked ? space-between : start;
+        spacing: root.stacked && root.label-trailing != "" ? Theme.space-xs : 0px;
+
+        Text {
+            text: root.required ? "\{root.label} *" : root.label;
+            color: root.label-color;
+            font-size: root.label-font-size;
+            font-weight: root.label-font-weight;
+            vertical-alignment: root.stacked ? top : center;
+        }
+        if root.stacked && root.label-trailing != "" : Text {
+            text: root.label-trailing;
+            color: root.label-trailing-color;
+            font-size: Theme.font-xs;
+        }
+    }
+    if root.show-hint && root.hint != "" : Text {
+        text: root.hint;
+        color: Theme.text-muted;
+        font-size: Theme.font-xs;
+        wrap: word-wrap;
+    }
+}
+
+component FormFieldLayout inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint: "";
+    in property <bool> required: false;
+    in property <string> accessible-name-override: "";
+    in property <bool> stacked: false;
+    in property <bool> hide-visual-label: false;
+    in property <bool> show-hint: true;
+    in property <length> label-width: 0px;
+    in property <color> label-color: Theme.text-secondary;
+    in property <length> label-font-size: root.stacked ? Theme.font-xs : Theme.font-sm;
+    in property <int> label-font-weight: 600;
+    in property <string> label-trailing: "";
+    in property <color> label-trailing-color: Theme.text-muted;
+    in property <length> row-spacing: Theme.space-md;
+    in property <length> input-width: 0px;
+    in property <length> control-spacing: Theme.space-sm;
+
+    out property <string> computed-accessible-label:
+        root.accessible-name-override != ""
+            ? root.accessible-name-override
+            : (root.required ? "\{root.label} (required)" : root.label);
+
+    spacing: root.stacked ? 4px : 0px;
+    alignment: start;
+    vertical-stretch: 0;
+    horizontal-stretch: root.input-width > 0px ? 0 : 1;
+
+    if root.stacked && !root.hide-visual-label && root.label != "" : FieldLabelBlock {
+        label: root.label;
+        hint: root.hint;
+        required: root.required;
+        show-hint: root.show-hint;
+        label-color: root.label-color;
+        label-font-size: root.label-font-size;
+        label-font-weight: root.label-font-weight;
+        label-trailing: root.label-trailing;
+        label-trailing-color: root.label-trailing-color;
+        stacked: true;
+    }
+
+    HorizontalLayout {
+        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
+        alignment: start;
+
+        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : FieldLabelBlock {
+            width: root.label-width;
+            label: root.label;
+            hint: root.hint;
+            required: root.required;
+            show-hint: root.show-hint;
+            label-color: root.label-color;
+            label-font-size: root.label-font-size;
+            label-font-weight: root.label-font-weight;
+            stacked: false;
+        }
+
+        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : FieldLabelBlock {
+            label: root.label;
+            hint: root.hint;
+            required: root.required;
+            show-hint: root.show-hint;
+            label-color: root.label-color;
+            label-font-size: root.label-font-size;
+            label-font-weight: root.label-font-weight;
+            stacked: false;
+        }
+
+        HorizontalLayout {
+            spacing: root.control-spacing;
+            alignment: start;
+            horizontal-stretch: root.input-width > 0px ? 0 : 1;
+
+            @children
+        }
+    }
+}
+
 export component LabeledLineEdit inherits VerticalLayout {
     in property <string> label;
     in property <string> hint: "";
@@ -644,100 +766,42 @@ export component LabeledLineEdit inherits VerticalLayout {
     callback edited(string);
     callback accepted(string);
 
-    property <string> computed-accessible-label:
-        root.accessible-name-override != ""
-            ? root.accessible-name-override
-            : (root.required ? "\{root.label} (required)" : root.label);
-
-    spacing: root.stacked ? 4px : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
-        spacing: 2px;
-        alignment: start;
+    field := FormFieldLayout {
+        label: root.label;
+        hint: root.hint;
+        required: root.required;
+        accessible-name-override: root.accessible-name-override;
+        stacked: root.stacked;
+        hide-visual-label: root.hide-visual-label;
+        show-hint: root.show-hint;
+        label-width: root.label-width;
+        label-color: root.label-color;
+        label-font-size: root.label-font-size;
+        label-font-weight: root.label-font-weight;
+        row-spacing: root.row-spacing;
+        input-width: root.input-width;
 
-        Text {
-            text: root.required ? "\{root.label} *" : root.label;
-            color: root.label-color;
-            font-size: root.label-font-size;
-            font-weight: root.label-font-weight;
-        }
-        if root.show-hint && root.hint != "" : Text {
-            text: root.hint;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-        }
-    }
-
-    HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
-            width: root.label-width;
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
+        LineEdit {
+            height: root.input-height;
+            min-width: root.input-width > 0px ? root.input-width : 0px;
+            max-width: root.input-width > 0px ? root.input-width : 100000px;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
-
-            LineEdit {
-                height: root.input-height;
-                min-width: root.input-width > 0px ? root.input-width : 0px;
-                max-width: root.input-width > 0px ? root.input-width : 100000px;
-                horizontal-stretch: root.input-width > 0px ? 0 : 1;
-                placeholder-text: root.placeholder-text;
-                input-type: root.input-type;
-                enabled: root.enabled;
-                read-only: root.read-only;
-                text <=> root.text;
-                accessible-label: root.computed-accessible-label;
-                accessible-description: root.hint;
-                edited(val) => { root.edited(val); }
-                accepted(val) => { root.accepted(val); }
-            }
-
-            @children
+            placeholder-text: root.placeholder-text;
+            input-type: root.input-type;
+            enabled: root.enabled;
+            read-only: root.read-only;
+            text <=> root.text;
+            accessible-label: field.computed-accessible-label;
+            accessible-description: root.hint;
+            edited(val) => { root.edited(val); }
+            accepted(val) => { root.accepted(val); }
         }
+
+        @children
     }
 }
 
@@ -763,107 +827,41 @@ export component LabeledComboBox inherits VerticalLayout {
     in-out property <int> current-index;
     callback selected(string);
 
-    property <string> computed-accessible-label:
-        root.accessible-name-override != ""
-            ? root.accessible-name-override
-            : (root.required ? "\{root.label} (required)" : root.label);
-
-    spacing: root.stacked ? 4px : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
-        spacing: 2px;
-        alignment: start;
+    field := FormFieldLayout {
+        label: root.label;
+        hint: root.hint;
+        required: root.required;
+        accessible-name-override: root.accessible-name-override;
+        stacked: root.stacked;
+        hide-visual-label: root.hide-visual-label;
+        show-hint: root.show-hint;
+        label-width: root.label-width;
+        label-color: root.label-color;
+        label-font-size: root.label-font-size;
+        label-font-weight: root.label-font-weight;
+        label-trailing: root.label-trailing;
+        label-trailing-color: root.label-trailing-color;
+        row-spacing: root.row-spacing;
+        input-width: root.input-width;
 
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: Theme.space-xs;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-            }
-            if root.label-trailing != "" : Text {
-                text: root.label-trailing;
-                color: root.label-trailing-color;
-                font-size: Theme.font-xs;
-            }
-        }
-        if root.show-hint && root.hint != "" : Text {
-            text: root.hint;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-        }
-    }
-
-    HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
-            width: root.label-width;
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
+        ComboBox {
+            height: root.input-height;
+            min-width: root.input-width > 0px ? root.input-width : 0px;
+            max-width: root.input-width > 0px ? root.input-width : 100000px;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
-
-            ComboBox {
-                height: root.input-height;
-                min-width: root.input-width > 0px ? root.input-width : 0px;
-                max-width: root.input-width > 0px ? root.input-width : 100000px;
-                horizontal-stretch: root.input-width > 0px ? 0 : 1;
-                model: root.model;
-                enabled: root.enabled;
-                current-index <=> root.current-index;
-                accessible-label: root.computed-accessible-label;
-                accessible-description: root.hint;
-                selected(val) => { root.selected(val); }
-            }
-
-            @children
+            model: root.model;
+            enabled: root.enabled;
+            current-index <=> root.current-index;
+            accessible-label: field.computed-accessible-label;
+            accessible-description: root.hint;
+            selected(val) => { root.selected(val); }
         }
+
+        @children
     }
 }
 
@@ -888,98 +886,41 @@ export component LabeledSlider inherits VerticalLayout {
     in-out property <float> value;
     callback changed(float);
 
-    property <string> computed-accessible-label:
-        root.accessible-name-override != ""
-            ? root.accessible-name-override
-            : (root.required ? "\{root.label} (required)" : root.label);
-
-    spacing: root.stacked ? 4px : 0px;
     alignment: start;
     vertical-stretch: 0;
     horizontal-stretch: root.input-width > 0px ? 0 : 1;
 
-    if root.stacked && !root.hide-visual-label && root.label != "" : VerticalLayout {
-        spacing: 2px;
-        alignment: start;
+    field := FormFieldLayout {
+        label: root.label;
+        hint: root.hint;
+        required: root.required;
+        accessible-name-override: root.accessible-name-override;
+        stacked: root.stacked;
+        hide-visual-label: root.hide-visual-label;
+        show-hint: root.show-hint;
+        label-width: root.label-width;
+        label-color: root.label-color;
+        label-font-size: root.label-font-size;
+        label-font-weight: root.label-font-weight;
+        row-spacing: root.row-spacing;
+        input-width: root.input-width;
+        control-spacing: Theme.space-md;
 
-        Text {
-            text: root.required ? "\{root.label} *" : root.label;
-            color: root.label-color;
-            font-size: root.label-font-size;
-            font-weight: root.label-font-weight;
-        }
-        if root.show-hint && root.hint != "" : Text {
-            text: root.hint;
-            color: Theme.text-muted;
-            font-size: Theme.font-xs;
-            wrap: word-wrap;
-        }
-    }
-
-    HorizontalLayout {
-        spacing: (!root.stacked && !root.hide-visual-label && root.label != "") ? root.row-spacing : 0px;
-        alignment: start;
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width > 0px : VerticalLayout {
-            width: root.label-width;
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        if !root.stacked && !root.hide-visual-label && root.label != "" && root.label-width <= 0px : VerticalLayout {
-            spacing: 2px;
-            alignment: center;
-
-            Text {
-                text: root.required ? "\{root.label} *" : root.label;
-                color: root.label-color;
-                font-size: root.label-font-size;
-                font-weight: root.label-font-weight;
-                vertical-alignment: center;
-            }
-            if root.show-hint && root.hint != "" : Text {
-                text: root.hint;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
-                wrap: word-wrap;
-            }
-        }
-
-        HorizontalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
+        Slider {
+            height: root.input-height;
+            min-width: root.input-width > 0px ? root.input-width : 0px;
+            max-width: root.input-width > 0px ? root.input-width : 100000px;
             horizontal-stretch: root.input-width > 0px ? 0 : 1;
-
-            Slider {
-                height: root.input-height;
-                min-width: root.input-width > 0px ? root.input-width : 0px;
-                max-width: root.input-width > 0px ? root.input-width : 100000px;
-                horizontal-stretch: root.input-width > 0px ? 0 : 1;
-                minimum: root.minimum;
-                maximum: root.maximum;
-                enabled: root.enabled;
-                value <=> root.value;
-                accessible-label: root.computed-accessible-label;
-                accessible-description: root.hint;
-                changed(val) => { root.changed(val); }
-            }
-
-            @children
+            minimum: root.minimum;
+            maximum: root.maximum;
+            enabled: root.enabled;
+            value <=> root.value;
+            accessible-label: field.computed-accessible-label;
+            accessible-description: root.hint;
+            changed(val) => { root.changed(val); }
         }
+
+        @children
     }
 }
 
