@@ -2,13 +2,30 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2) — 2026-12-16
 - **Structured CLI/GUI Contract Metadata, Golden Round-Trip Tests & Startup Handshake:**
   - Expanded `internal/contract/contract.go` with structured metadata (`Flag`, `Arg`, `EventField`, `EventSchema`, `Payload`, `GlobalFlags`, `EventSchemas`) covering all 14 top-level commands plus every GUI-invoked subcommand, alias, flag, positional argument, JSON output type, and NDJSON stderr event schema (`bootstrap-log`, `gcp image create`, `gcp/aws open`, `gcp/aws create`, `config path`, `config list`/`get --reveal-secrets`, `config set --stdin` / batch `KEY=VALUE`, `--include-disks`, `--on-demand`, `--name`, `--zone`, `--instance-id`, `--image-name`), keeping `go.mod` dependency-free and preserving `printHelp()` and `--version` output.
   - Updated top-level `status` and `open` shortcut dispatch in `cmd/cloudrig/main.go` to forward trailing arguments (`rest`) alongside `stop` and `destroy`, with unit tests in `cmd/cloudrig/main_test.go`.
   - Generated 14 deterministic golden JSON/NDJSON fixtures under `testdata/contract/` from real Go structs and `internal/output.Out` and added comprehensive Go verification tests in `internal/contract/contract_test.go`.
   - Extended `NdjsonEvent` in `gui/src/state.rs` with `rc` and `ts`, added `ContractPayload` / `EXPECTED_EVENTS_VERSION`, and added `gui/src/contract_tests.rs` to round-trip decode every golden fixture with strict non-default assertions and validate every GUI CLI invocation against `testdata/contract/contract.json`.
   - Replaced the silent `cloudrig --version` startup check in `gui/src/backend.rs` with a `--contract` handshake (`check_backend_contract`) that verifies `events_version` and surfaces an actionable mismatch banner in `gui/src/controller.rs` when `backend_ok` is false.
+
+## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
+
+### Wave 2B: Packaging, Path Canonicalization, Updater State Machine & Wave Automation (#174, #192, #193, #210, #217, #222, #226, #203)
+
+- **Windows PE Metadata, Manifest & Inno Setup Hardening (#174, #226):**
+  - Embedded dynamic Windows PE `VS_FIXEDFILEINFO` / string version metadata from `CLOUDRIG_VERSION` and an `asInvoker` Windows 10/11 DPI-aware manifest in `gui/build.rs` (`gui/build_version.rs`), failing release builds fast on invalid metadata and verifying PE fields in CI (#174).
+  - Enforced native 64-bit Inno Setup directives (`ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`), `WorkingDir: "{app}"`, per-user `CloudRigAppMutex` coordination, `[UninstallDelete]` cleanup for transient updater/backend cache artifacts, and HKCU Uninstall `DisplayVersion` synchronization after in-app self-updates (#174, #226).
+- **Canonical User-Data `.env` & Embedded Backend Reliability (#210, #222, #217, #193):**
+  - Unified `.env` resolution across Go CLI and Rust GUI (`CLOUDRIG_ENV` → portable `<exe_dir>/.env` / `.portable` marker → per-user `%APPDATA%\CloudRig\.env`), eliminating fragile working-directory drift while preserving `%APPDATA%\CloudRig\.env` across uninstalls and upgrades (#210, #217).
+  - Hardened `.env` parent directory creation (`0700` on Unix) and lossless `formatEnvValue`/`parseEnvValue` round-tripping for quotes, backslashes, `#`, and boundary spaces; hardened Windows `aws configure` launching via native `OsString`/`PathBuf` and `CREATE_NEW_CONSOLE` (#193).
+  - Preferred the embedded CLI backend on bundled Windows builds with streaming SHA-256 cache verification, atomic `MoveFileExW` extraction (`updater::replace_file_atomic`), a resettable `Mutex` backend cache, structured extraction diagnostics, portable zip parity (removing duplicate sibling `cloudrig.exe`), and an inline **Retry Backend** recovery action in the status banner (#222, #217).
+- **Pure Updater Helpers & Typed Capability/Error State Machine (#192, #203):**
+  - Extracted pure unit-testable updater helpers (`is_valid_pe_file`, `swap_binary_with_rollback`, `parse_release_check_response`), fixed SemVer 2.0.0 `+build` metadata/pre-release precedence, case-insensitive `Bearer`/`Token` sanitization, and aligned Windows `TokenUser` FFI reads (#192).
+  - Added typed `UpdateCapability` (`UpToDate`, `VerifiedOneClickReady`, `ManualDownloadOnly`) and `UpdateErrorKind` (`AuthInvalid`, `AuthForbidden`, `RateLimited`, `Network`, `ReleaseInvalid`, `VerifyFailed`) state machines across backend and Slint UI—decoupling the `GitHub Token` status pill from update apply failures, distinguishing HTTP 403/429 rate limits from auth errors, and adding a crimson failure-recovery banner with `Retry Update` and `Open Releases` actions (#203).
+- **Autonomous Wave Execution & CI Automation:**
+  - Appended the Autonomous Execution & CI Loop Protocol to `AGENTS.md`, added `.github/workflows/wave-automation.yml` (`wave-automerge` via `WAVE_AUTOMERGE_TOKEN` + automatic `--log-failed` PR comments), `scripts/wave-watcher.sh`, and `PROGRESS.md`.
 
 ## [v1.0.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.0) — 2026-12-16
 
