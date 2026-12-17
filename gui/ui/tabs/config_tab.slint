@@ -1,7 +1,7 @@
 import { CheckBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, CalloutBanner, LabeledComboBox, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, DataTable, DataTableRow, StatusPill, ActionButton, SegmentedOption, ProgressBar, LabeledComboBox, LabeledLineEdit, CalloutBanner } from "../components.slint";
 
 export component ConfigTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -619,17 +619,21 @@ export component ConfigTab inherits VerticalLayout {
                         bg: Theme.accent-amber-soft;
                     }
                     StatusPill {
-                        text: AppState.update-status-level == "ok" ? "Connected"
-                            : AppState.update-status-level == "error" ? "Auth Error"
-                            : AppState.update-status-level == "warn" ? "Token Needed"
+                        text: AppState.github-auth-status == "connected" ? "Connected"
+                            : AppState.github-auth-status == "auth-error" ? "Auth Error"
+                            : AppState.github-auth-status == "rate-limited" ? "Rate Limited"
+                            : AppState.github-auth-status == "token-needed" ? "Token Needed"
+                            : AppState.github-auth-status == "offline" ? "Offline"
                             : "Checking...";
-                        accent: AppState.update-status-level == "ok" ? Theme.accent-green
-                            : AppState.update-status-level == "error" ? Theme.accent-red
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber
+                        accent: AppState.github-auth-status == "connected" ? Theme.accent-green
+                            : AppState.github-auth-status == "auth-error" ? Theme.accent-red
+                            : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber
+                            : AppState.github-auth-status == "offline" ? Theme.text-muted
                             : Theme.accent-sky;
-                        bg: AppState.update-status-level == "ok" ? Theme.accent-green-soft
-                            : AppState.update-status-level == "error" ? Theme.accent-red-soft
-                            : AppState.update-status-level == "warn" ? Theme.accent-amber-soft
+                        bg: AppState.github-auth-status == "connected" ? Theme.accent-green-soft
+                            : AppState.github-auth-status == "auth-error" ? Theme.accent-red-soft
+                            : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber-soft
+                            : AppState.github-auth-status == "offline" ? Theme.bg-input
                             : Theme.accent-sky-soft;
                     }
                 }
@@ -667,10 +671,10 @@ export component ConfigTab inherits VerticalLayout {
             }
 
             Text {
-                text: AppState.update-status-text;
-                color: AppState.update-status-level == "ok" ? Theme.accent-green
-                    : AppState.update-status-level == "error" ? Theme.accent-red
-                    : AppState.update-status-level == "warn" ? Theme.accent-amber
+                text: AppState.github-auth-text;
+                color: AppState.github-auth-status == "connected" ? Theme.accent-green
+                    : AppState.github-auth-status == "auth-error" ? Theme.accent-red
+                    : (AppState.github-auth-status == "rate-limited" || AppState.github-auth-status == "token-needed") ? Theme.accent-amber
                     : Theme.text-muted;
                 font-size: Theme.font-xs;
                 wrap: word-wrap;
@@ -738,7 +742,20 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            Text {
+            if AppState.update-failed : CalloutBanner {
+                message: AppState.update-failure-text != "" ? AppState.update-failure-text : AppState.update-status-text;
+                primary-action-label: "Retry Update";
+                action-label: "Open Releases";
+                actions-enabled: !AppState.updating;
+                show-alert-icon: true;
+                accent: Theme.accent-red;
+                text-color: #FFDAD6;
+                bg: Theme.accent-red-soft;
+                primary-action-clicked => { AppLogic.start-update(); }
+                action-clicked => { AppLogic.open-releases(); }
+            }
+
+            if !AppState.update-failed : Text {
                 text: AppState.update-status-text;
                 color: AppState.update-status-level == "ok" ? Theme.accent-green
                     : AppState.update-status-level == "error" ? Theme.accent-red
@@ -795,7 +812,7 @@ export component ConfigTab inherits VerticalLayout {
                 }
             }
 
-            if AppState.update-available : HorizontalLayout {
+            if AppState.update-action-mode == "one-click" && !AppState.update-failed : HorizontalLayout {
                 alignment: start;
                 ActionButton {
                     text: AppState.updating
@@ -804,6 +821,26 @@ export component ConfigTab inherits VerticalLayout {
                     variant: "success";
                     enabled: !AppState.updating;
                     clicked => { AppLogic.start-update(); }
+                }
+            }
+
+            if AppState.update-action-mode == "manual" : HorizontalLayout {
+                alignment: start;
+                spacing: Theme.space-md;
+
+                ActionButton {
+                    text: "Download Manually";
+                    variant: "secondary";
+                    clicked => { AppLogic.open-releases(); }
+                }
+
+                if AppState.update-manual-reason != "" : Text {
+                    text: AppState.update-manual-reason;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
                 }
             }
         }
