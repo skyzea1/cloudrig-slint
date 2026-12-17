@@ -154,6 +154,22 @@ pub struct BootstrapStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct PairingStatus {
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub status: String, // "paired" | "unpaired" | "unknown"
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub client_count: usize,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SnapshotInfo {
     #[serde(default)]
     pub name: String,
@@ -555,6 +571,11 @@ pub enum BackendEvent {
         line_count: usize,
         error: Option<String>,
     },
+    TextCopied {
+        label: String,
+        ok: bool,
+        error: Option<String>,
+    },
     ConfigLoaded(BTreeMap<String, String>),
     ConfigPathLoaded(String),
     SettingsSaved {
@@ -583,6 +604,10 @@ pub enum BackendEvent {
         text: String,
     },
     DepsLoaded(Vec<DepStatus>),
+    PairingStatusLoaded {
+        generation: u64,
+        status: PairingStatus,
+    },
     BootstrapLoaded(BootstrapStatus),
     BootstrapError(String),
     GcpDiscovered {

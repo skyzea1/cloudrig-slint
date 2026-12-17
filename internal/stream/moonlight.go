@@ -121,6 +121,24 @@ var findMoonlightFunc = FindMoonlight
 
 var resolveToolFunc = toolpath.Resolve
 
+// LaunchMoonlightGUI opens the Moonlight desktop window without stream
+// arguments so the user can initiate pairing or select a host manually.
+func LaunchMoonlightGUI() error {
+	return defaultStreamRuntime().launchMoonlightGUI()
+}
+
+func (r streamRuntime) launchMoonlightGUI() error {
+	rt := r.withDefaults()
+	bin := rt.findMoonlight()
+	if bin == "" {
+		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
+	}
+	if err := rt.startDetached(bin); err != nil {
+		return fmt.Errorf("start moonlight: %w", err)
+	}
+	return nil
+}
+
 // BuildMoonlightArgs validates opts.Host and constructs the CLI arguments for
 // launching Moonlight Qt with normalized options and bounded bitrate.
 func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
@@ -143,7 +161,6 @@ func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
 	if displayMode != "fullscreen" {
 		captureKeys = "never"
 	}
-
 	args := []string{"stream", host, "Desktop"}
 	// Forward Alt+Tab and Windows key only in fullscreen; allow local Alt-Tab in borderless/windowed.
 	args = append(args, "--capture-system-keys", captureKeys)

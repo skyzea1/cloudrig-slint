@@ -45,6 +45,21 @@ export component HomeTab inherits VerticalLayout {
         action-clicked => { AppLogic.dismiss-session-warning(); }
     }
 
+    if AppState.pairing-recovery-text != "" : CalloutBanner {
+        message: AppState.pairing-recovery-text;
+        secondary-action-label: AppState.vm-tailscale-ip != "" ? "Copy Tailscale IP" : "";
+        primary-action-label: "Open Moonlight";
+        action-label: "Dismiss";
+        action-ghost: true;
+        actions-enabled: !AppState.busy && AppState.backend-ok;
+        show-alert-icon: true;
+        accent: Theme.accent-amber;
+        bg: Theme.accent-amber-soft;
+        secondary-action-clicked => { AppLogic.copy-tailscale-ip(); }
+        primary-action-clicked => { AppLogic.open-moonlight(); }
+        action-clicked => { AppLogic.dismiss-pairing-recovery(); }
+    }
+
     if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
         message: AppState.error-hint;
         secondary-action-label: "Retry Spot";
@@ -902,15 +917,33 @@ export component HomeTab inherits VerticalLayout {
                 level: 3;
             }
 
-            if AppState.bootstrap-failed : StatusPill {
-                text: "Bootstrap Failed";
-                accent: Theme.accent-red;
-                bg: Theme.accent-red-soft;
+            HorizontalLayout {
+                spacing: Theme.space-xs;
+                alignment: end;
+
+                StatusPill {
+                    text: AppState.pairing-status == "paired" ? "Paired"
+                        : AppState.pairing-status == "unpaired" ? "Pairing Needed"
+                        : "Unknown";
+                    accent: AppState.pairing-status == "paired" ? Theme.accent-green
+                        : AppState.pairing-status == "unpaired" ? Theme.accent-amber
+                        : Theme.text-muted;
+                    bg: AppState.pairing-status == "paired" ? Theme.accent-green-soft
+                        : AppState.pairing-status == "unpaired" ? Theme.accent-amber-soft
+                        : Theme.bg-input;
+                }
+
+                if AppState.bootstrap-failed : StatusPill {
+                    text: "Bootstrap Failed";
+                    accent: Theme.accent-red;
+                    bg: Theme.accent-red-soft;
+                }
+                if !AppState.bootstrap-failed && AppState.bootstrap-ready : StatusPill {
+                    text: "Bootstrap Ready";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
+                }
             }
-            if !AppState.bootstrap-failed && AppState.bootstrap-ready : StatusPill {
-                text: "Bootstrap Ready";
-                accent: Theme.accent-green;
-                bg: Theme.accent-green-soft;
             }
             if !AppState.bootstrap-failed && !AppState.bootstrap-ready && (AppState.bootstrap-polling || AppState.checking-bootstrap) : StatusPill {
                 text: "Bootstrapping...";
@@ -937,19 +970,19 @@ export component HomeTab inherits VerticalLayout {
                     font-weight: 700;
                 }
                 Text {
-                    text: "1. Start your cloud VM and wait until Bootstrap Ready appears above.";
+                    text: "1. Start your VM and copy its Tailscale IP above once Sunshine is online.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "2. Open Moonlight on your PC and click your CloudRig host to view its 4-digit PIN.";
+                    text: "2. Click Open Moonlight, add or select your CloudRig host, and note the 4-digit PIN.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "3. Type the 4-digit PIN below and click Pair Moonlight.";
+                    text: "3. Type the 4-digit PIN below and click Pair Sunshine.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-xs;
                     wrap: word-wrap;
@@ -970,7 +1003,15 @@ export component HomeTab inherits VerticalLayout {
             text <=> AppState.pair-pin;
 
             ActionButton {
-                text: "Pair Moonlight";
+                text: "Open Moonlight";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok;
+                clicked => { AppLogic.open-moonlight(); }
+            }
+
+            ActionButton {
+                text: "Pair Sunshine";
                 variant: "primary";
                 compact: true;
                 enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";

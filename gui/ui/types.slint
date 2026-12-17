@@ -221,6 +221,9 @@ export global AppState {
     in-out property <bool> own-checking: false;
     in-out property <string> own-pair-pin: "";
     in-out property <string> pair-pin: "";
+    in-out property <string> pairing-status: "unknown"; // "paired" | "unpaired" | "unknown"
+    in-out property <int> pairing-client-count: 0;
+    in-out property <string> pairing-recovery-text: "";
     in-out property <bool> checking-bootstrap: false;
     in-out property <bool> bootstrap-ready: false;
     in-out property <bool> bootstrap-failed: false;
@@ -403,6 +406,9 @@ export global AppLogic {
     callback check-own-status();
     callback pair-own-pc(string);
     callback validate-own-mac();
+    callback copy-tailscale-ip();
+    callback open-moonlight();
+    callback dismiss-pairing-recovery();
     callback pair-sunshine(string);
     callback check-bootstrap();
     callback bake-gcp-image();

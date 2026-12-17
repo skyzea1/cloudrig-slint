@@ -508,6 +508,153 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	}
 }
 
+func TestOpenSessionUnpairedHostSkipsLaunchAndAutoStopAndEmitsPairingRequired(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		TailscaleHost:      "cloudrig-ts",
+		StartedVM:          true,
+		AutoStop:           true,
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			if host != "100.64.0.10" {
+				t.Errorf("expected pairing check against 100.64.0.10, got %q", host)
+			}
+			return stream.PairingStatus{Host: host, Status: "unpaired", Paired: false, ClientCount: 0}, nil
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			return nil
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 0 {
+		t.Fatalf("expected rc=0 for unpaired guided prompt, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if launchCalled {
+		t.Fatal("Moonlight must not launch when Sunshine reports 0 paired clients")
+	}
+	if stopCalled {
+		t.Fatal("VM must stay running when pairing is required")
+	}
+
+	events := parseEvents(t, stderr)
+	foundPairingRequired := false
+	for _, ev := range events {
+		if ev.Type == "step" && ev.ID == "pairing-required" && ev.State == "warn" {
+			foundPairingRequired = true
+			break
+		}
+	}
+	if !foundPairingRequired {
+		t.Fatalf("expected pairing-required stage event, got %+v", events)
+	}
+}
+
+func TestOpenSessionPairedHostLaunchesDirectly(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+	fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		StartedVM:          false,
+		AutoStop:           true,
+		MinSessionDuration: 5 * time.Second,
+		Now:                func() time.Time { return fakeNow },
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			fakeNow = fakeNow.Add(15 * time.Second)
+			return nil
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 0 {
+		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if !launchCalled {
+		t.Fatal("expected Moonlight to launch directly when Sunshine is paired")
+	}
+	if !stopCalled {
+		t.Fatal("expected auto-stop after >=5s paired session")
+	}
+	for _, ev := range parseEvents(t, stderr) {
+		if ev.ID == "pairing-required" {
+			t.Fatalf("unexpected pairing-required event for paired host: %+v", ev)
+		}
+	}
+}
+
+func TestOpenSessionPairingCheckErrorFallsBackAndEmitsPairingRequiredOnFastExit(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+	fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		StartedVM:          false,
+		AutoStop:           true,
+		MinSessionDuration: 5 * time.Second,
+		Now:                func() time.Time { return fakeNow },
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			return stream.PairingStatus{Host: host, Status: "unknown"}, errors.New("connection timed out")
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			fakeNow = fakeNow.Add(1 * time.Second)
+			return &stream.MoonlightExitError{Err: errors.New("exit status 1"), Cancelled: false}
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 1 {
+		t.Fatalf("expected rc=1 for <5s non-zero exit, got %d", rc)
+	}
+	if !launchCalled {
+		t.Fatal("pairing check error must NOT block Moonlight launch")
+	}
+	if stopCalled {
+		t.Fatal("Layer 1 auto-stop must be skipped on <5s exit")
+	}
+	foundPairingRequired := false
+	for _, ev := range parseEvents(t, stderr) {
+		if ev.Type == "step" && ev.ID == "pairing-required" && ev.State == "warn" {
+			foundPairingRequired = true
+			break
+		}
+	}
+	if !foundPairingRequired {
+		t.Fatalf("expected pairing-required stage event on <5s exit, got stderr=%s", stderr.String())
+	}
+}
+
 func TestRunStartOrOpenVM(t *testing.T) {
 	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
 		out, stderr := newTestOut()
@@ -684,6 +831,9 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
 				return host == "100.64.0.55" && port == "47989"
 			},
+			CheckSunshinePairing: func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error) {
+				return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
 				fakeNow = fakeNow.Add(15 * time.Second)
@@ -731,6 +881,9 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
 			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return host == "54.1.2.3" },
+			CheckSunshinePairing: func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error) {
+				return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotWait = opts.WaitForExit
 				return nil

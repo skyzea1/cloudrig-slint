@@ -192,6 +192,7 @@ type openSessionConfig struct {
 	ResolveTailscaleIP func(ctx context.Context, hostname string) string
 	RefreshIP          func(ctx context.Context) (string, error)
 	ProbeTCP           func(ctx context.Context, host, port string, timeout time.Duration) bool
+	CheckPairing       func(ctx context.Context, host string) (stream.PairingStatus, error)
 	LaunchMoonlight    func(ctx context.Context, target string, waitForExit bool) error
 	StopVM             func(ctx context.Context) error
 
@@ -267,6 +268,9 @@ func openWithMoonlight(
 		ProbeTimeout:       bootCfg.ProbeTimeout,
 		Now:                bootCfg.Now,
 		RefreshIP:          refreshIP,
+		CheckPairing: func(checkCtx context.Context, target string) (stream.PairingStatus, error) {
+			return deps.CheckSunshinePairing(checkCtx, target, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"))
+		},
 		LaunchMoonlight: func(launchCtx context.Context, targetHost string, waitForExit bool) error {
 			return launchMoonlightForEnv(launchCtx, env, targetHost, waitForExit, deps)
 		},
@@ -318,6 +322,29 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 	}
 
 	target := res.TargetHost
+	if cfg.CheckPairing != nil {
+		out.Step("pairing-check", fmt.Sprintf("Checking Sunshine pairing status on %s...", target))
+		pairStatus, pairErr := cfg.CheckPairing(ctx, target)
+		if ctx.Err() != nil {
+			return cancelDuringBoot()
+		}
+		if pairErr == nil && pairStatus.Status == "unpaired" {
+			out.Stage(
+				"pairing-required",
+				"warn",
+				fmt.Sprintf("Moonlight pairing required for %s (%s) — VM left running. Copy the Tailscale IP, click Open Moonlight, and submit the 4-digit PIN.", cfg.VMLabel, target),
+			)
+			return 0
+		}
+		if pairErr == nil && pairStatus.Status == "paired" {
+			out.OK("pairing-check", fmt.Sprintf("Sunshine paired (%d client(s))", pairStatus.ClientCount))
+		} else if pairErr != nil {
+			out.Warn(fmt.Sprintf("Could not verify Sunshine pairing status (%v) — launching Moonlight anyway.", pairErr))
+		} else {
+			out.Warn("Sunshine pairing status is unknown — launching Moonlight anyway.")
+		}
+	}
+
 	if cfg.AutoStop {
 		out.Step("moonlight", fmt.Sprintf("Launching Moonlight -> %s (VM will auto-stop when Moonlight closes)", target))
 	} else {
@@ -369,6 +396,11 @@ func runOpenSession(ctx context.Context, out *output.Out, rawCfg openSessionConf
 
 	if !cancelled && elapsed < cfg.MinSessionDuration {
 		out.Warn(fmt.Sprintf("Moonlight exited immediately (<5s) — skipping auto-stop so you can troubleshoot %s.", cfg.VMLabel))
+		out.Stage(
+			"pairing-required",
+			"warn",
+			fmt.Sprintf("Moonlight exited in under 5s on %s (%s) — if this is a new VM, open Moonlight and pair using the 4-digit PIN. VM left running.", cfg.VMLabel, target),
+		)
 		if exitErr != nil {
 			out.Fail(exitErr)
 			return 1

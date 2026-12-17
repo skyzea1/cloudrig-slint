@@ -844,3 +844,222 @@ func TestPairSunshineAllowsResolvedLoopbackHost(t *testing.T) {
 		t.Fatalf("expected TLS ServerName %q to be preserved, got %q", host, gotSNI)
 	}
 }
+
+func TestCheckSunshinePairingRejectsPublicHost(t *testing.T) {
+	st, err := CheckSunshinePairing(context.Background(), "34.126.10.20", "cloudrig", "secret")
+	if err == nil || !strings.Contains(err.Error(), "public host") {
+		t.Fatalf("expected public host rejection, got status=%+v err=%v", st, err)
+	}
+	if st.Status != "unknown" || st.Paired {
+		t.Fatalf("expected unknown/unpaired status, got %+v", st)
+	}
+}
+
+func TestCheckSunshinePairingRefusesRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"true","named_certs":[{"name":"PC","uuid":"1"}]}`))
+	}))
+	defer target.Close()
+
+	primary := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer primary.Close()
+
+	u, err := url.Parse(primary.URL)
+	if err != nil {
+		t.Fatalf("parse primary test server URL: %v", err)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatalf("split primary test server host:port: %v", err)
+	}
+
+	st, err := checkSunshinePairing(context.Background(), host, portStr, "cloudrig", "secret")
+	if err == nil || !errors.Is(err, errRedirectNotAllowed) {
+		t.Fatalf("expected errRedirectNotAllowed, got status=%+v err=%v", st, err)
+	}
+	if st.Status != "unknown" {
+		t.Fatalf("expected unknown status on redirect, got %+v", st)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("expected 0 requests to redirect target, got %d", targetHits.Load())
+	}
+}
+
+func TestCheckSunshinePairingResponses(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantStatus string
+		wantPaired bool
+		wantCount  int
+		wantErr    bool
+	}{
+		{
+			name:       "paired with string status",
+			statusCode: http.StatusOK,
+			body:       `{"status":"true","named_certs":[{"name":"Desktop","uuid":"abc-123"},{"name":"Laptop","uuid":"def-456"}]}`,
+			wantStatus: "paired",
+			wantPaired: true,
+			wantCount:  2,
+		},
+		{
+			name:       "unpaired empty named_certs",
+			statusCode: http.StatusOK,
+			body:       `{"status":true,"named_certs":[]}`,
+			wantStatus: "unpaired",
+			wantPaired: false,
+			wantCount:  0,
+		},
+		{
+			name:       "status false error",
+			statusCode: http.StatusOK,
+			body:       `{"status":"false","named_certs":[]}`,
+			wantStatus: "unknown",
+			wantErr:    true,
+		},
+		{
+			name:       "http 401 unauthorized",
+			statusCode: http.StatusUnauthorized,
+			body:       `unauthorized`,
+			wantStatus: "unknown",
+			wantErr:    true,
+		},
+		{
+			name:       "invalid json",
+			statusCode: http.StatusOK,
+			body:       `not-json`,
+			wantStatus: "unknown",
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMethod, gotPath, gotUser, gotPass string
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				gotUser, gotPass, _ = r.BasicAuth()
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host:port: %v", err)
+			}
+
+			st, err := checkSunshinePairing(context.Background(), host, portStr, "cloudrig", "secret")
+			if gotMethod != http.MethodGet {
+				t.Errorf("expected GET method, got %q", gotMethod)
+			}
+			if gotPath != "/api/clients/list" {
+				t.Errorf("expected /api/clients/list path, got %q", gotPath)
+			}
+			if gotUser != "cloudrig" || gotPass != "secret" {
+				t.Errorf("unexpected basic auth: user=%q pass=%q", gotUser, gotPass)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (status=%+v)", st)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if st.Status != tc.wantStatus || st.Paired != tc.wantPaired || st.ClientCount != tc.wantCount {
+				t.Fatalf("got %+v, want status=%q paired=%v count=%d", st, tc.wantStatus, tc.wantPaired, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestPairSunshineHTTPAndResponseErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    bool
+		wantSubstr string
+	}{
+		{
+			name:       "http 400 bad request",
+			statusCode: http.StatusBadRequest,
+			body:       "invalid pin format",
+			wantErr:    true,
+			wantSubstr: "sunshine pairing failed (HTTP 400): invalid pin format",
+		},
+		{
+			name:       "http 401 unauthorized",
+			statusCode: http.StatusUnauthorized,
+			body:       "Unauthorized",
+			wantErr:    true,
+			wantSubstr: "sunshine authentication failed (HTTP 401)",
+		},
+		{
+			name:       "http 500 internal server error",
+			statusCode: http.StatusInternalServerError,
+			body:       "server crash",
+			wantErr:    true,
+			wantSubstr: "sunshine pairing failed (HTTP 500): server crash",
+		},
+		{
+			name:       "status false payload",
+			statusCode: http.StatusOK,
+			body:       `{"status":false}`,
+			wantErr:    true,
+			wantSubstr: "status=false",
+		},
+		{
+			name:       "malformed json on 200 rejected",
+			statusCode: http.StatusOK,
+			body:       "ok",
+			wantErr:    true,
+			wantSubstr: "parse Sunshine pairing response JSON",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse server URL: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host/port: %v", err)
+			}
+
+			err = pairSunshine(context.Background(), host, portStr, "cloudrig", "secret", "1234")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.wantSubstr)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+			} else if err != nil {
+				t.Fatalf("expected nil error, got %v", err)
+			}
+		})
+	}
+}

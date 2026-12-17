@@ -25,7 +25,36 @@ const (
 	defaultPairAttemptTimeout   = 8 * time.Second
 	defaultPairTotalTimeout     = 25 * time.Second
 	defaultPairMaxAttempts      = 3
+	sunshineStatusCheckWait     = 5 * time.Second
 )
+
+// PairingStatus reports whether Sunshine has at least one paired Moonlight client.
+type PairingStatus struct {
+	Host        string `json:"host,omitempty"`
+	Status      string `json:"status"` // "paired" | "unpaired" | "unknown"
+	Paired      bool   `json:"paired"`
+	ClientCount int    `json:"client_count"`
+	Error       string `json:"error,omitempty"`
+}
+
+func newSunshineHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errRedirectNotAllowed
+		},
+		Transport: &http.Transport{
+			// Validate every resolved IP before dialing and connect to the validated IP
+			// literal directly so DNS rebinding cannot bypass isAllowedIP.
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialAllowedSunshine(ctx, &net.Dialer{Timeout: defaultPairDialTimeout}, network, addr)
+			},
+			// Sunshine uses a self-signed cert; host and resolved IPs are restricted to
+			// loopback, private LAN, or Tailscale addresses above.
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+}
 
 var (
 	tailscaleCGNAT        = netip.MustParsePrefix("100.64.0.0/10")
@@ -461,4 +490,118 @@ func pairSunshineWithOptions(ctx context.Context, host, port, user, pass, pin st
 	}
 
 	return fmt.Errorf("connect to Sunshine at %s: %w", endpoint, lastErr)
+}
+
+// CheckSunshinePairing queries Sunshine's HTTPS API over Tailscale or private LAN
+// (GET https://<host>:47990/api/clients/list) using Basic Auth to check whether
+// at least one Moonlight client is paired.
+func CheckSunshinePairing(ctx context.Context, host, user, pass string) (PairingStatus, error) {
+	return checkSunshinePairing(ctx, host, sunshinePairPort, user, pass)
+}
+
+func parseSunshineStatusFlag(raw json.RawMessage) (val bool, present bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false, false
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err == nil {
+		return b, true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func checkSunshinePairing(ctx context.Context, host, port, user, pass string) (PairingStatus, error) {
+	st := PairingStatus{Status: "unknown"}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		err := fmt.Errorf("target host IP is empty — ensure the VM is running and Tailscale is connected")
+		st.Error = err.Error()
+		return st, err
+	}
+	cleanHost, ok := parsePrivateOrTailscaleHost(host)
+	if !ok {
+		err := fmt.Errorf("refusing to send Sunshine credentials over unverified TLS to public host %q; connect via Tailscale or private LAN", host)
+		st.Error = err.Error()
+		return st, err
+	}
+	st.Host = cleanHost
+
+	endpointURL := url.URL{
+		Scheme: "https",
+		Host:   net.JoinHostPort(cleanHost, port),
+		Path:   "/api/clients/list",
+	}
+	endpoint := endpointURL.String()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		st.Error = err.Error()
+		return st, err
+	}
+	req.SetBasicAuth(user, pass)
+
+	client := newSunshineHTTPClient(sunshineStatusCheckWait)
+	resp, err := client.Do(req)
+	if err != nil {
+		err = fmt.Errorf("connect to Sunshine at %s: %w", endpoint, err)
+		st.Error = err.Error()
+		return st, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPairResponseBytes))
+	if err != nil {
+		err = fmt.Errorf("read Sunshine clients list: %w", err)
+		st.Error = err.Error()
+		return st, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		err = fmt.Errorf("sunshine clients list failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		st.Error = err.Error()
+		return st, err
+	}
+
+	var parsed struct {
+		Status     json.RawMessage    `json:"status"`
+		NamedCerts *[]json.RawMessage `json:"named_certs"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		err = fmt.Errorf("parse Sunshine clients list: %w", err)
+		st.Error = err.Error()
+		return st, err
+	}
+	statusOK, hasStatus := parseSunshineStatusFlag(parsed.Status)
+	if hasStatus && !statusOK {
+		err := fmt.Errorf("sunshine clients list returned status=false")
+		st.Error = err.Error()
+		return st, err
+	}
+	if parsed.NamedCerts == nil && !hasStatus {
+		err := fmt.Errorf("unexpected Sunshine clients list response")
+		st.Error = err.Error()
+		return st, err
+	}
+
+	count := 0
+	if parsed.NamedCerts != nil {
+		count = len(*parsed.NamedCerts)
+	}
+	st.ClientCount = count
+	st.Paired = count > 0
+	if st.Paired {
+		st.Status = "paired"
+	} else {
+		st.Status = "unpaired"
+	}
+	return st, nil
 }

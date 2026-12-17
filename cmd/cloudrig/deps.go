@@ -21,7 +21,9 @@ type cliDeps struct {
 	ProbeTCP               func(ctx context.Context, host, port string, timeout time.Duration) bool
 	DetectPrimaryDisplay   func() (stream.DisplayMode, bool)
 	LaunchMoonlight        func(ctx context.Context, opts stream.LaunchOptions) error
+	LaunchMoonlightGUI     func() error
 	PairSunshine           func(ctx context.Context, host, user, pass, pin string) error
+	CheckSunshinePairing   func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error)
 	FetchBootstrapLog      func(ctx context.Context, host, osMode string) (*stream.BootstrapStatus, error)
 	OpenSSH                func(ctx context.Context, host, osMode string) error
 	CheckDeps              func(ctx context.Context) []stream.DepStatus
@@ -51,8 +53,14 @@ func (d cliDeps) withDefaults() cliDeps {
 	if d.LaunchMoonlight == nil {
 		d.LaunchMoonlight = stream.LaunchMoonlightWithContext
 	}
+	if d.LaunchMoonlightGUI == nil {
+		d.LaunchMoonlightGUI = stream.LaunchMoonlightGUI
+	}
 	if d.PairSunshine == nil {
 		d.PairSunshine = stream.PairSunshine
+	}
+	if d.CheckSunshinePairing == nil {
+		d.CheckSunshinePairing = stream.CheckSunshinePairing
 	}
 	if d.FetchBootstrapLog == nil {
 		d.FetchBootstrapLog = stream.FetchBootstrapLog

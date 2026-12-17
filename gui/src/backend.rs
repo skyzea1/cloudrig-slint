@@ -604,6 +604,30 @@ pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line
     });
 }
 
+pub fn copy_labeled_text_to_clipboard_async(
+    tx: Sender<BackendEvent>,
+    text: String,
+    label: impl Into<String>,
+) {
+    let label = label.into();
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: true,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: false,
+                error: Some(err),
+            });
+        }
+    });
+}
+
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -2082,6 +2106,9 @@ enum JsonFetchErrorPolicy {
     },
     AwsSpend,
     Bootstrap,
+    PairingStatus {
+        generation: u64,
+    },
     Latency,
     Silent,
 }
@@ -2146,6 +2173,14 @@ impl JsonFetchErrorPolicy {
             Self::Bootstrap => Some(BackendEvent::BootstrapError(
                 failure.format_typed("Could not parse bootstrap status"),
             )),
+            Self::PairingStatus { generation } => Some(BackendEvent::PairingStatusLoaded {
+                generation,
+                status: crate::state::PairingStatus {
+                    status: "unknown".to_string(),
+                    error: failure.format_typed("Could not parse pairing status"),
+                    ..Default::default()
+                },
+            }),
             Self::Latency => Some(BackendEvent::LatencyError(
                 failure.format_typed("Could not parse latency JSON"),
             )),
@@ -2281,6 +2316,18 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
         JsonFetchErrorPolicy::AwsSpend,
     );
 }
+
+pub fn fetch_pairing_status(tx: Sender<BackendEvent>, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["pair", "status", "--json"],
+        move |status| BackendEvent::PairingStatusLoaded { generation, status },
+        JsonFetchErrorPolicy::PairingStatus { generation },
+    );
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
 
 fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String> {
     let mut owned_args: Vec<String> = vec![
