@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -185,14 +187,18 @@ func stubDiscoverDeps(
 	origAWS := runAWSFunc
 	origFX := fetchUSDToMYRFunc
 	origCacheDir := awsPricingCacheDir
+	origSpotCacheDir := awsSpotUserCacheDir
 	cacheDir := t.TempDir()
+	spotCacheRoot := t.TempDir()
 	runAWSFunc = awsFn
 	fetchUSDToMYRFunc = fxFn
 	awsPricingCacheDir = func() string { return cacheDir }
+	awsSpotUserCacheDir = func() (string, error) { return spotCacheRoot, nil }
 	t.Cleanup(func() {
 		runAWSFunc = origAWS
 		fetchUSDToMYRFunc = origFX
 		awsPricingCacheDir = origCacheDir
+		awsSpotUserCacheDir = origSpotCacheDir
 	})
 }
 
@@ -629,13 +635,8 @@ func TestDiscoverCriticalPathTwoStages(t *testing.T) {
 
 func TestEstimateInstanceHourlyUSDFromSpotCache(t *testing.T) {
 	region := "test-aws-spot-cache"
-	defer os.Remove(awsSpotCachePath(region))
 
-	saveAWSSpotCache(region, map[string]float64{
-		"g4dn.xlarge": 0.194,
-	})
-
-	// Ensure cache hit does not invoke AWS CLI.
+	// Ensure cache hit does not invoke AWS CLI and uses an isolated cache directory.
 	stubDiscoverDeps(
 		t,
 		func(ctx context.Context, region string, args ...string) ([]byte, error) {
@@ -645,9 +646,185 @@ func TestEstimateInstanceHourlyUSDFromSpotCache(t *testing.T) {
 		func(ctx context.Context, _ *http.Client) float64 { return 0 },
 	)
 
+	saveAWSSpotCache(region, map[string]float64{
+		"g4dn.xlarge": 0.194,
+	})
+
 	got := estimateInstanceHourlyUSD(context.Background(), region, "g4dn.xlarge", true)
 	if got != 0.19 {
 		t.Fatalf("estimateInstanceHourlyUSD(cached spot) = %.2f, want 0.19", got)
+	}
+}
+
+func stubSpotCacheRoot(t *testing.T, fn func() (string, error)) {
+	t.Helper()
+	orig := awsSpotUserCacheDir
+	awsSpotUserCacheDir = fn
+	t.Cleanup(func() {
+		awsSpotUserCacheDir = orig
+	})
+}
+
+func TestAWSSpotCacheRejectsSymlinkTarget(t *testing.T) {
+	cacheRoot := t.TempDir()
+	stubSpotCacheRoot(t, func() (string, error) { return cacheRoot, nil })
+
+	region := "ap-southeast-1"
+	cachePath, err := awsSpotCachePath(region)
+	if err != nil {
+		t.Fatalf("awsSpotCachePath: %v", err)
+	}
+	cacheDir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatalf("mkdir cache dir: %v", err)
+	}
+
+	canaryPath := filepath.Join(t.TempDir(), "canary.json")
+	canaryEntry := awsSpotCacheEntry{
+		UpdatedAt: time.Now().UTC(),
+		Region:    region,
+		Spot:      map[string]float64{"g4dn.xlarge": 0.99},
+	}
+	canaryRaw, err := json.Marshal(canaryEntry)
+	if err != nil {
+		t.Fatalf("marshal canary: %v", err)
+	}
+	if err := os.WriteFile(canaryPath, canaryRaw, 0o600); err != nil {
+		t.Fatalf("write canary: %v", err)
+	}
+	if err := os.Symlink(canaryPath, cachePath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unsupported in this Windows environment: %v", err)
+		}
+		t.Fatalf("symlink %s -> %s: %v", cachePath, canaryPath, err)
+	}
+
+	if got, ok := loadAWSSpotCache(region); ok || got != nil {
+		t.Fatalf("loadAWSSpotCache followed symlink: got=%v ok=%v, want nil, false", got, ok)
+	}
+
+	saveAWSSpotCache(region, map[string]float64{"g4dn.xlarge": 0.25})
+
+	afterRaw, err := os.ReadFile(canaryPath)
+	if err != nil {
+		t.Fatalf("read canary after save: %v", err)
+	}
+	if string(afterRaw) != string(canaryRaw) {
+		t.Fatalf("canary file was modified through symlink: got %q, want %q", string(afterRaw), string(canaryRaw))
+	}
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("readdir cache dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temporary cache file found: %s", entry.Name())
+		}
+	}
+}
+
+func TestAWSSpotCacheRejectsSymlinkDir(t *testing.T) {
+	cacheRoot := t.TempDir()
+	stubSpotCacheRoot(t, func() (string, error) { return cacheRoot, nil })
+
+	targetDir := t.TempDir()
+	cacheDir, err := awsSpotCacheDir()
+	if err != nil {
+		t.Fatalf("awsSpotCacheDir: %v", err)
+	}
+	if err := os.Symlink(targetDir, cacheDir); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unsupported in this Windows environment: %v", err)
+		}
+		t.Fatalf("symlink dir %s -> %s: %v", cacheDir, targetDir, err)
+	}
+
+	saveAWSSpotCache("ap-southeast-1", map[string]float64{"g4dn.xlarge": 0.25})
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		t.Fatalf("readdir target dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no files written through symlinked cache dir, found %d", len(entries))
+	}
+
+	if got, ok := loadAWSSpotCache("ap-southeast-1"); ok || got != nil {
+		t.Fatalf("loadAWSSpotCache read through symlinked cache dir: got=%v ok=%v", got, ok)
+	}
+}
+
+func TestAWSSpotCacheAtomicUpdateAndPermissions(t *testing.T) {
+	cacheRoot := t.TempDir()
+	stubSpotCacheRoot(t, func() (string, error) { return cacheRoot, nil })
+
+	region := "ap-southeast-1"
+	saveAWSSpotCache(region, map[string]float64{"g4dn.xlarge": 0.194})
+	saveAWSSpotCache(region, map[string]float64{"g5.xlarge": 0.416})
+
+	got, ok := loadAWSSpotCache(region)
+	if !ok {
+		t.Fatalf("loadAWSSpotCache returned cache miss after atomic update")
+	}
+	want := map[string]float64{
+		"g4dn.xlarge": 0.19,
+		"g5.xlarge":   0.42,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("loadAWSSpotCache = %v, want %v", got, want)
+	}
+
+	cachePath, err := awsSpotCachePath(region)
+	if err != nil {
+		t.Fatalf("awsSpotCachePath: %v", err)
+	}
+	cacheDir := filepath.Dir(cachePath)
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Lstat(cacheDir)
+		if err != nil {
+			t.Fatalf("lstat cache dir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("cache dir mode = %04o, want 0700", perm)
+		}
+		fileInfo, err := os.Lstat(cachePath)
+		if err != nil {
+			t.Fatalf("lstat cache file: %v", err)
+		}
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("cache file mode = %04o, want 0600", perm)
+		}
+	}
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("readdir cache dir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temporary cache file found: %s", entry.Name())
+		}
+	}
+}
+
+func TestAWSSpotCacheSkipsWhenUserCacheDirFails(t *testing.T) {
+	stubSpotCacheRoot(t, func() (string, error) {
+		return "", errors.New("cache dir unavailable")
+	})
+
+	region := "no-cache-dir-region"
+	tmpFallback := filepath.Join(os.TempDir(), fmt.Sprintf("cloudrig-aws-spot-%s.json", sanitizeCacheRegion(region)))
+	_ = os.Remove(tmpFallback)
+	t.Cleanup(func() { _ = os.Remove(tmpFallback) })
+
+	saveAWSSpotCache(region, map[string]float64{"g4dn.xlarge": 0.21})
+
+	if _, err := os.Lstat(tmpFallback); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no fallback write to os.TempDir(), stat err = %v", err)
+	}
+	if got, ok := loadAWSSpotCache(region); ok || got != nil {
+		t.Fatalf("loadAWSSpotCache = (%v, %v), want (nil, false)", got, ok)
 	}
 }
 
