@@ -198,6 +198,7 @@ export component ActionButton inherits Rectangle {
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "warning" ? Theme.accent-amber-soft
         : root.variant == "danger" ? Theme.accent-red-soft
+        : root.variant == "outline" ? transparent
         : root.variant == "ghost" ? transparent
         : Theme.bg-card-alt;
 
@@ -206,6 +207,7 @@ export component ActionButton inherits Rectangle {
         : root.variant == "primary" ? #7DD3FC
         : root.variant == "warning" ? #3D2E14
         : root.variant == "danger" ? Theme.danger-hover-bg
+        : root.variant == "outline" ? Theme.accent-sky-soft
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
 
@@ -214,6 +216,7 @@ export component ActionButton inherits Rectangle {
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : root.variant == "ghost" ? transparent
         : Theme.border-strong;
 
@@ -221,6 +224,7 @@ export component ActionButton inherits Rectangle {
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
         : root.variant == "warning" ? Theme.accent-amber
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : Theme.text-primary;
 
     background: !root.enabled ? Theme.bg-input
