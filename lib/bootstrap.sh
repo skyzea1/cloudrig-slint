@@ -12,7 +12,75 @@ fi
 exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
+FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
+mount_games_disk() {
+  local dev="" fs_type="" pt_type="" uuid=""
+  local root_src root_disk resolved pkname model_file nvme_dev model
+  root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  root_disk=""
+  if [ -n "$root_src" ]; then
+    resolved=$(readlink -f "$root_src" 2>/dev/null || echo "$root_src")
+    pkname=$(lsblk -no PKNAME "$resolved" 2>/dev/null | head -n1 || true)
+    root_disk="${pkname:-$(basename "$resolved")}"
+  fi
+  for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb; do
+    if [ -b "$candidate" ]; then
+      resolved=$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")
+      if [ -z "$root_disk" ] || [ "$(basename "$resolved")" != "$root_disk" ]; then
+        dev="$candidate"
+        break
+      fi
+    fi
+  done
+  if [ -z "$dev" ]; then
+    for model_file in /sys/block/nvme*/device/model; do
+      [ -r "$model_file" ] || continue
+      nvme_dev=$(basename "$(dirname "$(dirname "$model_file")")")
+      if [ -n "$root_disk" ] && [ "$nvme_dev" = "$root_disk" ]; then
+        continue
+      fi
+      model=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$model_file" 2>/dev/null || true)
+      if [ "$model" = "Amazon Elastic Block Store" ] && [ -b "/dev/$nvme_dev" ]; then
+        dev="/dev/$nvme_dev"
+        break
+      fi
+    done
+  fi
+  [ -n "$dev" ] || return 0
+  fs_type=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+  pt_type=$(blkid -o value -s PTTYPE "$dev" 2>/dev/null || true)
+  if [ -n "$pt_type" ]; then
+    echo "[cloudrig] [ERROR] Games disk $dev has partition table ($pt_type); refusing to format or mount raw device." >&2
+    return 1
+  fi
+  if [ -z "$fs_type" ]; then
+    echo "[cloudrig] Formatting new persistent games disk $dev as ext4..."
+    mkfs.ext4 -F "$dev"
+  elif [ "$fs_type" != "ext4" ]; then
+    echo "[cloudrig] [ERROR] Games disk $dev has unsupported filesystem '$fs_type' (expected ext4)." >&2
+    return 1
+  fi
+  mkdir -p /home/gamer/Games
+  if ! mountpoint -q /home/gamer/Games; then
+    mount -o defaults,noatime "$dev" /home/gamer/Games
+  fi
+  resize2fs "$dev"
+  if id -u gamer >/dev/null 2>&1; then
+    chown gamer:gamer /home/gamer/Games
+  fi
+  uuid=$(blkid -o value -s UUID "$dev")
+  if [ -z "$uuid" ]; then
+    echo "[cloudrig] [ERROR] Could not read UUID for games disk $dev." >&2
+    return 1
+  fi
+  if ! grep -q "/home/gamer/Games" /etc/fstab; then
+    echo "UUID=$uuid /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  fi
+  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games (UUID=$uuid)"
+}
+
 if [ -f "$READY_FILE" ]; then
+  mount_games_disk
   echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — skipping."
   exit 0
 fi
@@ -67,6 +135,22 @@ VIRTUAL_H=2160
 
 export DEBIAN_FRONTEND=noninteractive
 
+rm -f "$FAILED_FILE"
+CURRENT_STEP="init"
+on_bootstrap_error() {
+  local rc=$?
+  trap - ERR
+  set +e
+  (( rc == 0 )) && rc=1
+  rm -f "$READY_FILE" /var/run/cloudrig-ready
+  mkdir -p "$(dirname "$FAILED_FILE")"
+  printf 'timestamp=%s\nstep=%s\nexit_code=%s\n' "$(date -u +%FT%TZ)" "${CURRENT_STEP:-unknown}" "$rc" > "$FAILED_FILE"
+  chmod 0644 "$FAILED_FILE" 2>/dev/null || true
+  echo "[cloudrig] Bootstrap failed: step=${CURRENT_STEP:-unknown} exit_code=$rc"
+  exit "$rc"
+}
+trap on_bootstrap_error ERR
+
 run_tailscale_up() {
   (
     umask 077
@@ -79,11 +163,29 @@ run_tailscale_up() {
 }
 
 # 1. Install Tailscale FIRST so private VPN & SSH come online within ~1 minute
+CURRENT_STEP="tailscale"
 echo "[cloudrig] [1/8] Installing Tailscale VPN..."
+dpkg --add-architecture i386
 apt-get update -y
 apt-get install -y --no-install-recommends curl wget ca-certificates gnupg lsb-release jq
 if ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL https://tailscale.com/install.sh | sh
+  TAILSCALE_KEYRING_URL="https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg"
+  TAILSCALE_KEYRING_SHA256="3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39"
+  TAILSCALE_KEYRING_TMP="$(mktemp /tmp/tailscale-keyring.XXXXXX.gpg)"
+  curl -fsSL "$TAILSCALE_KEYRING_URL" -o "$TAILSCALE_KEYRING_TMP"
+  if ! printf '%s  %s\n' "$TAILSCALE_KEYRING_SHA256" "$TAILSCALE_KEYRING_TMP" | sha256sum -c -; then
+    echo "[cloudrig] [ERROR] Tailscale APT keyring SHA-256 verification failed" >&2
+    rm -f "$TAILSCALE_KEYRING_TMP"
+    false
+  fi
+  install -d -m 0755 /usr/share/keyrings
+  install -m 0644 "$TAILSCALE_KEYRING_TMP" /usr/share/keyrings/tailscale-archive-keyring.gpg
+  rm -f "$TAILSCALE_KEYRING_TMP"
+  cat << 'TS_REPO_EOF' > /etc/apt/sources.list.d/tailscale.list
+deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu jammy main
+TS_REPO_EOF
+  apt-get update -y
+  apt-get install -y --no-install-recommends tailscale
 fi
 if [ -n "$TS_AUTH_KEY" ]; then
   if ! run_tailscale_up; then
@@ -94,8 +196,8 @@ else
 fi
 
 # 2. Desktop, audio, and system packages
+CURRENT_STEP="packages"
 echo "[cloudrig] [2/8] Installing desktop, audio, and system packages..."
-dpkg --add-architecture i386 || true
 apt-get install -y --no-install-recommends \
   xorg x11-xserver-utils xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
@@ -108,32 +210,109 @@ fi
 # Keep bootstrap log readable by gamer over Tailscale SSH without requiring sudo
 chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
-# 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
+# 3. Mount persistent secondary games disk if attached (GCP google-cloudrig-games or AWS EBS)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
-GAMES_DEV=""
-for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
-  if [ -b "$candidate" ]; then
-    GAMES_DEV="$candidate"
-    break
+EXPECT_GAMES_DISK="${CLOUDRIG_EXPECT_GAMES_DISK:-0}"
+GAMES_DISK_TIMEOUT="${CLOUDRIG_GAMES_DISK_TIMEOUT:-90}"
+GAMES_DISK_POLL_INTERVAL="${CLOUDRIG_GAMES_DISK_POLL_INTERVAL:-2}"
+
+resolve_root_disk() {
+  local root_src resolved pkname
+  root_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  if [ -z "$root_src" ]; then
+    echo ""
+    return
   fi
-done
+  resolved=$(readlink -f "$root_src" 2>/dev/null || echo "$root_src")
+  pkname=$(lsblk -no PKNAME "$resolved" 2>/dev/null | head -n1 || true)
+  if [ -n "$pkname" ]; then
+    echo "$pkname"
+  else
+    basename "$resolved"
+  fi
+}
+
+detect_games_disk() {
+  local root_disk="$1"
+  local gcp_link="/dev/disk/by-id/google-cloudrig-games"
+  local resolved dev model_file model
+
+  if [ -b "$gcp_link" ]; then
+    resolved=$(readlink -f "$gcp_link" 2>/dev/null || echo "$gcp_link")
+    if [ -z "$root_disk" ] || [ "$(basename "$resolved")" != "$root_disk" ]; then
+      echo "$gcp_link"
+      return 0
+    fi
+  fi
+
+  for model_file in /sys/block/nvme*/device/model; do
+    [ -r "$model_file" ] || continue
+    dev=$(basename "$(dirname "$(dirname "$model_file")")")
+    if [ -n "$root_disk" ] && [ "$dev" = "$root_disk" ]; then
+      continue
+    fi
+    model=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$model_file" 2>/dev/null || true)
+    if [ "$model" = "Amazon Elastic Block Store" ] && [ -b "/dev/$dev" ]; then
+      echo "/dev/$dev"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+ROOT_DISK=$(resolve_root_disk)
+GAMES_DEV=""
+if [ "$EXPECT_GAMES_DISK" = "1" ]; then
+  if [[ ! "$GAMES_DISK_TIMEOUT" =~ ^[0-9]+$ ]]; then
+    GAMES_DISK_TIMEOUT=90
+  fi
+  if [[ ! "$GAMES_DISK_POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
+    GAMES_DISK_POLL_INTERVAL=2
+  fi
+  games_deadline=$(( $(date +%s) + GAMES_DISK_TIMEOUT ))
+  while true; do
+    if GAMES_DEV=$(detect_games_disk "$ROOT_DISK"); then
+      break
+    fi
+    if [ "$(date +%s)" -ge "$games_deadline" ]; then
+      echo "[cloudrig] [ERROR] Expected persistent games disk was not detected within ${GAMES_DISK_TIMEOUT}s" >&2
+      exit 1
+    fi
+    sleep "$GAMES_DISK_POLL_INTERVAL"
+  done
+else
+  GAMES_DEV=$(detect_games_disk "$ROOT_DISK" || true)
+fi
+
 if [ -n "$GAMES_DEV" ]; then
   if ! blkid "$GAMES_DEV" >/dev/null 2>&1; then
     echo "[cloudrig] Formatting new persistent games disk $GAMES_DEV as ext4..."
     mkfs.ext4 -F "$GAMES_DEV"
   fi
   mkdir -p /home/gamer/Games
-  mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games || true
-  # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
+  if ! mountpoint -q /home/gamer/Games; then
+    if ! mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games; then
+      echo "[cloudrig] [ERROR] Failed to mount persistent games disk $GAMES_DEV at /home/gamer/Games" >&2
+      exit 1
+    fi
+  fi
+  # Online-expand ext4 filesystem if the persistent disk was upgraded to a larger size
   resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
   chown -R gamer:gamer /home/gamer/Games
-  if ! grep -q "/home/gamer/Games" /etc/fstab; then
-    echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  GAMES_UUID=$(blkid -s UUID -o value "$GAMES_DEV" 2>/dev/null || true)
+  if [ -z "$GAMES_UUID" ]; then
+    echo "[cloudrig] [ERROR] Failed to read filesystem UUID for persistent games disk $GAMES_DEV" >&2
+    exit 1
   fi
-  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games"
+  if ! grep -q "/home/gamer/Games" /etc/fstab; then
+    echo "UUID=${GAMES_UUID} /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  fi
+  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games (UUID=${GAMES_UUID})"
 fi
 
 # 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)
+CURRENT_STEP="nvidia"
 echo "[cloudrig] [4/8] Configuring NVIDIA desktop driver and headless virtual display..."
 NEED_REBOOT=0
 if lspci | grep -qi nvidia; then
@@ -162,7 +341,9 @@ KMS_EOF
 
   # Virtual DFP-0 with high-ceiling framebuffer and 30-240 Hz range for cvt+xrandr switching
   XORG_MODES='"1920x1080"'
-  [ "$FALLBACK_RES" != "1920x1080" ] && XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
+  if [ "$FALLBACK_RES" != "1920x1080" ]; then
+    XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
+  fi
   mkdir -p /etc/X11
   cat << XORG_EOF > /etc/X11/xorg.conf
 Section "ServerLayout"
@@ -217,27 +398,36 @@ echo "[cloudrig] [5/8] Verifying Tailscale VPN connection..."
 if [ -n "$TS_AUTH_KEY" ] && ! tailscale status >/dev/null 2>&1; then
   run_tailscale_up || echo "[cloudrig] [WARN] Tailscale still offline"
 fi
+unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service
+CURRENT_STEP="sunshine-install"
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
 if ! command -v sunshine >/dev/null 2>&1; then
   SUNSHINE_DEB="/tmp/sunshine.deb"
-  curl -fsSL -L "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true
-  if [ -s "$SUNSHINE_DEB" ]; then
-    apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  SUNSHINE_DEB_URL="https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/sunshine_2026.914.233613-1+ubuntu22.04_amd64.deb"
+  SUNSHINE_DEB_SHA256="c7645396027b0601a09d49de89674b80b3c9ac7a3dffe0d52703738dab072f1c"
+  curl -fsSL "$SUNSHINE_DEB_URL" -o "$SUNSHINE_DEB"
+  test -s "$SUNSHINE_DEB"
+  if ! printf '%s  %s\n' "$SUNSHINE_DEB_SHA256" "$SUNSHINE_DEB" | sha256sum -c -; then
+    echo "[cloudrig] [ERROR] Sunshine .deb SHA-256 verification failed" >&2
     rm -f "$SUNSHINE_DEB"
+    false
   fi
+  apt-get install -y "$SUNSHINE_DEB"
+  rm -f "$SUNSHINE_DEB"
 fi
 
-if command -v sunshine >/dev/null 2>&1; then
-  cat << DISPCONF_EOF > /etc/cloudrig-display.conf
+CURRENT_STEP="sunshine-config"
+command -v sunshine >/dev/null 2>&1
+cat << DISPCONF_EOF > /etc/cloudrig-display.conf
 FALLBACK_WIDTH=${FALLBACK_W}
 FALLBACK_HEIGHT=${FALLBACK_H}
 FALLBACK_FPS=${FALLBACK_FPS}
 DISPLAY_OUTPUT=DFP-0
 DISPCONF_EOF
 
-  cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
+cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
 #!/usr/bin/env bash
 set -u
 export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
@@ -271,30 +461,31 @@ case "${1:-start}" in
 esac
 exit 0
 DISPSWITCH_EOF
-  chmod +x /usr/local/bin/cloudrig-display-switch.sh
+chmod +x /usr/local/bin/cloudrig-display-switch.sh
 
-  # Tune Sunshine for Tailscale MTU + dynamic display switching
-  mkdir -p /home/gamer/.config/sunshine
-  if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
-    cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
+# Tune Sunshine for Tailscale MTU + dynamic display switching
+mkdir -p /home/gamer/.config/sunshine
+if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
+  cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
 capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = lan
 global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]
 SUNCONF_EOF
-  fi
-  chown -R gamer:gamer /home/gamer/.config/sunshine
+fi
+chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
-  # runuser avoids intermediate shell parsing/quoting issues.
-  if [ -n "$SUNSHINE_PASS" ]; then
-    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
-  else
-    echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
-  fi
-  GAMER_UID=$(id -u gamer)
-  cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
+# Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
+# runuser avoids intermediate shell parsing/quoting issues.
+if [ -n "$SUNSHINE_PASS" ]; then
+  runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
+else
+  echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+fi
+unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
+GAMER_UID=$(id -u gamer)
+cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
 Description=CloudRig Sunshine Game Streaming Host
 After=display-manager.service network-online.target tailscaled.service
@@ -315,19 +506,20 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 SUN_EOF
-  systemctl daemon-reload
-  systemctl enable cloudrig-sunshine.service
-fi
+systemctl daemon-reload
+systemctl enable cloudrig-sunshine.service
 
 # 7. Install Steam
+CURRENT_STEP="steam"
 echo "[cloudrig] [7/8] Installing Steam..."
 if ! command -v steam >/dev/null 2>&1; then
-  echo steam steam/question select "I AGREE" | debconf-set-selections
-  echo steam steam/license note '' | debconf-set-selections
+  echo steam steam/question select "I AGREE" | debconf-set-selections || true
+  echo steam steam/license note '' | debconf-set-selections || true
   apt-get install -y steam-installer || true
 fi
 
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
+CURRENT_STEP="watchdog"
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
 cat << CONF_EOF > /etc/cloudrig-watchdog.conf
 IDLE_LIMIT='${IDLE_MIN}'
@@ -507,7 +699,12 @@ TMR_EOF
 systemctl daemon-reload
 systemctl enable --now cloudrig-watchdog.timer
 
+CURRENT_STEP="verify-sunshine"
+command -v sunshine >/dev/null 2>&1
+systemctl is-enabled cloudrig-sunshine.service >/dev/null 2>&1
+
 mkdir -p "$(dirname "$READY_FILE")"
+rm -f "$FAILED_FILE"
 touch "$READY_FILE"
 touch /var/run/cloudrig-ready
 echo "[cloudrig] Bootstrap complete at $(date -u +%FT%TZ)"

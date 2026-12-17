@@ -31,8 +31,14 @@ const (
 )
 
 var (
-	billingCatalogBaseURL = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
-	billingCacheDir       = ""
+	billingCatalogBaseURL       = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
+	billingCacheDir             = ""
+	projectsAPIEndpoint         = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
+	discoverComputeBaseURL      = ""
+	discoverAccessToken         = accessTokenWithExpiry
+	discoverFetchUSDToMYR       = fx.FetchUSDToMYR
+	discoverFetchProjectsGcloud = fetchProjectsGcloud
+	discoverNewHTTPClient       = func() *http.Client { return &http.Client{Timeout: 30 * time.Second} }
 )
 
 // DiskInfo describes an existing GCP Compute Engine persistent disk.
@@ -97,144 +103,142 @@ func ProjectIDFromCredFile(path string) string {
 	return strings.TrimSpace(sa.ProjectID)
 }
 
+func discoverProjects(ctx context.Context, hc *http.Client, tok string) []string {
+	if projs := fetchProjectsAPI(ctx, hc, tok); len(projs) > 0 {
+		return projs
+	}
+	return discoverFetchProjectsGcloud(ctx)
+}
+
 // Discover fetches live GCP projects, zones, zone/region-available GPUs & machine types,
 // live Cloud Billing Catalog SKU rates, live USD->MYR exchange rate, VMs, disks, and snapshots.
 func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient := discoverNewHTTPClient()
 	res := &DiscoveryResult{
 		Provider: "gcp",
 	}
 	zoneSet := map[string]bool{}
 
 	credFile := strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE"))
+	configuredProj := strings.TrimSpace(env.Get("GCP_PROJECT"))
 	projSet := map[string]bool{}
-	if p := strings.TrimSpace(env.Get("GCP_PROJECT")); p != "" {
-		projSet[p] = true
+	if configuredProj != "" {
+		projSet[configuredProj] = true
 	}
 	if p := ProjectIDFromCredFile(credFile); p != "" {
 		projSet[p] = true
 	}
 
-	// Fetch FX rate concurrently while obtaining the OAuth2 access token.
+	// Fetch FX rate in the background without blocking token-dependent GCP work.
 	var (
 		fxRate float64
-		tok    string
-		tokExp time.Time
-		tokErr error
-		initWG sync.WaitGroup
+		fxWG   sync.WaitGroup
 	)
-	initWG.Add(2)
+	fxWG.Add(1)
 	go func() {
-		defer initWG.Done()
-		fxRate = fx.FetchUSDToMYR(ctx, httpClient)
+		defer fxWG.Done()
+		fxRate = discoverFetchUSDToMYR(ctx, httpClient)
 	}()
-	go func() {
-		defer initWG.Done()
-		tok, tokExp, tokErr = accessTokenWithExpiry(ctx, credFile)
-	}()
-	initWG.Wait()
-	res.USDToMYR = fxRate
 
+	tok, tokExp, tokErr := discoverAccessToken(ctx, credFile)
 	if tokErr != nil {
+		fxWG.Wait()
+		res.USDToMYR = fxRate
 		res.Warnings = append(res.Warnings, tokErr.Error())
 		res.Projects = sortedKeys(projSet)
 		res.Zones = sortedKeys(zoneSet)
 		return res
 	}
 
-	// 1. Discover active GCP projects via Resource Manager API (or gcloud fallback)
-	if projs := fetchProjectsAPI(ctx, httpClient, tok); len(projs) > 0 {
-		for _, p := range projs {
+	// 1. Discover active GCP projects via Resource Manager API (or gcloud fallback).
+	// When GCP_PROJECT is already configured, run project discovery concurrently with
+	// Compute/Billing queries; otherwise await it first to choose res.Projects[0].
+	var (
+		activeProj      string
+		discoveredProjs []string
+		projWG          sync.WaitGroup
+	)
+	if configuredProj != "" {
+		activeProj = configuredProj
+		projWG.Add(1)
+		go func() {
+			defer projWG.Done()
+			discoveredProjs = discoverProjects(ctx, httpClient, tok)
+		}()
+	} else {
+		for _, p := range discoverProjects(ctx, httpClient, tok) {
 			projSet[p] = true
 		}
-	} else if projs := fetchProjectsGcloud(ctx); len(projs) > 0 {
-		for _, p := range projs {
-			projSet[p] = true
+		res.Projects = sortedKeys(projSet)
+		if len(res.Projects) > 0 {
+			activeProj = res.Projects[0]
 		}
-	}
-	res.Projects = sortedKeys(projSet)
-
-	activeProj := strings.TrimSpace(env.Get("GCP_PROJECT"))
-	if activeProj == "" && len(res.Projects) > 0 {
-		activeProj = res.Projects[0]
 	}
 
 	activeZone := strings.TrimSpace(env.Get("GCP_ZONE"))
 	if strings.EqualFold(activeZone, "any") {
 		activeZone = ""
 	}
-	activeRegion := strings.TrimSpace(env.Get("GCP_REGION"))
+	initialRegion := strings.TrimSpace(env.Get("GCP_REGION"))
 	if activeZone != "" {
 		zoneSet[activeZone] = true
-		if activeRegion == "" {
-			activeRegion = RegionFromZone(activeZone)
+		if initialRegion == "" {
+			initialRegion = RegionFromZone(activeZone)
 		}
 	}
 
 	if activeProj != "" {
-		c := &Client{Project: activeProj, Zone: activeZone, Region: activeRegion, CredFile: credFile, HTTP: httpClient}
-		c.setToken(tok, tokExp)
-
-		zList := c.listZones(ctx)
-		for _, z := range zList {
-			zoneSet[z] = true
-		}
-		if activeRegion == "" && len(zList) > 0 {
-			activeRegion = RegionFromZone(zList[0])
-			c.Region = activeRegion
-		}
-
-		// Determine target zones to query:
-		// - If a specific GCP_ZONE is set, query that zone.
-		// - If GCP_ZONE is empty ("Any"), query all live zones in activeRegion in parallel.
-		var targetZones []string
-		if activeZone != "" {
-			targetZones = []string{activeZone}
-		} else if activeRegion != "" {
-			for _, z := range zList {
-				if RegionFromZone(z) == activeRegion {
-					targetZones = append(targetZones, z)
-				}
+		computeBase := discoverComputeBaseURL
+		newClient := func(zone, region string) *Client {
+			c := &Client{
+				Project:  activeProj,
+				Zone:     zone,
+				Region:   region,
+				CredFile: credFile,
+				HTTP:     httpClient,
+				BaseURL:  computeBase,
 			}
-			slices.Sort(targetZones)
+			c.setToken(tok, tokExp)
+			return c
 		}
-		if len(targetZones) == 0 && len(zList) > 0 {
-			targetZones = []string{zList[0]}
-			activeRegion = RegionFromZone(zList[0])
-			c.Region = activeRegion
-		}
-
-		// Ensure c.Zone has a concrete zone for zone-scoped helper fallbacks (like schedules/disks)
-		if c.Zone == "" && len(targetZones) > 0 {
-			c.Zone = targetZones[0]
-		}
+		baseClient := newClient(activeZone, initialRegion)
 
 		type zoneCatalog struct {
 			zone     string
 			accels   map[string]accelInfo
 			machines []machineInfo
 		}
-		zoneCatalogs := make([]zoneCatalog, len(targetZones))
 
 		var (
-			spotSkus     map[string]float64
-			ondemandSkus map[string]float64
-			billingErr   error
-			vms          []VMInfo
-			vmsErr       error
-			disks        []DiskInfo
-			disksErr     error
-			snaps        []SnapshotInfo
-			snapsErr     error
-			firewalls    []FirewallInfo
-			schedules    []ScheduleInfo
-			wg           sync.WaitGroup
+			zList          []string
+			targetZones    []string
+			resolvedRegion = initialRegion
+			fallbackZone   = activeZone
+			zoneCatalogs   []zoneCatalog
+			zonesDone      = make(chan struct{})
+
+			eagerSpotSkus        map[string]float64
+			eagerOndemandSkus    map[string]float64
+			eagerBillingErr      error
+			eagerSchedules       []ScheduleInfo
+			fallbackSpotSkus     map[string]float64
+			fallbackOndemandSkus map[string]float64
+			fallbackBillingErr   error
+			fallbackSchedules    []ScheduleInfo
+
+			vms       []VMInfo
+			vmsErr    error
+			disks     []DiskInfo
+			disksErr  error
+			snaps     []SnapshotInfo
+			snapsErr  error
+			firewalls []FirewallInfo
+			wg        sync.WaitGroup
 		)
 
-		// Query each target zone's accelerators & machineTypes in parallel
-		for idx, z := range targetZones {
+		launchZoneCatalog := func(idx int, zoneName string) {
 			wg.Add(1)
-			go func(i int, zoneName string) {
+			go func(i int, zn string) {
 				defer wg.Done()
 				var zwg sync.WaitGroup
 				var acc map[string]accelInfo
@@ -242,46 +246,137 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 				zwg.Add(2)
 				go func() {
 					defer zwg.Done()
-					acc = c.listAcceleratorTypesInZone(ctx, zoneName)
+					acc = baseClient.listAcceleratorTypesInZone(ctx, zn)
 				}()
 				go func() {
 					defer zwg.Done()
-					mach = c.listMachineTypesInZone(ctx, zoneName)
+					mach = baseClient.listMachineTypesInZone(ctx, zn)
 				}()
 				zwg.Wait()
-				zoneCatalogs[i] = zoneCatalog{zone: zoneName, accels: acc, machines: mach}
-			}(idx, z)
+				zoneCatalogs[i] = zoneCatalog{zone: zn, accels: acc, machines: mach}
+			}(idx, zoneName)
 		}
 
-		// Run billing & project resource queries concurrently
-		wg.Add(6)
+		// Launch explicit-zone catalog queries immediately when GCP_ZONE is configured.
+		if activeZone != "" {
+			targetZones = []string{activeZone}
+			zoneCatalogs = make([]zoneCatalog, 1)
+			launchZoneCatalog(0, activeZone)
+		}
+
+		// Launch regional billing & schedules immediately when region is known.
+		if initialRegion != "" {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				eagerSpotSkus, eagerOndemandSkus, eagerBillingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, initialRegion)
+			}()
+			go func() {
+				defer wg.Done()
+				eagerSchedules, _ = baseClient.ListResourcePolicies(ctx)
+			}()
+		}
+
+		// Launch zone listing and trigger zone/region-dependent queries as soon as it returns.
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if activeRegion != "" {
-				spotSkus, ondemandSkus, billingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, activeRegion)
+			zList = baseClient.listZones(ctx)
+
+			if activeZone == "" {
+				reg := initialRegion
+				if reg == "" && len(zList) > 0 {
+					reg = RegionFromZone(zList[0])
+				}
+				var tz []string
+				if reg != "" {
+					for _, z := range zList {
+						if RegionFromZone(z) == reg {
+							tz = append(tz, z)
+						}
+					}
+					slices.Sort(tz)
+				}
+				if len(tz) == 0 && len(zList) > 0 {
+					tz = []string{zList[0]}
+					reg = RegionFromZone(zList[0])
+				}
+				targetZones = tz
+				resolvedRegion = reg
+				if len(tz) > 0 {
+					fallbackZone = tz[0]
+				}
+				zoneCatalogs = make([]zoneCatalog, len(tz))
+			}
+
+			// Publish resolvedRegion, targetZones, and fallbackZone before unblocking waiters.
+			close(zonesDone)
+
+			if activeZone == "" {
+				for idx, z := range targetZones {
+					launchZoneCatalog(idx, z)
+				}
+			}
+
+			// Run regional billing & schedules for the resolved region if it was initially unknown
+			// or fell back from an unmatched region.
+			if resolvedRegion != "" && resolvedRegion != initialRegion {
+				regClient := newClient(fallbackZone, resolvedRegion)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					fallbackSpotSkus, fallbackOndemandSkus, fallbackBillingErr = fetchRegionBillingRates(ctx, httpClient, tok, activeProj, resolvedRegion)
+				}()
+				go func() {
+					defer wg.Done()
+					fallbackSchedules, _ = regClient.ListResourcePolicies(ctx)
+				}()
+			}
+		}()
+
+		// Launch project-scoped resource queries concurrently with listZones.
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			vms, vmsErr = baseClient.listAllInstances(ctx)
+			if vmsErr != nil && activeZone == "" {
+				<-zonesDone
+				if fallbackZone != "" {
+					vms, vmsErr = newClient(fallbackZone, resolvedRegion).listInstances(ctx)
+				}
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			vms, vmsErr = c.listAllInstances(ctx)
+			disks, disksErr = baseClient.listAllDisks(ctx)
+			if disksErr != nil && activeZone == "" {
+				<-zonesDone
+				if fallbackZone != "" {
+					disks, disksErr = newClient(fallbackZone, resolvedRegion).listDisks(ctx)
+				}
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			disks, disksErr = c.listAllDisks(ctx)
+			snaps, snapsErr = baseClient.ListSnapshots(ctx)
 		}()
 		go func() {
 			defer wg.Done()
-			snaps, snapsErr = c.ListSnapshots(ctx)
+			firewalls = baseClient.listFirewalls(ctx)
 		}()
-		go func() {
-			defer wg.Done()
-			firewalls = c.listFirewalls(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			schedules, _ = c.ListResourcePolicies(ctx)
-		}()
+
 		wg.Wait()
+
+		for _, z := range zList {
+			zoneSet[z] = true
+		}
+
+		spotSkus, ondemandSkus, billingErr := eagerSpotSkus, eagerOndemandSkus, eagerBillingErr
+		schedules := eagerSchedules
+		if resolvedRegion != initialRegion {
+			spotSkus, ondemandSkus, billingErr = fallbackSpotSkus, fallbackOndemandSkus, fallbackBillingErr
+			schedules = fallbackSchedules
+		}
 
 		if billingErr != nil {
 			res.Warnings = append(res.Warnings, "live pricing: "+billingErr.Error())
@@ -328,7 +423,7 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		if len(res.Presets) == 0 {
 			scope := activeZone
 			if scope == "" {
-				scope = activeRegion
+				scope = resolvedRegion
 			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("no live GPU presets discovered in %s", scope))
 		}
@@ -347,6 +442,16 @@ func Discover(ctx context.Context, env *config.Env) *DiscoveryResult {
 		res.Schedules = schedules
 	}
 
+	if configuredProj != "" {
+		projWG.Wait()
+		for _, p := range discoveredProjs {
+			projSet[p] = true
+		}
+		res.Projects = sortedKeys(projSet)
+	}
+
+	fxWG.Wait()
+	res.USDToMYR = fxRate
 	res.Zones = sortedKeys(zoneSet)
 	return res
 }
@@ -574,10 +679,6 @@ func (c *Client) listZonesWithAcceleratorType(ctx context.Context, gpuType strin
 	return out
 }
 
-func (c *Client) listAcceleratorTypes(ctx context.Context) map[string]accelInfo {
-	return c.listAcceleratorTypesInZone(ctx, c.Zone)
-}
-
 func (c *Client) listAcceleratorTypesInZone(ctx context.Context, zone string) map[string]accelInfo {
 	if zone == "" {
 		return nil
@@ -802,10 +903,23 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 			if len(s.ServiceRegions) == 0 || len(s.PricingInfo) == 0 || len(s.PricingInfo[0].PricingExpression.TieredRates) == 0 {
 				continue
 			}
+			key := classifyBillingSKU(s.Description, s.Category.ResourceGroup)
+			if key == "" {
+				continue
+			}
+
+			// Skip unrelated modifiers: virtual workstation licenses, sole tenancy, commitments, custom/extended RAM, DWS/calendar
+			if hasExcludedBillingModifier(s.Description) {
+				continue
+			}
+
 			// Pick the first non-zero tiered rate (some SKUs have a 0-price free tier first)
 			price := 0.0
 			for _, tr := range s.PricingInfo[0].PricingExpression.TieredRates {
-				units, _ := strconv.ParseFloat(tr.UnitPrice.Units, 64)
+				var units float64
+				if tr.UnitPrice.Units != "" && tr.UnitPrice.Units != "0" {
+					units, _ = strconv.ParseFloat(tr.UnitPrice.Units, 64)
+				}
 				p := units + float64(tr.UnitPrice.Nanos)/1e9
 				if p > 0 {
 					price = p
@@ -813,24 +927,6 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 				}
 			}
 			if price <= 0 {
-				continue
-			}
-
-			desc := strings.ToLower(s.Description)
-			// Skip unrelated modifiers: virtual workstation licenses, sole tenancy, commitments, custom/extended RAM, DWS/calendar
-			if strings.Contains(desc, "workstation") ||
-				strings.Contains(desc, "sole tenancy") ||
-				strings.Contains(desc, "commitment") ||
-				strings.Contains(desc, "extended") ||
-				strings.Contains(desc, "custom") ||
-				strings.Contains(desc, "dws") ||
-				strings.Contains(desc, "calendar") ||
-				strings.Contains(desc, "reservation") {
-				continue
-			}
-
-			key := classifyBillingSKU(desc, s.Category.ResourceGroup)
-			if key == "" {
 				continue
 			}
 
@@ -872,69 +968,373 @@ func fetchRegionBillingRates(ctx context.Context, hc *http.Client, tok, projectI
 	return spot, ondemand, nil
 }
 
-type machineFamilyMatcher struct {
-	spacePattern string
-	dashPattern  string
-	cpuKey       string
-	ramKey       string
+const (
+	billingFamilyG4 uint8 = 1 << iota
+	billingFamilyG2
+	billingFamilyA4
+	billingFamilyA3
+	billingFamilyA2
+	billingFamilyN1
+)
+
+const (
+	billingGPUL4 uint16 = 1 << iota
+	billingGPUT4
+	billingGPUP4
+	billingGPUP100
+	billingGPUV100
+	billingGPUK80
+	billingGPUA100
+	billingGPUH100
+	billingGPUH200
+	billingGPUB200
+	billingGPU80GB
+	billingGPUMega
+)
+
+var skuStartClass = [256]uint8{
+	'g': 1, 'G': 1,
+	'a': 2, 'A': 2,
+	'n': 3, 'N': 3,
+	'c': 4, 'C': 4,
+	'v': 5, 'V': 5,
+	'r': 6, 'R': 6,
 }
 
-var billingMachineFamilyMatchers = [...]machineFamilyMatcher{
-	{spacePattern: "g4 ", dashPattern: "g4-", cpuKey: "g4_cpu", ramKey: "g4_ram"},
-	{spacePattern: "g2 ", dashPattern: "g2-", cpuKey: "g2_cpu", ramKey: "g2_ram"},
-	{spacePattern: "a4 ", dashPattern: "a4-", cpuKey: "a4_cpu", ramKey: "a4_ram"},
-	{spacePattern: "a3 ", dashPattern: "a3-", cpuKey: "a3_cpu", ramKey: "a3_ram"},
-	{spacePattern: "a2 ", dashPattern: "a2-", cpuKey: "a2_cpu", ramKey: "a2_ram"},
-	{spacePattern: "n1 ", dashPattern: "n1-", cpuKey: "n1_cpu", ramKey: "n1_ram"},
+var gpuStartClass = [256]uint8{
+	'r': 1, 'R': 1,
+	'n': 2, 'N': 2,
+	't': 3, 'T': 3,
+	'a': 4, 'A': 4,
+	'h': 5, 'H': 5,
+	'b': 6, 'B': 6,
+	'8': 7,
+	'm': 8, 'M': 8,
+}
+
+var excludedModifierStartClass = [256]uint8{
+	'w': 1, 'W': 1,
+	's': 2, 'S': 2,
+	'c': 3, 'C': 3,
+	'e': 4, 'E': 4,
+	'd': 5, 'D': 5,
+	'r': 6, 'R': 6,
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if asciiLower(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasExcludedBillingModifier(desc string) bool {
+	n := len(desc)
+	if n < 3 {
+		return false
+	}
+	for i := 0; i+2 < n; i++ {
+		cls := excludedModifierStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1:
+			if hasPrefixFoldASCII(desc[i:], "workstation") {
+				return true
+			}
+		case 2:
+			if hasPrefixFoldASCII(desc[i:], "sole tenancy") {
+				return true
+			}
+		case 3:
+			if hasPrefixFoldASCII(desc[i:], "commitment") ||
+				hasPrefixFoldASCII(desc[i:], "custom") ||
+				hasPrefixFoldASCII(desc[i:], "calendar") {
+				return true
+			}
+		case 4:
+			if hasPrefixFoldASCII(desc[i:], "extended") {
+				return true
+			}
+		case 5:
+			if hasPrefixFoldASCII(desc[i:], "dws") {
+				return true
+			}
+		case 6:
+			if hasPrefixFoldASCII(desc[i:], "reservation") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyBillingGPUModel resolves a canonical GPU SKU key in a single ASCII-folded pass
+// while preserving exact precedence across RTX Pro 6000, L4, Tesla, A100, H100, H200, and B200 models.
+func classifyBillingGPUModel(desc string) string {
+	n := len(desc)
+	if n < 4 {
+		return ""
+	}
+	var mask uint16
+	for i := 0; i+3 < n; i++ {
+		cls := gpuStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1: // 'r'
+			if i+11 < n && (desc[i+1]|0x20) == 't' && (desc[i+2]|0x20) == 'x' {
+				sep := desc[i+3]
+				if (sep == ' ' || sep == '-') &&
+					(desc[i+4]|0x20) == 'p' &&
+					(desc[i+5]|0x20) == 'r' &&
+					(desc[i+6]|0x20) == 'o' &&
+					desc[i+7] == sep &&
+					desc[i+8] == '6' &&
+					desc[i+9] == '0' &&
+					desc[i+10] == '0' &&
+					desc[i+11] == '0' {
+					return "nvidia-rtx-pro-6000"
+				}
+			}
+		case 2: // 'n'
+			if i+8 < n &&
+				(desc[i+1]|0x20) == 'v' &&
+				(desc[i+2]|0x20) == 'i' &&
+				(desc[i+3]|0x20) == 'd' &&
+				(desc[i+4]|0x20) == 'i' &&
+				(desc[i+5]|0x20) == 'a' &&
+				desc[i+6] == ' ' &&
+				(desc[i+7]|0x20) == 'l' &&
+				desc[i+8] == '4' {
+				mask |= billingGPUL4
+			}
+		case 3: // 't'
+			if i+7 < n &&
+				(desc[i+1]|0x20) == 'e' &&
+				(desc[i+2]|0x20) == 's' &&
+				(desc[i+3]|0x20) == 'l' &&
+				(desc[i+4]|0x20) == 'a' &&
+				desc[i+5] == ' ' {
+				switch desc[i+6] | 0x20 {
+				case 't':
+					if desc[i+7] == '4' {
+						mask |= billingGPUT4
+					}
+				case 'p':
+					if desc[i+7] == '4' {
+						mask |= billingGPUP4
+					} else if i+9 < n && desc[i+7] == '1' && desc[i+8] == '0' && desc[i+9] == '0' {
+						mask |= billingGPUP100
+					}
+				case 'v':
+					if i+9 < n && desc[i+7] == '1' && desc[i+8] == '0' && desc[i+9] == '0' {
+						mask |= billingGPUV100
+					}
+				case 'k':
+					if i+8 < n && desc[i+7] == '8' && desc[i+8] == '0' {
+						mask |= billingGPUK80
+					}
+				}
+			}
+		case 4: // 'a'
+			if desc[i+1] == '1' && desc[i+2] == '0' && desc[i+3] == '0' {
+				mask |= billingGPUA100
+			}
+		case 5: // 'h'
+			if desc[i+2] == '0' && desc[i+3] == '0' {
+				if desc[i+1] == '1' {
+					mask |= billingGPUH100
+				} else if desc[i+1] == '2' {
+					mask |= billingGPUH200
+				}
+			}
+		case 6: // 'b'
+			if desc[i+1] == '2' && desc[i+2] == '0' && desc[i+3] == '0' {
+				mask |= billingGPUB200
+			}
+		case 7: // '8'
+			if desc[i+1] == '0' && (desc[i+2]|0x20) == 'g' && (desc[i+3]|0x20) == 'b' {
+				mask |= billingGPU80GB
+			}
+		case 8: // 'm'
+			if (desc[i+1]|0x20) == 'e' && (desc[i+2]|0x20) == 'g' && (desc[i+3]|0x20) == 'a' {
+				mask |= billingGPUMega
+			}
+		}
+	}
+	if mask == 0 {
+		return ""
+	}
+	switch {
+	case mask&billingGPUL4 != 0:
+		return "nvidia-l4"
+	case mask&billingGPUT4 != 0:
+		return "nvidia-tesla-t4"
+	case mask&billingGPUP4 != 0:
+		return "nvidia-tesla-p4"
+	case mask&billingGPUP100 != 0:
+		return "nvidia-tesla-p100"
+	case mask&billingGPUV100 != 0:
+		return "nvidia-tesla-v100"
+	case mask&billingGPUK80 != 0:
+		return "nvidia-tesla-k80"
+	case mask&billingGPUA100 != 0:
+		if mask&billingGPU80GB != 0 {
+			return "nvidia-a100-80gb"
+		}
+		return "nvidia-tesla-a100"
+	case mask&(billingGPUH100|billingGPUMega) == (billingGPUH100 | billingGPUMega):
+		return "nvidia-h100-mega-80gb"
+	case mask&(billingGPUH100|billingGPU80GB) == (billingGPUH100 | billingGPU80GB):
+		return "nvidia-h100-80gb"
+	case mask&billingGPUH200 != 0:
+		return "nvidia-h200-141gb"
+	case mask&billingGPUB200 != 0:
+		return "nvidia-b200"
+	}
+	return ""
 }
 
 // classifyBillingSKU maps a Compute Engine billing SKU description to a normalized GPU or machine-family CPU/RAM key.
 func classifyBillingSKU(desc, resGroup string) string {
-	// GPU SKUs
-	if strings.EqualFold(resGroup, "gpu") || strings.Contains(desc, "gpu") || strings.Contains(desc, "nvidia") {
-		switch {
-		case strings.Contains(desc, "rtx pro 6000") || strings.Contains(desc, "rtx-pro-6000"):
-			return "nvidia-rtx-pro-6000"
-		case strings.Contains(desc, "nvidia l4"):
-			return "nvidia-l4"
-		case strings.Contains(desc, "tesla t4"):
-			return "nvidia-tesla-t4"
-		case strings.Contains(desc, "tesla p4"):
-			return "nvidia-tesla-p4"
-		case strings.Contains(desc, "tesla p100"):
-			return "nvidia-tesla-p100"
-		case strings.Contains(desc, "tesla v100"):
-			return "nvidia-tesla-v100"
-		case strings.Contains(desc, "tesla k80"):
-			return "nvidia-tesla-k80"
-		case strings.Contains(desc, "a100") && strings.Contains(desc, "80gb"):
-			return "nvidia-a100-80gb"
-		case strings.Contains(desc, "a100"):
-			return "nvidia-tesla-a100"
-		case strings.Contains(desc, "h100") && strings.Contains(desc, "mega"):
-			return "nvidia-h100-mega-80gb"
-		case strings.Contains(desc, "h100") && strings.Contains(desc, "80gb"):
-			return "nvidia-h100-80gb"
-		case strings.Contains(desc, "h200"):
-			return "nvidia-h200-141gb"
-		case strings.Contains(desc, "b200"):
-			return "nvidia-b200"
+	n := len(desc)
+	if n < 3 {
+		return ""
+	}
+
+	checkedGPU := false
+	if len(resGroup) == 3 &&
+		(resGroup[0]|0x20) == 'g' &&
+		(resGroup[1]|0x20) == 'p' &&
+		(resGroup[2]|0x20) == 'u' {
+		if key := classifyBillingGPUModel(desc); key != "" {
+			return key
+		}
+		checkedGPU = true
+	}
+
+	var hasGPUMarker, isCore, isRam bool
+	var familyMask uint8
+
+	for i := 0; i+2 < n; i++ {
+		cls := skuStartClass[desc[i]]
+		if cls == 0 {
+			continue
+		}
+		switch cls {
+		case 1: // 'g'
+			b1 := desc[i+1]
+			if b1 == '4' {
+				if desc[i+2] == ' ' || desc[i+2] == '-' {
+					familyMask |= billingFamilyG4
+				}
+			} else if b1 == '2' {
+				if desc[i+2] == ' ' || desc[i+2] == '-' {
+					familyMask |= billingFamilyG2
+				}
+			} else if !checkedGPU && (b1|0x20) == 'p' && (desc[i+2]|0x20) == 'u' {
+				hasGPUMarker = true
+			}
+		case 2: // 'a'
+			if desc[i+2] == ' ' || desc[i+2] == '-' {
+				switch desc[i+1] {
+				case '4':
+					familyMask |= billingFamilyA4
+				case '3':
+					familyMask |= billingFamilyA3
+				case '2':
+					familyMask |= billingFamilyA2
+				}
+			}
+		case 3: // 'n'
+			b1 := desc[i+1]
+			if b1 == '1' && (desc[i+2] == ' ' || desc[i+2] == '-') {
+				familyMask |= billingFamilyN1
+			} else if !checkedGPU && !hasGPUMarker && (b1|0x20) == 'v' && i+5 < n &&
+				(desc[i+2]|0x20) == 'i' &&
+				(desc[i+3]|0x20) == 'd' &&
+				(desc[i+4]|0x20) == 'i' &&
+				(desc[i+5]|0x20) == 'a' {
+				hasGPUMarker = true
+			}
+		case 4: // 'c'
+			if !isCore && i+3 < n &&
+				(desc[i+1]|0x20) == 'o' &&
+				(desc[i+2]|0x20) == 'r' &&
+				(desc[i+3]|0x20) == 'e' {
+				isCore = true
+			}
+		case 5: // 'v'
+			if !isCore && i+3 < n &&
+				(desc[i+1]|0x20) == 'c' &&
+				(desc[i+2]|0x20) == 'p' &&
+				(desc[i+3]|0x20) == 'u' {
+				isCore = true
+			}
+		case 6: // 'r'
+			if !isRam && (desc[i+1]|0x20) == 'a' && (desc[i+2]|0x20) == 'm' {
+				isRam = true
+			}
 		}
 	}
 
-	// Machine family CPU & RAM SKUs (N1, G2, G4, A2, A3, A4)
-	isCore := strings.Contains(desc, "core") || strings.Contains(desc, "vcpu")
-	isRam := strings.Contains(desc, "ram")
-	if !isCore && !isRam {
+	// GPU SKUs take precedence over machine-family CPU/RAM SKUs.
+	if hasGPUMarker {
+		if key := classifyBillingGPUModel(desc); key != "" {
+			return key
+		}
+	}
+
+	// Machine family CPU & RAM SKUs (G4, G2, A4, A3, A2, N1)
+	if (!isCore && !isRam) || familyMask == 0 {
 		return ""
 	}
-	for _, m := range billingMachineFamilyMatchers {
-		if strings.Contains(desc, m.spacePattern) || strings.Contains(desc, m.dashPattern) {
-			if isCore {
-				return m.cpuKey
-			}
-			return m.ramKey
+	switch {
+	case familyMask&billingFamilyG4 != 0:
+		if isCore {
+			return "g4_cpu"
 		}
+		return "g4_ram"
+	case familyMask&billingFamilyG2 != 0:
+		if isCore {
+			return "g2_cpu"
+		}
+		return "g2_ram"
+	case familyMask&billingFamilyA4 != 0:
+		if isCore {
+			return "a4_cpu"
+		}
+		return "a4_ram"
+	case familyMask&billingFamilyA3 != 0:
+		if isCore {
+			return "a3_cpu"
+		}
+		return "a3_ram"
+	case familyMask&billingFamilyA2 != 0:
+		if isCore {
+			return "a2_cpu"
+		}
+		return "a2_ram"
+	case familyMask&billingFamilyN1 != 0:
+		if isCore {
+			return "n1_cpu"
+		}
+		return "n1_ram"
 	}
 	return ""
 }
@@ -1248,8 +1648,7 @@ func sortPresets(out []MachinePreset) {
 }
 
 func fetchProjectsAPI(ctx context.Context, hc *http.Client, tok string) []string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, projectsAPIEndpoint, nil)
 	if err != nil {
 		return nil
 	}

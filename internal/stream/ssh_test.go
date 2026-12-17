@@ -1,12 +1,15 @@
 package stream
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -24,8 +27,11 @@ func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
 	if linTarget != "gamer@100.64.0.10" {
 		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
 	}
-	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
-		t.Fatalf("linux SSH cmd missing Linux paths: %s", linCmd)
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "__FAILED__") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
+		t.Fatalf("linux SSH cmd missing Linux paths or __FAILED__: %s", linCmd)
+	}
+	if strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-failed") >= strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-ready") {
+		t.Fatalf("linux SSH cmd must check cloudrig-failed before cloudrig-ready: %s", linCmd)
 	}
 }
 
@@ -39,11 +45,24 @@ func TestParseBootstrapLogOutput(t *testing.T) {
 	}
 
 	bs2 := parseBootstrapLogOutput("100.64.0.10", "__INSTALLING__\nWaiting for bootstrap log...\n")
-	if bs2.Ready {
-		t.Fatalf("expected Ready=false")
+	if bs2.Ready || bs2.Failed {
+		t.Fatalf("expected Ready=false, Failed=false; got Ready=%v Failed=%v", bs2.Ready, bs2.Failed)
 	}
 	if len(bs2.Lines) != 1 || bs2.Lines[0] != "Waiting for bootstrap log..." {
 		t.Fatalf("unexpected installing lines: %#v", bs2.Lines)
+	}
+
+	bs3 := parseBootstrapLogOutput("100.64.0.10", "__FAILED__\n[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22\n")
+	if bs3.Ready || !bs3.Failed {
+		t.Fatalf("expected Ready=false, Failed=true; got Ready=%v Failed=%v", bs3.Ready, bs3.Failed)
+	}
+	if len(bs3.Lines) != 1 || !strings.Contains(bs3.Lines[0], "Bootstrap failed") {
+		t.Fatalf("unexpected failed lines: %#v", bs3.Lines)
+	}
+
+	bs4 := parseBootstrapLogOutput("100.64.0.10", "__READY__\n__FAILED__\n[cloudrig] Bootstrap failed\n")
+	if bs4.Ready || !bs4.Failed {
+		t.Fatalf("expected __FAILED__ to take precedence over __READY__; got Ready=%v Failed=%v", bs4.Ready, bs4.Failed)
 	}
 }
 
@@ -134,16 +153,36 @@ func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
 		if gotTarget != "gamer@100.64.0.10" {
 			t.Errorf("target = %q, want gamer@100.64.0.10", gotTarget)
 		}
+		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-failed") {
+			t.Errorf("remoteCmd missing failure marker check: %q", gotCmd)
+		}
 		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-ready") {
 			t.Errorf("remoteCmd missing persistent marker check: %q", gotCmd)
 		}
 		if !strings.Contains(gotCmd, "/var/run/cloudrig-ready") {
 			t.Errorf("remoteCmd missing legacy marker check: %q", gotCmd)
 		}
-		if !status.Ready {
-			t.Errorf("expected Ready=true")
+		if !status.Ready || status.Failed {
+			t.Errorf("expected Ready=true, Failed=false; got Ready=%v Failed=%v", status.Ready, status.Failed)
 		}
 		if len(status.Lines) != 1 || status.Lines[0] != "[cloudrig] Bootstrap complete" {
+			t.Errorf("unexpected lines: %#v", status.Lines)
+		}
+	})
+
+	t.Run("parses failed state", func(t *testing.T) {
+		runSSHOutput = func(_ context.Context, _, _ string) ([]byte, error) {
+			return []byte("__FAILED__\n[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22\n"), nil
+		}
+
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10", "linux")
+		if err != nil {
+			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
+		}
+		if status.Ready || !status.Failed {
+			t.Errorf("expected Ready=false, Failed=true; got Ready=%v Failed=%v", status.Ready, status.Failed)
+		}
+		if len(status.Lines) != 1 || !strings.Contains(status.Lines[0], "Bootstrap failed") {
 			t.Errorf("unexpected lines: %#v", status.Lines)
 		}
 	})
@@ -189,6 +228,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
+	failed := filepath.Join(tmpDir, "lib-failed")
 	persistent := filepath.Join(tmpDir, "lib-ready")
 	legacy := filepath.Join(tmpDir, "run-ready")
 	logFile := filepath.Join(tmpDir, "bootstrap.log")
@@ -196,7 +236,8 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-ready", persistent)
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failed)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/lib/cloudrig/cloudrig-ready", persistent)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
 
@@ -206,7 +247,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatalf("bash failed: %v\n%s", err, out)
 	}
 	if !strings.HasPrefix(string(out), "__INSTALLING__\n") {
-		t.Fatalf("expected __INSTALLING__ when neither marker exists, got: %q", string(out))
+		t.Fatalf("expected __INSTALLING__ when no marker exists, got: %q", string(out))
 	}
 
 	// Only persistent exists -> __READY__
@@ -235,4 +276,133 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
 	}
+
+	// Failed marker takes precedence even when legacy /var/run/cloudrig-ready exists -> __FAILED__
+	if err := os.WriteFile(failed, []byte("step=sunshine-install\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__FAILED__\n") {
+		t.Fatalf("expected __FAILED__ to take precedence over legacy ready marker, got: %q", string(out))
+	}
+
+	// Failed marker also takes precedence when persistent ready marker exists -> __FAILED__
+	if err := os.WriteFile(persistent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__FAILED__\n") {
+		t.Fatalf("expected __FAILED__ to take precedence over persistent ready marker, got: %q", string(out))
+	}
+}
+
+func TestOpenSSH(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects empty host without executing ssh", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		rt := streamRuntime{
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				called = true
+				return nil
+			},
+		}
+		if err := rt.openSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+			t.Fatalf("expected empty host error, got %v", err)
+		}
+		if called {
+			t.Fatal("expected runInteractive not to be called for empty host")
+		}
+		if err := OpenSSH(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "no host IP found") {
+			t.Fatalf("expected exported OpenSSH empty host error, got %v", err)
+		}
+	})
+
+	t.Run("constructs ssh arguments and attaches configured stdio streams", func(t *testing.T) {
+		t.Parallel()
+		inBuf := strings.NewReader("ls\n")
+		var outBuf, errBuf bytes.Buffer
+
+		var gotBin string
+		var gotArgs []string
+		var gotIn io.Reader
+		var gotOut, gotErr io.Writer
+
+		rt := streamRuntime{
+			commandName: func(name string) string {
+				if name != "ssh" {
+					t.Errorf("commandName(%q), want ssh", name)
+				}
+				return "/mock/ssh"
+			},
+			stdin:  inBuf,
+			stdout: &outBuf,
+			stderr: &errBuf,
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				gotBin = bin
+				gotArgs = slices.Clone(args)
+				gotIn = stdin
+				gotOut = stdout
+				gotErr = stderr
+				return nil
+			},
+		}
+
+		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+			t.Fatalf("openSSH returned unexpected error: %v", err)
+		}
+		if gotBin != "/mock/ssh" {
+			t.Fatalf("bin = %q, want /mock/ssh", gotBin)
+		}
+		wantArgs := []string{"-o", "StrictHostKeyChecking=accept-new", "gamer@100.64.0.10"}
+		if !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
+		}
+		if gotIn != inBuf || gotOut != &outBuf || gotErr != &errBuf {
+			t.Fatal("expected configured stdin/stdout/stderr to be passed to runInteractive")
+		}
+	})
+
+	t.Run("defaults standard streams to os stdio when unset", func(t *testing.T) {
+		t.Parallel()
+		var gotIn io.Reader
+		var gotOut, gotErr io.Writer
+		rt := streamRuntime{
+			commandName: func(name string) string { return "ssh" },
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				gotIn = stdin
+				gotOut = stdout
+				gotErr = stderr
+				return nil
+			},
+		}
+		if err := rt.openSSH(context.Background(), "100.64.0.10"); err != nil {
+			t.Fatalf("openSSH returned unexpected error: %v", err)
+		}
+		if gotIn != os.Stdin || gotOut != os.Stdout || gotErr != os.Stderr {
+			t.Fatal("expected default stdio streams to attach os.Stdin, os.Stdout, os.Stderr")
+		}
+	})
+
+	t.Run("propagates interactive command error", func(t *testing.T) {
+		t.Parallel()
+		wantErr := errors.New("exit status 255")
+		rt := streamRuntime{
+			commandName: func(name string) string { return "ssh" },
+			runInteractive: func(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				return wantErr
+			},
+		}
+		err := rt.openSSH(context.Background(), "100.64.0.10")
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+	})
 }
