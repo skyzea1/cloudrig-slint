@@ -2830,3 +2830,28 @@ func TestCreateInstancePostLaunchErrorCancelsSiblings(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxUserDataSizeLimitAndHardening(t *testing.T) {
+	env := baseAWSEnv(map[string]string{
+		"VM_OS_MODE": "linux",
+	})
+	script, err := gcp.BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	compressed, err := gzipUserData(script)
+	if err != nil {
+		t.Fatalf("gzipUserData: %v", err)
+	}
+	if len(compressed) > maxUserDataBytes {
+		t.Fatalf("compressed Linux EC2 user-data is %d bytes, exceeding maxUserDataBytes (%d)", len(compressed), maxUserDataBytes)
+	}
+	archIdx := strings.Index(script, "dpkg --add-architecture i386")
+	aptIdx := strings.Index(script, "apt-get update -y")
+	if archIdx == -1 || aptIdx == -1 || archIdx >= aptIdx {
+		t.Fatalf("expected dpkg --add-architecture i386 (idx %d) before apt-get update -y (idx %d)", archIdx, aptIdx)
+	}
+	if !strings.Contains(script, "/var/lib/cloudrig/cloudrig-failed") {
+		t.Fatalf("expected Linux bootstrap script to reference /var/lib/cloudrig/cloudrig-failed")
+	}
+}
