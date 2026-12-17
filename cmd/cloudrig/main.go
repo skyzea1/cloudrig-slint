@@ -1433,9 +1433,9 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 					err error
 				)
 				if flags.InstanceID != "" {
-					cur, err = aws.GetStatusByID(fetchCtx, region, flags.InstanceID)
+					cur, err = aws.GetStatusByIDWithoutPricing(fetchCtx, region, flags.InstanceID)
 				} else {
-					cur, err = aws.GetStatus(fetchCtx, env)
+					cur, err = aws.GetStatusWithoutPricing(fetchCtx, env)
 				}
 				if err != nil {
 					return vmStatusSnapshot{}, err

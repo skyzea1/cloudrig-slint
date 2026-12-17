@@ -1233,7 +1233,7 @@ func TestParseDescribeInstancesStatusUsesNameTag(t *testing.T) {
 		}]
 	}`)
 
-	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-0abc123def456", "ap-southeast-1")
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-0abc123def456", "ap-southeast-1", false)
 	if err != nil {
 		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
 	}
@@ -1262,7 +1262,7 @@ func TestParseDescribeInstancesStatusUsesNameTag(t *testing.T) {
 
 func TestParseDescribeInstancesStatusEmptyReturnsNotFound(t *testing.T) {
 	raw := []byte(`{"Reservations": []}`)
-	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-missing", "ap-southeast-1")
+	st, err := parseDescribeInstancesStatus(context.Background(), raw, "i-missing", "ap-southeast-1", false)
 	if err != nil {
 		t.Fatalf("parseDescribeInstancesStatus error: %v", err)
 	}
@@ -2938,4 +2938,444 @@ func TestBuildWindowsUserDataReadyGuardDriverRebootAndSizeLimit(t *testing.T) {
 	if !strings.Contains(customUserData, "watchdog.json") {
 		t.Fatalf("expected AWS custom AMI user-data to update watchdog.json")
 	}
+}
+
+func TestLifecycleOperationsSkipPricingSubprocesses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lifecycle string
+	}{
+		{name: "spot", lifecycle: "spot"},
+		{name: "ondemand", lifecycle: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origStartPoll := startPollDelay
+			startPollDelay = time.Millisecond
+			t.Cleanup(func() {
+				startPollDelay = origStartPoll
+			})
+
+			makeDescribe := func(state, ip string) []byte {
+				inst := map[string]any{
+					"InstanceId":      "i-0123456789abcdef0",
+					"InstanceType":    "g4dn.xlarge",
+					"PublicIpAddress": ip,
+					"State":           map[string]any{"Name": state},
+					"Tags":            []any{map[string]any{"Key": "Name", "Value": "cloudrig-box"}},
+				}
+				if tc.lifecycle != "" {
+					inst["InstanceLifecycle"] = tc.lifecycle
+					inst["SpotInstanceRequestId"] = "sir-12345678"
+				}
+				raw, _ := json.Marshal(map[string]any{
+					"Reservations": []any{map[string]any{"Instances": []any{inst}}},
+				})
+				return raw
+			}
+
+			var pricingCalls atomic.Int32
+			describeState := "stopped"
+			describeIP := ""
+			describeSeq := []string{}
+			describeIdx := 0
+
+			withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if len(args) < 2 {
+					t.Fatalf("unexpected short args: %v", args)
+				}
+				cmd := args[0] + " " + args[1]
+				switch cmd {
+				case "pricing get-products", "ec2 describe-spot-price-history":
+					pricingCalls.Add(1)
+					t.Errorf("unexpected pricing subprocess during lifecycle op: %v", args)
+					return nil, errors.New("pricing subprocess should not be called")
+				case "ec2 describe-instances":
+					state := describeState
+					if len(describeSeq) > 0 {
+						idx := describeIdx
+						if idx >= len(describeSeq) {
+							idx = len(describeSeq) - 1
+						}
+						state = describeSeq[idx]
+						describeIdx++
+					}
+					if state == "NOT_FOUND" {
+						return []byte(`{"Reservations":[]}`), nil
+					}
+					return makeDescribe(state, describeIP), nil
+				case "ec2 describe-instance-type-offerings":
+					return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+				case "ec2 run-instances":
+					return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
+				case "ec2 start-instances", "ec2 stop-instances", "ec2 terminate-instances", "ec2 cancel-spot-instance-requests":
+					return []byte(`{}`), nil
+				case "scheduler delete-schedule":
+					return []byte(`{}`), nil
+				default:
+					t.Fatalf("unexpected aws command: %v", args)
+					return nil, nil
+				}
+			})
+
+			env := testAWSEnv(map[string]string{
+				"AWS_SPOT": func() string {
+					if tc.lifecycle == "spot" {
+						return "1"
+					}
+					return "0"
+				}(),
+			})
+
+			// 1. CreateInstanceWithOptions (existing instance guard -> error, no pricing)
+			describeState = "running"
+			describeIP = "198.51.100.10"
+			if err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err == nil {
+				t.Fatalf("expected duplicate-instance error from CreateInstanceWithOptions")
+			}
+
+			// 2. CreateInstanceWithOptions (fresh launch, no pricing)
+			describeState = "NOT_FOUND"
+			if err := CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+				t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+			}
+
+			// 3. StartInstance (requireExistingInstance + WaitUntilRunning)
+			describeSeq = []string{"stopped", "pending", "running"}
+			describeIdx = 0
+			describeIP = "198.51.100.11"
+			if err := StartInstance(context.Background(), env); err != nil {
+				t.Fatalf("StartInstance failed: %v", err)
+			}
+			describeSeq = nil
+
+			// 4. StopInstance
+			describeState = "running"
+			if err := StopInstance(context.Background(), env); err != nil {
+				t.Fatalf("StopInstance failed: %v", err)
+			}
+
+			// 5. WaitUntilRunning
+			describeSeq = []string{"pending", "running"}
+			describeIdx = 0
+			if st, err := WaitUntilRunning(context.Background(), env); err != nil || st.Status != "RUNNING" || st.EstHourlyUSD != 0 {
+				t.Fatalf("WaitUntilRunning = (%+v, %v), want RUNNING with EstHourlyUSD=0", st, err)
+			}
+
+			// 6. WaitUntilRunningByID
+			describeSeq = []string{"pending", "running"}
+			describeIdx = 0
+			if st, err := WaitUntilRunningByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0"); err != nil || st.Status != "RUNNING" || st.EstHourlyUSD != 0 {
+				t.Fatalf("WaitUntilRunningByID = (%+v, %v), want RUNNING with EstHourlyUSD=0", st, err)
+			}
+			describeSeq = nil
+
+			// 7. DeleteInstance
+			describeState = "stopped"
+			if err := DeleteInstance(context.Background(), env, false); err != nil {
+				t.Fatalf("DeleteInstance failed: %v", err)
+			}
+
+			// 8. DeleteInstanceByID
+			if err := DeleteInstanceByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0", false); err != nil {
+				t.Fatalf("DeleteInstanceByID failed: %v", err)
+			}
+
+			if got := pricingCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 pricing subprocess calls across lifecycle ops, got %d", got)
+			}
+		})
+	}
+}
+
+func TestGetStatusAndWithoutPricingMetadataParity(t *testing.T) {
+	pricingPayload := `{"PriceList":["{\"terms\":{\"OnDemand\":{\"SKU.OFFER\":{\"priceDimensions\":{\"SKU.OFFER.DIM\":{\"unit\":\"Hrs\",\"pricePerUnit\":{\"USD\":\"0.7360000000\"}}}}}}}"]}`
+	spotPayload := `{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.2210"}]}`
+
+	for _, tc := range []struct {
+		name      string
+		lifecycle string
+		wantUSD   float64
+	}{
+		{name: "ondemand", lifecycle: "", wantUSD: 0.74},
+		{name: "spot", lifecycle: "spot", wantUSD: 0.22},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := map[string]any{
+				"InstanceId":      "i-0123456789abcdef9",
+				"InstanceType":    "g4dn.xlarge",
+				"PublicIpAddress": "203.0.113.42",
+				"LaunchTime":      "2026-12-12T10:15:30Z",
+				"State":           map[string]any{"Name": "running"},
+				"Tags":            []any{map[string]any{"Key": "Name", "Value": "cloudrig-box"}},
+				"BlockDeviceMappings": []any{
+					map[string]any{"Ebs": map[string]any{"VolumeId": "vol-11111111"}},
+				},
+			}
+			if tc.lifecycle != "" {
+				inst["InstanceLifecycle"] = tc.lifecycle
+				inst["SpotInstanceRequestId"] = "sir-87654321"
+			}
+			describeRaw, _ := json.Marshal(map[string]any{
+				"Reservations": []any{map[string]any{"Instances": []any{inst}}},
+			})
+
+			var pricingCalls atomic.Int32
+			withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				switch strings.Join(args[:2], " ") {
+				case "ec2 describe-instances":
+					return describeRaw, nil
+				case "pricing get-products":
+					pricingCalls.Add(1)
+					return []byte(pricingPayload), nil
+				case "ec2 describe-spot-price-history":
+					pricingCalls.Add(1)
+					return []byte(spotPayload), nil
+				default:
+					t.Fatalf("unexpected aws call: %v", args)
+					return nil, nil
+				}
+			})
+
+			env := &config.Env{Values: map[string]string{
+				"AWS_REGION":        "ap-southeast-1",
+				"AWS_INSTANCE_NAME": "cloudrig-box",
+			}}
+
+			// WithoutPricing calls must issue 0 pricing subprocesses.
+			noPriceByName, err := GetStatusWithoutPricing(context.Background(), env)
+			if err != nil {
+				t.Fatalf("GetStatusWithoutPricing error: %v", err)
+			}
+			noPriceByID, err := GetStatusByIDWithoutPricing(context.Background(), "ap-southeast-1", "i-0123456789abcdef9")
+			if err != nil {
+				t.Fatalf("GetStatusByIDWithoutPricing error: %v", err)
+			}
+			if got := pricingCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 pricing calls for *WithoutPricing helpers, got %d", got)
+			}
+			if noPriceByName.EstHourlyUSD != 0 || noPriceByID.EstHourlyUSD != 0 {
+				t.Fatalf("expected EstHourlyUSD == 0 for *WithoutPricing, got name=%v id=%v", noPriceByName.EstHourlyUSD, noPriceByID.EstHourlyUSD)
+			}
+
+			// Priced calls must populate EstHourlyUSD and match all other metadata fields.
+			pricedByName, err := GetStatus(context.Background(), env)
+			if err != nil {
+				t.Fatalf("GetStatus error: %v", err)
+			}
+			pricedByID, err := GetStatusByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef9")
+			if err != nil {
+				t.Fatalf("GetStatusByID error: %v", err)
+			}
+			if pricedByName.EstHourlyUSD != tc.wantUSD || pricedByID.EstHourlyUSD != tc.wantUSD {
+				t.Fatalf("priced EstHourlyUSD = (name:%v, id:%v), want %v", pricedByName.EstHourlyUSD, pricedByID.EstHourlyUSD, tc.wantUSD)
+			}
+
+			// Zero out EstHourlyUSD on priced copies and assert full metadata equality.
+			wantByName := *pricedByName
+			wantByName.EstHourlyUSD = 0
+			if !statusMetadataEqual(&wantByName, noPriceByName) {
+				t.Fatalf("GetStatusWithoutPricing metadata mismatch:\ngot:  %+v\nwant: %+v", noPriceByName, &wantByName)
+			}
+			wantByID := *pricedByID
+			wantByID.EstHourlyUSD = 0
+			if !statusMetadataEqual(&wantByID, noPriceByID) {
+				t.Fatalf("GetStatusByIDWithoutPricing metadata mismatch:\ngot:  %+v\nwant: %+v", noPriceByID, &wantByID)
+			}
+		})
+	}
+}
+
+func statusMetadataEqual(a, b *InstanceStatus) bool {
+	return a.Provider == b.Provider &&
+		a.Exists == b.Exists &&
+		a.InstanceID == b.InstanceID &&
+		a.SpotInstanceRequestID == b.SpotInstanceRequestID &&
+		slices.Equal(a.VolumeIDs, b.VolumeIDs) &&
+		a.Name == b.Name &&
+		a.Region == b.Region &&
+		a.MachineType == b.MachineType &&
+		a.Spot == b.Spot &&
+		a.Status == b.Status &&
+		a.ExternalIP == b.ExternalIP &&
+		a.EstHourlyUSD == b.EstHourlyUSD &&
+		a.LastStartTime == b.LastStartTime
+}
+
+func TestSubprocessLatencyMultiPollAndRepeatedErrorStatus(t *testing.T) {
+	const (
+		describeDelay = 10 * time.Millisecond
+		pricingDelay  = 50 * time.Millisecond
+	)
+
+	origStartPoll := startPollDelay
+	startPollDelay = time.Millisecond
+	t.Cleanup(func() {
+		startPollDelay = origStartPoll
+	})
+
+	env := &config.Env{Values: map[string]string{
+		"AWS_REGION":        "ap-southeast-1",
+		"AWS_INSTANCE_NAME": "cloudrig-box",
+	}}
+
+	makeOnDemandDescribe := func(state string) []byte {
+		raw, _ := json.Marshal(map[string]any{
+			"Reservations": []any{
+				map[string]any{
+					"Instances": []any{
+						map[string]any{
+							"InstanceId":      "i-0123456789abcdef8",
+							"InstanceType":    "g4dn.xlarge",
+							"PublicIpAddress": "203.0.113.99",
+							"State":           map[string]any{"Name": state},
+							"Tags":            []any{map[string]any{"Key": "Name", "Value": "cloudrig-box"}},
+						},
+					},
+				},
+			},
+		})
+		return raw
+	}
+
+	t.Run("multi-poll WaitUntilRunning avoids pricing delay", func(t *testing.T) {
+		states := []string{"pending", "pending", "pending", "running"}
+
+		// Measure legacy-style polling (GetStatus on every poll with failing pricing, no cache).
+		var legacyDescribeCalls, legacyPricingCalls atomic.Int32
+		withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch strings.Join(args[:2], " ") {
+			case "ec2 describe-instances":
+				time.Sleep(describeDelay)
+				idx := int(legacyDescribeCalls.Add(1)) - 1
+				if idx >= len(states) {
+					idx = len(states) - 1
+				}
+				return makeOnDemandDescribe(states[idx]), nil
+			case "pricing get-products":
+				time.Sleep(pricingDelay)
+				legacyPricingCalls.Add(1)
+				return nil, errors.New("AccessDeniedException: User is not authorized to perform: pricing:GetProducts")
+			default:
+				t.Fatalf("unexpected aws call: %v", args)
+				return nil, nil
+			}
+		})
+		legacyStart := time.Now()
+		for range states {
+			// Clear cache before each poll to simulate pre-fix uncached failure behavior.
+			_ = os.Remove(onDemandPriceCachePath("ap-southeast-1"))
+			if _, err := GetStatus(context.Background(), env); err != nil {
+				t.Fatalf("legacy GetStatus failed: %v", err)
+			}
+		}
+		legacyElapsed := time.Since(legacyStart)
+
+		// Measure decoupled WaitUntilRunning (uses GetStatusWithoutPricing).
+		var afterDescribeCalls, afterPricingCalls atomic.Int32
+		withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch strings.Join(args[:2], " ") {
+			case "ec2 describe-instances":
+				time.Sleep(describeDelay)
+				idx := int(afterDescribeCalls.Add(1)) - 1
+				if idx >= len(states) {
+					idx = len(states) - 1
+				}
+				return makeOnDemandDescribe(states[idx]), nil
+			case "pricing get-products":
+				time.Sleep(pricingDelay)
+				afterPricingCalls.Add(1)
+				return nil, errors.New("AccessDeniedException: User is not authorized to perform: pricing:GetProducts")
+			default:
+				t.Fatalf("unexpected aws call: %v", args)
+				return nil, nil
+			}
+		})
+		afterStart := time.Now()
+		st, err := WaitUntilRunning(context.Background(), env)
+		afterElapsed := time.Since(afterStart)
+		if err != nil || st.Status != "RUNNING" {
+			t.Fatalf("WaitUntilRunning = (%+v, %v), want RUNNING", st, err)
+		}
+
+		t.Logf("WaitUntilRunning (4 polls): before=%d subprocesses (%d pricing) in %v | after=%d subprocesses (%d pricing) in %v",
+			legacyDescribeCalls.Load()+legacyPricingCalls.Load(), legacyPricingCalls.Load(), legacyElapsed,
+			afterDescribeCalls.Load()+afterPricingCalls.Load(), afterPricingCalls.Load(), afterElapsed)
+
+		if afterPricingCalls.Load() != 0 {
+			t.Fatalf("WaitUntilRunning pricing calls = %d, want 0", afterPricingCalls.Load())
+		}
+		if afterElapsed >= legacyElapsed {
+			t.Fatalf("expected decoupled WaitUntilRunning (%v) to be faster than legacy (%v)", afterElapsed, legacyElapsed)
+		}
+	})
+
+	t.Run("repeated GetStatus error path caches negative backoff", func(t *testing.T) {
+		const polls = 5
+
+		// Baseline without negative cache (clearing cache between polls).
+		var beforePricingCalls atomic.Int32
+		withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch strings.Join(args[:2], " ") {
+			case "ec2 describe-instances":
+				time.Sleep(describeDelay)
+				return makeOnDemandDescribe("running"), nil
+			case "pricing get-products":
+				time.Sleep(pricingDelay)
+				beforePricingCalls.Add(1)
+				return nil, errors.New("AccessDeniedException: User is not authorized to perform: pricing:GetProducts")
+			default:
+				t.Fatalf("unexpected aws call: %v", args)
+				return nil, nil
+			}
+		})
+		beforeStart := time.Now()
+		for range polls {
+			_ = os.Remove(onDemandPriceCachePath("ap-southeast-1"))
+			if _, err := GetStatus(context.Background(), env); err != nil {
+				t.Fatalf("GetStatus failed: %v", err)
+			}
+		}
+		beforeElapsed := time.Since(beforeStart)
+
+		// With negative backoff cache active across repeated refreshes.
+		var afterPricingCalls atomic.Int32
+		withMockAWS(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch strings.Join(args[:2], " ") {
+			case "ec2 describe-instances":
+				time.Sleep(describeDelay)
+				return makeOnDemandDescribe("running"), nil
+			case "pricing get-products":
+				time.Sleep(pricingDelay)
+				afterPricingCalls.Add(1)
+				return nil, errors.New("AccessDeniedException: User is not authorized to perform: pricing:GetProducts")
+			default:
+				t.Fatalf("unexpected aws call: %v", args)
+				return nil, nil
+			}
+		})
+		afterStart := time.Now()
+		for range polls {
+			st, err := GetStatus(context.Background(), env)
+			if err != nil {
+				t.Fatalf("GetStatus failed: %v", err)
+			}
+			if st.EstHourlyUSD != 0 {
+				t.Fatalf("EstHourlyUSD = %v, want 0 on permission failure", st.EstHourlyUSD)
+			}
+		}
+		afterElapsed := time.Since(afterStart)
+
+		t.Logf("Repeated GetStatus (%d refreshes on IAM error): before=%d pricing calls in %v | after=%d pricing calls in %v",
+			polls, beforePricingCalls.Load(), beforeElapsed, afterPricingCalls.Load(), afterElapsed)
+
+		if beforePricingCalls.Load() != polls {
+			t.Fatalf("baseline pricing calls = %d, want %d", beforePricingCalls.Load(), polls)
+		}
+		if afterPricingCalls.Load() != 1 {
+			t.Fatalf("cached error-path pricing calls = %d, want 1", afterPricingCalls.Load())
+		}
+		if afterElapsed >= beforeElapsed {
+			t.Fatalf("expected negative-cached GetStatus (%v) to be faster than uncached (%v)", afterElapsed, beforeElapsed)
+		}
+	})
 }

@@ -287,8 +287,17 @@ func wrapEC2PowerShellUserData(script string) (string, error) {
 	return "<powershell>\n" + script + "</powershell>\n", nil
 }
 
-// GetStatus looks up the CloudRig EC2 instance by its Name tag.
+// GetStatus looks up the CloudRig EC2 instance by its Name tag, including hourly cost estimation.
 func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	return getStatus(ctx, env, true)
+}
+
+// GetStatusWithoutPricing looks up the CloudRig EC2 instance by its Name tag without invoking pricing APIs.
+func GetStatusWithoutPricing(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
+	return getStatus(ctx, env, false)
+}
+
+func getStatus(ctx context.Context, env *config.Env, includePricing bool) (*InstanceStatus, error) {
 	region := strings.TrimSpace(env.Get("AWS_REGION"))
 	name := env.Get("AWS_INSTANCE_NAME")
 	if err := ValidateRegion(region); err != nil {
@@ -310,11 +319,20 @@ func GetStatus(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseDescribeInstancesStatus(ctx, raw, name, region)
+	return parseDescribeInstancesStatus(ctx, raw, name, region, includePricing)
 }
 
-// GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID.
+// GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID, including hourly cost estimation.
 func GetStatusByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	return getStatusByID(ctx, region, instanceID, true)
+}
+
+// GetStatusByIDWithoutPricing looks up a specific CloudRig EC2 instance by its instance ID without invoking pricing APIs.
+func GetStatusByIDWithoutPricing(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
+	return getStatusByID(ctx, region, instanceID, false)
+}
+
+func getStatusByID(ctx context.Context, region, instanceID string, includePricing bool) (*InstanceStatus, error) {
 	region = strings.TrimSpace(region)
 	instanceID = strings.TrimSpace(instanceID)
 	if err := ValidateRegion(region); err != nil {
@@ -329,10 +347,10 @@ func GetStatusByID(ctx context.Context, region, instanceID string) (*InstanceSta
 	if err != nil {
 		return nil, err
 	}
-	return parseDescribeInstancesStatus(ctx, raw, instanceID, region)
+	return parseDescribeInstancesStatus(ctx, raw, instanceID, region, includePricing)
 }
 
-func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName, region string) (*InstanceStatus, error) {
+func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName, region string, includePricing bool) (*InstanceStatus, error) {
 	var resp struct {
 		Reservations []struct {
 			Instances []struct {
@@ -383,6 +401,10 @@ func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName,
 				volumeIDs = append(volumeIDs, volID)
 			}
 			isSpot := inst.InstanceLifecycle == "spot"
+			var estHourlyUSD float64
+			if includePricing {
+				estHourlyUSD = estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot)
+			}
 			return &InstanceStatus{
 				Provider:              "aws",
 				Exists:                true,
@@ -395,7 +417,7 @@ func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName,
 				Spot:                  isSpot,
 				Status:                strings.ToUpper(inst.State.Name),
 				ExternalIP:            inst.PublicIpAddress,
-				EstHourlyUSD:          estimateInstanceHourlyUSD(ctx, region, inst.InstanceType, isSpot),
+				EstHourlyUSD:          estHourlyUSD,
 				LastStartTime:         cloudutil.NormalizeRFC3339(inst.LaunchTime),
 			}, nil
 		}
@@ -666,7 +688,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	preWG.Add(1)
 	go func() {
 		defer preWG.Done()
-		st, err := GetStatus(preCtx, env)
+		st, err := GetStatusWithoutPricing(preCtx, env)
 		if err != nil {
 			statusErr = fmt.Errorf("check existing AWS instance before launch: %w", err)
 			preCancel()
@@ -1098,7 +1120,7 @@ func firstError(parentCtx context.Context, errs ...error) error {
 }
 
 func requireExistingInstance(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
-	st, err := GetStatus(ctx, env)
+	st, err := GetStatusWithoutPricing(ctx, env)
 	if err != nil {
 		return nil, fmt.Errorf("check AWS instance status: %w", err)
 	}
@@ -1155,7 +1177,7 @@ func waitUntilRunningWithFetch(ctx context.Context, label string, fetch func(con
 // state or the context deadline/cancellation triggers.
 func WaitUntilRunning(ctx context.Context, env *config.Env) (*InstanceStatus, error) {
 	return waitUntilRunningWithFetch(ctx, env.Get("AWS_INSTANCE_NAME"), func(pollCtx context.Context) (*InstanceStatus, error) {
-		return GetStatus(pollCtx, env)
+		return GetStatusWithoutPricing(pollCtx, env)
 	})
 }
 
@@ -1163,7 +1185,7 @@ func WaitUntilRunning(ctx context.Context, env *config.Env) (*InstanceStatus, er
 // RUNNING state or the context deadline/cancellation triggers.
 func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*InstanceStatus, error) {
 	return waitUntilRunningWithFetch(ctx, instanceID, func(pollCtx context.Context) (*InstanceStatus, error) {
-		return GetStatusByID(pollCtx, region, instanceID)
+		return GetStatusByIDWithoutPricing(pollCtx, region, instanceID)
 	})
 }
 
@@ -1275,7 +1297,7 @@ func DeleteInstanceByID(ctx context.Context, region, instanceID string, waitTerm
 	if err := ValidateInstanceID(instanceID); err != nil {
 		return err
 	}
-	st, err := GetStatusByID(ctx, region, instanceID)
+	st, err := GetStatusByIDWithoutPricing(ctx, region, instanceID)
 	if err != nil {
 		return fmt.Errorf("check AWS instance %s status: %w", instanceID, err)
 	}
