@@ -770,7 +770,7 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: AppState.preflight-running ? "Checking..." : "Start & Play";
                         variant: "success";
-                        enabled: !AppState.busy && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                        enabled: !AppState.busy-or-saving && !AppState.preflight-running && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {
@@ -788,7 +788,7 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: AppState.vm-missing ? "Create VM Only" : "Start VM Only";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
+                        enabled: !AppState.busy-or-saving && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && (AppState.vm-missing || !AppState.vm-running);
                         clicked => { AppLogic.create-box(); }
                     }
                 }
@@ -798,7 +798,7 @@ export component HomeTab inherits VerticalLayout {
                     ActionButton {
                         text: "Stop VM";
                         variant: "secondary";
-                        enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
+                        enabled: !AppState.busy-or-saving && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && AppState.vm-running;
                         clicked => { AppLogic.stop-box(); }
                     }
                 }
@@ -812,14 +812,14 @@ export component HomeTab inherits VerticalLayout {
                 if !AppState.boot-wait-active && AppState.provider-index == 0 && !AppState.vm-missing : ActionButton {
                     text: "Save Custom Image";
                     variant: "secondary";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
+                    enabled: !AppState.busy-or-saving && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing;
                     clicked => { AppLogic.bake-gcp-image(); }
                 }
 
                 ActionButton {
                     text: "Delete VM";
                     variant: "danger";
-                    enabled: !AppState.busy && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
+                    enabled: !AppState.busy-or-saving && AppState.backend-ok && AppState.cloud-synced && !AppState.cloud-syncing && !AppState.vm-missing;
                     clicked => { AppState.confirm-destroy-open = true; }
                 }
             }
@@ -1154,7 +1154,7 @@ export component HomeTab inherits VerticalLayout {
                 text: "Pair Sunshine";
                 variant: "primary";
                 compact: true;
-                enabled: !AppState.busy && AppState.backend-ok && AppState.pair-pin != "";
+                enabled: !AppState.busy-or-saving && AppState.backend-ok && AppState.pair-pin != "";
                 clicked => { AppLogic.pair-sunshine(AppState.pair-pin); }
             }
 

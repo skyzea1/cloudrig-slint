@@ -73,19 +73,31 @@ component UnsavedChangesModal inherits Rectangle {
             if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
                 if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
                     if (save-btn.has-focus) {
-                        discard-btn.focus-button();
+                        if (discard-btn.enabled) {
+                            discard-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
                     } else if (discard-btn.has-focus) {
                         cancel-btn.focus-button();
                     } else if (save-btn.enabled) {
                         save-btn.focus-button();
-                    } else {
+                    } else if (discard-btn.enabled) {
                         discard-btn.focus-button();
+                    } else {
+                        cancel-btn.focus-button();
                     }
                     return accept;
                 }
                 if (event.text == Key.Tab) {
                     if (cancel-btn.has-focus) {
-                        discard-btn.focus-button();
+                        if (discard-btn.enabled) {
+                            discard-btn.focus-button();
+                        } else if (save-btn.enabled) {
+                            save-btn.focus-button();
+                        } else {
+                            cancel-btn.focus-button();
+                        }
                     } else if (discard-btn.has-focus) {
                         if (save-btn.enabled) {
                             save-btn.focus-button();
@@ -148,12 +160,13 @@ component UnsavedChangesModal inherits Rectangle {
                             discard-btn := ActionButton {
                                 text: "Discard";
                                 variant: "danger";
+                                enabled: !AppState.busy-or-saving;
                                 clicked => { root.discard(); }
                             }
                             save-btn := ActionButton {
                                 text: "Save Changes";
                                 variant: "primary";
-                                enabled: !AppState.busy;
+                                enabled: !AppState.busy-or-saving;
                                 clicked => { root.save(); }
                             }
                         }
@@ -601,14 +614,20 @@ export component AppWindow inherits Window {
                         confirm-destroy-checkbox.focus();
                     } else if (confirm-destroy-confirm.has-focus) {
                         confirm-destroy-cancel.focus-button();
-                    } else {
+                    } else if (confirm-destroy-confirm.enabled) {
                         confirm-destroy-confirm.focus-button();
+                    } else {
+                        confirm-destroy-cancel.focus-button();
                     }
                     return accept;
                 }
                 if (event.text == Key.Tab) {
                     if (confirm-destroy-cancel.has-focus) {
-                        confirm-destroy-confirm.focus-button();
+                        if (confirm-destroy-confirm.enabled) {
+                            confirm-destroy-confirm.focus-button();
+                        } else {
+                            confirm-destroy-checkbox.focus();
+                        }
                     } else if (confirm-destroy-confirm.has-focus) {
                         confirm-destroy-checkbox.focus();
                     } else {
@@ -777,6 +796,7 @@ export component AppWindow inherits Window {
                                 confirm-destroy-confirm := ActionButton {
                                     text: AppState.destroy-include-resources ? "Yes, Delete VM & Resources" : "Yes, Delete VM";
                                     variant: "danger";
+                                    enabled: !AppState.busy-or-saving;
                                     clicked => {
                                         AppState.confirm-destroy-open = false;
                                         AppLogic.confirm-destroy-box(AppState.destroy-include-resources);
