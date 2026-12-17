@@ -177,6 +177,13 @@ export component SetupTab inherits VerticalLayout {
                     compact: true;
                     clicked => { AppLogic.browse-gcp-credentials(); }
                 }
+                ActionButton {
+                    text: AppState.testing-credentials ? "Testing..." : "Test GCP Connection";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: AppState.backend-ok && !AppState.cloud-sync-busy && !AppState.saving-config && !AppState.testing-credentials;
+                    clicked => { AppLogic.test-gcp-connection(); }
+                }
                 if AppState.gcp-credentials-file != "" : Text {
                     text: AppState.gcp-credentials-file;
                     color: Theme.text-muted;
@@ -185,6 +192,13 @@ export component SetupTab inherits VerticalLayout {
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
+            }
+            if AppState.cred-test-message != "" : Text {
+                text: AppState.cred-test-message;
+                color: AppState.cred-test-status == "ok" ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                wrap: word-wrap;
             }
         }
 
@@ -197,6 +211,7 @@ export component SetupTab inherits VerticalLayout {
                 wrap: word-wrap;
             }
             HorizontalLayout {
+                spacing: Theme.space-sm;
                 alignment: start;
                 ActionButton {
                     text: "Run `aws configure`";
@@ -204,6 +219,20 @@ export component SetupTab inherits VerticalLayout {
                     compact: true;
                     clicked => { AppLogic.run-aws-configure(); }
                 }
+                ActionButton {
+                    text: AppState.testing-credentials ? "Testing..." : "Test AWS Credentials";
+                    variant: "secondary";
+                    compact: true;
+                    enabled: AppState.backend-ok && !AppState.cloud-sync-busy && !AppState.saving-config && !AppState.testing-credentials;
+                    clicked => { AppLogic.test-aws-credentials(); }
+                }
+            }
+            if AppState.cred-test-message != "" : Text {
+                text: AppState.cred-test-message;
+                color: AppState.cred-test-status == "ok" ? Theme.accent-green : Theme.accent-red;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                wrap: word-wrap;
             }
         }
     }
