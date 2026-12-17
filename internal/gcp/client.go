@@ -52,6 +52,7 @@ const (
 	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
 	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
 	fieldsDiskSize                   = "sizeGb"
+	fieldsDiskSizeAndLabels          = "sizeGb,labels"
 	fieldsSnapshotsList              = "items(name,status,diskSizeGb,storageBytes,creationTimestamp,sourceDisk)"
 	fieldsQuotas                     = "quotas(metric,limit,usage)"
 	fieldsResourcePolicy             = "name,instanceSchedulePolicy(timeZone,vmStopSchedule(schedule))"
@@ -1204,18 +1205,14 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 
 	// Stage first-boot Windows handoff payloads before running reinstall.sh so both
 	// ISO ($OEM$/SetupComplete.cmd) and DD modes can inject them prior to reboot.
-	b.WriteString("HANDOFF_DIR=/root/cloudrig-handoff\n")
-	b.WriteString("OEM_DIR=\"$HANDOFF_DIR/oem\"\n")
-	b.WriteString("mkdir -p \"$HANDOFF_DIR\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig' \"$OEM_DIR\"'/$$/Setup/Scripts'\n")
-	b.WriteString("chmod 700 \"$HANDOFF_DIR\"\n")
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOTSTRAP_B64' | gzip -d > \"$HANDOFF_DIR/bootstrap.ps1\"\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOT_B64' | gzip -d > \"$HANDOFF_DIR/boot.ps1\"\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
-	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_SETUPCOMPLETE_B64' | gzip -d > \"$HANDOFF_DIR/SetupComplete.cmd\"\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
-	b.WriteString("cp -f \"$HANDOFF_DIR/bootstrap.ps1\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig/bootstrap.ps1'\n")
-	b.WriteString("cp -f \"$HANDOFF_DIR/boot.ps1\" \"$OEM_DIR\"'/$1/ProgramData/CloudRig/boot.ps1'\n")
-	b.WriteString("cp -f \"$HANDOFF_DIR/SetupComplete.cmd\" \"$OEM_DIR\"'/$$/Setup/Scripts/SetupComplete.cmd'\n")
-	b.WriteString("cp -f \"$HANDOFF_DIR/bootstrap.ps1\" \"$OEM_DIR\"'/$$/Setup/Scripts/bootstrap.ps1'\n")
-	b.WriteString("cp -f \"$HANDOFF_DIR/boot.ps1\" \"$OEM_DIR\"'/$$/Setup/Scripts/boot.ps1'\n")
+	b.WriteString("H=/root/cloudrig-handoff\nO=\"$H/oem\"\n")
+	b.WriteString("mkdir -p \"$H\" \"$O\"'/$1/ProgramData/CloudRig' \"$O\"'/$$/Setup/Scripts'\nchmod 700 \"$H\"\n")
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOTSTRAP_B64' | gzip -d > \"$H/bootstrap.ps1\"\n%s\nCLOUDRIG_BOOTSTRAP_B64\n", bootstrapB64)
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_BOOT_B64' | gzip -d > \"$H/boot.ps1\"\n%s\nCLOUDRIG_BOOT_B64\n", bootTaskB64)
+	fmt.Fprintf(&b, "base64 -d <<'CLOUDRIG_SETUPCOMPLETE_B64' | gzip -d > \"$H/SetupComplete.cmd\"\n%s\nCLOUDRIG_SETUPCOMPLETE_B64\n", setupCompleteB64)
+	b.WriteString("cp -f \"$H/bootstrap.ps1\" \"$O\"'/$1/ProgramData/CloudRig/bootstrap.ps1'\n")
+	b.WriteString("cp -f \"$H/boot.ps1\" \"$O\"'/$1/ProgramData/CloudRig/boot.ps1'\n")
+	b.WriteString("cp -f \"$H\"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} \"$O\"'/$$/Setup/Scripts/'\n")
 
 	fmt.Fprintf(&b, "REINSTALL_URL=%s\n", shellSingleQuote(reinstallScriptURL))
 	b.WriteString("curl -fsSL \"$REINSTALL_URL\" -o /root/reinstall.sh || wget -O /root/reinstall.sh \"$REINSTALL_URL\"\n")
@@ -1223,23 +1220,7 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	b.WriteString("chmod +x /root/reinstall.sh\n")
 
 	b.WriteString(`redact_reinstall_output() {
-  local pass_file="${1:-}"
-  awk -v passfile="$pass_file" '
-    BEGIN {
-      pw = ""
-      if (passfile != "" && (getline pw < passfile) > 0) { close(passfile) }
-    }
-    {
-      if (pw != "") {
-        while ((idx = index($0, pw)) > 0) {
-          $0 = substr($0, 1, idx - 1) "[REDACTED]" substr($0, idx + length(pw))
-        }
-      }
-      gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/, "--password=[REDACTED]")
-      print
-      fflush()
-    }
-  '
+awk -v p="${1:-}" 'BEGIN{w="";if(p!=""&&(getline w<p)>0)close(p)}{if(w!="")while((i=index($0,w))>0)$0=substr($0,1,i-1)"[REDACTED]"substr($0,i+length(w));gsub(/--[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd](=|[ \t]+)[^ \t]+/,"--password=[REDACTED]");print;fflush()}'
 }
 `)
 
@@ -1277,35 +1258,30 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	}
 
 	b.WriteString(`stage_cloudrig_windows_handoff() {
-  local t c d i=()
-  for t in /os/sources /mnt/sources /boot/reinstall/sources /reinstall/sources; do
-    if [ -d "$t" ]; then
-      mkdir -p "$t"'/$OEM$/$1/ProgramData/CloudRig' "$t"'/$OEM$/$$/Setup/Scripts'
-      cp -f "$HANDOFF_DIR"/{bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$1/ProgramData/CloudRig/'
-      cp -f "$HANDOFF_DIR"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$$/Setup/Scripts/'
-    fi
-  done
-  for t in /os /mnt /mnt/windows; do
-    if [ -d "$t/Windows/System32" ]; then
-      mkdir -p "$t/ProgramData/CloudRig" "$t/Windows/Setup/Scripts"
-      cp -f "$HANDOFF_DIR"/{bootstrap.ps1,boot.ps1} "$t/ProgramData/CloudRig/"
-      cp -f "$HANDOFF_DIR/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd"
-    fi
-  done
-  if command -v cpio >/dev/null 2>&1; then
-    for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall; do
-      [ -f "$c" ] && i+=("$c")
-    done
-    if [ "${#i[@]}" -gt 0 ]; then
-      d="$(mktemp -d)"
-      mkdir -p "$d/cloudrig-handoff"
-      cp -f "$HANDOFF_DIR"/{bootstrap.ps1,boot.ps1,SetupComplete.cmd} "$d/cloudrig-handoff/"
-      for c in "${i[@]}"; do
-        (cd "$d" && find cloudrig-handoff -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) >> "$c"
-      done
-      rm -rf "$d"
-    fi
-  fi
+local t c d i=()
+for t in /os/sources /mnt/sources /boot/reinstall/sources /reinstall/sources; do
+if [ -d "$t" ]; then
+mkdir -p "$t"'/$OEM$/$1/ProgramData/CloudRig' "$t"'/$OEM$/$$/Setup/Scripts'
+cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$1/ProgramData/CloudRig/'
+cp -f "$H"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} "$t"'/$OEM$/$$/Setup/Scripts/'
+fi
+done
+for t in /os /mnt /mnt/windows; do
+if [ -d "$t/Windows/System32" ]; then
+mkdir -p "$t/ProgramData/CloudRig" "$t/Windows/Setup/Scripts"
+cp -f "$H"/{bootstrap.ps1,boot.ps1} "$t/ProgramData/CloudRig/"
+cp -f "$H/SetupComplete.cmd" "$t/Windows/Setup/Scripts/SetupComplete.cmd"
+fi
+done
+if command -v cpio >/dev/null 2>&1; then
+for c in /reinstall-initrd /boot/reinstall-initrd /os/initrd.img /boot/initrd.reinstall; do [ -f "$c" ] && i+=("$c"); done
+if [ "${#i[@]}" -gt 0 ]; then
+d="$(mktemp -d)"; mkdir -p "$d/cloudrig-handoff"
+cp -f "$H"/{bootstrap.ps1,boot.ps1,SetupComplete.cmd} "$d/cloudrig-handoff/"
+for c in "${i[@]}"; do (cd "$d" && find cloudrig-handoff -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) >> "$c"; done
+rm -rf "$d"
+fi
+fi
 }
 stage_cloudrig_windows_handoff
 echo '[cloudrig] Staged Windows first-boot handoff; rebooting into Windows 11 Pro installer...'
@@ -1529,9 +1505,67 @@ func writePowerShellTailscaleUp(b *strings.Builder, tsKey, tsHost string, checkE
 	b.WriteString("}\n")
 }
 
+// buildWindowsDiskSetupScript returns the shared PowerShell snippet that brings
+// attached secondary disks online, refreshes the Windows storage cache, safely
+// initializes truly blank RAW disks (refusing ext4 or any non-zero header), and
+// expands Basic NTFS partitions after GCP/AWS disk resizes while logging to
+// C:\cloudrig-disk.log.
+func buildWindowsDiskSetupScript(indent string) string {
+	lines := []string{
+		"$diskLog = 'C:\\cloudrig-disk.log'",
+		"function Write-DiskLog([string]$m) { Add-Content -Path $diskLog -Value \"$(Get-Date -Format o) [cloudrig-disk] $m\" -Encoding UTF8 -ErrorAction SilentlyContinue }",
+		"Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {",
+		"  $diskNum = $_.Number",
+		"  if ($_.OperationalStatus -eq 'Offline') {",
+		"    try { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction Stop } catch { Write-DiskLog \"disk=$diskNum online failed: $($_.Exception.Message)\" }",
+		"  }",
+		"  if ($_.IsReadOnly) {",
+		"    try { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction Stop } catch { Write-DiskLog \"disk=$diskNum clear-readonly failed: $($_.Exception.Message)\" }",
+		"  }",
+		"  Update-HostStorageCache -ErrorAction SilentlyContinue",
+		"  $disk = Get-Disk -Number $diskNum -ErrorAction SilentlyContinue",
+		"  if (-not $disk) { return }",
+		"  if ($disk.PartitionStyle -eq 'RAW') {",
+		"    $buf = New-Object byte[] 2048",
+		"    $readOk = $false; $fs = $null",
+		"    try {",
+		"      $fs = [System.IO.FileStream]::new(\"\\\\.\\PhysicalDrive$diskNum\", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)",
+		"      $readOk = ($fs.Read($buf, 0, $buf.Length) -eq $buf.Length)",
+		"    } catch { Write-DiskLog \"WARNING: disk=$diskNum header read failed; refusing init: $($_.Exception.Message)\" } finally { if ($fs) { $fs.Dispose() } }",
+		"    if (-not $readOk) { return }",
+		"    if ($buf[0x438] -eq 0x53 -and $buf[0x439] -eq 0xEF) { Write-DiskLog \"WARNING: disk=$diskNum ext4 magic (0x53 0xEF at 0x438); refusing init\"; return }",
+		"    for ($i = 0; $i -lt $buf.Length; $i++) { if ($buf[$i] -ne 0) { Write-DiskLog \"WARNING: disk=$diskNum non-zero RAW header; refusing init\"; return } }",
+		"    try {",
+		"      Initialize-Disk -Number $diskNum -PartitionStyle GPT -PassThru -ErrorAction Stop | New-Partition -AssignDriveLetter -UseMaximumSize -ErrorAction Stop | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false -ErrorAction Stop | Out-Null",
+		"      Write-DiskLog \"disk=$diskNum initialized GPT/NTFS (Games)\"",
+		"    } catch { Write-DiskLog \"disk=$diskNum init/format failed: $($_.Exception.Message)\" }",
+		"  } else {",
+		"    $part = Get-Partition -DiskNumber $diskNum -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
+		"    if ($part) {",
+		"      $max = (Get-PartitionSupportedSize -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -ErrorAction SilentlyContinue).SizeMax",
+		"      if ($max -gt $part.Size) {",
+		"        try {",
+		"          Resize-Partition -DiskNumber $diskNum -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction Stop",
+		"          Write-DiskLog \"disk=$diskNum partition=$($part.PartitionNumber) resized to $max\"",
+		"        } catch { Write-DiskLog \"disk=$diskNum partition=$($part.PartitionNumber) resize failed: $($_.Exception.Message)\" }",
+		"      }",
+		"    }",
+		"  }",
+		"}",
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(indent)
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // BuildWindowsBootScript returns a lightweight PowerShell startup snippet for
-// pre-baked Windows gaming images to ensure Tailscale, Sunshine, and updated
-// Layer 2 watchdog thresholds are active on every boot.
+// pre-baked Windows gaming images to ensure Tailscale, Sunshine, secondary
+// games disk setup/resize, and updated Layer 2 watchdog thresholds are active
+// on every boot.
 func BuildWindowsBootScript(env *config.Env) string {
 	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
 	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
@@ -1545,6 +1579,7 @@ func BuildWindowsBootScript(env *config.Env) string {
 		writePowerShellTailscaleUp(&b, tsKey, tsHost, false)
 	}
 	b.WriteString("Start-Service -Name 'SunshineService' -ErrorAction SilentlyContinue\n")
+	b.WriteString(buildWindowsDiskSetupScript(""))
 	return b.String()
 }
 
@@ -1887,19 +1922,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 
 	b.WriteString("  # 10. Initialize or extend persistent secondary Games disk (if attached)\n")
 	b.WriteString("  $script:CurrentStep = 'games-disk'\n")
-	b.WriteString("  Get-Disk | Where-Object { $_.Number -gt 0 } | ForEach-Object {\n")
-	b.WriteString("    if ($_.OperationalStatus -eq 'Offline') { Set-Disk -Number $_.Number -IsOffline $false -ErrorAction SilentlyContinue }\n")
-	b.WriteString("    if ($_.IsReadOnly) { Set-Disk -Number $_.Number -IsReadOnly $false -ErrorAction SilentlyContinue }\n")
-	b.WriteString("    if ($_.PartitionStyle -eq 'RAW') {\n")
-	b.WriteString("      Initialize-Disk -Number $_.Number -PartitionStyle GPT -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'Games' -Confirm:$false | Out-Null\n")
-	b.WriteString("    } else {\n")
-	b.WriteString("      $part = Get-Partition -DiskNumber $_.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1\n")
-	b.WriteString("      if ($part) {\n")
-	b.WriteString("        $max = (Get-PartitionSupportedSize -DiskNumber $_.Number -PartitionNumber $part.PartitionNumber).SizeMax\n")
-	b.WriteString("        if ($max -gt $part.Size) { Resize-Partition -DiskNumber $_.Number -PartitionNumber $part.PartitionNumber -Size $max -ErrorAction SilentlyContinue }\n")
-	b.WriteString("      }\n")
-	b.WriteString("    }\n")
-	b.WriteString("  }\n")
+	b.WriteString(buildWindowsDiskSetupScript("  "))
 
 	b.WriteString("  # 11. Ensure CloudRigBoot startup task and boot.ps1 are present (idempotent with SetupComplete.cmd)\n")
 	b.WriteString("  $script:CurrentStep = 'cloudrig-boot-task'\n")
@@ -2098,7 +2121,11 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		createdGamesDisk := false
 		// Attach persistent secondary games disk (survives VM deletion)
 		if gamesDiskGB > 0 {
-			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType)
+			targetOS := "linux"
+			if isWindows {
+				targetOS = "windows"
+			}
+			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType, targetOS)
 			if err != nil {
 				c.Zone = origZone
 				return fmt.Errorf("ensure persistent games disk in %s: %w", zone, err)
