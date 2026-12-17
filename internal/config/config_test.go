@@ -247,6 +247,8 @@ func TestValidateAndSanitizeBitrateKbps(t *testing.T) {
 
 func TestValidateCronAndTimezone(t *testing.T) {
 	validCrons := []string{
+		"",
+		"   ",
 		"0 4 * * *",
 		"30 23 * * 0-5",
 		"*/15 2-4 1,15 * 7",
@@ -262,9 +264,14 @@ func TestValidateCronAndTimezone(t *testing.T) {
 		}
 	}
 
+	// ValidateCron remains strict on empty/whitespace-only expressions.
+	for _, empty := range []string{"", "   "} {
+		if msg := ValidateCron(empty); msg == "" {
+			t.Errorf("expected ValidateCron(%q) rejected", empty)
+		}
+	}
+
 	invalidCrons := []string{
-		"",
-		"   ",
 		"0 4 * *",
 		"0 4 * * * *",
 		"60 4 * * *",
@@ -290,6 +297,8 @@ func TestValidateCronAndTimezone(t *testing.T) {
 	}
 
 	validTZs := []string{
+		"",
+		"   ",
 		"UTC",
 		"Asia/Kuala_Lumpur",
 		"America/New_York",
@@ -305,9 +314,14 @@ func TestValidateCronAndTimezone(t *testing.T) {
 		}
 	}
 
+	// ValidateTimezone remains strict on empty/whitespace-only strings.
+	for _, empty := range []string{"", "   "} {
+		if msg := ValidateTimezone(empty); msg == "" {
+			t.Errorf("expected ValidateTimezone(%q) rejected", empty)
+		}
+	}
+
 	invalidTZs := []string{
-		"",
-		"   ",
 		"Local",
 		"local",
 		"Mars/Olympus_Mons",
@@ -955,5 +969,59 @@ func TestEnvQuoteRoundTripAndLegacyQuotedLoad(t *testing.T) {
 		if got := legacy.Get(k); got != want {
 			t.Errorf("legacy Load %s = %q, want %q", k, got, want)
 		}
+	}
+}
+
+func TestScopedValidationKeysAndGroups(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), ".env")
+	content := strings.Join([]string{
+		"CLOUD_PROVIDER=gcp",
+		"GCP_PROJECT=demo-proj",
+		"GCP_INSTANCE_NAME=cloudrig-box",
+		"AWS_REGION=NOT_A_REGION",
+		"OWN_HOST=--bad-host",
+		"SUNSHINE_PASS=top-secret-val\x07",
+		"GCP_DAILY_STOP_CRON=",
+		"GCP_TIMEZONE=",
+	}, "\n") + "\n"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	env := Load(tmp)
+
+	// Full Validate() still catches all errors across all providers.
+	if err := env.Validate(); err == nil {
+		t.Fatalf("expected full env.Validate() to fail")
+	}
+
+	// Scoped ValidateKeys on GCP target keys succeeds despite AWS/Own PC/Streaming errors.
+	if err := env.ValidateKeys("GCP_PROJECT", "GCP_REGION", "GCP_ZONE", "GCP_INSTANCE_NAME", "GCP_CREDENTIALS_FILE"); err != nil {
+		t.Fatalf("expected GCP target ValidateKeys to pass, got: %v", err)
+	}
+
+	// ValidateGroups("GCP") succeeds while ValidateGroups("AWS") and ValidateGroups("Own PC") fail.
+	if err := env.ValidateGroups("GCP"); err != nil {
+		t.Fatalf("expected ValidateGroups(GCP) to pass, got: %v", err)
+	}
+	if err := env.ValidateGroups("AWS"); err == nil || !strings.Contains(err.Error(), "AWS_REGION") {
+		t.Fatalf("expected ValidateGroups(AWS) to fail on AWS_REGION, got: %v", err)
+	}
+	if err := env.ValidateGroups("Own PC"); err == nil || !strings.Contains(err.Error(), "OWN_HOST") {
+		t.Fatalf("expected ValidateGroups(Own PC) to fail on OWN_HOST, got: %v", err)
+	}
+
+	// Scoped validation on Streaming fails on SUNSHINE_PASS without leaking secret value.
+	err := env.ValidateGroups("Streaming")
+	if err == nil || !strings.Contains(err.Error(), "SUNSHINE_PASS") {
+		t.Fatalf("expected ValidateGroups(Streaming) to fail on SUNSHINE_PASS, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "top-secret-val") {
+		t.Fatalf("scoped validation leaked secret value: %v", err)
+	}
+
+	// Empty GCP_DAILY_STOP_CRON and GCP_TIMEZONE pass Guards validation.
+	if err := env.ValidateKeys("GCP_DAILY_STOP_CRON", "GCP_TIMEZONE"); err != nil {
+		t.Fatalf("expected empty cron/timezone to pass ValidateKeys, got: %v", err)
 	}
 }

@@ -224,6 +224,64 @@ func LoadValidated(path string) (*Env, error) {
 	return env, nil
 }
 
+// KeysForGroups returns the sorted, deduplicated Registry keys belonging to any
+// of the specified setting groups.
+func KeysForGroups(groups ...string) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	groupSet := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			groupSet[trimmed] = true
+		}
+	}
+	var keys []string
+	seen := make(map[string]bool)
+	for _, s := range Registry {
+		if groupSet[s.Group] && !seen[s.Key] {
+			seen[s.Key] = true
+			keys = append(keys, s.Key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// ValidateKeys checks only the specified keys in Env and returns an actionable
+// error without leaking secret values.
+func (e *Env) ValidateKeys(keys ...string) error {
+	if e == nil || len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.ToUpper(strings.TrimSpace(raw))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		unique = append(unique, k)
+	}
+	slices.Sort(unique)
+	var errs []string
+	for _, k := range unique {
+		if msg := Validate(k, e.Values[k]); msg != "" {
+			errs = append(errs, fmt.Sprintf("%s: %s", k, msg))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ValidateGroups checks all Registry keys belonging to the specified groups in Env.
+func (e *Env) ValidateGroups(groups ...string) error {
+	return e.ValidateKeys(KeysForGroups(groups...)...)
+}
+
 // Validate checks all settings in Env and returns an actionable error without
 // leaking secret values.
 func (e *Env) Validate() error {
@@ -541,8 +599,14 @@ func Validate(key, value string) string {
 		}
 		return ""
 	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
 		return ValidateCron(value)
 	case "GCP_TIMEZONE", "AWS_TIMEZONE":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
 		return ValidateTimezone(value)
 	}
 	for _, s := range Registry {
