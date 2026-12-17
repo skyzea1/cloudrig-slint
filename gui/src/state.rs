@@ -606,7 +606,11 @@ pub struct NdjsonEvent {
     #[serde(default)]
     pub code: String,
     #[serde(default)]
+    pub category: String,
+    #[serde(default)]
     pub hint: String,
+    #[serde(default)]
+    pub recovery: String,
     #[serde(default)]
     pub detail: String,
 }
@@ -635,6 +639,44 @@ pub enum ClipboardCopyKind {
     SingleLine,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuredError {
+    pub message: String,
+    pub code: Option<String>,
+    pub category: Option<String>,
+    pub hint: Option<String>,
+    pub recovery: Option<ErrorRecovery>,
+}
+
+impl StructuredError {
+    pub fn from_message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_hint(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint: Some(hint.into()),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for StructuredError {
+    fn from(message: String) -> Self {
+        Self::from_message(message)
+    }
+}
+
+impl From<&str> for StructuredError {
+    fn from(message: &str) -> Self {
+        Self::from_message(message)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSource {
     EnvOverride,
@@ -653,7 +695,6 @@ impl BackendSource {
         }
     }
 }
-
 #[derive(Debug)]
 pub enum BackendEvent {
     BackendChecked {
@@ -692,7 +733,7 @@ pub enum BackendEvent {
         provider: Provider,
         generation: u64,
         target_generation: u64,
-        error: String,
+        error: StructuredError,
     },
     OwnStatusLoaded(OwnStatus),
     OwnStatusError(String),
@@ -708,14 +749,14 @@ pub enum BackendEvent {
         status: PairingStatus,
     },
     BootstrapLoaded(BootstrapStatus),
-    BootstrapError(String),
+    BootstrapError(StructuredError),
     GcpDiscovered {
         generation: u64,
         discovery: GcpDiscovery,
     },
     GcpDiscoverError {
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     AwsDiscovered {
         generation: u64,
@@ -723,7 +764,7 @@ pub enum BackendEvent {
     },
     AwsDiscoverError {
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     QuotaLoaded {
         provider: Provider,
@@ -733,12 +774,12 @@ pub enum BackendEvent {
     QuotaError {
         provider: Provider,
         generation: u64,
-        error: String,
+        error: StructuredError,
     },
     AwsSpendLoaded(AwsSpendReport),
-    AwsSpendError(String),
+    AwsSpendError(StructuredError),
     LatencyLoaded(LatencyReport),
-    LatencyError(String),
+    LatencyError(StructuredError),
     CredentialsTested {
         provider: Provider,
         ok: bool,
@@ -785,8 +826,7 @@ pub enum BackendEvent {
         ok: bool,
         cancelled: bool,
         message: String,
-        error_hint: Option<String>,
-        error_recovery: Option<ErrorRecovery>,
+        error: Option<StructuredError>,
     },
 }
 
@@ -951,7 +991,13 @@ mod tests {
         assert_eq!(events[1].t, "step");
         assert_eq!(events[1].state, "ok");
         assert_eq!(events[2].t, "warn");
+        assert_eq!(events[2].code, "GPU_QUOTA_EXCEEDED");
+        assert_eq!(events[2].category, "quota");
+        assert!(events[2].hint.contains("Check Live GPU Quotas"));
+        assert_eq!(events[2].recovery, "check_quota");
         assert_eq!(events[3].t, "error");
+        assert!(events[3].code.is_empty());
+        assert!(events[3].hint.is_empty());
         assert_eq!(events[4].t, "end");
     }
 

@@ -3094,10 +3094,10 @@ impl AppController {
                     return;
                 }
                 self.consecutive_status_errors = self.consecutive_status_errors.saturating_add(1);
-                let clean = backend::clean_log_message(&error);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("{} status sync failed: {clean}", provider.short_label());
                 self.set_banner_status(ui, "error", msg.clone());
-                self.apply_classified_error(ui, &error);
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
                 self.status_synced = true;
@@ -3347,18 +3347,28 @@ impl AppController {
                 }
                 self.push_ui_log_deferred(ui, log_level, status_msg);
             }
-            BackendEvent::BootstrapError(err) => {
+            BackendEvent::BootstrapError(error) => {
                 self.checking_bootstrap = false;
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
                 if self.bootstrap_polling {
-                    let msg = format!("Transient bootstrap poll error (will retry): {err}");
+                    let msg = format!(
+                        "Transient bootstrap poll error (will retry): {}",
+                        error.message
+                    );
                     self.push_ui_log_deferred(ui, "warn", msg);
                 } else {
-                    let clean = backend::clean_log_message(&err);
+                    let clean = backend::clean_log_message(&error.message);
                     let msg = format!("Bootstrap check failed: {clean}");
                     self.set_banner_status(ui, "error", msg.clone());
-                    self.set_recovery_banner(ui, RecoveryKind::Bootstrap, msg.clone(), None, false);
+                    let mut boot_err = error.clone();
+                    if boot_err.hint.is_none() {
+                        boot_err.hint = Some(msg.clone());
+                    }
+                    if boot_err.recovery.is_none() {
+                        boot_err.recovery = Some(ErrorRecovery::BootTimeout);
+                    }
+                    self.apply_structured_error_hint(ui, &boot_err);
                     self.show_toast(ui, false, msg.clone());
                     self.push_ui_log_deferred(ui, "warn", msg);
                 }
@@ -3421,9 +3431,10 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let clean = backend::clean_log_message(&error);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("GCP sync failed: {clean}");
-                self.apply_discovery_error(ui, Provider::Gcp, &error, &clean);
+                self.apply_discovery_error(ui, Provider::Gcp, &error.message, &clean);
+                self.apply_structured_error_code(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3486,9 +3497,10 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
                 self.sync_hero_metrics(ui);
-                let clean = backend::clean_log_message(&error);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("AWS sync failed: {clean}");
-                self.apply_discovery_error(ui, Provider::Aws, &error, &clean);
+                self.apply_discovery_error(ui, Provider::Aws, &error.message, &clean);
+                self.apply_structured_error_code(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3514,17 +3526,20 @@ impl AppController {
                 }
                 let state = ui.global::<AppState>();
                 state.set_checking_quota(false);
-                let clean = backend::clean_log_message(&error);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("{} quota check failed: {clean}", provider.short_label());
                 self.set_banner_status(ui, "error", msg.clone());
-                let (hint, recovery) = backend::classify_error_hint(&error);
-                let hint = hint.unwrap_or_else(|| {
-                    format!(
-                        "{} quota check failed: {clean}. Verify credentials in Setup or retry.",
-                        provider.short_label()
-                    )
-                });
-                self.set_error_hint_with_recovery(ui, Some(hint), recovery);
+                let mut qerr = error.clone();
+                if qerr.hint.is_none() {
+                    let classified = backend::classify_structured_error(&error.message);
+                    if classified.hint.is_none() {
+                        qerr.hint = Some(format!(
+                            "{} quota check failed: {clean}. Verify credentials in Setup or retry.",
+                            provider.short_label()
+                        ));
+                    }
+                }
+                self.apply_structured_error_hint(ui, &qerr);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3537,16 +3552,19 @@ impl AppController {
             BackendEvent::AwsSpendError(error) => {
                 let state = ui.global::<AppState>();
                 state.set_checking_spend(false);
-                let clean = backend::clean_log_message(&error);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("AWS spend check failed: {clean}");
                 self.set_banner_status(ui, "error", msg.clone());
-                let (hint, recovery) = backend::classify_error_hint(&error);
-                let hint = hint.unwrap_or_else(|| {
-                    format!(
-                        "AWS spend check failed: {clean}. Verify AWS Cost Explorer permissions in Setup."
-                    )
-                });
-                self.set_error_hint_with_recovery(ui, Some(hint), recovery);
+                let mut serr = error.clone();
+                if serr.hint.is_none() {
+                    let classified = backend::classify_structured_error(&error.message);
+                    if classified.hint.is_none() {
+                        serr.hint = Some(format!(
+                            "AWS spend check failed: {clean}. Verify AWS Cost Explorer permissions in Setup."
+                        ));
+                    }
+                }
+                self.apply_structured_error_hint(ui, &serr);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3589,16 +3607,16 @@ impl AppController {
                 }
                 self.push_ui_log_deferred(ui, if reachable_count > 0 { "ok" } else { "warn" }, msg);
             }
-            BackendEvent::LatencyError(err) => {
+            BackendEvent::LatencyError(error) => {
                 self.testing_latency = false;
                 let state = ui.global::<AppState>();
                 state.set_testing_latency(false);
-                let clean = backend::clean_log_message(&err);
+                let clean = backend::clean_log_message(&error.message);
                 let msg = format!("Latency test failed: {clean}");
                 if !self.is_action_busy() {
                     self.set_banner_status(ui, "error", msg.clone());
                 }
-                self.clear_error_hint(ui);
+                self.apply_structured_error_hint(ui, &error);
                 self.show_toast(ui, false, msg.clone());
                 self.push_ui_log_deferred(ui, "warn", msg);
             }
@@ -3845,8 +3863,7 @@ impl AppController {
                 ok,
                 cancelled,
                 message,
-                error_hint,
-                error_recovery,
+                error,
             } => {
                 // Ignore late ActionFinished events from previously cancelled actions
                 // so they cannot clobber `action_in_flight` or state for a newly started action.
@@ -3886,17 +3903,17 @@ impl AppController {
                 }
                 if ok || cancelled {
                     self.clear_error_hint(ui);
-                } else if error_recovery.is_some() {
-                    self.set_error_hint_with_recovery(ui, error_hint, error_recovery);
+                } else if let Some(err) = error.as_ref() {
+                    let mut effective = err.clone();
+                    if effective.message.trim().is_empty() {
+                        effective.message = message.clone();
+                    }
+                    self.apply_structured_error_hint(ui, &effective);
                 } else {
-                    let (classified_hint, classified_recovery) =
-                        backend::classify_error_hint(&message);
-                    self.set_error_hint_with_recovery(
-                        ui,
-                        error_hint.or(classified_hint),
-                        classified_recovery,
-                    );
+                    let fallback = backend::classify_structured_error(&message);
+                    self.apply_structured_error_hint(ui, &fallback);
                 }
+
                 if was_dep_install
                     || (ok && (message.contains("resized") || message.contains("Resize")))
                     || (!ok && !cancelled && message.contains("Open Moonlight"))
@@ -5057,10 +5074,58 @@ impl AppController {
         self.active_process = Some(backend::run_action(self.tx.clone(), action_id, args, label));
     }
 
+    fn apply_structured_error_code(&self, ui: &AppWindow, err: &crate::state::StructuredError) {
+        let code = err
+            .code
+            .clone()
+            .or_else(|| backend::classify_structured_error(&err.message).code)
+            .unwrap_or_default();
+        ui.global::<AppState>().set_error_hint_code(code.into());
+    }
+
+    fn apply_structured_error_hint(&mut self, ui: &AppWindow, err: &crate::state::StructuredError) {
+        let fallback = if err.hint.is_none() || err.code.is_none() || err.recovery.is_none() {
+            Some(backend::classify_structured_error(&err.message))
+        } else {
+            None
+        };
+        let hint = err
+            .hint
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.hint.clone()));
+        let code = err
+            .code
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.code.clone()));
+        let recovery = err
+            .recovery
+            .clone()
+            .or_else(|| fallback.as_ref().and_then(|f| f.recovery.clone()));
+
+        if hint.is_some() || recovery.is_some() {
+            self.set_error_hint_with_recovery(ui, hint, recovery);
+            let final_code = code.unwrap_or_else(|| {
+                if matches!(
+                    self.active_error_recovery,
+                    Some(ErrorRecovery::SpotStockout { .. })
+                ) {
+                    "SPOT_STOCKOUT".to_string()
+                } else {
+                    String::new()
+                }
+            });
+            ui.global::<AppState>()
+                .set_error_hint_code(final_code.into());
+        } else {
+            self.clear_error_hint(ui);
+        }
+    }
+
     fn clear_error_hint(&mut self, ui: &AppWindow) {
         self.active_error_recovery = None;
         let state = ui.global::<AppState>();
         state.set_error_hint(SharedString::default());
+        state.set_error_hint_code(SharedString::default());
         state.set_error_hint_primary_label(SharedString::default());
         state.set_error_hint_secondary_label(SharedString::default());
         state.set_error_hint_primary_action(SharedString::default());
@@ -5068,13 +5133,6 @@ impl AppController {
         state.set_error_hint_kind(RecoveryKind::None.as_str().into());
         state.set_error_hint_severity("error".into());
         state.set_error_hint_ondemand_label(SharedString::default());
-    }
-
-    fn apply_classified_error(&mut self, ui: &AppWindow, raw_error: &str) {
-        let (hint, recovery) = backend::classify_error_hint(raw_error);
-        if hint.is_some() || recovery.is_some() {
-            self.set_error_hint_with_recovery(ui, hint, recovery);
-        }
     }
 
     fn set_error_hint_with_recovery(
@@ -10337,6 +10395,7 @@ pub(crate) use tests::run_on_slint_thread;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::StructuredError;
     use crate::state::{AwsPreset, GcpPreset};
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Platform, WindowAdapter};
@@ -10607,8 +10666,17 @@ mod tests {
                     ok: false,
                     cancelled: true,
                     message: "Stale cancelled event".into(),
-                    error_hint: Some("Should be dropped".into()),
-                    error_recovery: None,
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("Should be dropped".into()),
+
+                        recovery: None,
+                    }),
                 })
                 .unwrap();
                 c.poll_events(&ui);
@@ -12367,7 +12435,7 @@ exit /b 0\r\n",
                         provider: Provider::Gcp,
                         generation: gen,
                         target_generation: 1,
-                        error: format!("transient error {attempt}"),
+                        error: format!("transient error {attempt}").into(),
                     });
                     c.poll_events(&ui);
                     assert_eq!(c.consecutive_status_errors, attempt);
@@ -15619,8 +15687,7 @@ exit /b 0\r\n",
                     ok: true,
                     cancelled: false,
                     message: "Create GCP Snapshot completed.".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 },
             );
             assert!(!ctrl.bootstrap_polling);
@@ -15635,8 +15702,7 @@ exit /b 0\r\n",
                     ok: true,
                     cancelled: false,
                     message: "Create Box completed.".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 },
             );
             assert!(ctrl.bootstrap_polling);
@@ -15663,8 +15729,19 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Start & Play (cloudrig-box) failed: Timed out after 180s: Tailscale peer \"cloudrig-box\" is not online yet (last completed stage: VM Started).".into(),
-                    error_hint: Some("First-boot VM setup takes ~4-6 min.".into()),
-                    error_recovery: None,
+                    error: Some(StructuredError {
+
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("First-boot VM setup takes ~4-6 min.".into()),
+
+                        recovery: None,
+
+                    }),
                 },
             );
 
@@ -15838,8 +15915,7 @@ exit /b 0\r\n",
                     ok: true,
                     cancelled: false,
                     message: "Stop VM (cloudrig-box) completed.".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 },
             );
             assert!(!ctrl.bootstrap_polling);
@@ -16339,8 +16415,7 @@ exit /b 0\r\n",
                         ok,
                         cancelled,
                         message: msg.into(),
-                        error_hint: None,
-                        error_recovery: None,
+                        error: None,
                     })
                     .unwrap();
                 ctrl.poll_events(&ui);
@@ -16955,9 +17030,18 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Create GCP VM failed".into(),
-                    error_hint: Some("Spot capacity exhausted.".into()),
-                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                        exhausted_zones: vec!["asia-southeast1-a".into()],
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("Spot capacity exhausted.".into()),
+
+                        recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                            exhausted_zones: vec!["asia-southeast1-a".into()],
+                        }),
                     }),
                 })
                 .unwrap();
@@ -16992,9 +17076,18 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Create GCP VM failed".into(),
-                    error_hint: Some("Spot capacity exhausted.".into()),
-                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                        exhausted_zones: vec![],
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("Spot capacity exhausted.".into()),
+
+                        recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                            exhausted_zones: vec![],
+                        }),
                     }),
                 })
                 .unwrap();
@@ -17012,6 +17105,81 @@ exit /b 0\r\n",
             ctrl.poll_events(&ui);
             assert_eq!(state.get_error_hint_kind().as_str(), "none");
             assert!(state.get_error_hint_ondemand_label().is_empty());
+        });
+    }
+
+    #[test]
+    fn bootstrap_latency_and_quota_errors_populate_and_dismiss_global_hint() {
+        run_on_slint_thread(|_| {
+            let ui = AppWindow::new().expect("AppWindow::new");
+            let mut ctrl = AppController::new();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            let state = ui.global::<AppState>();
+
+            // 1. BootstrapError with SSH failure populates error-hint and error-hint-code
+            tx.send(BackendEvent::BootstrapError(
+                crate::state::StructuredError {
+                    message: "ssh to gamer@100.64.0.2 failed (VM may still be booting): Connection refused"
+                        .to_string(),
+                    code: Some("SSH_CONNECT_FAILED".to_string()),
+                    category: Some("network".to_string()),
+                    hint: Some(
+                        "Could not connect to the VM over SSH. Click Check Bootstrap to retry or Stop VM."
+                            .to_string(),
+                    ),
+                    recovery: None,
+                },
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_code().as_str(), "SSH_CONNECT_FAILED");
+            assert!(state.get_error_hint().as_str().contains("Check Bootstrap"));
+            assert_ne!(state.get_error_hint_kind().as_str(), "stockout");
+
+            // 2. LatencyError falls back to classifier when backend metadata is absent
+            ctrl.clear_error_hint(&ui);
+            tx.send(BackendEvent::LatencyError(
+                crate::state::StructuredError::from_message("latency probe timed out after 15s"),
+            ))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_error_hint_code().as_str(), "ACTION_TIMEOUT");
+            assert!(state
+                .get_error_hint()
+                .as_str()
+                .contains("timed out after 15s"));
+
+            // 3. QuotaError on Safety tab (tab 3) sets GCP_AUTH_EXPIRED and clears on Dismiss
+            state.set_active_tab(3);
+            let gen = ctrl.provider_generation;
+            tx.send(BackendEvent::QuotaError {
+                provider: Provider::Gcp,
+                generation: gen,
+                error: crate::state::StructuredError {
+                    message: "gcp auth failed".to_string(),
+                    code: Some("GCP_AUTH_EXPIRED".to_string()),
+                    category: Some("auth".to_string()),
+                    hint: Some(
+                        "Your GCP credentials expired or are missing. Set a service account JSON key in Config or run gcloud auth login."
+                            .to_string(),
+                    ),
+                    recovery: None,
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_active_tab(), 3);
+            assert_eq!(state.get_error_hint_code().as_str(), "GCP_AUTH_EXPIRED");
+            assert!(state
+                .get_error_hint()
+                .as_str()
+                .contains("gcloud auth login"));
+
+            // Dismiss clears error hint and code
+            ctrl.clear_error_hint(&ui);
+            assert!(state.get_error_hint().is_empty());
+            assert!(state.get_error_hint_code().is_empty());
         });
     }
 
@@ -17057,8 +17225,7 @@ exit /b 0\r\n",
                 ok: true,
                 cancelled: false,
                 message: "Create Box completed.".into(),
-                error_hint: None,
-                error_recovery: None,
+                error: None,
             })
             .unwrap();
             ctrl.poll_events(&ui);
@@ -17695,8 +17862,7 @@ exit /b 0\r\n",
                     ok: true,
                     cancelled: false,
                     message: "Stale action".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -17712,8 +17878,7 @@ exit /b 0\r\n",
                     ok: true,
                     cancelled: false,
                     message: "Create VM succeeded".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -17744,8 +17909,17 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Start VM failed".into(),
-                    error_hint: Some("Check GCP credentials".into()),
-                    error_recovery: None,
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("Check GCP credentials".into()),
+
+                        recovery: None,
+                    }),
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -17770,9 +17944,18 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Spot stockout".into(),
-                    error_hint: None,
-                    error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                        exhausted_zones: vec!["us-central1-a".into(), "us-central1-b".into()],
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: None,
+
+                        recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                            exhausted_zones: vec!["us-central1-a".into(), "us-central1-b".into()],
+                        }),
                     }),
                 })
                 .unwrap();
@@ -17799,8 +17982,17 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: true,
                     message: "Action cancelled by user".into(),
-                    error_hint: Some("ignored on cancel".into()),
-                    error_recovery: None,
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("ignored on cancel".into()),
+
+                        recovery: None,
+                    }),
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -17835,11 +18027,22 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "winget install for Moonlight failed: exit 1".into(),
-                    error_hint: Some(
+                    error: Some(StructuredError {
+
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some(
                         "Try running `winget install -e --id MoonlightGameStreamingProject.Moonlight` in Windows Terminal."
                             .into(),
                     ),
-                    error_recovery: None,
+
+                        recovery: None,
+
+                    }),
                 })
                 .unwrap();
             ctrl.poll_events(&ui);
@@ -17994,9 +18197,14 @@ exit /b 0\r\n",
                 ok: false,
                 cancelled: false,
                 message: format!("Create Box failed: {raw_hint}"),
-                error_hint: Some(raw_hint.into()),
-                error_recovery: Some(crate::state::ErrorRecovery::SpotStockout {
-                    exhausted_zones: vec!["asia-southeast1-c".into()],
+                error: Some(crate::state::StructuredError {
+                    message: raw_hint.into(),
+                    code: Some("SPOT_STOCKOUT".into()),
+                    category: Some("capacity".into()),
+                    hint: Some(raw_hint.into()),
+                    recovery: Some(crate::state::ErrorRecovery::SpotStockout {
+                        exhausted_zones: vec!["asia-southeast1-c".into()],
+                    }),
                 }),
             })
             .unwrap();
@@ -18113,9 +18321,18 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "Create failed".into(),
-                    error_hint: Some("Spot capacity exhausted".into()),
-                    error_recovery: Some(ErrorRecovery::SpotStockout {
-                        exhausted_zones: vec!["asia-southeast1-a".into()],
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: None,
+
+                        category: None,
+
+                        hint: Some("Spot capacity exhausted".into()),
+
+                        recovery: Some(ErrorRecovery::SpotStockout {
+                            exhausted_zones: vec!["asia-southeast1-a".into()],
+                        }),
                     }),
                 })
                 .unwrap();
@@ -18206,8 +18423,7 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "timed out after 4m0s waiting for Sunshine".into(),
-                    error_hint: None,
-                    error_recovery: None,
+                    error: None,
                 })
                 .unwrap();
                 c.poll_events(&ui);
@@ -18242,12 +18458,21 @@ exit /b 0\r\n",
                     ok: false,
                     cancelled: false,
                     message: "winget install for Tailscale failed".into(),
-                    error_hint: Some("Try running winget install".into()),
-                    error_recovery: Some(ErrorRecovery::WingetInstallFailed {
-                        winget_id: "Tailscale.Tailscale".into(),
-                        tool_name: "Tailscale".into(),
-                        force_reinstall: true,
-                        winget_missing: false,
+                    error: Some(StructuredError {
+                        message: String::new(),
+
+                        code: Some("WINGET_INSTALL_FAILED".to_string()),
+
+                        category: None,
+
+                        hint: Some("Try running winget install".into()),
+
+                        recovery: Some(ErrorRecovery::WingetInstallFailed {
+                            winget_id: "Tailscale.Tailscale".into(),
+                            tool_name: "Tailscale".into(),
+                            force_reinstall: true,
+                            winget_missing: false,
+                        }),
                     }),
                 })
                 .unwrap();
@@ -19908,8 +20133,7 @@ exit /b 0\r\n",
                 ok: true,
                 cancelled: false,
                 message: "Start & Play completed.".into(),
-                error_hint: None,
-                error_recovery: None,
+                error: None,
             })
             .unwrap();
             ctrl.poll_events(&ui);

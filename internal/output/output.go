@@ -20,15 +20,33 @@ type Out struct {
 }
 
 type event struct {
-	Type   string `json:"t"`
-	ID     string `json:"id,omitempty"`
-	State  string `json:"state,omitempty"`
-	Text   string `json:"text,omitempty"`
-	Code   string `json:"code,omitempty"`
-	Hint   string `json:"hint,omitempty"`
-	Detail string `json:"detail,omitempty"`
-	RC     *int   `json:"rc,omitempty"`
-	TS     string `json:"ts"`
+	Type     string `json:"t"`
+	ID       string `json:"id,omitempty"`
+	State    string `json:"state,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Category string `json:"category,omitempty"`
+	Hint     string `json:"hint,omitempty"`
+	Recovery string `json:"recovery,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	RC       *int   `json:"rc,omitempty"`
+	TS       string `json:"ts"`
+}
+
+func (o *Out) emitClassified(evType, rawText string) {
+	cleanText := redact.Secrets(rawText)
+	meta := ClassifyError(cleanText)
+	if meta.Hint != "" {
+		meta.Hint = redact.Secrets(meta.Hint)
+	}
+	o.emit(event{
+		Type:     evType,
+		Text:     cleanText,
+		Code:     meta.Code,
+		Category: meta.Category,
+		Hint:     meta.Hint,
+		Recovery: meta.Recovery,
+	})
 }
 
 func (o *Out) emit(ev event) {
@@ -82,7 +100,7 @@ func (o *Out) Info(text string) {
 
 // Warn logs a warning.
 func (o *Out) Warn(text string) {
-	o.emit(event{Type: "warn", Text: text})
+	o.emitClassified("warn", text)
 }
 
 // Fail logs an error. When err wraps a *diag.DiagnosticError, it emits the
@@ -92,21 +110,33 @@ func (o *Out) Fail(err error) {
 		return
 	}
 	if d, ok := diag.As(err); ok {
+		cleanText := diag.RedactSecrets(d.Error())
+		meta := ClassifyError(cleanText + " " + d.Detail)
+		code := d.Code
+		if code == "" {
+			code = meta.Code
+		}
+		hint := diag.RedactSecrets(d.Hint)
+		if hint == "" {
+			hint = redact.Secrets(meta.Hint)
+		}
 		o.emit(event{
-			Type:   "error",
-			Text:   diag.RedactSecrets(d.Error()),
-			Code:   d.Code,
-			Hint:   diag.RedactSecrets(d.Hint),
-			Detail: diag.SanitizeDetail(d.Detail, diag.MaxDetailBytes),
+			Type:     "error",
+			Text:     cleanText,
+			Code:     code,
+			Category: meta.Category,
+			Hint:     hint,
+			Recovery: meta.Recovery,
+			Detail:   diag.SanitizeDetail(d.Detail, diag.MaxDetailBytes),
 		})
 		return
 	}
-	o.emit(event{Type: "error", Text: diag.RedactSecrets(err.Error())})
+	o.emitClassified("error", diag.RedactSecrets(err.Error()))
 }
 
 // Die logs a fatal message.
 func (o *Out) Die(msg string) {
-	o.emit(event{Type: "error", Text: msg})
+	o.emitClassified("error", msg)
 }
 
 // End emits the final command exit event.
