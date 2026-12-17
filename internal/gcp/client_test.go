@@ -1940,7 +1940,9 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 			"GAME_FPS":           "120",
 		},
 	}
-	script, err := BuildStartupScript(env)
+	script, err := buildStartupScript(env, func() (stream.DisplayMode, error) {
+		return stream.DisplayMode{}, errors.New("headless test runner")
+	})
 	if err != nil {
 		t.Fatalf("BuildStartupScript failed: %v", err)
 	}
