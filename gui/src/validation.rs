@@ -10,6 +10,7 @@ const MAX_RES_HEIGHT: i32 = 4320;
 const MIN_GAME_FPS: i32 = 24;
 const MAX_GAME_FPS: i32 = 240;
 const MIN_GAME_BITRATE_KBPS: i32 = 500;
+const MAX_GAME_BITRATE_KBPS: i32 = 150_000;
 
 fn check_newlines_and_controls(val: &str) -> Option<String> {
     if val.contains(['\r', '\n']) {
@@ -201,8 +202,10 @@ pub fn validate_game_bitrate_kbps(val: &str) -> Option<String> {
     }
     let trimmed = val.trim();
     match trimmed.parse::<i32>() {
-        Ok(n) if n >= MIN_GAME_BITRATE_KBPS => None,
-        Ok(_) => Some(format!("must be at least {MIN_GAME_BITRATE_KBPS}")),
+        Ok(n) if (MIN_GAME_BITRATE_KBPS..=MAX_GAME_BITRATE_KBPS).contains(&n) => None,
+        Ok(_) => Some(format!(
+            "must be between {MIN_GAME_BITRATE_KBPS} and {MAX_GAME_BITRATE_KBPS}"
+        )),
         Err(_) => Some("must be a whole number".to_string()),
     }
 }
@@ -1100,7 +1103,7 @@ mod tests {
         for valid in ["500", "20000", "150000"] {
             assert!(validate_game_bitrate_kbps(valid).is_none());
         }
-        for invalid in ["", "499", "0", "-100", "fast", "20000\n"] {
+        for invalid in ["", "499", "150001", "0", "-100", "fast", "20000\n"] {
             assert!(validate_game_bitrate_kbps(invalid).is_some());
         }
     }
