@@ -22,12 +22,13 @@ const (
 )
 
 type vmStatusSnapshot struct {
-	Exists     bool
-	Status     string
-	ExternalIP string
-	VMLabel    string
-	Zone       string
-	VMName     string
+	Exists            bool
+	Status            string
+	ExternalIP        string
+	TailscaleHostname string
+	VMLabel           string
+	Zone              string
+	VMName            string
 }
 
 type bootWaitConfig struct {

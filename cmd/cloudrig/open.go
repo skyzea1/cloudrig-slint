@@ -169,9 +169,12 @@ func runStartOrOpenVM(ctx context.Context, env *config.Env, out *output.Out, cfg
 				refreshIP func(context.Context) (string, error),
 				stopFn func(context.Context) error,
 			) int {
-				target := streamingTarget{IsDefault: true, ExternalIP: fallbackIP}
+				target := streamingTarget{IsDefault: true, ExternalIP: fallbackIP, TailscaleHost: st.TailscaleHostname}
 				if cfg.BuildTarget != nil {
 					target = cfg.BuildTarget(st, fallbackIP)
+					if strings.TrimSpace(target.TailscaleHost) == "" {
+						target.TailscaleHost = strings.TrimSpace(st.TailscaleHostname)
+					}
 				}
 				return openWithMoonlight(ctx, env, out, vmLabel, target, startedVM, refreshIP, stopFn, cfg.Deps)
 			}

@@ -655,6 +655,45 @@ func TestOpenSessionPairingCheckErrorFallsBackAndEmitsPairingRequiredOnFastExit(
 	}
 }
 
+func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
+	t.Parallel()
+
+	var resolvedHost, launchedTarget string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(_ context.Context, host string) string {
+			resolvedHost = host
+			if host == "cloudrig-box-vm2" {
+				return "100.64.0.22"
+			}
+			return "100.64.0.11"
+		},
+		ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+			return host == "100.64.0.22" && port == "47989"
+		},
+		LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+			launchedTarget = opts.Host
+			return nil
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "cloudrig-box",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+	out, _ := newTestOut()
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, nil, nil, deps)
+	if rc != 0 {
+		t.Fatalf("openWithMoonlight rc=%d, want 0", rc)
+	}
+	if resolvedHost != "cloudrig-box-vm2" {
+		t.Fatalf("resolvedHost = %q, want %q", resolvedHost, "cloudrig-box-vm2")
+	}
+	if launchedTarget != "100.64.0.22" {
+		t.Fatalf("launchedTarget = %q, want %q", launchedTarget, "100.64.0.22")
+	}
+}
+
 func TestRunStartOrOpenVM(t *testing.T) {
 	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
 		out, stderr := newTestOut()

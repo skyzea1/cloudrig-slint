@@ -194,6 +194,7 @@ type InstanceStatus struct {
 	Spot                  bool     `json:"spot"`
 	Status                string   `json:"status"`
 	ExternalIP            string   `json:"external_ip,omitempty"`
+	TailscaleHostname     string   `json:"tailscale_hostname,omitempty"`
 	TailscaleIP           string   `json:"tailscale_ip,omitempty"`
 	SunshineReady         bool     `json:"sunshine_ready"`
 	EstHourlyUSD          float64  `json:"est_hourly_usd"`
@@ -201,6 +202,7 @@ type InstanceStatus struct {
 }
 
 const (
+	tailscaleHostnameTagKey = "TailscaleHostname"
 	defaultStartWaitTimeout = 180 * time.Second
 	defaultStartPollDelay   = 3 * time.Second
 )
@@ -378,7 +380,14 @@ func getStatus(ctx context.Context, env *config.Env, includePricing bool) (*Inst
 	if err != nil {
 		return nil, err
 	}
-	return parseDescribeInstancesStatus(ctx, raw, name, region, includePricing)
+	st, err := parseDescribeInstancesStatus(ctx, raw, name, region, includePricing)
+	if err != nil {
+		return nil, err
+	}
+	if st.Exists && strings.TrimSpace(st.TailscaleHostname) == "" {
+		st.TailscaleHostname = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+	}
+	return st, nil
 }
 
 // GetStatusByID looks up a specific CloudRig EC2 instance by its instance ID, including hourly cost estimation.
@@ -440,10 +449,17 @@ func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName,
 	for _, r := range resp.Reservations {
 		for _, inst := range r.Instances {
 			name := fallbackName
+			tsHostname := ""
 			for _, t := range inst.Tags {
-				if t.Key == "Name" && strings.TrimSpace(t.Value) != "" {
-					name = strings.TrimSpace(t.Value)
-					break
+				switch t.Key {
+				case "Name":
+					if v := strings.TrimSpace(t.Value); v != "" {
+						name = v
+					}
+				case tailscaleHostnameTagKey:
+					if v := strings.TrimSpace(t.Value); v != "" {
+						tsHostname = v
+					}
 				}
 			}
 			var volumeIDs []string
@@ -476,6 +492,7 @@ func parseDescribeInstancesStatus(ctx context.Context, raw []byte, fallbackName,
 				Spot:                  isSpot,
 				Status:                strings.ToUpper(inst.State.Name),
 				ExternalIP:            inst.PublicIpAddress,
+				TailscaleHostname:     tsHostname,
 				EstHourlyUSD:          estHourlyUSD,
 				LastStartTime:         cloudutil.NormalizeRFC3339(inst.LaunchTime),
 			}, nil
@@ -714,12 +731,17 @@ func rollbackLaunchedInstance(
 }
 
 func buildWindowsUserData(env *config.Env, customAMI string) (string, error) {
+	tsHostname := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), env.Get("AWS_INSTANCE_NAME"))
+	return buildWindowsUserDataWithHostname(env, customAMI, tsHostname)
+}
+
+func buildWindowsUserDataWithHostname(env *config.Env, customAMI, tailscaleHostname string) (string, error) {
 	awsEnv := envForAWSProvider(env)
 	if strings.TrimSpace(customAMI) == "" {
-		bootstrapScript := gcp.BuildWindowsBootstrapScript(awsEnv)
+		bootstrapScript := gcp.BuildWindowsBootstrapScriptWithHostname(awsEnv, tailscaleHostname)
 		return gcp.BuildWindowsReinstallScript(awsEnv, false, bootstrapScript), nil
 	}
-	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(awsEnv))
+	return wrapEC2PowerShellUserData(gcp.BuildWindowsBootScriptWithHostname(awsEnv, tailscaleHostname))
 }
 
 func gzipUserData(script string) ([]byte, error) {
@@ -809,11 +831,12 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	var amiID string
 	var userDataBytes []byte
 	userDataScheme := "file://"
+	tsHostname := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), name)
 
 	if isWindows {
 		amiID = strings.TrimSpace(env.Get("AWS_CUSTOM_AMI"))
 		if amiID == "" {
-			userData, err := buildWindowsUserData(env, "")
+			userData, err := buildWindowsUserDataWithHostname(env, "", tsHostname)
 			if err != nil {
 				return err
 			}
@@ -822,14 +845,14 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 			if err := ValidateAMIID(amiID); err != nil {
 				return err
 			}
-			userData, err := buildWindowsUserData(env, amiID)
+			userData, err := buildWindowsUserDataWithHostname(env, amiID, tsHostname)
 			if err != nil {
 				return err
 			}
 			userDataBytes = []byte(userData)
 		}
 	} else {
-		script, err := gcp.BuildStartupScript(envForAWSProvider(env))
+		script, err := gcp.BuildStartupScriptWithHostname(envForAWSProvider(env), tsHostname)
 		if err != nil {
 			return err
 		}
@@ -989,6 +1012,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 	commonTags := []ec2Tag{
 		{Key: "Name", Value: name},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: tsHostname},
 	}
 	tagSpecs := []tagSpecification{
 		{ResourceType: "instance", Tags: commonTags},

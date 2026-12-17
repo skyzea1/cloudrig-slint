@@ -4483,6 +4483,149 @@ func TestBootstrapRefreshesWatchdogConfBeforeReadyExit(t *testing.T) {
 	}
 }
 
+func TestCreateInstancePerVMTailscaleHostnamesAndLabels(t *testing.T) {
+	provision := func(t *testing.T, vmName, osMode, customImg string) (labelHost string, metadata map[string]string) {
+		t.Helper()
+		metadata = map[string]string{}
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/instances") {
+				var body struct {
+					Labels   map[string]string `json:"labels"`
+					Metadata struct {
+						Items []struct {
+							Key   string `json:"key"`
+							Value string `json:"value"`
+						} `json:"items"`
+					} `json:"metadata"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatalf("decode create payload: %v", err)
+				}
+				labelHost = body.Labels[tailscaleHostnameLabelKey]
+				for _, item := range body.Metadata.Items {
+					metadata[item.Key] = item.Value
+				}
+				return jsonResponse(http.StatusOK, `{"name":"op-create","status":"DONE"}`), nil
+			}
+			if strings.Contains(req.URL.Path, "/acceleratorTypes/") {
+				return jsonResponse(http.StatusOK, `{"name":"nvidia-tesla-t4","maximumCardsPerInstance":4}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"name":"op-create","status":"DONE"}`), nil
+		})
+		c.Zone = "us-central1-a"
+
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_PROJECT":            "demo-proj",
+				"GCP_ZONE":               "us-central1-a",
+				"GCP_INSTANCE_NAME":      vmName,
+				"GCP_MACHINE_TYPE":       "g2-standard-4",
+				"GCP_DISK_GB":            "60",
+				"GCP_GAMES_DISK_GB":      "0",
+				"GCP_DISK_TYPE":          "pd-balanced",
+				"GCP_NETWORK_TIER":       "STANDARD",
+				"GCP_SPOT":               "1",
+				"VM_OS_MODE":             osMode,
+				"GCP_CUSTOM_IMAGE":       customImg,
+				"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+				"TAILSCALE_HOSTNAME":     "cloudrig-box",
+				"SUNSHINE_USER":          "cloudrig",
+				"SUNSHINE_PASS":          "StrongPass123!@#",
+				"WIN_PASSWORD":           "StrongWin123!@#",
+				"GAME_IDLE_MIN":          "15",
+				"GAME_MAX_SESSION_HOURS": "6",
+				"GAME_RES":               "1920x1080",
+				"GAME_FPS":               "60",
+			},
+		}
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions(%s, %s) failed: %v", vmName, osMode, err)
+		}
+		return labelHost, metadata
+	}
+
+	// Linux VMs get distinct labels and startup-script CLOUDRIG_TS_HOSTNAME values.
+	l1, m1 := provision(t, "rig-one", "linux", "")
+	l2, m2 := provision(t, "rig-two", "linux", "")
+	if l1 != "cloudrig-box-rig-one" || l2 != "cloudrig-box-rig-two" {
+		t.Fatalf("unexpected Linux labels: (%q, %q)", l1, l2)
+	}
+	if !strings.Contains(m1["startup-script"], "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-one'") {
+		t.Fatalf("Linux VM1 startup-script missing derived hostname")
+	}
+	if !strings.Contains(m2["startup-script"], "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-two'") {
+		t.Fatalf("Linux VM2 startup-script missing derived hostname")
+	}
+
+	// Windows reinstall VMs get distinct labels and base64-encoded hostnames in windows-startup-script-ps1.
+	w1, wm1 := provision(t, "win-one", "windows", "")
+	w2, wm2 := provision(t, "win-two", "windows", "")
+	if w1 != "cloudrig-box-win-one" || w2 != "cloudrig-box-win-two" {
+		t.Fatalf("unexpected Windows reinstall labels: (%q, %q)", w1, w2)
+	}
+	if !strings.Contains(wm1["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-one"))) {
+		t.Fatalf("Windows VM1 bootstrap script missing derived hostname")
+	}
+	if !strings.Contains(wm2["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-two"))) {
+		t.Fatalf("Windows VM2 bootstrap script missing derived hostname")
+	}
+
+	// Windows custom image VMs also get distinct labels and boot script hostnames.
+	cw1, cwm1 := provision(t, "win-baked", "windows", "my-custom-win11")
+	if cw1 != "cloudrig-box-win-baked" {
+		t.Fatalf("unexpected custom image label: %q", cw1)
+	}
+	if !strings.Contains(cwm1["windows-startup-script-ps1"], base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-baked"))) {
+		t.Fatalf("Windows custom image boot script missing derived hostname")
+	}
+}
+
+func TestGetStatusTailscaleHostnameLabelAndLegacyFallback(t *testing.T) {
+	t.Run("reads tailscale-hostname label", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"name": "rig-two",
+				"status": "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/g2-standard-4",
+				"labels": {"managed-by": "cloudrig-slint", "tailscale-hostname": "cloudrig-box-rig-two"},
+				"networkInterfaces": [{"networkIP": "10.0.0.2", "accessConfigs": [{"natIP": "34.1.2.3"}]}]
+			}`), nil
+		})
+		c.Zone = "us-central1-a"
+		c.DefaultTailscaleHostname = "cloudrig-box"
+
+		st, err := c.GetStatus(context.Background(), "rig-two")
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "cloudrig-box-rig-two" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "cloudrig-box-rig-two")
+		}
+	})
+
+	t.Run("falls back to DefaultTailscaleHostname when label is absent", func(t *testing.T) {
+		c := newTestClient(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"name": "legacy-rig",
+				"status": "RUNNING",
+				"machineType": "zones/us-central1-a/machineTypes/g2-standard-4",
+				"labels": {"managed-by": "cloudrig-slint"},
+				"networkInterfaces": [{"networkIP": "10.0.0.3", "accessConfigs": [{"natIP": "34.1.2.4"}]}]
+			}`), nil
+		})
+		c.Zone = "us-central1-a"
+		c.DefaultTailscaleHostname = "legacy-global-ts"
+
+		st, err := c.GetStatus(context.Background(), "legacy-rig")
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "legacy-global-ts" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "legacy-global-ts")
+		}
+	})
+}
+
 func TestRestoreGamesDiskFromSnapshotPreflight(t *testing.T) {
 	t.Run("missing snapshot fails before disk creation", func(t *testing.T) {
 		var postCalled bool

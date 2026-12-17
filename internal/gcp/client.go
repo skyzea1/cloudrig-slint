@@ -25,19 +25,20 @@ import (
 )
 
 const (
-	maxGCPResponseBytes      = 8 << 20 // 8 MiB
-	maxAggregatedLookupPages = 10
-	defaultOpTimeout         = 15 * time.Minute
-	rollbackDiskTimeout      = 30 * time.Second
-	managedByLabelValue      = "cloudrig-slint"
-	tailscaleRemoteAddress   = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+	maxGCPResponseBytes       = 8 << 20 // 8 MiB
+	maxAggregatedLookupPages  = 10
+	defaultOpTimeout          = 15 * time.Minute
+	rollbackDiskTimeout       = 30 * time.Second
+	managedByLabelValue       = "cloudrig-slint"
+	tailscaleHostnameLabelKey = "tailscale-hostname"
+	tailscaleRemoteAddress    = "100.64.0.0/10,fd7a:115c:a1e0::/48"
 
 	// Explicit Compute Engine partial-response field projections matching the
 	// exact JSON fields decoded by each caller.
 	fieldsNameOnly                   = "name"
 	fieldsItemsNameOnly              = "items(name)"
 	fieldsOperation                  = "name,status,error(errors(code,message))"
-	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,labels,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
 	fieldsInstanceDisks              = "disks(boot,source,deviceName)"
 	fieldsAggregatedInstanceStatus   = "items/*/instances(" + fieldsInstanceStatus + "),nextPageToken"
 	fieldsAggregatedInstanceName     = "items/*/instances(name),nextPageToken"
@@ -100,15 +101,16 @@ var computeBaseURL = "https://compute.googleapis.com/compute/v1"
 
 // Client talks directly to Google Compute Engine v1 REST API.
 type Client struct {
-	Project       string
-	Zone          string
-	Region        string
-	CredFile      string
-	HTTP          *http.Client
-	BaseURL       string                                // optional override for tests (defaults to computeBaseURL)
-	PollInterval  time.Duration                         // optional override for tests (defaults to 3s)
-	TokenProvider func(context.Context) (string, error) // optional override for tests
-	Env           *config.Env                           // optional .env config used to refresh watchdog metadata on start
+	Project                  string
+	Zone                     string
+	Region                   string
+	CredFile                 string
+	DefaultTailscaleHostname string
+	HTTP                     *http.Client
+	BaseURL                  string                                // optional override for tests (defaults to computeBaseURL)
+	PollInterval             time.Duration                         // optional override for tests (defaults to 3s)
+	TokenProvider            func(context.Context) (string, error) // optional override for tests
+	Env                      *config.Env                           // optional .env config used to refresh watchdog metadata on start
 
 	tokenMu     sync.Mutex
 	cachedToken string
@@ -429,22 +431,23 @@ func (c *Client) resolveDiskZone(ctx context.Context, diskName string) (string, 
 
 // InstanceStatus is the normalized status payload returned to CLI and Rust GUI.
 type InstanceStatus struct {
-	Provider      string  `json:"provider"`
-	Exists        bool    `json:"exists"`
-	Name          string  `json:"name"`
-	Project       string  `json:"project"`
-	Zone          string  `json:"zone"`
-	MachineType   string  `json:"machine_type"`
-	GPUType       string  `json:"gpu_type"`
-	Spot          bool    `json:"spot"`
-	Status        string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
-	ExternalIP    string  `json:"external_ip,omitempty"`
-	InternalIP    string  `json:"internal_ip,omitempty"`
-	TailscaleIP   string  `json:"tailscale_ip,omitempty"`
-	SunshineReady bool    `json:"sunshine_ready"`
-	NetworkTier   string  `json:"network_tier,omitempty"`
-	EstHourlyUSD  float64 `json:"est_hourly_usd"`
-	LastStartTime string  `json:"last_start_time,omitempty"`
+	Provider          string  `json:"provider"`
+	Exists            bool    `json:"exists"`
+	Name              string  `json:"name"`
+	Project           string  `json:"project"`
+	Zone              string  `json:"zone"`
+	MachineType       string  `json:"machine_type"`
+	GPUType           string  `json:"gpu_type"`
+	Spot              bool    `json:"spot"`
+	Status            string  `json:"status"` // RUNNING | TERMINATED | STAGING | PROVISIONING | NOT_FOUND
+	ExternalIP        string  `json:"external_ip,omitempty"`
+	InternalIP        string  `json:"internal_ip,omitempty"`
+	TailscaleHostname string  `json:"tailscale_hostname,omitempty"`
+	TailscaleIP       string  `json:"tailscale_ip,omitempty"`
+	SunshineReady     bool    `json:"sunshine_ready"`
+	NetworkTier       string  `json:"network_tier,omitempty"`
+	EstHourlyUSD      float64 `json:"est_hourly_usd"`
+	LastStartTime     string  `json:"last_start_time,omitempty"`
 }
 
 // NewClient builds a GCP Compute client from .env settings.
@@ -475,12 +478,13 @@ func NewClient(env *config.Env) (*Client, error) {
 		}
 	}
 	return &Client{
-		Project:  proj,
-		Zone:     zone,
-		Region:   region,
-		CredFile: strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE")),
-		HTTP:     &http.Client{Timeout: 45 * time.Second},
-		Env:      env,
+		Project:                  proj,
+		Zone:                     zone,
+		Region:                   region,
+		CredFile:                 strings.TrimSpace(env.Get("GCP_CREDENTIALS_FILE")),
+		DefaultTailscaleHostname: strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
+		HTTP:                     &http.Client{Timeout: 45 * time.Second},
+		Env:                      env,
 	}, nil
 }
 
@@ -711,10 +715,11 @@ func (c *Client) waitRegionalOp(ctx context.Context, region, opName string) erro
 }
 
 type gceInstanceResp struct {
-	Name               string `json:"name"`
-	Status             string `json:"status"`
-	MachineType        string `json:"machineType"`
-	LastStartTimestamp string `json:"lastStartTimestamp"`
+	Name               string            `json:"name"`
+	Status             string            `json:"status"`
+	MachineType        string            `json:"machineType"`
+	LastStartTimestamp string            `json:"lastStartTimestamp"`
+	Labels             map[string]string `json:"labels,omitempty"`
 	NetworkInterfaces  []struct {
 		NetworkIP     string `json:"networkIP"`
 		AccessConfigs []struct {
@@ -1032,21 +1037,23 @@ func (c *Client) GetStatus(ctx context.Context, name string) (*InstanceStatus, e
 	isSpot := inst.Scheduling.ProvisioningModel == "SPOT" || inst.Scheduling.Preemptible
 	lastStart := cloudutil.NormalizeRFC3339(inst.LastStartTimestamp)
 	estHourly := c.estimateInstanceHourlyUSD(ctx, c.Zone, mt, gpu, gpuCount, isSpot)
+	tsHost := cmp.Or(strings.TrimSpace(inst.Labels[tailscaleHostnameLabelKey]), strings.TrimSpace(c.DefaultTailscaleHostname))
 	return &InstanceStatus{
-		Provider:      "gcp",
-		Exists:        true,
-		Name:          inst.Name,
-		Project:       c.Project,
-		Zone:          c.Zone,
-		MachineType:   mt,
-		GPUType:       gpu,
-		Spot:          isSpot,
-		Status:        inst.Status,
-		ExternalIP:    extIP,
-		InternalIP:    intIP,
-		NetworkTier:   netTier,
-		EstHourlyUSD:  estHourly,
-		LastStartTime: lastStart,
+		Provider:          "gcp",
+		Exists:            true,
+		Name:              inst.Name,
+		Project:           c.Project,
+		Zone:              c.Zone,
+		MachineType:       mt,
+		GPUType:           gpu,
+		Spot:              isSpot,
+		Status:            inst.Status,
+		ExternalIP:        extIP,
+		InternalIP:        intIP,
+		TailscaleHostname: tsHost,
+		NetworkTier:       netTier,
+		EstHourlyUSD:      estHourly,
+		LastStartTime:     lastStart,
 	}, nil
 }
 
@@ -1085,10 +1092,21 @@ func expectGamesDisk(env *config.Env) bool {
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
 func BuildStartupScript(env *config.Env) (string, error) {
-	return buildStartupScript(env, stream.DetectPrimaryDisplay)
+	return BuildStartupScriptWithHostname(env, env.Get("TAILSCALE_HOSTNAME"))
+}
+
+// BuildStartupScriptWithHostname renders the embedded Ubuntu bootstrap script
+// using the supplied per-VM Tailscale hostname (falling back to TAILSCALE_HOSTNAME
+// when tailscaleHostname is empty).
+func BuildStartupScriptWithHostname(env *config.Env, tailscaleHostname string) (string, error) {
+	return buildStartupScriptWithHostname(env, tailscaleHostname, stream.DetectPrimaryDisplay)
 }
 
 func buildStartupScript(env *config.Env, detect func() (stream.DisplayMode, error)) (string, error) {
+	return buildStartupScriptWithHostname(env, env.Get("TAILSCALE_HOSTNAME"), detect)
+}
+
+func buildStartupScriptWithHostname(env *config.Env, tailscaleHostname string, detect func() (stream.DisplayMode, error)) (string, error) {
 	if err := env.EnsureProvisioningCredentials(false); err != nil {
 		return "", err
 	}
@@ -1126,6 +1144,10 @@ func buildStartupScript(env *config.Env, detect func() (stream.DisplayMode, erro
 	} else {
 		fallbackFPS = config.SanitizeFPS(rawFPS, 60)
 	}
+	tsHost := strings.TrimSpace(tailscaleHostname)
+	if tsHost == "" {
+		tsHost = env.Get("TAILSCALE_HOSTNAME")
+	}
 	expectGames := "0"
 	if expectGamesDisk(env) {
 		expectGames = "1"
@@ -1142,7 +1164,7 @@ export CLOUDRIG_GAME_FPS=%s
 export CLOUDRIG_EXPECT_GAMES_DISK=%s
 `,
 		shellSingleQuote(env.Get("TAILSCALE_AUTH_KEY")),
-		shellSingleQuote(env.Get("TAILSCALE_HOSTNAME")),
+		shellSingleQuote(tsHost),
 		shellSingleQuote(env.Get("GAME_IDLE_MIN")),
 		shellSingleQuote(env.Get("GAME_MAX_SESSION_HOURS")),
 		shellSingleQuote(env.Get("SUNSHINE_USER")),
@@ -1522,8 +1544,14 @@ func buildWindowsDiskSetupScript(indent string, env *config.Env, strict bool) st
 // games disk setup/resize, and updated Layer 2 watchdog thresholds are active
 // on every boot.
 func BuildWindowsBootScript(env *config.Env) string {
+	return BuildWindowsBootScriptWithHostname(env, env.Get("TAILSCALE_HOSTNAME"))
+}
+
+// BuildWindowsBootScriptWithHostname returns the Windows boot snippet using
+// the supplied per-VM Tailscale hostname.
+func BuildWindowsBootScriptWithHostname(env *config.Env, tailscaleHostname string) string {
 	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	tsHost := cmp.Or(strings.TrimSpace(tailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
 	wdCfg := escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env))
 	var b strings.Builder
 	b.WriteString("$crDir = 'C:\\ProgramData\\CloudRig'\n")
@@ -1658,8 +1686,14 @@ const windowsSunshineGlobalPrepCmd = `global_prep_cmd = [{"do":"powershell.exe -
 //   - Sunshine game streaming server (NVIDIA NVENC configured)
 //   - Steam client
 func BuildWindowsBootstrapScript(env *config.Env) string {
+	return BuildWindowsBootstrapScriptWithHostname(env, env.Get("TAILSCALE_HOSTNAME"))
+}
+
+// BuildWindowsBootstrapScriptWithHostname returns the Windows 11 Pro gaming
+// bootstrap script using the supplied per-VM Tailscale hostname.
+func BuildWindowsBootstrapScriptWithHostname(env *config.Env, tailscaleHostname string) string {
 	tsKey := strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
-	tsHost := cmp.Or(strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
+	tsHost := cmp.Or(strings.TrimSpace(tailscaleHostname), strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")), "cloudrig-box")
 	sunUser := cmp.Or(strings.TrimSpace(env.Get("SUNSHINE_USER")), "cloudrig")
 	sunPass := resolveNonDefaultPassword(env, "SUNSHINE_PASS", false)
 
@@ -1908,6 +1942,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			"value": BuildWindowsWatchdogConfig(env),
 		},
 	}
+	tsHostname := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), name)
 	isWindowsConversion := false
 
 	if isWindows {
@@ -1916,7 +1951,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			isWindowsConversion = true
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
 			sourceImage = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
-			bootstrapScript := BuildWindowsBootstrapScript(env)
+			bootstrapScript := BuildWindowsBootstrapScriptWithHostname(env, tsHostname)
 			metadataItems = append(metadataItems,
 				map[string]string{
 					"key":   "startup-script",
@@ -1935,11 +1970,11 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			}
 			metadataItems = append(metadataItems, map[string]string{
 				"key":   "windows-startup-script-ps1",
-				"value": BuildWindowsBootScript(env),
+				"value": BuildWindowsBootScriptWithHostname(env, tsHostname),
 			})
 		}
 	} else {
-		startupScript, err := BuildStartupScript(env)
+		startupScript, err := BuildStartupScriptWithHostname(env, tsHostname)
 		if err != nil {
 			return err
 		}
@@ -2085,7 +2120,8 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 				"items": []string{"cloudrig-gaming"},
 			},
 			"labels": map[string]string{
-				"managed-by": managedByLabelValue,
+				"managed-by":              managedByLabelValue,
+				tailscaleHostnameLabelKey: tsHostname,
 			},
 		}
 

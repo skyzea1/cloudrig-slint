@@ -1421,12 +1421,9 @@ impl AppController {
                     let mut c = ctrl.borrow_mut();
                     if is_valid_pair_pin(&trimmed) {
                         c.last_action_is_pair = true;
-                        let provider = c.provider.as_str().to_string();
-                        c.start_action(
-                            &ui,
-                            vec!["pair".into(), "--provider".into(), provider, trimmed],
-                            "Moonlight PIN Pairing",
-                        );
+                        let target = c.active_vm_target();
+                        let args = c.build_pair_args(&trimmed, &target);
+                        c.start_action(&ui, args, "Moonlight PIN Pairing");
                     } else {
                         let msg =
                             "Enter the 4-digit PIN shown in Moonlight before clicking Pair Sunshine.";
@@ -6006,6 +6003,17 @@ impl AppController {
         self.current_spot_usd_per_hr()
     }
 
+    fn build_pair_args(&self, pin: &str, target: &ActiveVmTarget) -> Vec<String> {
+        let mut args = vec![
+            "pair".into(),
+            pin.to_string(),
+            "--provider".into(),
+            self.provider.as_str().into(),
+        ];
+        self.append_target_flags(&mut args, target);
+        args
+    }
+
     fn append_target_flags(&self, args: &mut Vec<String>, target: &ActiveVmTarget) {
         match self.provider {
             Provider::Gcp => {
@@ -10103,6 +10111,60 @@ exit /b 0\r\n",
                 "cloudrig-dev-l4",
                 "--zone",
                 "asia-southeast1-b"
+            ]
+        );
+
+        let gcp_pair_args = ctrl.build_pair_args("4321", &target);
+        assert_eq!(
+            gcp_pair_args,
+            vec![
+                "pair",
+                "4321",
+                "--provider",
+                "gcp",
+                "--name",
+                "cloudrig-dev-l4",
+                "--zone",
+                "asia-southeast1-b",
+            ]
+        );
+
+        ctrl.provider = Provider::Aws;
+        ctrl.aws_disc = Some(AwsDiscovery {
+            instances: vec![
+                CloudVmInfo {
+                    name: "aws-rig-1".into(),
+                    instance_id: "i-01111111111111111".into(),
+                    zone: "ap-southeast-1".into(),
+                    status: "RUNNING".into(),
+                    machine_type: "g4dn.xlarge".into(),
+                    ..Default::default()
+                },
+                CloudVmInfo {
+                    name: "aws-rig-2".into(),
+                    instance_id: "i-02222222222222222".into(),
+                    zone: "ap-southeast-1".into(),
+                    status: "RUNNING".into(),
+                    machine_type: "g5.xlarge".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        ctrl.selected_vm_name = Some("aws-rig-2".into());
+
+        let aws_target = ctrl.active_vm_target();
+        assert_eq!(aws_target.instance_id, "i-02222222222222222");
+        let aws_pair_args = ctrl.build_pair_args("9876", &aws_target);
+        assert_eq!(
+            aws_pair_args,
+            vec![
+                "pair",
+                "9876",
+                "--provider",
+                "aws",
+                "--instance-id",
+                "i-02222222222222222",
             ]
         );
     }

@@ -1354,6 +1354,233 @@ func BenchmarkExtractSerialBootstrapLines1MiB(b *testing.B) {
 	}
 }
 
+func TestParseTargetFlagsWithPositionalsProviderAndEquals(t *testing.T) {
+	t.Parallel()
+
+	flags, pos, err := parseTargetFlagsWithPositionals([]string{
+		"1234", "--provider", "AWS", "--instance-id=i-0123456789abcdef0",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if flags.Provider != "aws" || flags.InstanceID != "i-0123456789abcdef0" {
+		t.Fatalf("got flags %+v", flags)
+	}
+	if !slices.Equal(pos, []string{"1234"}) {
+		t.Fatalf("got positionals %v, want [1234]", pos)
+	}
+
+	if _, _, err := parseTargetFlagsWithPositionals([]string{"--provider", "azure"}); err == nil {
+		t.Fatalf("expected error for unsupported provider")
+	}
+}
+
+func TestPopulateStreamingReadinessUsesPerVMHostnameAndLegacyFallback(t *testing.T) {
+	t.Parallel()
+
+	var resolvedHosts []string
+	var probedTargets []string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(_ context.Context, host string) string {
+			resolvedHosts = append(resolvedHosts, host)
+			switch host {
+			case "cloudrig-box-vm2":
+				return "100.64.0.22"
+			case "cloudrig-box":
+				return "100.64.0.11"
+			default:
+				return ""
+			}
+		},
+		ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+			probedTargets = append(probedTargets, host+":"+port)
+			return host == "100.64.0.22" && port == "47989"
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
+
+	ip, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, deps)
+	if ip != "100.64.0.22" || !ready {
+		t.Fatalf("got (ip=%q, ready=%v), want (100.64.0.22, true)", ip, ready)
+	}
+
+	// Legacy fallback when per-VM hostname is empty
+	ipLegacy, readyLegacy := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: true, ExternalIP: "34.1.2.1"}, deps)
+	if ipLegacy != "100.64.0.11" || readyLegacy {
+		t.Fatalf("legacy got (ip=%q, ready=%v), want (100.64.0.11, false)", ipLegacy, readyLegacy)
+	}
+
+	if !slices.Equal(resolvedHosts, []string{"cloudrig-box-vm2", "cloudrig-box"}) {
+		t.Fatalf("resolvedHosts = %v", resolvedHosts)
+	}
+	if !slices.Equal(probedTargets, []string{"100.64.0.22:47989", "100.64.0.11:47989"}) {
+		t.Fatalf("probedTargets = %v", probedTargets)
+	}
+}
+
+func TestHandlePairSSHLogsMultiVMTargetFlags(t *testing.T) {
+	t.Parallel()
+
+	baseDeps := func() cliDeps {
+		return cliDeps{
+			ProbeTCP: func(_ context.Context, _, port string, _ time.Duration) bool {
+				return port == "47990"
+			},
+			GetGCPStatus: func(_ context.Context, _ *config.Env, name, zone string) (*gcp.InstanceStatus, error) {
+				if name == "vm2" && zone == "us-central1-b" {
+					return &gcp.InstanceStatus{
+						Exists:            true,
+						Name:              "vm2",
+						Zone:              "us-central1-b",
+						ExternalIP:        "34.10.0.2",
+						TailscaleHostname: "cloudrig-box-vm2",
+					}, nil
+				}
+				if name == "legacy-vm" {
+					return &gcp.InstanceStatus{
+						Exists:     true,
+						Name:       "legacy-vm",
+						Zone:       "us-central1-a",
+						ExternalIP: "34.10.0.1",
+					}, nil
+				}
+				return &gcp.InstanceStatus{Exists: false}, nil
+			},
+			GetAWSStatusByID: func(_ context.Context, _ string, instanceID string) (*aws.InstanceStatus, error) {
+				if instanceID == "i-0123456789abcdef2" {
+					return &aws.InstanceStatus{
+						Exists:            true,
+						InstanceID:        instanceID,
+						Name:              "aws-vm2",
+						Region:            "ap-southeast-1",
+						ExternalIP:        "52.10.0.2",
+						TailscaleHostname: "cloudrig-box-aws-vm2",
+					}, nil
+				}
+				return &aws.InstanceStatus{Exists: false}, nil
+			},
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				switch host {
+				case "cloudrig-box-vm2":
+					return "100.64.0.2"
+				case "cloudrig-box-aws-vm2":
+					return "100.64.0.4"
+				case "cloudrig-box":
+					return "100.64.0.1"
+				default:
+					return ""
+				}
+			},
+		}
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"CLOUD_PROVIDER":     "gcp",
+		"GCP_INSTANCE_NAME":  "vm1",
+		"TAILSCALE_HOSTNAME": "cloudrig-box",
+		"SUNSHINE_USER":      "cloudrig",
+		"SUNSHINE_PASS":      "StrongPass123!",
+		"VM_OS_MODE":         "linux",
+	}}
+
+	t.Run("pair targets GCP vm2 via --provider --name --zone", func(t *testing.T) {
+		t.Parallel()
+		var gotHost, gotPin string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, pin string) error {
+			gotHost = host
+			gotPin = pin
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), env, []string{"4321", "--provider", "gcp", "--name", "vm2", "--zone", "us-central1-b"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.2" || gotPin != "4321" {
+			t.Fatalf("pairSunshine called with host=%q pin=%q, want (100.64.0.2, 4321)", gotHost, gotPin)
+		}
+	})
+
+	t.Run("pair targets AWS vm2 via --provider --instance-id", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), env, []string{"9876", "--provider", "aws", "--instance-id", "i-0123456789abcdef2"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair AWS rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.4" {
+			t.Fatalf("pairSunshine AWS host=%q, want 100.64.0.4", gotHost)
+		}
+	})
+
+	t.Run("pair falls back to global TAILSCALE_HOSTNAME for legacy VM without label", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.PairSunshine = func(_ context.Context, host, _, _, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handlePair(context.Background(), env, []string{"1111", "--provider", "gcp", "--name", "legacy-vm"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handlePair legacy rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.1" {
+			t.Fatalf("pairSunshine legacy host=%q, want 100.64.0.1", gotHost)
+		}
+	})
+
+	t.Run("ssh targets selected VM via target flags", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.OpenSSH = func(_ context.Context, host, _ string) error {
+			gotHost = host
+			return nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+		rc := handleSSH(context.Background(), env, []string{"--provider", "aws", "--instance-id", "i-0123456789abcdef2"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handleSSH rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.4" {
+			t.Fatalf("openSSH host=%q, want 100.64.0.4", gotHost)
+		}
+	})
+
+	t.Run("logs resolves targeted VM Tailscale hostname before console fallback", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		deps := baseDeps()
+		deps.FetchBootstrapLog = func(_ context.Context, host, _ string) (*stream.BootstrapStatus, error) {
+			gotHost = host
+			return &stream.BootstrapStatus{Host: host, Ready: true, Lines: []string{"[cloudrig] Bootstrap complete"}}, nil
+		}
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		rc := handleLogs(context.Background(), env, []string{"--provider", "gcp", "--name", "vm2", "--zone", "us-central1-b"}, out, deps)
+		if rc != 0 {
+			t.Fatalf("handleLogs rc=%d stderr=%s", rc, stderr.String())
+		}
+		if gotHost != "100.64.0.2" {
+			t.Fatalf("fetchBootstrapLog host=%q, want 100.64.0.2", gotHost)
+		}
+	})
+}
+
 func TestParseDiskRestoreSizeFlag(t *testing.T) {
 	valid := []struct {
 		name string
@@ -2729,12 +2956,12 @@ func TestHandleSSHAndHandleDeps(t *testing.T) {
 		}
 		var stdout, stderr bytes.Buffer
 		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
-		if rc := handleSSH(context.Background(), env, out, deps); rc != 0 || gotHost != "100.64.0.22" || gotOSMode != "windows" {
+		if rc := handleSSH(context.Background(), env, nil, out, deps); rc != 0 || gotHost != "100.64.0.22" || gotOSMode != "windows" {
 			t.Fatalf("rc=%d host=%q osMode=%q stderr=%s", rc, gotHost, gotOSMode, stderr.String())
 		}
 
 		deps.OpenSSH = func(ctx context.Context, host, osMode string) error { return errors.New("ssh failed") }
-		if rc := handleSSH(context.Background(), env, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
+		if rc := handleSSH(context.Background(), env, nil, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}
 	})

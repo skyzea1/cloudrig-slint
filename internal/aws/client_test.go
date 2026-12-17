@@ -1530,6 +1530,7 @@ func TestCreateInstanceTagSpecificationsSpot(t *testing.T) {
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: "cloudrig-box"},
 	}
 	wantSpecs := []tagSpecification{
 		{ResourceType: "instance", Tags: wantTags},
@@ -1577,6 +1578,7 @@ func TestCreateInstanceTagSpecificationsOnDemand(t *testing.T) {
 	wantTags := []ec2Tag{
 		{Key: "Name", Value: "cloudrig-box"},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: "cloudrig-box"},
 	}
 	wantSpecs := []tagSpecification{
 		{ResourceType: "instance", Tags: wantTags},
@@ -2000,6 +2002,7 @@ func TestCreateInstanceAndGetStatusUseSafeJSONEncoding(t *testing.T) {
 	commonTags := []ec2Tag{
 		{Key: "Name", Value: injectedName},
 		{Key: "ManagedBy", Value: "cloudrig-slint"},
+		{Key: tailscaleHostnameTagKey, Value: config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), injectedName)},
 	}
 	expectedTags, _ := json.Marshal([]tagSpecification{
 		{ResourceType: "instance", Tags: commonTags},
@@ -2207,9 +2210,10 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			wantGzip:   true,
 			wantScriptFunc: func(t *testing.T, env *config.Env) string {
 				t.Helper()
-				s, err := gcp.BuildStartupScript(env)
+				tsHost := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), env.Get("AWS_INSTANCE_NAME"))
+				s, err := gcp.BuildStartupScriptWithHostname(env, tsHost)
 				if err != nil {
-					t.Fatalf("BuildStartupScript: %v", err)
+					t.Fatalf("BuildStartupScriptWithHostname: %v", err)
 				}
 				return s
 			},
@@ -2244,7 +2248,8 @@ func TestCreateInstanceUserDataTempFile(t *testing.T) {
 			wantAMI:    "ami-0fedcba9876543210",
 			wantScheme: "file://",
 			wantScriptFunc: func(_ *testing.T, env *config.Env) string {
-				return "<powershell>\n" + gcp.BuildWindowsBootScript(env) + "</powershell>\n"
+				tsHost := config.DeriveTailscaleHostname(env.Get("TAILSCALE_HOSTNAME"), env.Get("AWS_INSTANCE_NAME"))
+				return "<powershell>\n" + gcp.BuildWindowsBootScriptWithHostname(env, tsHost) + "</powershell>\n"
 			},
 			wantPrefix: "<powershell>\n",
 		},
@@ -2587,6 +2592,165 @@ func TestStartInstanceSyncsWatchdogMetadataBeforeStart(t *testing.T) {
 	if !(idxTags < idxStart && idxMeta < idxStart) {
 		t.Fatalf("expected create-tags and modify-instance-metadata-options before start-instances, got order %v", order)
 	}
+}
+
+func TestCreateInstancePerVMTailscaleHostnames(t *testing.T) {
+	provision := func(t *testing.T, vmName, osMode, customAMI string) (tagHost string, userData string) {
+		t.Helper()
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+				return []byte(`{"Reservations":[]}`), nil
+			}
+			if len(args) >= 2 && args[0] == "ssm" && args[1] == "get-parameter" {
+				return []byte("ami-0123456789abcdef0\n"), nil
+			}
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instance-type-offerings" {
+				return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
+			}
+			if len(args) >= 2 && args[0] == "ec2" && args[1] == "run-instances" {
+				specs := tagSpecsFromArgs(t, args)
+				for _, tag := range specs[0].Tags {
+					if tag.Key == tailscaleHostnameTagKey {
+						tagHost = tag.Value
+					}
+				}
+				udIdx := slices.Index(args, "--user-data")
+				if udIdx < 0 || udIdx+1 >= len(args) {
+					t.Fatalf("missing --user-data in args: %v", args)
+				}
+				udArg := args[udIdx+1]
+				isBin := strings.HasPrefix(udArg, "fileb://")
+				path := strings.TrimPrefix(strings.TrimPrefix(udArg, "fileb://"), "file://")
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read user-data: %v", err)
+				}
+				if isBin {
+					gz, err := gzip.NewReader(bytes.NewReader(raw))
+					if err != nil {
+						t.Fatalf("gunzip user-data: %v", err)
+					}
+					defer gz.Close()
+					unpacked, err := io.ReadAll(gz)
+					if err != nil {
+						t.Fatalf("read gunzipped user-data: %v", err)
+					}
+					userData = string(unpacked)
+				} else {
+					userData = string(raw)
+				}
+				return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0"}]}`), nil
+			}
+			return []byte(`{}`), nil
+		})
+
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  vmName,
+			"VM_OS_MODE":         osMode,
+			"AWS_CUSTOM_AMI":     customAMI,
+			"AWS_GAMES_DISK_GB":  "0",
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"SUNSHINE_PASS":      "StrongPass123!@#",
+			"WIN_PASSWORD":       "StrongWin123!@#",
+		})
+		if err := CreateInstance(context.Background(), env); err != nil {
+			t.Fatalf("CreateInstance(%s, %s) failed: %v", vmName, osMode, err)
+		}
+		return tagHost, userData
+	}
+
+	// Linux: two distinct VMs get distinct tags and distinct CLOUDRIG_TS_HOSTNAME values.
+	tag1, ud1 := provision(t, "rig-alpha", "linux", "")
+	tag2, ud2 := provision(t, "rig-beta", "linux", "")
+	if tag1 != "cloudrig-box-rig-alpha" || tag2 != "cloudrig-box-rig-beta" {
+		t.Fatalf("unexpected Linux TailscaleHostname tags: got (%q, %q)", tag1, tag2)
+	}
+	if !strings.Contains(ud1, "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-alpha'") {
+		t.Fatalf("Linux VM1 user-data missing derived hostname")
+	}
+	if !strings.Contains(ud2, "export CLOUDRIG_TS_HOSTNAME='cloudrig-box-rig-beta'") {
+		t.Fatalf("Linux VM2 user-data missing derived hostname")
+	}
+
+	// Windows custom AMI: distinct tags and base64-encoded hostnames in PowerShell boot script.
+	wtag1, wud1 := provision(t, "win-alpha", "windows", "ami-0123456789abcdef0")
+	wtag2, wud2 := provision(t, "win-beta", "windows", "ami-0123456789abcdef0")
+	if wtag1 != "cloudrig-box-win-alpha" || wtag2 != "cloudrig-box-win-beta" {
+		t.Fatalf("unexpected Windows TailscaleHostname tags: got (%q, %q)", wtag1, wtag2)
+	}
+	if !strings.Contains(wud1, base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-alpha"))) {
+		t.Fatalf("Windows VM1 boot script missing derived hostname")
+	}
+	if !strings.Contains(wud2, base64.StdEncoding.EncodeToString([]byte("cloudrig-box-win-beta"))) {
+		t.Fatalf("Windows VM2 boot script missing derived hostname")
+	}
+}
+
+func TestGetStatusTailscaleHostnameTagAndLegacyFallback(t *testing.T) {
+	t.Run("reads TailscaleHostname tag", func(t *testing.T) {
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef0",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.10",
+						"State": {"Name": "running"},
+						"Tags": [
+							{"Key": "Name", "Value": "rig-beta"},
+							{"Key": "TailscaleHostname", "Value": "cloudrig-box-rig-beta"}
+						]
+					}]
+				}]
+			}`), nil
+		})
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  "rig-beta",
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "cloudrig-box-rig-beta" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "cloudrig-box-rig-beta")
+		}
+		stByID, err := GetStatusByID(context.Background(), "ap-southeast-1", "i-0123456789abcdef0")
+		if err != nil {
+			t.Fatalf("GetStatusByID failed: %v", err)
+		}
+		if stByID.TailscaleHostname != "cloudrig-box-rig-beta" {
+			t.Fatalf("GetStatusByID TailscaleHostname = %q, want %q", stByID.TailscaleHostname, "cloudrig-box-rig-beta")
+		}
+	})
+
+	t.Run("falls back to global TAILSCALE_HOSTNAME when tag is absent", func(t *testing.T) {
+		stubAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+			return []byte(`{
+				"Reservations": [{
+					"Instances": [{
+						"InstanceId": "i-0123456789abcdef1",
+						"InstanceType": "g4dn.xlarge",
+						"PublicIpAddress": "198.51.100.11",
+						"State": {"Name": "running"},
+						"Tags": [{"Key": "Name", "Value": "legacy-rig"}]
+					}]
+				}]
+			}`), nil
+		})
+		env := testAWSEnv(map[string]string{
+			"AWS_INSTANCE_NAME":  "legacy-rig",
+			"TAILSCALE_HOSTNAME": "legacy-tailscale-host",
+		})
+		st, err := GetStatus(context.Background(), env)
+		if err != nil {
+			t.Fatalf("GetStatus failed: %v", err)
+		}
+		if st.TailscaleHostname != "legacy-tailscale-host" {
+			t.Fatalf("TailscaleHostname = %q, want %q", st.TailscaleHostname, "legacy-tailscale-host")
+		}
+	})
 }
 
 func TestCreateInstanceRollbackOnPostLaunchErrorDeletesNewVolume(t *testing.T) {
