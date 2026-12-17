@@ -568,6 +568,12 @@ pub enum ErrorRecovery {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCopyKind {
+    FullLogs,
+    SingleLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSource {
     EnvOverride,
     Embedded,
@@ -595,6 +601,7 @@ pub enum BackendEvent {
         extract_error: Option<String>,
     },
     ClipboardCopied {
+        kind: ClipboardCopyKind,
         ok: bool,
         line_count: usize,
         error: Option<String>,

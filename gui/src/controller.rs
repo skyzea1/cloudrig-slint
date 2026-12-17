@@ -6,9 +6,10 @@ use crate::regions::{
 };
 use crate::settings;
 use crate::state::{
-    self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
-    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, OwnStatus, Provider, QuotaReport,
-    SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
+    self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus,
+    ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport,
+    OwnStatus, Provider, QuotaReport, SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind,
+    UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -2498,8 +2499,8 @@ impl AppController {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_copy_log_line(move |line| {
-                if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().copy_log_line(&ui, line.as_str());
+                if weak.upgrade().is_some() {
+                    ctrl.borrow_mut().copy_log_line(line.as_str());
                 }
             });
         }
@@ -2658,25 +2659,45 @@ impl AppController {
                 logs_dirty |= self.append_ui_log(startup_level, startup_msg);
             }
             BackendEvent::ClipboardCopied {
+                kind,
                 ok,
                 line_count,
                 error,
             } => {
-                self.copying_logs = false;
                 let state = ui.global::<AppState>();
-                if ok {
-                    state.set_banner_ok(true);
-                    state.set_banner_text("Copied system & backend logs to clipboard.".into());
-                    logs_dirty |= self.append_ui_log(
-                        "ok",
-                        format!("Copied {line_count} log lines to clipboard."),
-                    );
-                } else {
-                    let err = error.unwrap_or_else(|| "unknown clipboard error".into());
-                    state.set_banner_ok(false);
-                    state.set_banner_text(format!("Failed to copy logs: {err}").into());
-                    logs_dirty |=
-                        self.append_ui_log("error", format!("Clipboard copy failed: {err}"));
+                match kind {
+                    ClipboardCopyKind::FullLogs => {
+                        self.copying_logs = false;
+                        if ok {
+                            state.set_banner_ok(true);
+                            state.set_banner_text(
+                                "Copied system & backend logs to clipboard.".into(),
+                            );
+                            logs_dirty |= self.append_ui_log(
+                                "ok",
+                                format!("Copied {line_count} log lines to clipboard."),
+                            );
+                        } else {
+                            let err = error.unwrap_or_else(|| "unknown clipboard error".into());
+                            state.set_banner_ok(false);
+                            state.set_banner_text(format!("Failed to copy logs: {err}").into());
+                            logs_dirty |= self
+                                .append_ui_log("error", format!("Clipboard copy failed: {err}"));
+                        }
+                    }
+                    ClipboardCopyKind::SingleLine => {
+                        if ok {
+                            state.set_banner_ok(true);
+                            state.set_banner_text("Copied log entry to clipboard.".into());
+                            self.show_toast(ui, true, "Copied log entry to clipboard.");
+                        } else {
+                            let err = error.unwrap_or_else(|| "unknown clipboard error".into());
+                            state.set_banner_ok(false);
+                            state
+                                .set_banner_text(format!("Failed to copy log entry: {err}").into());
+                            self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
+                        }
+                    }
                 }
             }
             BackendEvent::TextCopied { label, ok, error } => {
@@ -8228,24 +8249,17 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn copy_log_line(&mut self, ui: &AppWindow, line: &str) {
+    fn copy_log_line(&mut self, line: &str) {
         if line.is_empty() {
             return;
         }
         let clean = crate::redact::redact_secrets(&Self::ascii_safe(line), &self.config);
-        let state = ui.global::<AppState>();
-        match backend::copy_text_to_clipboard(&clean) {
-            Ok(()) => {
-                state.set_banner_ok(true);
-                state.set_banner_text("Copied log entry to clipboard.".into());
-                self.show_toast(ui, true, "Copied log entry to clipboard.");
-            }
-            Err(err) => {
-                state.set_banner_ok(false);
-                state.set_banner_text(format!("Failed to copy log entry: {err}").into());
-                self.show_toast(ui, false, format!("Clipboard copy failed: {err}"));
-            }
-        }
+        backend::copy_text_to_clipboard_async(
+            self.tx.clone(),
+            clean,
+            1,
+            ClipboardCopyKind::SingleLine,
+        );
     }
 
     fn copy_ip_value(&mut self, ui: &AppWindow, label: &str, value: &str) {
@@ -8522,7 +8536,12 @@ impl AppController {
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text("Copying system & backend logs to clipboard...".into());
-        backend::copy_text_to_clipboard_async(self.tx.clone(), bundle, line_count);
+        backend::copy_text_to_clipboard_async(
+            self.tx.clone(),
+            bundle,
+            line_count,
+            ClipboardCopyKind::FullLogs,
+        );
     }
 
     fn download_logs(&mut self, ui: &AppWindow) {
@@ -12711,6 +12730,53 @@ exit /b 0\r\n",
                         label: "Arm AWS Daily Stop (cloudrig-aws-b)".into(),
                     })
                 );
+        });
+    }
+
+    #[test]
+    fn copy_log_line_is_non_blocking_and_emits_single_line_events() {
+        run_on_slint_thread(|_ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.tx = tx;
+            ctrl.rx = None;
+
+            // Empty line is a no-op and emits no event.
+            ctrl.copy_log_line("");
+            assert!(rx.try_recv().is_err());
+
+            // Rapid repeated calls return immediately on the UI thread and each emits a SingleLine event.
+            let start = Instant::now();
+            ctrl.copy_log_line("first log entry");
+            ctrl.copy_log_line("second log entry");
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "copy_log_line blocked caller for {:?}",
+                elapsed
+            );
+
+            for _ in 0..2 {
+                let ev = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("expected ClipboardCopied event from copy_log_line");
+                match ev {
+                    BackendEvent::ClipboardCopied {
+                        kind,
+                        line_count,
+                        ok,
+                        error,
+                    } => {
+                        assert_eq!(kind, ClipboardCopyKind::SingleLine);
+                        assert_eq!(line_count, 1);
+                        if ok {
+                            assert!(error.is_none());
+                        } else {
+                            assert!(error.is_some());
+                        }
+                    }
+                    other => panic!("expected ClipboardCopied, got {:?}", other),
+                }
             }
         });
     }
@@ -13146,6 +13212,89 @@ exit /b 0\r\n",
             assert!(!ctrl.bootstrap_polling);
             assert!(!state.get_bootstrap_polling());
             assert!(!state.get_bootstrap_failed());
+        });
+    }
+
+    #[test]
+    fn clipboard_copied_single_line_preserves_copying_logs_and_ui_feedback() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.copying_logs = true;
+            let initial_logs = ctrl.logs.len();
+
+            tx.send(BackendEvent::ClipboardCopied {
+                kind: ClipboardCopyKind::SingleLine,
+                ok: true,
+                line_count: 1,
+                error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(
+                ctrl.copying_logs,
+                "single-line copy must not clear copying_logs while full-log copy is active"
+            );
+            assert!(state.get_banner_ok());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Copied log entry to clipboard."
+            );
+            assert!(state.get_toast_visible());
+            assert!(state.get_toast_ok());
+            assert_eq!(
+                state.get_toast_text().as_str(),
+                "Copied log entry to clipboard."
+            );
+            assert_eq!(
+                ctrl.logs.len(),
+                initial_logs,
+                "single-line copy must not append to UI logs"
+            );
+
+            tx.send(BackendEvent::ClipboardCopied {
+                kind: ClipboardCopyKind::SingleLine,
+                ok: false,
+                line_count: 1,
+                error: Some("clip failed".into()),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.copying_logs);
+            assert!(!state.get_banner_ok());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Failed to copy log entry: clip failed"
+            );
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(
+                state.get_toast_text().as_str(),
+                "Clipboard copy failed: clip failed"
+            );
+            assert_eq!(ctrl.logs.len(), initial_logs);
+
+            // Full-log completion clears copying_logs and appends a UI log entry.
+            tx.send(BackendEvent::ClipboardCopied {
+                kind: ClipboardCopyKind::FullLogs,
+                ok: true,
+                line_count: 12,
+                error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.copying_logs);
+            assert!(state.get_banner_ok());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Copied system & backend logs to clipboard."
+            );
+            assert_eq!(ctrl.logs.len(), initial_logs + 1);
         });
     }
 
