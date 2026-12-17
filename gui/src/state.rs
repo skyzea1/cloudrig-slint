@@ -571,6 +571,10 @@ pub enum BackendEvent {
         stage: String,
     },
     LogLine(String),
+    WarnEvent {
+        action_id: u64,
+        message: String,
+    },
     ActionFinished {
         action_id: u64,
         ok: bool,

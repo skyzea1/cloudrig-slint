@@ -164,7 +164,7 @@ func TestSummarizeDepFailureClassifiesShimTimeoutPermission(t *testing.T) {
 			tool:    "gcloud",
 			raw:     "Traceback (most recent call last):\nImportError: cannot import name foo",
 			err:     errors.New("exit status 1"),
-			wantSub: "broken CLI shim",
+			wantSub: "broken python shim",
 		},
 		{
 			name:    "timeout",
@@ -184,7 +184,7 @@ func TestSummarizeDepFailureClassifiesShimTimeoutPermission(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := summarizeDepFailure(tc.tool, tc.raw, tc.err)
+			got := summarizeDepFailure(tc.tool, "", tc.raw, tc.err, nil)
 			if !strings.Contains(strings.ToLower(got), strings.ToLower(tc.wantSub)) {
 				t.Errorf("summarizeDepFailure(%q) = %q, want substring %q", tc.tool, got, tc.wantSub)
 			}
