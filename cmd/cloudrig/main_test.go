@@ -49,6 +49,17 @@ func TestParseTargetFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "gcp image create with name zone image-name and force",
+			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked", "--force"},
+			want: targetFlags{
+				Name:      "cloudrig-dev-l4",
+				Zone:      "us-central1-a",
+				HasZone:   true,
+				ImageName: "win11-baked",
+				Force:     true,
+			},
+		},
+		{
 			name: "gcp image create with name zone and image-name",
 			args: []string{"--name", "cloudrig-dev-l4", "--zone", "us-central1-a", "--image-name", "win11-baked"},
 			want: targetFlags{
