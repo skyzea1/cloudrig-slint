@@ -119,8 +119,9 @@ eDP-1 connected 1920x1200+0+0
 }
 
 const (
-	moonlightHelperModeEnv  = "CLOUDRIG_MOONLIGHT_TEST_HELPER"
-	moonlightHelperReadyEnv = "CLOUDRIG_MOONLIGHT_TEST_READY_FILE"
+	moonlightHelperModeEnv   = "CLOUDRIG_MOONLIGHT_TEST_HELPER"
+	moonlightHelperReadyEnv  = "CLOUDRIG_MOONLIGHT_TEST_READY_FILE"
+	moonlightHelperOutputEnv = "CLOUDRIG_MOONLIGHT_TEST_OUTPUT"
 )
 
 func TestMain(m *testing.M) {
@@ -128,6 +129,9 @@ func TestMain(m *testing.M) {
 	case "exit0":
 		os.Exit(0)
 	case "exit1":
+		os.Exit(1)
+	case "exit1_output":
+		_, _ = os.Stderr.WriteString(os.Getenv(moonlightHelperOutputEnv))
 		os.Exit(1)
 	case "sleep":
 		if readyFile := os.Getenv(moonlightHelperReadyEnv); readyFile != "" {
@@ -409,6 +413,198 @@ printf '\n' >> "$MOCK_ML_LOG"
 	}
 }
 
+func flagValue(args []string, flag string) (string, bool) {
+	idx := slices.Index(args, flag)
+	if idx == -1 || idx+1 >= len(args) {
+		return "", false
+	}
+	return args[idx+1], true
+}
+
+func TestBuildMoonlightArgsDisplayModesAndSystemKeys(t *testing.T) {
+	cases := []struct {
+		name            string
+		displayMode     string
+		wantDisplayMode string
+		wantCaptureKeys string
+	}{
+		{
+			name:            "fullscreen captures system keys",
+			displayMode:     "fullscreen",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+		{
+			name:            "borderless allows local Alt-Tab",
+			displayMode:     "borderless",
+			wantDisplayMode: "borderless",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "windowed allows local Alt-Tab",
+			displayMode:     "windowed",
+			wantDisplayMode: "windowed",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "padded mixed-case borderless normalized",
+			displayMode:     "  BoRdErLeSs  ",
+			wantDisplayMode: "borderless",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "padded mixed-case windowed normalized",
+			displayMode:     "\tWindowed\t",
+			wantDisplayMode: "windowed",
+			wantCaptureKeys: "never",
+		},
+		{
+			name:            "empty display mode falls back to fullscreen",
+			displayMode:     "",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+		{
+			name:            "unknown display mode falls back to fullscreen",
+			displayMode:     "ultrawide-magic",
+			wantDisplayMode: "fullscreen",
+			wantCaptureKeys: "always",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:        " 100.64.0.10 ",
+				DisplayMode: tc.displayMode,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			if len(args) < 3 || args[0] != "stream" || args[1] != "100.64.0.10" || args[2] != "Desktop" {
+				t.Fatalf("unexpected command prefix: %v", args)
+			}
+			gotMode, ok := flagValue(args, "--display-mode")
+			if !ok || gotMode != tc.wantDisplayMode {
+				t.Errorf("--display-mode = (%q, %v), want (%q, true); args=%v", gotMode, ok, tc.wantDisplayMode, args)
+			}
+			gotKeys, ok := flagValue(args, "--capture-system-keys")
+			if !ok || gotKeys != tc.wantCaptureKeys {
+				t.Errorf("--capture-system-keys = (%q, %v), want (%q, true); args=%v", gotKeys, ok, tc.wantCaptureKeys, args)
+			}
+		})
+	}
+}
+
+func TestBuildMoonlightArgsVideoCodecs(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: "auto"},
+		{raw: "   ", want: "auto"},
+		{raw: "auto", want: "auto"},
+		{raw: " AUTO ", want: "auto"},
+		{raw: "H.264", want: "H.264"},
+		{raw: " h264 ", want: "H.264"},
+		{raw: "HEVC", want: "HEVC"},
+		{raw: " h265 ", want: "HEVC"},
+		{raw: "h.265", want: "HEVC"},
+		{raw: " av1 ", want: "AV1"},
+		{raw: "vp9", want: "auto"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:       "100.64.0.10",
+				VideoCodec: tc.raw,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			got, ok := flagValue(args, "--video-codec")
+			if !ok || got != tc.want {
+				t.Errorf("VideoCodec=%q: --video-codec = (%q, %v), want (%q, true); args=%v", tc.raw, got, ok, tc.want, args)
+			}
+		})
+	}
+}
+
+func TestBuildMoonlightArgsOverlayAndBitrateClamping(t *testing.T) {
+	t.Run("overlay enabled emits --performance-overlay only", func(t *testing.T) {
+		args, err := BuildMoonlightArgs(LaunchOptions{
+			Host:        "100.64.0.10",
+			PerfOverlay: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
+		if !slices.Contains(args, "--performance-overlay") {
+			t.Errorf("expected --performance-overlay in %v", args)
+		}
+		if slices.Contains(args, "--no-performance-overlay") {
+			t.Errorf("unexpected --no-performance-overlay in %v", args)
+		}
+	})
+
+	t.Run("overlay disabled emits --no-performance-overlay only", func(t *testing.T) {
+		args, err := BuildMoonlightArgs(LaunchOptions{
+			Host:        "100.64.0.10",
+			PerfOverlay: false,
+		})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
+		if !slices.Contains(args, "--no-performance-overlay") {
+			t.Errorf("expected --no-performance-overlay in %v", args)
+		}
+		if slices.Contains(args, "--performance-overlay") {
+			t.Errorf("unexpected --performance-overlay in %v", args)
+		}
+	})
+
+	bitrateCases := []struct {
+		name     string
+		bitrate  int
+		wantFlag bool
+		wantVal  string
+	}{
+		{name: "zero omitted", bitrate: 0, wantFlag: false},
+		{name: "negative omitted", bitrate: -5000, wantFlag: false},
+		{name: "below min clamped to 500", bitrate: 1, wantFlag: true, wantVal: "500"},
+		{name: "499 clamped to 500", bitrate: 499, wantFlag: true, wantVal: "500"},
+		{name: "min boundary preserved", bitrate: 500, wantFlag: true, wantVal: "500"},
+		{name: "typical bitrate preserved", bitrate: 20000, wantFlag: true, wantVal: "20000"},
+		{name: "max boundary preserved", bitrate: 150000, wantFlag: true, wantVal: "150000"},
+		{name: "150001 clamped to 150000", bitrate: 150001, wantFlag: true, wantVal: "150000"},
+		{name: "extreme bitrate clamped to 150000", bitrate: 999999, wantFlag: true, wantVal: "150000"},
+	}
+	for _, tc := range bitrateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildMoonlightArgs(LaunchOptions{
+				Host:        "100.64.0.10",
+				BitrateKbps: tc.bitrate,
+			})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
+			got, ok := flagValue(args, "--bitrate")
+			if ok != tc.wantFlag || (tc.wantFlag && got != tc.wantVal) {
+				t.Errorf("BitrateKbps=%d: --bitrate = (%q, %v), want (%q, %v); args=%v", tc.bitrate, got, ok, tc.wantVal, tc.wantFlag, args)
+			}
+		})
+	}
+
+	t.Run("invalid host returns error", func(t *testing.T) {
+		for _, bad := range []string{"", "   ", "--help", "host with spaces"} {
+			if _, err := BuildMoonlightArgs(LaunchOptions{Host: bad}); err == nil {
+				t.Errorf("BuildMoonlightArgs(Host=%q) = nil error, want error", bad)
+			}
+		}
+	})
+}
+
 func copySelfExecutable(t *testing.T, dst string) string {
 	t.Helper()
 	src, err := os.Executable()
@@ -436,44 +632,270 @@ func copySelfExecutable(t *testing.T, dst string) string {
 }
 
 func TestSummarizeDepFailure(t *testing.T) {
-	fallbackErr := errors.New("exit status 1")
-
 	cases := []struct {
-		name string
-		tool string
-		raw  string
-		err  error
-		want string
+		name         string
+		tool         string
+		binPath      string
+		raw          string
+		runErr       error
+		ctxErr       error
+		wantContains string
+		wantExact    string
 	}{
 		{
-			name: "broken python awscli shim",
-			tool: "aws",
-			raw:  "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'\n",
-			err:  fallbackErr,
-			want: "Broken Python awscli shim — reinstall AWS CLI v2",
+			name:         "timeout from context error",
+			tool:         "moonlight",
+			binPath:      `C:\Program Files\Moonlight Game Streaming\Moonlight.exe`,
+			runErr:       errors.New("signal: killed"),
+			ctxErr:       context.DeadlineExceeded,
+			wantContains: "timed out",
 		},
 		{
-			name: "last non-empty line chosen",
-			tool: "gcloud",
-			raw:  "warning: old config\n  ERROR: Python not found  \n\n   \n",
-			err:  fallbackErr,
-			want: "gcloud failed health check: ERROR: Python not found",
+			name:         "timeout from run error",
+			tool:         "gcloud",
+			binPath:      `C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd`,
+			runErr:       context.DeadlineExceeded,
+			wantContains: "timed out",
 		},
 		{
-			name: "whitespace output falls back to error",
-			tool: "ssh",
-			raw:  "  \n\t\r\n ",
-			err:  fallbackErr,
-			want: "ssh failed health check: exit status 1",
+			name:         "windowsapps stub path with backslashes",
+			tool:         "aws",
+			binPath:      `C:\Users\gamer\AppData\Local\Microsoft\WindowsApps\aws.exe`,
+			runErr:       errors.New("exit status 9009"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:         "windowsapps stub path with forward slashes",
+			tool:         "moonlight",
+			binPath:      `/c/Users/gamer/AppData/Local/Microsoft/WindowsApps/Moonlight.exe`,
+			runErr:       errors.New("exit status 1"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:         "microsoft store alias message in output",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings.",
+			runErr:       errors.New("exit status 9009"),
+			wantContains: "WindowsApps stub",
+		},
+		{
+			name:      "broken python awscli shim",
+			tool:      "aws",
+			binPath:   `C:\Users\gamer\.local\bin\aws.cmd`,
+			raw:       "Traceback (most recent call last):\nModuleNotFoundError: No module named 'awscli'\n",
+			runErr:    errors.New("exit status 1"),
+			wantExact: "Broken Python awscli shim — reinstall AWS CLI v2",
+		},
+		{
+			name:         "broken python module shim for non-aws tool",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "ModuleNotFoundError: No module named 'googlecloudsdk'\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken Python shim for gcloud",
+		},
+		{
+			name:         "broken pip launcher shim",
+			tool:         "aws",
+			binPath:      `C:\Python311\Scripts\aws.exe`,
+			raw:          `Fatal error in launcher: Unable to create process using '"C:\OldPython\python.exe"  "C:\Python311\Scripts\aws.exe" --version'`,
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken Python shim for aws",
+		},
+		{
+			name:         "broken python venv shim",
+			tool:         "gcloud",
+			binPath:      `C:\venv\Scripts\gcloud.exe`,
+			raw:          `No Python at 'C:\Python310\python.exe'`,
+			runErr:       errors.New("exit status 103"),
+			wantContains: "Broken Python shim for gcloud",
+		},
+		{
+			name:         "broken batch shim unrecognized command",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "'python' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken batch shim for gcloud",
+		},
+		{
+			name:         "broken batch shim missing path",
+			tool:         "gcloud",
+			binPath:      `C:\shims\gcloud.cmd`,
+			raw:          "The system cannot find the path specified.\r\n",
+			runErr:       errors.New("exit status 1"),
+			wantContains: "Broken batch shim for gcloud",
+		},
+		{
+			name:      "fallback uses last non-empty line",
+			tool:      "tailscale",
+			binPath:   "/usr/bin/tailscale",
+			raw:       "warning: something\npermission denied\n\n",
+			runErr:    errors.New("exit status 1"),
+			wantExact: "tailscale failed health check: permission denied",
+		},
+		{
+			name:      "fallback uses runErr when output is empty",
+			tool:      "ssh",
+			binPath:   "/usr/bin/ssh",
+			raw:       "   \n",
+			runErr:    errors.New("exit status 2"),
+			wantExact: "ssh failed health check: exit status 2",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := summarizeDepFailure(tc.tool, tc.raw, tc.err); got != tc.want {
-				t.Fatalf("summarizeDepFailure(%q) = %q, want %q", tc.tool, got, tc.want)
+			got := summarizeDepFailure(tc.tool, tc.binPath, tc.raw, tc.runErr, tc.ctxErr)
+			if tc.wantExact != "" && got != tc.wantExact {
+				t.Fatalf("summarizeDepFailure() = %q, want %q", got, tc.wantExact)
+			}
+			if tc.wantContains != "" && !strings.Contains(got, tc.wantContains) {
+				t.Fatalf("summarizeDepFailure() = %q, want substring %q", got, tc.wantContains)
 			}
 		})
+	}
+}
+
+func TestProbeCLIMoonlightAndFailures(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+
+	t.Run("healthy moonlight with empty stdout", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return exe }
+		t.Setenv(moonlightHelperModeEnv, "exit0")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || st.Broken || st.Error != "" || st.Path != exe {
+			t.Fatalf("expected healthy moonlight status, got %+v", st)
+		}
+	})
+
+	t.Run("broken moonlight non-zero exit", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return exe }
+		t.Setenv(moonlightHelperModeEnv, "exit1_output")
+		t.Setenv(moonlightHelperOutputEnv, "qt.qpa.plugin: could not load platform plugin\n")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected broken moonlight status, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "could not load platform plugin") {
+			t.Fatalf("expected failure detail in Error, got %q", st.Error)
+		}
+	})
+
+	t.Run("hanging moonlight times out", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		origTimeout := depProbeTimeout
+		t.Cleanup(func() {
+			resolveToolFunc = origResolve
+			depProbeTimeout = origTimeout
+		})
+		resolveToolFunc = func(name string) string { return exe }
+		depProbeTimeout = 100 * time.Millisecond
+		t.Setenv(moonlightHelperModeEnv, "sleep")
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected timed-out moonlight to be marked broken, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "timed out") {
+			t.Fatalf("expected timeout error message, got %q", st.Error)
+		}
+	})
+
+	t.Run("windowsapps stub path classified", func(t *testing.T) {
+		stubDir := filepath.Join(t.TempDir(), "WindowsApps")
+		if err := os.MkdirAll(stubDir, 0o755); err != nil {
+			t.Fatalf("mkdir WindowsApps: %v", err)
+		}
+		stubBin := filepath.Join(stubDir, filepath.Base(exe))
+		data, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatalf("read test executable: %v", err)
+		}
+		if err := os.WriteFile(stubBin, data, 0o755); err != nil {
+			t.Fatalf("write stub executable: %v", err)
+		}
+
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return stubBin }
+		t.Setenv(moonlightHelperModeEnv, "exit1")
+
+		st := probeCLI(context.Background(), "aws", []string{"--version"}, "AWS EC2 Spot provisioning")
+		if !st.Installed || !st.Broken {
+			t.Fatalf("expected WindowsApps stub to be marked broken, got %+v", st)
+		}
+		if !strings.Contains(st.Error, "WindowsApps stub") {
+			t.Fatalf("expected WindowsApps stub classification, got %q", st.Error)
+		}
+	})
+
+	t.Run("missing binary", func(t *testing.T) {
+		origResolve := resolveToolFunc
+		t.Cleanup(func() { resolveToolFunc = origResolve })
+		resolveToolFunc = func(name string) string { return "" }
+
+		st := probeCLI(context.Background(), "moonlight", []string{"--version"}, "Streaming games (all providers)")
+		if st.Installed || st.Broken || st.Path != "" {
+			t.Fatalf("expected missing status, got %+v", st)
+		}
+	})
+}
+
+func TestCheckDepsProbesMoonlightAtIndexZero(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() failed: %v", err)
+	}
+
+	origResolve := resolveToolFunc
+	t.Cleanup(func() { resolveToolFunc = origResolve })
+	resolveToolFunc = func(name string) string {
+		if name == "moonlight" {
+			return exe
+		}
+		return ""
+	}
+
+	t.Setenv(moonlightHelperModeEnv, "exit1_output")
+	t.Setenv(moonlightHelperOutputEnv, "The system cannot find the path specified.\r\n")
+
+	deps := CheckDeps(context.Background())
+	if len(deps) != 5 {
+		t.Fatalf("expected 5 deps, got %d", len(deps))
+	}
+	wantOrder := []string{"moonlight", "tailscale", "gcloud", "aws", "ssh"}
+	for i, want := range wantOrder {
+		if deps[i].Name != want {
+			t.Fatalf("deps[%d].Name = %q, want %q", i, deps[i].Name, want)
+		}
+	}
+	if !deps[0].Installed || !deps[0].Broken {
+		t.Fatalf("expected moonlight at index 0 to be probed and marked broken, got %+v", deps[0])
+	}
+	if !strings.Contains(deps[0].Error, "Broken batch shim for moonlight") {
+		t.Fatalf("expected broken batch shim error for moonlight, got %q", deps[0].Error)
+	}
+	if deps[0].Required != "Streaming games (all providers)" {
+		t.Fatalf("unexpected moonlight Required field: %q", deps[0].Required)
+	}
+
+	// Verify healthy moonlight with nil context still succeeds cleanly.
+	t.Setenv(moonlightHelperModeEnv, "exit0")
+	//nolint:staticcheck // intentionally testing nil context fallback
+	deps = CheckDeps(nil)
+	if !deps[0].Installed || deps[0].Broken || deps[0].Error != "" {
+		t.Fatalf("expected healthy moonlight on exit 0, got %+v", deps[0])
 	}
 }
 
@@ -589,12 +1011,14 @@ func TestCheckDeps(t *testing.T) {
 		tailscaleBin := copySelfExecutable(t, filepath.Join(tmpDir, "tailscale"+ext))
 		gcloudBin := copySelfExecutable(t, filepath.Join(tmpDir, "gcloud"+ext))
 		awsBin := copySelfExecutable(t, filepath.Join(tmpDir, "aws"+ext))
-		moonlightPath := filepath.Join(tmpDir, "Moonlight"+ext)
+		moonlightPath := copySelfExecutable(t, filepath.Join(tmpDir, "Moonlight"+ext))
 
 		t.Setenv(moonlightHelperModeEnv, "dep-matrix")
 		findMoonlightFunc = func() string { return moonlightPath }
 		resolveToolFunc = func(name string) string {
 			switch name {
+			case "moonlight":
+				return moonlightPath
 			case "tailscale":
 				return tailscaleBin
 			case "gcloud":
@@ -661,7 +1085,10 @@ func TestBuildMoonlightArgs(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				args := buildMoonlightArgs("100.64.0.10", LaunchOptions{Resolution: tc.res})
+				args, err := BuildMoonlightArgs(LaunchOptions{Host: "100.64.0.10", Resolution: tc.res})
+				if err != nil {
+					t.Fatalf("BuildMoonlightArgs failed: %v", err)
+				}
 				for _, legacy := range []string{"--720", "--1080", "--1440", "--4k"} {
 					if slices.Contains(args, legacy) {
 						t.Errorf("unexpected legacy flag %s in %v", legacy, args)
@@ -689,17 +1116,16 @@ func TestBuildMoonlightArgs(t *testing.T) {
 			{"borderless", "borderless"},
 			{"windowed", "windowed"},
 			{"Borderless", "borderless"},
-			{"invalid", ""},
-			{"", ""},
+			{"invalid", "fullscreen"},
+			{"", "fullscreen"},
 		}
 		for _, tc := range cases {
-			args := buildMoonlightArgs("100.64.0.10", LaunchOptions{DisplayMode: tc.input})
+			args, err := BuildMoonlightArgs(LaunchOptions{Host: "100.64.0.10", DisplayMode: tc.input})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
 			idx := slices.Index(args, "--display-mode")
-			if tc.want == "" {
-				if idx != -1 {
-					t.Errorf("DisplayMode=%q: unexpected --display-mode in %v", tc.input, args)
-				}
-			} else if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
+			if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
 				t.Errorf("DisplayMode=%q: got %v, want --display-mode %s", tc.input, args, tc.want)
 			}
 		}
@@ -720,17 +1146,16 @@ func TestBuildMoonlightArgs(t *testing.T) {
 			{"h265", "HEVC"},
 			{"AV1", "AV1"},
 			{"av1", "AV1"},
-			{"vp9", ""},
-			{"", ""},
+			{"vp9", "auto"},
+			{"", "auto"},
 		}
 		for _, tc := range cases {
-			args := buildMoonlightArgs("100.64.0.10", LaunchOptions{VideoCodec: tc.input})
+			args, err := BuildMoonlightArgs(LaunchOptions{Host: "100.64.0.10", VideoCodec: tc.input})
+			if err != nil {
+				t.Fatalf("BuildMoonlightArgs failed: %v", err)
+			}
 			idx := slices.Index(args, "--video-codec")
-			if tc.want == "" {
-				if idx != -1 {
-					t.Errorf("VideoCodec=%q: unexpected --video-codec in %v", tc.input, args)
-				}
-			} else if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
+			if idx == -1 || idx+1 >= len(args) || args[idx+1] != tc.want {
 				t.Errorf("VideoCodec=%q: got %v, want --video-codec %s", tc.input, args, tc.want)
 			}
 		}
@@ -738,7 +1163,8 @@ func TestBuildMoonlightArgs(t *testing.T) {
 
 	t.Run("fps bitrate and performance overlay", func(t *testing.T) {
 		t.Parallel()
-		full := buildMoonlightArgs("100.64.0.10", LaunchOptions{
+		full, err := BuildMoonlightArgs(LaunchOptions{
+			Host:        "100.64.0.10",
 			Resolution:  "2560x1440",
 			FPS:         120,
 			BitrateKbps: 35000,
@@ -746,6 +1172,9 @@ func TestBuildMoonlightArgs(t *testing.T) {
 			VideoCodec:  "AV1",
 			PerfOverlay: true,
 		})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
 		want := []string{
 			"stream", "100.64.0.10", "Desktop",
 			"--capture-system-keys", "always",
@@ -760,8 +1189,17 @@ func TestBuildMoonlightArgs(t *testing.T) {
 			t.Fatalf("got %v, want %v", full, want)
 		}
 
-		minimal := buildMoonlightArgs("100.64.0.10", LaunchOptions{FPS: 0, BitrateKbps: -1, PerfOverlay: false})
-		wantMinimal := []string{"stream", "100.64.0.10", "Desktop", "--capture-system-keys", "always"}
+		minimal, err := BuildMoonlightArgs(LaunchOptions{Host: "100.64.0.10", FPS: 0, BitrateKbps: -1, PerfOverlay: false})
+		if err != nil {
+			t.Fatalf("BuildMoonlightArgs failed: %v", err)
+		}
+		wantMinimal := []string{
+			"stream", "100.64.0.10", "Desktop",
+			"--capture-system-keys", "always",
+			"--display-mode", "fullscreen",
+			"--video-codec", "auto",
+			"--no-performance-overlay",
+		}
 		if !slices.Equal(minimal, wantMinimal) {
 			t.Fatalf("got %v, want %v", minimal, wantMinimal)
 		}
@@ -1026,7 +1464,7 @@ func TestSummarizeDepFailureStreamRuntime(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := summarizeDepFailure(tc.tool, tc.raw, tc.err)
+			got := summarizeDepFailure(tc.tool, "", tc.raw, tc.err, nil)
 			if got != tc.want {
 				t.Fatalf("summarizeDepFailure(%q) = %q, want %q", tc.tool, got, tc.want)
 			}
@@ -1113,9 +1551,10 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 	t.Parallel()
 
 	rt := streamRuntime{
-		findMoonlight: func() string { return "/opt/moonlight/Moonlight" },
 		resolveTool: func(name string) string {
 			switch name {
+			case "moonlight":
+				return "/opt/moonlight/Moonlight"
 			case "tailscale":
 				return "/usr/bin/tailscale"
 			case "gcloud":
@@ -1130,6 +1569,8 @@ func TestStreamRuntimeCheckDepsConcurrent(t *testing.T) {
 		},
 		combinedOutput: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
 			switch bin {
+			case "/opt/moonlight/Moonlight":
+				return nil, nil
 			case "/usr/bin/tailscale":
 				return []byte("1.80.0"), nil
 			case "/usr/bin/aws":
