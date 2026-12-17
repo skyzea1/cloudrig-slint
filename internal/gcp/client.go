@@ -1171,6 +1171,37 @@ func BuildWindowsSetupCompleteCmd() string {
 	return b.String()
 }
 
+// compactWatchdogPowerShell strips blank lines, indentation, and full-line comments
+// from the embedded Layer-2 watchdog script so the gzipped reinstall.sh handoff
+// payload stays safely under the AWS EC2 16 KiB user-data limit.
+func compactWatchdogPowerShell(script string) string {
+	lines := strings.Split(script, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+// stripPowerShellCommentsAndBlankLines removes blank lines and full-line `#` comments
+// while preserving leading indentation of code lines.
+func stripPowerShellCommentsAndBlankLines(script string) string {
+	lines := strings.Split(script, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out = append(out, strings.TrimRight(line, " \t"))
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
 func gzipBase64(s string) string {
 	var buf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
@@ -1977,7 +2008,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("  $script:CurrentStep = 'cloudrig-watchdog'\n")
 	fmt.Fprintf(&b, "  Set-Content -Path (Join-Path $crDir 'watchdog.json') -Value '%s' -Encoding UTF8\n", escapePowerShellSingleQuoted(BuildWindowsWatchdogConfig(env)))
 	b.WriteString("  $watchdogScript = @'\n")
-	b.WriteString(BuildWindowsWatchdogScript())
+	b.WriteString(compactWatchdogPowerShell(BuildWindowsWatchdogScript()))
 	b.WriteString("'@\n")
 	b.WriteString("  Set-Content -Path (Join-Path $crDir 'watchdog.ps1') -Value $watchdogScript -Encoding UTF8\n")
 	b.WriteString("  schtasks /Create /TN 'CloudRigWatchdog' /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\watchdog.ps1' 2>$null | Out-Null\n")
@@ -1998,7 +2029,7 @@ func BuildWindowsBootstrapScript(env *config.Env) string {
 	b.WriteString("} finally {\n")
 	b.WriteString("  Stop-Transcript -ErrorAction SilentlyContinue\n")
 	b.WriteString("}\n")
-	return b.String()
+	return stripPowerShellCommentsAndBlankLines(b.String())
 }
 
 // CreateInstance creates a new GCP Spot (or Standard) GPU VM, automatically
