@@ -6981,8 +6981,8 @@ func TestBuildStartupScriptExpectGamesDiskAndEBSFiltering(t *testing.T) {
 		t.Skip("bash not available")
 	}
 
-	startMarker := "# 3. Mount persistent secondary games disk"
-	endMarker := "# 4. Install full desktop/graphics NVIDIA driver"
+	startMarker := "# 4. Mount persistent secondary games disk"
+	endMarker := "# 5. Install full desktop/graphics NVIDIA driver"
 	startIdx := strings.Index(script, startMarker)
 	endIdx := strings.Index(script, endMarker)
 	if startIdx < 0 || endIdx <= startIdx {

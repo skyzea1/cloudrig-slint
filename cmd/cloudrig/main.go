@@ -655,96 +655,8 @@ func containsASCIIFold(s, lowerNeedle string) bool {
 }
 
 func parseSerialBootstrapStatus(raw string) (ready bool, failed bool, lines []string) {
-	const maxLines = 40
-	var relevant []string
-	var nonEmpty []string
-	statusKnown := false
-
-	rem := raw
-	for {
-		var line string
-		if idx := strings.LastIndexByte(rem, '\n'); idx >= 0 {
-			line = rem[idx+1:]
-			rem = rem[:idx]
-		} else {
-			line = rem
-			rem = ""
-		}
-
-		t := strings.TrimSpace(line)
-		if t != "" {
-			if strings.IndexByte(t, '\r') >= 0 {
-				t = strings.ReplaceAll(t, "\r", "")
-			}
-
-			if !statusKnown && containsASCIIFold(t, "cloudrig") {
-				isFailureLine := containsASCIIFold(t, "[cloudrig] bootstrap failed") ||
-					containsASCIIFold(t, "cloudrig-failed")
-				isReadyLine := !isFailureLine && (containsASCIIFold(t, "[cloudrig] bootstrap complete") ||
-					(containsASCIIFold(t, "cloudrig-ready") &&
-						!containsASCIIFold(t, "remove-item") &&
-						!containsASCIIFold(t, "if not exist") &&
-						!containsASCIIFold(t, "not created") &&
-						!containsASCIIFold(t, "skipping")))
-				if isFailureLine {
-					failed = true
-					statusKnown = true
-				} else if isReadyLine {
-					ready = true
-					statusKnown = true
-				}
-			}
-
-			if len(relevant) < maxLines {
-				if containsASCIIFold(t, "[cloudrig]") ||
-					containsASCIIFold(t, "cloudrig-failed") ||
-					containsASCIIFold(t, "startup-script") ||
-					containsASCIIFold(t, "reinstall") ||
-					containsASCIIFold(t, "setupcomplete") ||
-					containsASCIIFold(t, "tailscale") ||
-					containsASCIIFold(t, "sunshine") ||
-					containsASCIIFold(t, "nvidia") ||
-					containsASCIIFold(t, "gcemetadatascripts") ||
-					containsASCIIFold(t, "cloud-init") ||
-					containsASCIIFold(t, "ec2launch") {
-					if relevant == nil {
-						relevant = make([]string, 0, maxLines)
-					}
-					relevant = append(relevant, t)
-				} else if len(relevant) == 0 && len(nonEmpty) < maxLines {
-					if nonEmpty == nil {
-						nonEmpty = make([]string, 0, maxLines)
-					}
-					nonEmpty = append(nonEmpty, t)
-				}
-			}
-
-			if len(relevant) == maxLines && statusKnown {
-				break
-			}
-		}
-
-		if len(rem) == 0 {
-			break
-		}
-	}
-
-	chosen := relevant
-	if len(chosen) == 0 {
-		chosen = nonEmpty
-	}
-	if len(chosen) == 0 {
-		chosen = []string{"VM is booting — waiting for first-boot startup script output on Serial Port 1..."}
-	} else {
-		slices.Reverse(chosen)
-	}
-	for i, line := range chosen {
-		chosen[i] = stream.RedactSecrets(line)
-	}
-	if failed {
-		ready = false
-	}
-	return ready, failed, chosen
+	bs := stream.ParseConsoleBootstrapStatus("", "", raw)
+	return bs.Ready, bs.Failed, bs.Lines
 }
 
 type targetFlags struct {
@@ -915,6 +827,8 @@ func renderBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, sourceLa
 	state := "INSTALLING"
 	if bs.Failed {
 		state = "FAILED"
+	} else if bs.OverallState == "degraded" {
+		state = "DEGRADED"
 	} else if bs.Ready {
 		state = "READY"
 	}
@@ -967,17 +881,11 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			return 1
 		}
 		if consoleRaw, err := deps.GetAWSConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
-			ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
 			host := st.ExternalIP
 			if host == "" {
 				host = st.InstanceID
 			}
-			bs := &stream.BootstrapStatus{
-				Host:   host,
-				Ready:  ready && !failed,
-				Failed: failed,
-				Lines:  lines,
-			}
+			bs := stream.ParseConsoleBootstrapStatus(host, "AWS Console", consoleRaw)
 			return renderBootstrapStatus(out, bs, "AWS EC2 Console")
 		}
 		host := st.ExternalIP
@@ -1017,13 +925,7 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 			out.Fail(err)
 			return 1
 		}
-		ready, failed, lines := parseSerialBootstrapStatus(serialRaw)
-		bs := &stream.BootstrapStatus{
-			Host:   st.ExternalIP,
-			Ready:  ready && !failed,
-			Failed: failed,
-			Lines:  lines,
-		}
+		bs := stream.ParseConsoleBootstrapStatus(st.ExternalIP, "GCP Serial", serialRaw)
 		return renderBootstrapStatus(out, bs, "GCP Serial Console")
 	}
 
@@ -1038,17 +940,11 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 		return 1
 	}
 	if consoleRaw, err := deps.GetAWSConsoleOutput(ctx, st.Region, st.InstanceID); err == nil {
-		ready, failed, lines := parseSerialBootstrapStatus(consoleRaw)
 		host := st.ExternalIP
 		if host == "" {
 			host = st.InstanceID
 		}
-		bs := &stream.BootstrapStatus{
-			Host:   host,
-			Ready:  ready && !failed,
-			Failed: failed,
-			Lines:  lines,
-		}
+		bs := stream.ParseConsoleBootstrapStatus(host, "AWS Console", consoleRaw)
 		return renderBootstrapStatus(out, bs, "AWS EC2 Console")
 	}
 

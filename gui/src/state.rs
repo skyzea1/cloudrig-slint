@@ -140,11 +140,39 @@ pub struct DepStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct BootstrapStage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub index: i32,
+    #[serde(default)]
+    pub total: i32,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
     #[serde(default)]
     pub failed: bool,
+    #[serde(default)]
+    pub overall_state: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stages: Vec<BootstrapStage>,
+    #[serde(default)]
+    pub failed_stage: String,
+    #[serde(default)]
+    pub failure_reason: String,
+    #[serde(default)]
+    pub recovery_hint: String,
     #[serde(
         default,
         alias = "lines",
@@ -1438,5 +1466,44 @@ mod tests {
         assert!(ready_status.ready);
         assert!(!ready_status.failed);
         assert_eq!(ready_status.last_lines, vec!["__READY__"]);
+    }
+
+    fn bootstrap_status_deserializes_legacy_and_structured_json() {
+        let legacy = r#"{"host":"100.64.0.1","ready":true,"lines":["line 1","line 2"]}"#;
+        let parsed_legacy: BootstrapStatus =
+            serde_json::from_str(legacy).expect("legacy BootstrapStatus should deserialize");
+        assert!(parsed_legacy.ready);
+        assert!(!parsed_legacy.failed);
+        assert!(parsed_legacy.stages.is_empty());
+        assert_eq!(parsed_legacy.last_lines, vec!["line 1", "line 2"]);
+
+        let structured = r#"{
+            "host": "34.1.2.3",
+            "ready": false,
+            "failed": true,
+            "overall_state": "failed",
+            "source": "GCP Serial",
+            "failed_stage": "Stage 6 of 8 failed: Sunshine Streaming Server",
+            "failure_reason": "Download failed for sunshine (HTTP 503).",
+            "recovery_hint": "Check network connectivity.",
+            "stages": [
+                {"id": "tailscale", "name": "Tailscale VPN", "index": 1, "total": 8, "state": "ok", "message": "Connected"},
+                {"id": "sunshine", "name": "Sunshine Streaming Server", "index": 6, "total": 8, "state": "failed", "message": "HTTP 503"}
+            ],
+            "lines": ["[cloudrig] Bootstrap failed"]
+        }"#;
+        let parsed: BootstrapStatus = serde_json::from_str(structured)
+            .expect("structured BootstrapStatus should deserialize");
+        assert!(!parsed.ready);
+        assert!(parsed.failed);
+        assert_eq!(parsed.overall_state, "failed");
+        assert_eq!(parsed.source, "GCP Serial");
+        assert_eq!(
+            parsed.failed_stage,
+            "Stage 6 of 8 failed: Sunshine Streaming Server"
+        );
+        assert_eq!(parsed.stages.len(), 2);
+        assert_eq!(parsed.stages[1].state, "failed");
+        assert_eq!(parsed.last_lines, vec!["[cloudrig] Bootstrap failed"]);
     }
 }

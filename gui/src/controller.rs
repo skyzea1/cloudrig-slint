@@ -13,8 +13,8 @@ use crate::state::{
 use crate::updater;
 use crate::validation;
 use crate::{
-    ActiveVmRow, AppLogic, AppState, AppWindow, DepRow, DiskRow, GpuPresetRow, LogRow, QuotaRow,
-    ResourceRow, SnapshotRow, APP_VERSION,
+    ActiveVmRow, AppLogic, AppState, AppWindow, BootstrapStageRow, DepRow, DiskRow, GpuPresetRow,
+    LogRow, QuotaRow, ResourceRow, SnapshotRow, APP_VERSION,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
@@ -3007,14 +3007,83 @@ impl AppController {
                 self.bootstrap = bs;
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
-                state.set_bootstrap_ready(self.bootstrap.ready);
-                state.set_bootstrap_failed(self.bootstrap.failed);
+
+                let overall_state = if !self.bootstrap.overall_state.trim().is_empty() {
+                    self.bootstrap.overall_state.trim().to_ascii_lowercase()
+                } else if self.bootstrap.failed {
+                    "failed".to_string()
+                } else if self.bootstrap.ready {
+                    "ready".to_string()
+                } else {
+                    "installing".to_string()
+                };
+                let is_failed = self.bootstrap.failed || overall_state == "failed";
+                let is_ready = self.bootstrap.ready && !is_failed;
+
+                state.set_bootstrap_ready(is_ready);
+                state.set_bootstrap_failed(is_failed);
+                state.set_bootstrap_overall_state(overall_state.as_str().into());
+                state.set_bootstrap_source(self.bootstrap.source.as_str().into());
+                state.set_bootstrap_failed_stage(self.bootstrap.failed_stage.as_str().into());
+                state.set_bootstrap_failure_reason(self.bootstrap.failure_reason.as_str().into());
+                state.set_bootstrap_recovery_hint(self.bootstrap.recovery_hint.as_str().into());
+
+                let stage_rows: Vec<BootstrapStageRow> = self
+                    .bootstrap
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let norm_state = match s.state.trim().to_ascii_lowercase().as_str() {
+                            "ok" | "done" => "ok",
+                            "running" => "running",
+                            "warn" | "warning" => "warn",
+                            "failed" | "error" => "failed",
+                            "skipped" => "skipped",
+                            _ => "pending",
+                        };
+                        let label = match norm_state {
+                            "ok" => "Done",
+                            "running" => "Running",
+                            "warn" => "Warn",
+                            "failed" => "Failed",
+                            "skipped" => "Skipped",
+                            _ => "Pending",
+                        };
+                        BootstrapStageRow {
+                            index: if s.index > 0 { s.index } else { (i + 1) as i32 },
+                            total: s.total,
+                            name: if !s.name.is_empty() {
+                                s.name.as_str().into()
+                            } else {
+                                s.id.as_str().into()
+                            },
+                            state: norm_state.into(),
+                            state_label: label.into(),
+                            message: s.message.as_str().into(),
+                        }
+                    })
+                    .collect();
+
+                let mut left_rows = Vec::with_capacity(stage_rows.len().div_ceil(2));
+                let mut right_rows = Vec::with_capacity(stage_rows.len() / 2);
+                for (idx, row) in stage_rows.iter().cloned().enumerate() {
+                    if idx % 2 == 0 {
+                        left_rows.push(row);
+                    } else {
+                        right_rows.push(row);
+                    }
+                }
+                state.set_bootstrap_stages(ModelRc::new(VecModel::from(stage_rows)));
+                state.set_bootstrap_stages_left(ModelRc::new(VecModel::from(left_rows)));
+                state.set_bootstrap_stages_right(ModelRc::new(VecModel::from(right_rows)));
+
                 let tail: Vec<SharedString> = self
                     .bootstrap
                     .last_lines
                     .iter()
                     .rev()
-                    .take(8)
+                    .take(40)
                     .rev()
                     .map(|s| SharedString::from(s.as_str()))
                     .collect();
@@ -3025,30 +3094,51 @@ impl AppController {
                     .find(|l| !l.trim().is_empty())
                     .map(|l| l.to_string());
                 state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
-                if self.bootstrap.failed {
+                if is_failed {
                     self.stop_bootstrap_polling(ui);
-                    let status_msg = match last_non_empty {
-                        Some(line) => format!("VM bootstrap failed: {line}"),
-                        None => "VM bootstrap failed — review bootstrap logs and stop the VM to halt GPU charges.".to_string(),
-                    };
-                    state.set_banner_ok(false);
-                    state.set_banner_text(status_msg.clone().into());
-                    self.show_toast(ui, false, status_msg.clone());
-                    logs_dirty |= self.append_ui_log("error", status_msg);
-                } else if self.bootstrap.ready {
+                } else if is_ready || overall_state == "degraded" {
                     self.stop_bootstrap_polling(ui);
-                    let status_msg = "VM bootstrap complete — ready for Start & Play!".to_string();
-                    state.set_banner_ok(true);
-                    state.set_banner_text(status_msg.clone().into());
-                    logs_dirty |= self.append_ui_log("ok", status_msg);
-                } else {
-                    let status_msg = format!(
-                        "VM bootstrap still running — loaded {count} recent console line(s)."
-                    );
-                    state.set_banner_ok(true);
-                    state.set_banner_text(status_msg.clone().into());
-                    logs_dirty |= self.append_ui_log("ui", status_msg);
                 }
+
+                let (banner_ok, log_level, status_msg) = if is_failed {
+                    let detail = if !self.bootstrap.failed_stage.is_empty() {
+                        self.bootstrap.failed_stage.clone()
+                    } else if let Some(line) = last_non_empty {
+                        format!("VM bootstrap failed: {line}")
+                    } else {
+                        "VM bootstrap failed".to_string()
+                    };
+                    let msg = if !self.bootstrap.failure_reason.is_empty() {
+                        format!("{detail} — {}", self.bootstrap.failure_reason)
+                    } else {
+                        detail
+                    };
+                    self.show_toast(ui, false, msg.clone());
+                    (false, "error", msg)
+                } else if overall_state == "degraded" {
+                    (
+                        true,
+                        "warn",
+                        "VM bootstrap complete with warnings — streaming ready.".to_string(),
+                    )
+                } else if is_ready {
+                    (
+                        true,
+                        "ok",
+                        "VM bootstrap complete — ready for Start & Play!".to_string(),
+                    )
+                } else {
+                    (
+                        true,
+                        "ui",
+                        format!(
+                            "VM bootstrap still running — loaded {count} recent console line(s)."
+                        ),
+                    )
+                };
+                state.set_banner_ok(banner_ok);
+                state.set_banner_text(status_msg.clone().into());
+                logs_dirty |= self.append_ui_log(log_level, status_msg);
             }
             BackendEvent::BootstrapError(err) => {
                 self.checking_bootstrap = false;
@@ -13491,6 +13581,91 @@ exit /b 0\r\n",
                 .get_toast_text()
                 .as_str()
                 .contains("Tailscale IP (100.64.0.10)"));
+        });
+    }
+
+    fn bootstrap_loaded_populates_stages_and_sets_banner_error_on_failure() {
+        run_on_slint_thread(|ui| {
+            use crate::state::BootstrapStage;
+            use slint::Model;
+
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            let failed_bs = BootstrapStatus {
+                ready: false,
+                failed: true,
+                overall_state: "failed".into(),
+                source: "GCP Serial".into(),
+                failed_stage: "Stage 6 of 8 failed: Sunshine Streaming Server".into(),
+                failure_reason: "Download failed for sunshine (HTTP 503). Ready marker was skipped.".into(),
+                recovery_hint: "Check network connectivity or click Check Bootstrap to retry after VM recovery.".into(),
+                stages: vec![
+                    BootstrapStage { id: "tailscale".into(), name: "Tailscale VPN".into(), index: 1, total: 8, state: "ok".into(), message: "Connected".into() },
+                    BootstrapStage { id: "desktop-audio".into(), name: "Desktop & Audio Packages".into(), index: 2, total: 8, state: "ok".into(), message: "Installed".into() },
+                    BootstrapStage { id: "gamer-user".into(), name: "Gamer User & Permissions".into(), index: 3, total: 8, state: "ok".into(), message: "Configured".into() },
+                    BootstrapStage { id: "games-disk".into(), name: "Persistent Games Disk".into(), index: 4, total: 8, state: "ok".into(), message: "Mounted".into() },
+                    BootstrapStage { id: "nvidia-display".into(), name: "NVIDIA Driver & Virtual Display".into(), index: 5, total: 8, state: "ok".into(), message: "Ready".into() },
+                    BootstrapStage { id: "sunshine".into(), name: "Sunshine Streaming Server".into(), index: 6, total: 8, state: "failed".into(), message: "HTTP 503".into() },
+                    BootstrapStage { id: "steam".into(), name: "Steam Client".into(), index: 7, total: 8, state: "skipped".into(), message: String::new() },
+                    BootstrapStage { id: "watchdog".into(), name: "Idle & Session Watchdog".into(), index: 8, total: 8, state: "skipped".into(), message: String::new() },
+                ],
+                last_lines: (1..=14).map(|i| format!("console line {i}")).collect(),
+            };
+
+            tx.send(BackendEvent::BootstrapLoaded(failed_bs)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_checking_bootstrap());
+            assert!(!state.get_bootstrap_ready());
+            assert!(state.get_bootstrap_failed());
+            assert_eq!(state.get_bootstrap_overall_state().as_str(), "failed");
+            assert_eq!(state.get_bootstrap_source().as_str(), "GCP Serial");
+            assert_eq!(
+                state.get_bootstrap_failed_stage().as_str(),
+                "Stage 6 of 8 failed: Sunshine Streaming Server"
+            );
+            assert!(state
+                .get_bootstrap_failure_reason()
+                .as_str()
+                .contains("HTTP 503"));
+            assert!(!state.get_bootstrap_recovery_hint().is_empty());
+            assert!(
+                !state.get_banner_ok(),
+                "banner_ok must be false on bootstrap failure"
+            );
+            assert_eq!(state.get_bootstrap_stages().row_count(), 8);
+            assert_eq!(state.get_bootstrap_stages_left().row_count(), 4);
+            assert_eq!(state.get_bootstrap_stages_right().row_count(), 4);
+            assert_eq!(state.get_bootstrap_lines().row_count(), 14);
+
+            // Degraded ready state keeps ready=true, failed=false, banner_ok=true
+            let degraded_bs = BootstrapStatus {
+                ready: true,
+                failed: false,
+                overall_state: "degraded".into(),
+                source: "SSH".into(),
+                stages: vec![BootstrapStage {
+                    id: "steam".into(),
+                    name: "Steam Client".into(),
+                    index: 7,
+                    total: 8,
+                    state: "warn".into(),
+                    message: "optional".into(),
+                }],
+                last_lines: vec!["[cloudrig] Bootstrap complete".into()],
+                ..Default::default()
+            };
+            tx.send(BackendEvent::BootstrapLoaded(degraded_bs)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_bootstrap_ready());
+            assert!(!state.get_bootstrap_failed());
+            assert_eq!(state.get_bootstrap_overall_state().as_str(), "degraded");
+            assert!(state.get_banner_ok());
+            assert_eq!(state.get_bootstrap_stages().row_count(), 1);
         });
     }
 }

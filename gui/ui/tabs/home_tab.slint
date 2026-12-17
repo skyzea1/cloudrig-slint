@@ -933,22 +933,49 @@ export component HomeTab inherits VerticalLayout {
                         : Theme.bg-input;
                 }
 
-                if AppState.bootstrap-failed : StatusPill {
+                if AppState.bootstrap-source != "" : Rectangle {
+                    height: 24px;
+                    vertical-stretch: 0;
+                    background: Theme.bg-card-alt;
+                    border-color: Theme.border-subtle;
+                    border-width: 1px;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: center;
+
+                        Text {
+                            text: AppState.bootstrap-source;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if AppState.bootstrap-failed || AppState.bootstrap-overall-state == "failed" : StatusPill {
                     text: "Bootstrap Failed";
                     accent: Theme.accent-red;
                     bg: Theme.accent-red-soft;
                 }
-                if !AppState.bootstrap-failed && AppState.bootstrap-ready : StatusPill {
+                if !AppState.bootstrap-failed && AppState.bootstrap-overall-state == "degraded" : StatusPill {
+                    text: "Degraded";
+                    accent: Theme.accent-amber;
+                    bg: Theme.accent-amber-soft;
+                }
+                if !AppState.bootstrap-failed && (AppState.bootstrap-overall-state == "ready" || (AppState.bootstrap-overall-state == "" && AppState.bootstrap-ready)) : StatusPill {
                     text: "Bootstrap Ready";
                     accent: Theme.accent-green;
                     bg: Theme.accent-green-soft;
                 }
-            }
-            }
-            if !AppState.bootstrap-failed && !AppState.bootstrap-ready && (AppState.bootstrap-polling || AppState.checking-bootstrap) : StatusPill {
-                text: "Bootstrapping...";
-                accent: Theme.accent-sky;
-                bg: Theme.accent-sky-soft;
+                if !AppState.bootstrap-failed && !AppState.bootstrap-ready && (AppState.bootstrap-overall-state == "installing" || AppState.bootstrap-polling || AppState.checking-bootstrap) : StatusPill {
+                    text: "Bootstrapping...";
+                    accent: Theme.accent-sky;
+                    bg: Theme.accent-sky-soft;
+                }
             }
         }
 
@@ -1026,21 +1053,182 @@ export component HomeTab inherits VerticalLayout {
             }
         }
 
-        if AppState.bootstrap-lines.length > 0 : Rectangle {
-            background: AppState.bootstrap-failed ? Theme.accent-red-soft : Theme.bg-input;
-            border-color: AppState.bootstrap-failed ? Theme.accent-red : Theme.border-subtle;
+        // Red failure callout with failed stage title, reason, and recovery hint
+        if AppState.bootstrap-failed || AppState.bootstrap-overall-state == "failed" : Rectangle {
+            background: Theme.accent-red-soft;
+            border-color: Theme.accent-red;
             border-width: 1px;
-            border-radius: Theme.radius-sm;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
 
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-                for line in AppState.bootstrap-lines : Text {
-                    text: line;
-                    color: AppState.bootstrap-failed ? #FFDAD6 : Theme.text-muted;
-                    font-size: Theme.font-xs;
-                    font-family: "Consolas";
-                    wrap: word-wrap;
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: 10px;
+                alignment: start;
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    border-width: 1.5px;
+                    border-color: Theme.accent-red;
+                    background: transparent;
+                    vertical-stretch: 0;
+
+                    Text {
+                        text: "!";
+                        color: Theme.accent-red;
+                        font-size: 12px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: AppState.bootstrap-failed-stage != "" ? AppState.bootstrap-failed-stage : "VM bootstrap failed";
+                        color: Theme.accent-red;
+                        font-size: Theme.font-body;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+
+                    if AppState.bootstrap-failure-reason != "" : Text {
+                        text: AppState.bootstrap-failure-reason;
+                        color: #FFDAD6;
+                        font-size: Theme.font-sm;
+                        wrap: word-wrap;
+                    }
+
+                    if AppState.bootstrap-recovery-hint != "" : Text {
+                        text: AppState.bootstrap-recovery-hint;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // 2-Column Stage Checklist inside Recessed Dark Panel
+        if AppState.bootstrap-stages.length > 0 : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-md;
+            vertical-stretch: 0;
+
+            accessible-role: list;
+            accessible-label: "VM Bootstrap Stages";
+            accessible-item-count: AppState.bootstrap-stages.length;
+
+            HorizontalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    for stage in AppState.bootstrap-stages-left : BootstrapStageItem {
+                        stage: stage;
+                    }
+                }
+
+                if AppState.bootstrap-stages-right.length > 0 : VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    for stage in AppState.bootstrap-stages-right : BootstrapStageItem {
+                        stage: stage;
+                    }
+                }
+            }
+        }
+
+        // Collapsible Raw Console Output Disclosure Bar
+        if AppState.bootstrap-lines.length > 0 : VerticalLayout {
+            spacing: Theme.space-sm;
+
+            console-toggle := Rectangle {
+                height: 34px;
+                vertical-stretch: 0;
+                background: console-ta.has-hover ? Theme.bg-hover : Theme.bg-card-alt;
+                border-color: console-fs.has-focus ? Theme.focus-ring : Theme.border-subtle;
+                border-width: console-fs.has-focus ? 2px : 1px;
+                border-radius: Theme.radius-sm;
+
+                accessible-role: button;
+                accessible-label: AppState.bootstrap-console-expanded
+                    ? "Hide Raw Console Output (\{AppState.bootstrap-lines.length} lines)"
+                    : "Show Raw Console Output (\{AppState.bootstrap-lines.length} lines)";
+                accessible-action-default => {
+                    AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                }
+
+                console-fs := FocusScope {
+                    x: 0px;
+                    width: 0px;
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == Key.Space) {
+                            AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: space-between;
+
+                    Text {
+                        text: AppState.bootstrap-console-expanded
+                            ? "Hide Raw Console Output (\{AppState.bootstrap-lines.length} lines)"
+                            : "Show Raw Console Output (\{AppState.bootstrap-lines.length} lines)";
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: AppState.bootstrap-console-expanded ? "▴" : "▾";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                    }
+                }
+
+                console-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        console-fs.focus();
+                        AppState.bootstrap-console-expanded = !AppState.bootstrap-console-expanded;
+                    }
+                }
+            }
+
+            if AppState.bootstrap-console-expanded : Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    for line in AppState.bootstrap-lines : Text {
+                        text: line;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-family: "Consolas";
+                        wrap: word-wrap;
+                    }
                 }
             }
         }

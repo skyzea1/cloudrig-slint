@@ -72,6 +72,15 @@ export struct ResourceRow {
     can-delete: bool,
 }
 
+export struct BootstrapStageRow {
+    index: int,
+    total: int,
+    name: string,
+    state: string,       // "ok" | "running" | "warn" | "failed" | "pending" | "skipped"
+    state-label: string, // "Done" | "Running" | "Warn" | "Failed" | "Pending" | "Skipped"
+    message: string,
+}
+
 export global AppState {
     // App meta & navigation
     in-out property <string> app-version: "v0.5.6";
@@ -228,6 +237,15 @@ export global AppState {
     in-out property <bool> bootstrap-ready: false;
     in-out property <bool> bootstrap-failed: false;
     in-out property <bool> bootstrap-polling: false;
+    in-out property <string> bootstrap-overall-state: ""; // "" | "ready" | "installing" | "degraded" | "failed"
+    in-out property <string> bootstrap-source: "";        // "" | "SSH" | "GCP Serial" | "AWS Console"
+    in-out property <[BootstrapStageRow]> bootstrap-stages: [];
+    in-out property <[BootstrapStageRow]> bootstrap-stages-left: [];
+    in-out property <[BootstrapStageRow]> bootstrap-stages-right: [];
+    in-out property <string> bootstrap-failed-stage: "";
+    in-out property <string> bootstrap-failure-reason: "";
+    in-out property <string> bootstrap-recovery-hint: "";
+    in-out property <bool> bootstrap-console-expanded: false;
     in-out property <[string]> bootstrap-lines: [];
     in-out property <[LogRow]> all-logs: [];
     in-out property <int> log-filter-index: 0; // 0=All, 1=Warn/Error, 2=UI, 3=Backend
