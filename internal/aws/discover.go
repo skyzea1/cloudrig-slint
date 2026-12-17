@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -449,6 +450,7 @@ func fetchSpotPrices(ctx context.Context, region string, offered []string) map[s
 const awsOnDemandCacheTTL = 6 * time.Hour
 
 var awsPricingCacheDir = os.TempDir
+var awsSpotUserCacheDir = os.UserCacheDir
 
 type awsSpotCacheEntry struct {
 	UpdatedAt time.Time          `json:"updated_at"`
@@ -465,12 +467,63 @@ func sanitizeCacheRegion(region string) string {
 	}, strings.ToLower(strings.TrimSpace(region)))
 }
 
-func awsSpotCachePath(region string) string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("cloudrig-aws-spot-%s.json", sanitizeCacheRegion(region)))
+func awsSpotCacheDir() (string, error) {
+	base, err := awsSpotUserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return "", errors.New("empty user cache directory")
+	}
+	return filepath.Join(base, "cloudrig"), nil
+}
+
+func awsSpotCachePath(region string) (string, error) {
+	dir, err := awsSpotCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fmt.Sprintf("cloudrig-aws-spot-%s.json", sanitizeCacheRegion(region))), nil
+}
+
+func ensureAWSSpotCacheDir(cacheDir string) error {
+	if info, err := os.Lstat(cacheDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("cache directory %q is not a regular directory", cacheDir)
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(cacheDir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("cache directory %q is not a regular directory", cacheDir)
+	}
+	return nil
 }
 
 func loadAWSSpotCache(region string) (map[string]float64, bool) {
-	raw, err := os.ReadFile(awsSpotCachePath(region))
+	cachePath, err := awsSpotCachePath(region)
+	if err != nil {
+		return nil, false
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(cachePath))
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return nil, false
+	}
+	info, err := os.Lstat(cachePath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	raw, err := os.ReadFile(cachePath)
 	if err != nil {
 		return nil, false
 	}
@@ -488,6 +541,21 @@ func saveAWSSpotCache(region string, spot map[string]float64) {
 	if len(spot) == 0 {
 		return
 	}
+	cachePath, err := awsSpotCachePath(region)
+	if err != nil {
+		return
+	}
+	cacheDir := filepath.Dir(cachePath)
+	if err := ensureAWSSpotCacheDir(cacheDir); err != nil {
+		return
+	}
+	if info, err := os.Lstat(cachePath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
 	merged := map[string]float64{}
 	if existing, ok := loadAWSSpotCache(region); ok {
 		for k, v := range existing {
@@ -499,13 +567,39 @@ func saveAWSSpotCache(region string, spot map[string]float64) {
 			merged[k] = math.Round(v*100) / 100
 		}
 	}
+	if len(merged) == 0 {
+		return
+	}
 	entry := awsSpotCacheEntry{
 		UpdatedAt: time.Now().UTC(),
 		Region:    region,
 		Spot:      merged,
 	}
-	if b, err := json.Marshal(entry); err == nil {
-		_ = os.WriteFile(awsSpotCachePath(region), b, 0o600)
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(cacheDir, "cloudrig-aws-spot-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
 	}
 }
 

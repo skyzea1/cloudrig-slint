@@ -699,12 +699,16 @@ func withMockAWS(t *testing.T, fn func(ctx context.Context, region string, args 
 	t.Helper()
 	prev := runAWSFunc
 	prevCacheDir := awsPricingCacheDir
+	prevSpotCacheDir := awsSpotUserCacheDir
 	cacheDir := t.TempDir()
+	spotCacheRoot := t.TempDir()
 	runAWSFunc = fn
 	awsPricingCacheDir = func() string { return cacheDir }
+	awsSpotUserCacheDir = func() (string, error) { return spotCacheRoot, nil }
 	t.Cleanup(func() {
 		runAWSFunc = prev
 		awsPricingCacheDir = prevCacheDir
+		awsSpotUserCacheDir = prevSpotCacheDir
 	})
 }
 
@@ -2034,10 +2038,6 @@ func TestGetStatusOffline(t *testing.T) {
 	}
 
 	t.Run("running spot instance", func(t *testing.T) {
-		_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
-		t.Cleanup(func() {
-			_ = os.Remove(awsSpotCachePath("ap-southeast-1"))
-		})
 		stubExecAWS(t, func(_ context.Context, region string, args ...string) ([]byte, error) {
 			if region != "ap-southeast-1" {
 				t.Fatalf("unexpected region %q", region)
