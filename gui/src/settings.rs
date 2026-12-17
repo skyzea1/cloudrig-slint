@@ -405,7 +405,8 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(37);
+    let mut entries = Vec::with_capacity(38);
+    entries.push(("CLOUD_PROVIDER".into(), s.provider.as_str().into()));
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -750,6 +751,7 @@ mod tests {
         assert_eq!(
             entries,
             vec![
+                ("CLOUD_PROVIDER".into(), "aws".into()),
                 ("GCP_CREDENTIALS_FILE".into(), "key.json".into()),
                 ("GCP_PROJECT".into(), "proj".into()),
                 ("GCP_INSTANCE_NAME".into(), "gcp-box".into()),
@@ -793,6 +795,7 @@ mod tests {
         all.provider = Provider::Gcp;
         all.gcp_gpu_count = " 2 ".into();
         let gcp_entries = serialize_all_settings(&all);
+        assert!(gcp_entries.contains(&("CLOUD_PROVIDER".into(), "gcp".into())));
         assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
         assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
     }

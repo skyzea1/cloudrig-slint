@@ -2131,7 +2131,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "100.64.0.9" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "100.64.0.9" {
 			t.Fatalf("got %q, want 100.64.0.9", got)
 		}
 	})
@@ -2152,7 +2152,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "54.10.20.30" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "54.10.20.30" {
 			t.Fatalf("got %q, want 54.10.20.30", got)
 		}
 	})
@@ -2166,7 +2166,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return nil, errors.New("aws error")
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "" {
 			t.Fatalf("got %q, want empty", got)
 		}
 	})
@@ -2185,7 +2185,7 @@ func TestResolveActiveHost(t *testing.T) {
 				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.12.34.56"}, nil
 			},
 		}
-		if got := resolveActiveHost(context.Background(), env, deps); got != "34.12.34.56" {
+		if got := resolveActiveHost(context.Background(), env, "", deps); got != "34.12.34.56" {
 			t.Fatalf("got %q, want 34.12.34.56", got)
 		}
 		if gotName != "my-rig" {
@@ -2812,4 +2812,281 @@ func TestGCPCommandsAndLogsNormalizeZoneAnyBeforeAPI(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseProviderFlag(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		envProvider  string
+		args         []string
+		wantProvider string
+		wantExplicit bool
+		wantRest     []string
+		wantErr      string
+	}{
+		{
+			name:         "defaults to gcp when env empty and no flag",
+			envProvider:  "",
+			args:         []string{"1234"},
+			wantProvider: "gcp",
+			wantExplicit: false,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "falls back to aws from env",
+			envProvider:  "AWS",
+			args:         []string{"1234"},
+			wantProvider: "aws",
+			wantExplicit: false,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "explicit --provider aws overrides gcp env",
+			envProvider:  "gcp",
+			args:         []string{"--provider", "aws", "1234"},
+			wantProvider: "aws",
+			wantExplicit: true,
+			wantRest:     []string{"1234"},
+		},
+		{
+			name:         "explicit --provider=gcp overrides aws env",
+			envProvider:  "aws",
+			args:         []string{"--provider=GCP", "--name", "rig-1"},
+			wantProvider: "gcp",
+			wantExplicit: true,
+			wantRest:     []string{"--name", "rig-1"},
+		},
+		{
+			name:         "short -p flag works",
+			envProvider:  "gcp",
+			args:         []string{"-p", "aws"},
+			wantProvider: "aws",
+			wantExplicit: true,
+			wantRest:     []string{},
+		},
+		{
+			name:        "invalid provider returns clear error naming gcp and aws",
+			envProvider: "gcp",
+			args:        []string{"--provider", "azure", "1234"},
+			wantErr:     "expected gcp or aws",
+		},
+		{
+			name:        "missing value returns error naming gcp and aws",
+			envProvider: "gcp",
+			args:        []string{"--provider"},
+			wantErr:     "expected gcp or aws",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": tc.envProvider}}
+			gotProvider, gotExplicit, gotRest, err := parseProviderFlag(env, tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseProviderFlag(%v) err = %v, want substring %q", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseProviderFlag(%v) unexpected error: %v", tc.args, err)
+			}
+			if gotProvider != tc.wantProvider || gotExplicit != tc.wantExplicit || !slices.Equal(gotRest, tc.wantRest) {
+				t.Fatalf("parseProviderFlag(%v) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.args, gotProvider, gotExplicit, gotRest, tc.wantProvider, tc.wantExplicit, tc.wantRest)
+			}
+		})
+	}
+}
+
+func newProviderTestOut() (*output.Out, *bytes.Buffer, *bytes.Buffer) {
+	var stdout, stderr bytes.Buffer
+	return &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}, &stdout, &stderr
+}
+
+func TestHandleLogsProviderRoutingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit --provider aws routes fallback to AWS even when env is gcp", func(t *testing.T) {
+		t.Parallel()
+		awsCalled := false
+		gcpCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				awsCalled = true
+				return &aws.InstanceStatus{Exists: true, Region: "ap-southeast-1", InstanceID: "i-aws123", ExternalIP: "54.1.2.3"}, nil
+			},
+			GetAWSConsoleOutput: func(context.Context, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				gcpCalled = true
+				return nil, fmt.Errorf("gcp should not be called")
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, []string{"--provider", "aws"}, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(--provider aws) rc = %d, want 0", rc)
+		}
+		if !awsCalled || gcpCalled {
+			t.Fatalf("expected AWS fallback only (awsCalled=%v, gcpCalled=%v)", awsCalled, gcpCalled)
+		}
+	})
+
+	t.Run("default env fallback routes to aws when CLOUD_PROVIDER=aws", func(t *testing.T) {
+		t.Parallel()
+		awsCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				awsCalled = true
+				return &aws.InstanceStatus{Exists: true, Region: "ap-southeast-1", InstanceID: "i-aws999", ExternalIP: "54.9.9.9"}, nil
+			},
+			GetAWSConsoleOutput: func(context.Context, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				t.Fatalf("gcp should not be called when CLOUD_PROVIDER=aws")
+				return nil, nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "aws"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, nil, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(nil) with CLOUD_PROVIDER=aws rc = %d, want 0", rc)
+		}
+		if !awsCalled {
+			t.Fatalf("expected AWS fallback to be called")
+		}
+	})
+
+	t.Run("default env fallback routes to gcp when CLOUD_PROVIDER=gcp", func(t *testing.T) {
+		t.Parallel()
+		gcpCalled := false
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				gcpCalled = true
+				return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.1.2.3"}, nil
+			},
+			GetGCPSerialPortOutput: func(context.Context, *config.Env, string, string) (string, error) {
+				return "[CloudRig] Bootstrap complete!\n", nil
+			},
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				t.Fatalf("aws should not be called when CLOUD_PROVIDER=gcp")
+				return nil, nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp", "GCP_INSTANCE_NAME": "cloudrig-box"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, nil, out, deps); rc != 0 {
+			t.Fatalf("handleLogs(nil) with CLOUD_PROVIDER=gcp rc = %d, want 0", rc)
+		}
+		if !gcpCalled {
+			t.Fatalf("expected GCP fallback to be called")
+		}
+	})
+
+	t.Run("invalid --provider exits with status 1 and names gcp and aws", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, stderr := newProviderTestOut()
+		if rc := handleLogs(context.Background(), env, []string{"--provider", "invalid"}, out, cliDeps{}); rc != 1 {
+			t.Fatalf("handleLogs(--provider invalid) rc = %d, want 1", rc)
+		}
+		if !strings.Contains(stderr.String(), "gcp") || !strings.Contains(stderr.String(), "aws") {
+			t.Fatalf("expected error naming gcp and aws, got: %s", stderr.String())
+		}
+	})
+}
+
+func TestHandlePairProviderRoutingAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pair --provider aws <PIN> resolves AWS host even when env is gcp", func(t *testing.T) {
+		t.Parallel()
+		var pairedHost, pairedPIN string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(context.Context, string) string { return "" },
+			GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+				return &aws.InstanceStatus{Exists: true, ExternalIP: "54.20.30.40"}, nil
+			},
+			GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+				t.Fatalf("gcp should not be called when --provider aws is passed")
+				return nil, nil
+			},
+			PairSunshine: func(_ context.Context, host, _, _, pin string) error {
+				pairedHost = host
+				pairedPIN = pin
+				return nil
+			},
+		}
+
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, _ := newProviderTestOut()
+		if rc := handlePair(context.Background(), env, []string{"--provider", "aws", "4321"}, out, deps); rc != 0 {
+			t.Fatalf("handlePair(--provider aws 4321) rc = %d, want 0", rc)
+		}
+		if pairedHost != "54.20.30.40" || pairedPIN != "4321" {
+			t.Fatalf("paired (%q, %q), want (54.20.30.40, 4321)", pairedHost, pairedPIN)
+		}
+	})
+
+	t.Run("pair without --provider falls back to env CLOUD_PROVIDER", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			envProvider string
+			wantHost    string
+		}{
+			{envProvider: "aws", wantHost: "54.50.60.70"},
+			{envProvider: "gcp", wantHost: "34.50.60.70"},
+		} {
+			t.Run(tc.envProvider, func(t *testing.T) {
+				t.Parallel()
+				var pairedHost, pairedPIN string
+				deps := cliDeps{
+					ResolveTailscaleIP: func(context.Context, string) string { return "" },
+					GetAWSStatus: func(context.Context, *config.Env) (*aws.InstanceStatus, error) {
+						return &aws.InstanceStatus{Exists: true, ExternalIP: "54.50.60.70"}, nil
+					},
+					GetGCPStatus: func(context.Context, *config.Env, string, string) (*gcp.InstanceStatus, error) {
+						return &gcp.InstanceStatus{Exists: true, ExternalIP: "34.50.60.70"}, nil
+					},
+					PairSunshine: func(_ context.Context, host, _, _, pin string) error {
+						pairedHost = host
+						pairedPIN = pin
+						return nil
+					},
+				}
+
+				env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": tc.envProvider}}
+				out, _, _ := newProviderTestOut()
+				if rc := handlePair(context.Background(), env, []string{"9876"}, out, deps); rc != 0 {
+					t.Fatalf("handlePair(9876) rc = %d, want 0", rc)
+				}
+				if pairedHost != tc.wantHost || pairedPIN != "9876" {
+					t.Fatalf("paired (%q, %q), want (%q, 9876)", pairedHost, pairedPIN, tc.wantHost)
+				}
+			})
+		}
+	})
+
+	t.Run("pair with invalid --provider exits with status 1 and names gcp and aws", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"CLOUD_PROVIDER": "gcp"}}
+		out, _, stderr := newProviderTestOut()
+		if rc := handlePair(context.Background(), env, []string{"--provider", "bogus", "1234"}, out, cliDeps{}); rc != 1 {
+			t.Fatalf("handlePair(--provider bogus 1234) rc = %d, want 1", rc)
+		}
+		if !strings.Contains(stderr.String(), "gcp") || !strings.Contains(stderr.String(), "aws") {
+			t.Fatalf("expected error naming gcp and aws, got: %s", stderr.String())
+		}
+	})
 }
