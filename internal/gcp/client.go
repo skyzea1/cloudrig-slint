@@ -21,6 +21,7 @@ import (
 	cloudrig "github.com/skyzea1/cloudrig-slint"
 	"github.com/skyzea1/cloudrig-slint/internal/cloudutil"
 	"github.com/skyzea1/cloudrig-slint/internal/config"
+	"github.com/skyzea1/cloudrig-slint/internal/stream"
 )
 
 const (
@@ -1084,6 +1085,10 @@ func expectGamesDisk(env *config.Env) bool {
 
 // BuildStartupScript renders the embedded Ubuntu bootstrap script with env vars.
 func BuildStartupScript(env *config.Env) (string, error) {
+	return buildStartupScript(env, stream.DetectPrimaryDisplay)
+}
+
+func buildStartupScript(env *config.Env, detect func() (stream.DisplayMode, error)) (string, error) {
 	if err := env.EnsureProvisioningCredentials(false); err != nil {
 		return "", err
 	}
@@ -1092,8 +1097,35 @@ func BuildStartupScript(env *config.Env) (string, error) {
 		return "", fmt.Errorf("read embedded bootstrap.sh: %w", err)
 	}
 	raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
-	fallbackRes := config.SanitizeResolution(env.Get("GAME_RES"), "1920x1080")
-	fallbackFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 60)
+	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
+	rawFPS := strings.TrimSpace(env.Get("GAME_FPS"))
+	autoRes := strings.EqualFold(rawRes, "auto")
+	autoFPS := strings.EqualFold(rawFPS, "auto")
+	var mode stream.DisplayMode
+	detected := false
+	if (autoRes || autoFPS) && detect != nil {
+		var detErr error
+		mode, detErr = detect()
+		detected = detErr == nil
+	}
+	fallbackRes := "1920x1080"
+	if autoRes {
+		if detected {
+			if w, h, ok := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); ok {
+				fallbackRes = fmt.Sprintf("%dx%d", w, h)
+			}
+		}
+	} else {
+		fallbackRes = config.SanitizeResolution(rawRes, "1920x1080")
+	}
+	fallbackFPS := 60
+	if autoFPS {
+		if detected && mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
+			fallbackFPS = mode.RefreshHz
+		}
+	} else {
+		fallbackFPS = config.SanitizeFPS(rawFPS, 60)
+	}
 	expectGames := "0"
 	if expectGamesDisk(env) {
 		expectGames = "1"
@@ -1514,50 +1546,62 @@ type vddResolution struct {
 // buildVDDSettingsPayload returns sanitized vdd_settings.xml and legacy option.txt
 // contents seeded with standard 16:9, 16:10, and 21:9 resolutions up to 240 Hz
 // plus any validated custom GAME_RES / GAME_FPS configured by the user.
-func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
-	resolutions := []vddResolution{
-		// 16:9
-		{1280, 720},
-		{1920, 1080},
-		{2560, 1440},
-		{3840, 2160},
-		// 16:10
-		{1280, 800},
-		{1440, 900},
-		{1680, 1050},
-		{1920, 1200},
-		{2560, 1600},
-		// 21:9 ultrawide
-		{2560, 1080},
-		{3440, 1440},
-		{3840, 1600},
-		{5120, 2160},
+func buildVDDSettingsPayload(env *config.Env, detect ...func() (stream.DisplayMode, error)) (xmlContent, optionTxt string) {
+	detectFn := stream.DetectPrimaryDisplay
+	if len(detect) > 0 && detect[0] != nil {
+		detectFn = detect[0]
 	}
-	if w, h, ok := config.ParseResolution(strings.TrimSpace(env.Get("GAME_RES"))); ok {
-		exists := false
+	resolutions := []vddResolution{
+		{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}, {5120, 2880},
+		{1280, 800}, {1440, 900}, {1680, 1050}, {1920, 1200}, {2560, 1600}, {2880, 1800}, {3024, 1964}, {3840, 2400},
+		{2560, 1080}, {3440, 1440}, {3840, 1600}, {5120, 1440}, {5120, 2160},
+	}
+	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
+	rawFPS := strings.TrimSpace(env.Get("GAME_FPS"))
+	autoRes := strings.EqualFold(rawRes, "auto")
+	autoFPS := strings.EqualFold(rawFPS, "auto")
+	var mode stream.DisplayMode
+	detected := false
+	if (autoRes || autoFPS) && detectFn != nil {
+		var detErr error
+		mode, detErr = detectFn()
+		detected = detErr == nil
+	}
+	addResolution := func(w, h int) {
 		for _, r := range resolutions {
 			if r.Width == w && r.Height == h {
-				exists = true
-				break
+				return
 			}
 		}
-		if !exists {
-			resolutions = append(resolutions, vddResolution{w, h})
-		}
+		resolutions = append(resolutions, vddResolution{w, h})
 	}
-
-	rates := []int{60, 90, 120, 144, 165, 240}
-	if customFPS := config.SanitizeFPS(env.Get("GAME_FPS"), 0); customFPS > 0 {
-		exists := false
-		for _, r := range rates {
-			if r == customFPS {
-				exists = true
-				break
+	if autoRes {
+		if detected {
+			if w, h, ok := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); ok {
+				addResolution(w, h)
 			}
 		}
-		if !exists {
-			rates = append(rates, customFPS)
+	} else if w, h, ok := config.ParseResolution(rawRes); ok {
+		addResolution(w, h)
+	}
+	rates := []int{60, 90, 120, 144, 165, 240}
+	addRate := func(hz int) {
+		if hz < config.MinGameFPS || hz > config.MaxGameFPS {
+			return
 		}
+		for _, r := range rates {
+			if r == hz {
+				return
+			}
+		}
+		rates = append(rates, hz)
+	}
+	if autoFPS {
+		if detected {
+			addRate(mode.RefreshHz)
+		}
+	} else if customFPS := config.SanitizeFPS(rawFPS, 0); customFPS > 0 {
+		addRate(customFPS)
 	}
 
 	var xb strings.Builder

@@ -350,7 +350,7 @@ KMS_EOF
     XORG_BUS="PCI:$((16#$BUS_HEX)):$((16#$DEV_HEX)):$FUNC_DEC"
   fi
 
-  # Virtual DFP-0 with high-ceiling framebuffer and 30-240 Hz range for cvt+xrandr switching
+  # Virtual DFP-0 with high-ceiling framebuffer and 24-240 Hz range for cvt+xrandr switching
   XORG_MODES='"1920x1080"'
   if [ "$FALLBACK_RES" != "1920x1080" ]; then
     XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
@@ -365,7 +365,7 @@ EndSection
 Section "Monitor"
     Identifier     "Monitor0"
     HorizSync       28.0 - 550.0
-    VertRefresh     30.0 - 240.0
+    VertRefresh     24.0 - 240.0
     Option         "DPMS" "false"
 EndSection
 

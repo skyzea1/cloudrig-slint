@@ -2,6 +2,7 @@
 
 mod backend;
 mod controller;
+mod display;
 mod redact;
 mod regions;
 mod settings;
