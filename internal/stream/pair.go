@@ -232,7 +232,7 @@ func pairSunshine(ctx context.Context, host, port, user, pass, pin string) error
 	}
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return fmt.Errorf("target host IP is empty — ensure the VM is running and Tailscale is connected")
+		return fmt.Errorf("target host IP is empty — ensure your cloud VM or Own PC is online and reachable via Tailscale or LAN")
 	}
 	cleanHost, ok := parsePrivateOrTailscaleHost(host)
 	if !ok {

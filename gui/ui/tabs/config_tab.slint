@@ -347,14 +347,29 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.own-host;
                     edited => { AppState.own-dirty = true; }
                 }
-                LabeledLineEdit {
-                    label: "Wake-on-LAN MAC";
-                    hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
-                    text <=> AppState.own-mac;
-                    edited => { AppState.own-dirty = true; }
+                VerticalLayout {
+                    spacing: 4px;
+
+                    LabeledLineEdit {
+                        label: "Wake-on-LAN MAC";
+                        hint: "Optional Ethernet MAC address to wake a sleeping PC on the same local network (e.g. AA:BB:CC:DD:EE:FF).";
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                        text <=> AppState.own-mac;
+                        edited => {
+                            AppState.own-dirty = true;
+                            AppLogic.validate-own-mac();
+                        }
+                    }
+
+                    if AppState.own-mac-error != "" : Text {
+                        text: AppState.own-mac-error;
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }

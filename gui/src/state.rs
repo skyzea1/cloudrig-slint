@@ -101,6 +101,29 @@ pub struct BoxStatus {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct OwnStatus {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub resolved_ip: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub sunshine_ready: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub mac_configured: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct DepStatus {
     #[serde(default)]
     pub name: String,
@@ -515,6 +538,8 @@ pub enum BackendEvent {
         generation: u64,
         error: String,
     },
+    OwnStatusLoaded(OwnStatus),
+    OwnStatusError(String),
     StageEvent {
         action_id: u64,
         id: String,
@@ -590,6 +615,31 @@ pub enum BackendEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_status_deserializes_live_fields() {
+        let json = r#"{
+            "provider": "own",
+            "host": "gaming-pc.ts.net",
+            "resolved_ip": "100.88.12.34",
+            "via": "tailscale",
+            "transport": "Tailscale",
+            "reachable": true,
+            "sunshine_ready": true,
+            "status": "ONLINE",
+            "mac": "AA:BB:CC:DD:EE:FF",
+            "mac_configured": true,
+            "port": 47989
+        }"#;
+        let st: OwnStatus = serde_json::from_str(json).expect("valid OwnStatus JSON");
+        assert_eq!(st.host, "gaming-pc.ts.net");
+        assert_eq!(st.resolved_ip, "100.88.12.34");
+        assert_eq!(st.transport, "Tailscale");
+        assert!(st.reachable);
+        assert!(st.sunshine_ready);
+        assert_eq!(st.status, "ONLINE");
+        assert!(st.mac_configured);
+    }
 
     #[test]
     fn aws_preset_deserializes_ondemand_and_spot_rates() {

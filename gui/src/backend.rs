@@ -2009,6 +2009,7 @@ enum JsonFetchErrorPolicy {
         provider: Provider,
         generation: u64,
     },
+    OwnStatus,
     GcpDiscover {
         generation: u64,
     },
@@ -2060,6 +2061,9 @@ impl JsonFetchErrorPolicy {
                 generation,
                 error: failure.format_typed("Could not parse status JSON"),
             }),
+            Self::OwnStatus => Some(BackendEvent::OwnStatusError(
+                failure.format_typed("Could not parse Own PC status JSON"),
+            )),
             Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
                 generation,
                 error: failure.format_typed("Could not parse GCP discovery JSON"),
@@ -2149,6 +2153,16 @@ pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u6
             provider,
             generation,
         },
+    );
+}
+
+pub fn fetch_own_status(tx: Sender<BackendEvent>) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["own", "status", "--json"],
+        BackendEvent::OwnStatusLoaded,
+        JsonFetchErrorPolicy::OwnStatus,
     );
 }
 

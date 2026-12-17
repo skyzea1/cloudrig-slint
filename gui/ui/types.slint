@@ -179,6 +179,13 @@ export global AppState {
     // Home — Own PC & Pairing / Bootstrap
     in-out property <string> own-host: "";
     in-out property <string> own-mac: "";
+    in-out property <string> own-mac-error: "";
+    in-out property <string> own-status: ""; // "" | "ONLINE" | "OFFLINE" | "WAKING" | "CHECKING"
+    in-out property <string> own-resolved-ip: "";
+    in-out property <string> own-transport: ""; // "LAN" | "Tailscale" | ""
+    in-out property <bool> own-reachable: false;
+    in-out property <bool> own-checking: false;
+    in-out property <string> own-pair-pin: "";
     in-out property <string> pair-pin: "";
     in-out property <bool> checking-bootstrap: false;
     in-out property <bool> bootstrap-ready: false;
@@ -351,6 +358,10 @@ export global AppLogic {
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
     callback play-own-pc();
+    callback wake-own-pc();
+    callback check-own-status();
+    callback pair-own-pc(string);
+    callback validate-own-mac();
     callback pair-sunshine(string);
     callback check-bootstrap();
     callback bake-gcp-image();
