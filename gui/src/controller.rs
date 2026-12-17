@@ -8,8 +8,8 @@ use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus,
     ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport,
-    OwnStatus, Provider, QuotaReport, SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind,
-    UpdateInfo,
+    OwnStatus, Provider, QuotaItem, QuotaReport, SnapshotInfo, UpdateCapability, UpdateError,
+    UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -3320,6 +3320,9 @@ impl AppController {
                 };
                 state.set_banner_ok(banner_ok);
                 state.set_banner_text(status_msg.clone().into());
+                if is_failed {
+                    self.show_toast(ui, false, status_msg.clone());
+                }
                 self.push_ui_log_deferred(ui, log_level, status_msg);
             }
             BackendEvent::BootstrapError(err) => {
@@ -8084,27 +8087,7 @@ impl AppController {
             .collect();
         state.set_quota_warnings(ModelRc::new(VecModel::from(warnings)));
 
-        let rows: Vec<QuotaRow> = rep
-            .quotas
-            .iter()
-            .map(|q| {
-                let label = if !q.name.is_empty() {
-                    q.name.clone()
-                } else if !q.metric.is_empty() {
-                    q.metric.clone()
-                } else {
-                    q.code.clone()
-                };
-                QuotaRow {
-                    label: label.into(),
-                    scope: q.scope.clone().into(),
-                    limit_text: format!("{:.0} {}", q.limit, q.unit).trim().into(),
-                    usage_text: format!("{:.0}", q.usage).into(),
-                    ok: q.ok,
-                    note: q.note.clone().into(),
-                }
-            })
-            .collect();
+        let rows: Vec<QuotaRow> = rep.quotas.iter().map(map_quota_row).collect();
         state.set_quota_rows(ModelRc::new(VecModel::from(rows)));
     }
 
@@ -9097,6 +9080,29 @@ impl AppController {
 
     fn sync_log_models(&mut self, ui: &AppWindow) {
         self.rebuild_all_logs_model(ui);
+    }
+}
+
+fn map_quota_row(q: &QuotaItem) -> QuotaRow {
+    let label = if !q.name.is_empty() {
+        q.name.clone()
+    } else if !q.metric.is_empty() {
+        q.metric.clone()
+    } else {
+        q.code.clone()
+    };
+    let scope = if !q.scope.is_empty() {
+        q.scope.clone()
+    } else {
+        q.code.clone()
+    };
+    QuotaRow {
+        label: label.into(),
+        scope: scope.into(),
+        limit_text: format!("{:.0} {}", q.limit, q.unit).trim().into(),
+        usage_text: format!("{:.0}", q.usage).into(),
+        ok: q.ok,
+        note: q.note.clone().into(),
     }
 }
 
@@ -16800,6 +16806,112 @@ exit /b 0\r\n",
                 "aws_dirty must stay true when ConfigTab AWS_INSTANCE_NAME edit is unsaved"
             );
         });
+    }
+
+    #[test]
+    fn bootstrap_loaded_failed_sets_error_banner_toast_and_warn_log() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            let raw = include_str!("../../testdata/fixtures/bootstrap_status_failed.json");
+            let bs: BootstrapStatus =
+                serde_json::from_str(raw).expect("bootstrap_status_failed.json should deserialize");
+
+            state.set_checking_bootstrap(true);
+            state.set_bootstrap_ready(true);
+            tx.send(BackendEvent::BootstrapLoaded(bs)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_checking_bootstrap());
+            assert!(!state.get_bootstrap_ready());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("failed"),
+                "expected failure banner, got: {}",
+                state.get_banner_text()
+            );
+            assert!(
+                state
+                    .get_banner_text()
+                    .as_str()
+                    .contains("2 recent console line(s)"),
+                "expected line count in banner, got: {}",
+                state.get_banner_text()
+            );
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(
+                state.get_toast_text().as_str().contains("failed"),
+                "expected failure toast, got: {}",
+                state.get_toast_text()
+            );
+            assert!(
+                ctrl.logs.entries.iter().any(|entry| {
+                    entry.level.as_str() == "warn"
+                        && entry.text.as_str().contains("[WARN] [UI]")
+                        && entry.text.as_str().contains("failed")
+                }),
+                "expected [WARN] [UI] log entry"
+            );
+
+            // Even if ready and failed are both true, failed must win.
+            tx.send(BackendEvent::BootstrapLoaded(BootstrapStatus {
+                ready: true,
+                failed: true,
+                last_lines: vec!["boom".into()],
+            }))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!state.get_bootstrap_ready());
+            assert!(!state.get_banner_ok());
+
+            // Non-failed ready bootstrap sets bootstrap_ready=true and banner_ok=true.
+            tx.send(BackendEvent::BootstrapLoaded(BootstrapStatus {
+                ready: true,
+                failed: false,
+                last_lines: vec!["[cloudrig] Bootstrap complete".into()],
+            }))
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(state.get_bootstrap_ready());
+            assert!(state.get_banner_ok());
+        });
+    }
+
+    #[test]
+    fn map_quota_row_preserves_gcp_scope_and_falls_back_to_aws_code() {
+        let gcp_raw = include_str!("../../testdata/fixtures/gcp_quota_report.json");
+        let gcp_rep: QuotaReport =
+            serde_json::from_str(gcp_raw).expect("gcp_quota_report.json should deserialize");
+        let gcp_rows: Vec<QuotaRow> = gcp_rep.quotas.iter().map(map_quota_row).collect();
+        assert_eq!(gcp_rows.len(), 2);
+        assert_eq!(gcp_rows[0].label.as_str(), "GPUS_ALL_REGIONS");
+        assert_eq!(gcp_rows[0].scope.as_str(), "global");
+        assert_eq!(gcp_rows[1].label.as_str(), "PREEMPTIBLE_NVIDIA_T4_GPUS");
+        assert_eq!(gcp_rows[1].scope.as_str(), "asia-southeast1");
+
+        let aws_raw = include_str!("../../testdata/fixtures/aws_quota_report.json");
+        let aws_rep: QuotaReport =
+            serde_json::from_str(aws_raw).expect("aws_quota_report.json should deserialize");
+        let aws_rows: Vec<QuotaRow> = aws_rep.quotas.iter().map(map_quota_row).collect();
+        assert_eq!(aws_rows.len(), 2);
+        assert_eq!(
+            aws_rows[0].label.as_str(),
+            "All G and VT Spot Instance Requests"
+        );
+        assert_eq!(aws_rows[0].scope.as_str(), "L-3819A6DF");
+        assert_eq!(aws_rows[0].limit_text.as_str(), "4 vCPU");
+        assert!(aws_rows[0].ok);
+        assert_eq!(
+            aws_rows[1].label.as_str(),
+            "Running On-Demand G and VT instances"
+        );
+        assert_eq!(aws_rows[1].scope.as_str(), "L-DB2E81BA");
+        assert_eq!(aws_rows[1].limit_text.as_str(), "0 vCPU");
+        assert!(!aws_rows[1].ok);
     }
 
     #[test]

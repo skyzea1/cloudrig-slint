@@ -825,6 +825,55 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_shared_aws_quota_report_fixture() {
+        let raw = include_str!("../../testdata/fixtures/aws_quota_report.json");
+        let rep: QuotaReport =
+            serde_json::from_str(raw).expect("aws_quota_report.json should deserialize");
+
+        assert!(rep.all_ok);
+        assert_eq!(
+            rep.console_url,
+            "https://ap-southeast-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-3819A6DF"
+        );
+        assert_eq!(rep.quotas.len(), 2);
+        assert_eq!(rep.quotas[0].code, "L-3819A6DF");
+        assert_eq!(rep.quotas[0].name, "All G and VT Spot Instance Requests");
+        assert!(rep.quotas[0].scope.is_empty());
+        assert!((rep.quotas[0].limit - 4.0).abs() < 1e-9);
+        assert_eq!(rep.quotas[0].unit, "vCPU");
+        assert!(rep.quotas[0].ok);
+
+        assert_eq!(rep.quotas[1].code, "L-DB2E81BA");
+        assert_eq!(rep.quotas[1].name, "Running On-Demand G and VT instances");
+        assert!(rep.quotas[1].scope.is_empty());
+        assert!((rep.quotas[1].limit - 0.0).abs() < 1e-9);
+        assert_eq!(rep.quotas[1].unit, "vCPU");
+        assert!(!rep.quotas[1].ok);
+    }
+
+    #[test]
+    fn deserializes_shared_bootstrap_status_failed_fixture() {
+        let raw = include_str!("../../testdata/fixtures/bootstrap_status_failed.json");
+        let bs: BootstrapStatus =
+            serde_json::from_str(raw).expect("bootstrap_status_failed.json should deserialize");
+
+        assert!(!bs.ready);
+        assert!(bs.failed);
+        assert_eq!(bs.last_lines.len(), 2);
+        assert!(bs.last_lines[1].contains("Bootstrap failed"));
+    }
+
+    #[test]
+    fn bootstrap_status_defaults_failed_to_false_when_omitted() {
+        let raw = r#"{"ready":true,"lines":["[cloudrig] Bootstrap complete"]}"#;
+        let bs: BootstrapStatus =
+            serde_json::from_str(raw).expect("legacy BootstrapStatus JSON should deserialize");
+        assert!(bs.ready);
+        assert!(!bs.failed);
+        assert_eq!(bs.last_lines, vec!["[cloudrig] Bootstrap complete"]);
+    }
+
+    #[test]
     fn deserializes_shared_ndjson_events_fixture() {
         let raw = include_str!("../../testdata/fixtures/ndjson_events.jsonl");
         let events: Vec<NdjsonEvent> = raw

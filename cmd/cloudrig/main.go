@@ -1013,17 +1013,7 @@ func renderBootstrapStatus(out *output.Out, bs *stream.BootstrapStatus, sourceLa
 	if out.JSON {
 		return printJSONOrFail(out, bs)
 	}
-	state := "INSTALLING"
-	if bs.Failed {
-		state = "FAILED"
-	} else if bs.OverallState == "degraded" {
-		state = "DEGRADED"
-	} else if bs.Ready {
-		state = "READY"
-	}
-	if sourceLabel != "" && state != "READY" {
-		state = fmt.Sprintf("%s (%s)", state, sourceLabel)
-	}
+	state := bootstrapStatusLabel(bs, sourceLabel)
 	w := stdoutWriter(out)
 	fmt.Fprintf(w, "Bootstrap status (%s): %s\n", bs.Host, state)
 	for _, l := range bs.Lines {
@@ -1132,6 +1122,22 @@ func handleLogs(ctx context.Context, env *config.Env, args []string, out *output
 	}
 	bs := stream.ParseConsoleBootstrapStatus(st.ExternalIP, "GCP Serial", serialRaw)
 	return renderBootstrapStatus(out, bs, "GCP Serial Console")
+}
+
+func bootstrapStatusLabel(bs *stream.BootstrapStatus, source string) string {
+	if bs != nil && bs.Failed {
+		if source != "" {
+			return fmt.Sprintf("FAILED (%s)", source)
+		}
+		return "FAILED"
+	}
+	if bs != nil && bs.Ready {
+		return "READY"
+	}
+	if source != "" {
+		return fmt.Sprintf("INSTALLING (%s)", source)
+	}
+	return "INSTALLING"
 }
 
 func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.QuotaReport {
