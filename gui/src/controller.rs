@@ -7,7 +7,7 @@ use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
     Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
-    SnapshotInfo, UpdateInfo,
+    SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -550,6 +550,7 @@ pub struct AppController {
     provider_generation: u64,
     currency: Currency,
     backend_ok: bool,
+    checking_backend: bool,
     backend_bin_path: String,
     copying_logs: bool,
     action_in_flight: bool,
@@ -628,6 +629,7 @@ impl AppController {
             provider_generation: 1,
             currency: Currency::Myr,
             backend_ok: false,
+            checking_backend: true,
             backend_bin_path: String::new(),
             copying_logs: false,
             action_in_flight: false,
@@ -680,7 +682,7 @@ impl AppController {
             ui_weak: None,
             last_rendered_session_sec: None,
             session_timer: Timer::default(),
-            env_path: ".env".into(),
+            env_path: updater::env_file_path().display().to_string(),
             log_filter_index: 0,
             log_newest_first: true,
             toast_timer: ToastTimer::new(),
@@ -707,10 +709,26 @@ impl AppController {
         {
             let mut ctrl = controller.borrow_mut();
             ctrl.ui_weak = Some(ui.as_weak());
+            match updater::migrate_legacy_env_if_needed() {
+                Ok(Some(dest)) => {
+                    ctrl.env_path = updater::env_file_path().display().to_string();
+                    ctrl.push_log(
+                        ui,
+                        format!("[INFO] Migrated legacy .env to {}", dest.display()),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ctrl.push_log(ui, format!("[WARN] Could not migrate legacy .env: {err}"));
+                }
+            }
             let state = ui.global::<AppState>();
             state.set_all_logs(ModelRc::from(Rc::clone(&ctrl.all_logs_model)));
             state.set_app_version(APP_VERSION.into());
+            state.set_env_path(ctrl.env_path.clone().into());
             state.set_backend_ok(ctrl.backend_ok);
+            state.set_checking_backend(true);
+            state.set_backend_check_done(false);
             state.set_cloud_synced(ctrl.cloud_synced);
             state.set_cloud_syncing(ctrl.cloud_syncing);
             ctrl.sync_busy_state(ui);
@@ -893,6 +911,16 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_retry_backend(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().retry_backend(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_start_update(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().start_update(&ui);
@@ -909,8 +937,12 @@ impl AppController {
                     c.update_check_manual = true;
                     let state = ui.global::<AppState>();
                     let token = updater::sanitize_token(&state.get_github_token());
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
                     state.set_update_status_level("info".into());
                     state.set_update_status_text("Checking GitHub releases...".into());
+                    state.set_github_auth_status("checking".into());
+                    state.set_github_auth_text("Checking GitHub connection...".into());
                     state.set_banner_ok(true);
                     state.set_banner_text("Checking GitHub releases...".into());
                     updater::check_for_updates(c.tx.clone(), APP_VERSION.to_string(), token);
@@ -1749,8 +1781,14 @@ impl AppController {
                     } else {
                         state.set_github_dirty(false);
                     }
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
                     state.set_update_status_level("info".into());
                     state.set_update_status_text(
+                        "Verifying GitHub token & checking releases...".into(),
+                    );
+                    state.set_github_auth_status("checking".into());
+                    state.set_github_auth_text(
                         "Verifying GitHub token & checking releases...".into(),
                     );
                     state.set_banner_ok(true);
@@ -2040,26 +2078,63 @@ impl AppController {
         }
     }
 
+    fn retry_backend(&mut self, ui: &AppWindow) {
+        if self.checking_backend || self.backend_ok {
+            return;
+        }
+        self.checking_backend = true;
+        let state = ui.global::<AppState>();
+        state.set_checking_backend(true);
+        state.set_banner_text("Retrying CloudRig backend...".into());
+        if self.append_ui_log(
+            "ui",
+            "Retrying CloudRig backend extraction and health check...",
+        ) {
+            self.sync_log_models(ui);
+        }
+        backend::retry_backend_async(self.tx.clone());
+    }
+
     fn handle_backend_event(&mut self, ui: &AppWindow, ev: BackendEvent) -> bool {
         let mut logs_dirty = false;
         match ev {
             BackendEvent::BackendChecked {
                 available,
                 bin_path,
+                source,
+                extract_error,
             } => {
+                self.checking_backend = false;
                 self.backend_ok = available;
                 self.backend_bin_path = bin_path;
                 let state = ui.global::<AppState>();
+                state.set_checking_backend(false);
+                state.set_backend_check_done(true);
                 state.set_backend_ok(available);
                 if !available {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
                     self.sync_busy_state(ui);
                     state.set_banner_ok(false);
-                    state.set_banner_text(
-                        "Backend binary (cloudrig.exe) not found next to GUI or on PATH.".into(),
-                    );
+                    if let Some(ref err) = extract_error {
+                        state.set_banner_text(
+                            format!(
+                                "Failed to extract embedded backend ({err}). Check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin. Retry to repair."
+                            )
+                            .into(),
+                        );
+                    } else {
+                        let msg = if cfg!(windows) {
+                            "Backend binary (cloudrig.exe) not found next to GUI or on PATH. Retry to repair."
+                        } else {
+                            "Backend binary (cloudrig) not found next to GUI or on PATH. Retry to repair."
+                        };
+                        state.set_banner_text(msg.into());
+                    }
                 } else {
+                    self.cloud_syncing = true;
+                    state.set_cloud_syncing(true);
+                    self.sync_busy_state(ui);
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
@@ -2077,13 +2152,25 @@ impl AppController {
                     }
                 }
                 let startup_level = if self.backend_ok { "ui" } else { "error" };
-                let startup_msg = format!(
-                    "CloudRig {} started (provider={}, backend={}, bin={})",
-                    APP_VERSION,
-                    self.provider.short_label(),
-                    if self.backend_ok { "ready" } else { "missing" },
-                    self.backend_bin_path
-                );
+                let startup_msg = if let Some(ref err) = extract_error {
+                    format!(
+                        "CloudRig {} started (provider={}, backend=extract_failed, source={}, bin={}, error={}) - check permissions, disk space, or antivirus exclusions for %LOCALAPPDATA%\\CloudRig\\bin",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        source.as_str(),
+                        self.backend_bin_path,
+                        err
+                    )
+                } else {
+                    format!(
+                        "CloudRig {} started (provider={}, backend={}, source={}, bin={})",
+                        APP_VERSION,
+                        self.provider.short_label(),
+                        if self.backend_ok { "ready" } else { "missing" },
+                        source.as_str(),
+                        self.backend_bin_path
+                    )
+                };
                 logs_dirty |= self.append_ui_log(startup_level, startup_msg);
             }
             BackendEvent::ClipboardCopied {
@@ -2602,35 +2689,43 @@ impl AppController {
             BackendEvent::UpdateApplied {
                 ok,
                 message,
+                error_kind,
                 restart_exe,
             } => {
                 self.updating = false;
                 let state = ui.global::<AppState>();
                 state.set_updating(false);
-                state.set_update_progress(if ok { 1.0 } else { 0.0 });
-                state.set_update_progress_percent(if ok { 100 } else { 0 });
-                if !ok {
-                    state.set_update_progress_text(SharedString::default());
-                }
-                state.set_banner_ok(ok);
-                state.set_banner_text(message.clone().into());
                 logs_dirty |=
                     self.append_log(format!("{} {message}", if ok { "[OK]" } else { "[ERROR]" }));
-                if ok {
-                    if let Some(exe) = restart_exe {
-                        let exe_path = std::path::PathBuf::from(&exe);
+                if !ok {
+                    if let (Some(kind), Some(info)) = (error_kind, self.update_info.as_mut()) {
+                        info.error = Some(UpdateError::new(kind, message.clone()));
+                    }
+                    self.apply_update_failure_ui(ui, &message);
+                } else {
+                    state.set_update_progress(1.0);
+                    state.set_update_progress_percent(100);
+                    state.set_update_failed(false);
+                    state.set_update_failure_text(SharedString::default());
+                    state.set_update_status_level("ok".into());
+                    state.set_update_status_text(message.clone().into());
+                    state.set_banner_ok(true);
+                    state.set_banner_text(message.clone().into());
+                    if let Some(exe_path) = restart_exe {
+                        updater::release_app_mutex();
                         match restart_or_rollback(&exe_path, |p| {
-                            std::process::Command::new(p).spawn().map(|_| ())
+                            build_restart_command(p).spawn().map(|_| ())
                         }) {
                             Ok(()) => {
                                 let _ = ui.hide();
                             }
                             Err(err_msg) => {
-                                state.set_update_progress(0.0);
-                                state.set_update_progress_percent(0);
-                                state.set_update_progress_text(SharedString::default());
-                                state.set_banner_ok(false);
-                                state.set_banner_text(err_msg.clone().into());
+                                updater::reacquire_app_mutex();
+                                updater::sync_uninstall_registry_version(
+                                    &exe_path,
+                                    crate::APP_VERSION,
+                                );
+                                self.apply_update_failure_ui(ui, &err_msg);
                                 logs_dirty |= self.append_log(format!("[ERROR] {err_msg}"));
                             }
                         }
@@ -3487,6 +3582,7 @@ impl AppController {
             return;
         }
         let Some((
+            capability,
             asset_url,
             asset_name,
             checksums_url,
@@ -3496,6 +3592,7 @@ impl AppController {
             asset_size,
         )) = self.update_info.as_ref().map(|info| {
             (
+                info.capability.clone(),
                 info.asset_api_url.clone(),
                 info.asset_name.clone(),
                 info.checksums_api_url.clone(),
@@ -3508,7 +3605,11 @@ impl AppController {
         else {
             return;
         };
-        if asset_url.is_empty() {
+        if !matches!(capability, UpdateCapability::VerifiedOneClickReady)
+            || asset_url.is_empty()
+            || checksums_url.is_empty()
+            || signature_url.is_empty()
+        {
             let safe_url = if updater::validate_release_url(&release_url).is_ok() {
                 release_url.as_str()
             } else {
@@ -3520,6 +3621,8 @@ impl AppController {
         self.updating = true;
         let state = ui.global::<AppState>();
         state.set_updating(true);
+        state.set_update_failed(false);
+        state.set_update_failure_text(SharedString::default());
         state.set_update_progress(0.0);
         state.set_update_progress_percent(0);
         let init_msg = format!("Downloading CloudRig {latest_ver}...");
@@ -3542,6 +3645,20 @@ impl AppController {
             asset_size,
             token,
         );
+    }
+
+    fn apply_update_failure_ui(&mut self, ui: &AppWindow, err_msg: &str) {
+        let state = ui.global::<AppState>();
+        state.set_update_progress(0.0);
+        state.set_update_progress_percent(0);
+        state.set_update_progress_text(SharedString::default());
+        state.set_update_status_level("error".into());
+        state.set_update_status_text(err_msg.into());
+        state.set_update_failed(true);
+        state.set_update_failure_text(err_msg.into());
+        state.set_banner_ok(false);
+        state.set_banner_text(err_msg.into());
+        self.show_toast(ui, false, err_msg.to_string());
     }
 
     fn res_preset_from_index(idx: i32) -> Option<&'static str> {
@@ -6156,31 +6273,90 @@ impl AppController {
         let Some(info) = &self.update_info else {
             return;
         };
-        state.set_update_available(info.update_available);
+        state.set_update_failed(false);
+        state.set_update_failure_text(SharedString::default());
         state.set_latest_version(info.latest_version.clone().into());
         state.set_release_notes(Self::format_release_notes(&info.release_notes).into());
 
-        let (msg, level, ok) = if let Some(err) = &info.error {
-            (err.clone(), "error", false)
+        let (action_mode, manual_reason) = if info.error.is_some() || info.private_hint.is_some() {
+            ("none", String::new())
+        } else {
+            match &info.capability {
+                UpdateCapability::VerifiedOneClickReady => ("one-click", String::new()),
+                UpdateCapability::ManualDownloadOnly { reason } => ("manual", reason.clone()),
+                UpdateCapability::UpToDate => ("none", String::new()),
+            }
+        };
+        state.set_update_action_mode(action_mode.into());
+        state.set_update_manual_reason(manual_reason.into());
+        state.set_update_available(action_mode != "none");
+
+        let (github_auth_status, github_auth_text) = if let Some(err) = &info.error {
+            match err.kind {
+                UpdateErrorKind::AuthInvalid | UpdateErrorKind::AuthForbidden => {
+                    ("auth-error", err.message.clone())
+                }
+                UpdateErrorKind::RateLimited => ("rate-limited", err.message.clone()),
+                UpdateErrorKind::Network => ("offline", err.message.clone()),
+                UpdateErrorKind::ReleaseInvalid | UpdateErrorKind::VerifyFailed => (
+                    "connected",
+                    format!("Connected to GitHub — {}", err.message),
+                ),
+            }
         } else if let Some(hint) = &info.private_hint {
-            (hint.clone(), "warn", true)
-        } else if info.update_available {
-            let mb = info.asset_size as f64 / (1024.0 * 1024.0);
-            let m = if info.asset_size > 0 {
-                format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
-            } else {
-                format!("Update available: {}", info.latest_version)
-            };
-            (m, "ok", true)
+            ("token-needed", hint.clone())
         } else {
             (
+                "connected",
                 format!(
-                    "Connected to GitHub — up to date ({}).",
+                    "Connected to GitHub — latest release {}.",
                     info.latest_version
                 ),
-                "ok",
-                true,
             )
+        };
+        state.set_github_auth_status(github_auth_status.into());
+        state.set_github_auth_text(github_auth_text.into());
+
+        let (msg, level, ok) = if let Some(err) = &info.error {
+            let lvl = match err.kind {
+                UpdateErrorKind::RateLimited => "warn",
+                UpdateErrorKind::AuthInvalid
+                | UpdateErrorKind::AuthForbidden
+                | UpdateErrorKind::Network
+                | UpdateErrorKind::ReleaseInvalid
+                | UpdateErrorKind::VerifyFailed => "error",
+            };
+            (err.message.clone(), lvl, false)
+        } else if let Some(hint) = &info.private_hint {
+            (hint.clone(), "warn", true)
+        } else {
+            match &info.capability {
+                UpdateCapability::VerifiedOneClickReady => {
+                    let mb = info.asset_size as f64 / (1024.0 * 1024.0);
+                    let m = if info.asset_size > 0 {
+                        format!("Update available: {} ({:.1} MB)", info.latest_version, mb)
+                    } else {
+                        format!("Update available: {}", info.latest_version)
+                    };
+                    (m, "ok", true)
+                }
+                UpdateCapability::ManualDownloadOnly { .. } => (
+                    format!(
+                        "Update available: {} (manual download required)",
+                        info.latest_version
+                    ),
+                    "warn",
+                    true,
+                ),
+                UpdateCapability::UpToDate => (
+                    format!(
+                        "Connected to GitHub — up to date ({}).",
+                        info.latest_version
+                    ),
+                    "ok",
+                    true,
+                ),
+            }
         };
 
         state.set_update_status_text(msg.clone().into());
@@ -6271,198 +6447,11 @@ impl AppController {
             .replace('•', "*")
     }
 
-    fn consume_value_token(bytes: &[u8], start: usize) -> usize {
-        let mut i = start;
-        let len = bytes.len();
-        while i < len {
-            match bytes[i] {
-                b'\'' => {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'\'') {
-                        i += rel_end + 2;
-                    } else {
-                        break;
-                    }
-                }
-                b'"' => {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"') {
-                        i += rel_end + 2;
-                    } else {
-                        break;
-                    }
-                }
-                b'\\' if i + 1 < len => {
-                    i += 2;
-                }
-                b if b.is_ascii_whitespace() => break,
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-        i
-    }
-
-    fn is_ident_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'_'
-    }
-
-    fn is_secret_config_key(key: &str) -> bool {
-        let up = key.to_ascii_uppercase();
-        matches!(
-            up.as_str(),
-            "SUNSHINE_PASS" | "WIN_PASSWORD" | "TAILSCALE_AUTH_KEY" | "GITHUB_TOKEN"
-        ) || up.contains("TOKEN")
-            || up.contains("PASS")
-            || up.contains("SECRET")
-            || up.contains("AUTH_KEY")
-            || up.contains("API_KEY")
-    }
-
-    fn redact_secrets(input: &str, config: &BTreeMap<String, String>) -> String {
-        // 0. Scrub active secret values from configuration (longest-first).
-        let mut scrubbed = input.to_string();
-        let mut secret_vals: Vec<&str> = config
-            .iter()
-            .filter(|(k, v)| Self::is_secret_config_key(k) && !v.trim().is_empty())
-            .map(|(_, v)| v.as_str())
-            .collect();
-        secret_vals.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        secret_vals.dedup();
-        for secret in secret_vals {
-            if scrubbed.contains(secret) {
-                scrubbed = scrubbed.replace(secret, "[REDACTED]");
-            }
-        }
-
-        let input = scrubbed.as_str();
-        let bytes = input.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        let mut i = 0;
-
-        const ENV_KEYS: &[&str] = &[
-            "CLOUDRIG_TS_AUTH_KEY=",
-            "CLOUDRIG_SUNSHINE_PASS=",
-            "TAILSCALE_AUTH_KEY=",
-            "SUNSHINE_PASS=",
-            "WIN_PASSWORD=",
-            "GITHUB_TOKEN=",
-        ];
-
-        const TOKEN_PREFIXES: &[&str] = &["tskey-", "ghp_", "github_pat_"];
-
-        while i < len {
-            // 1. --password / --authkey / --creds / --user-data flags (case-insensitive)
-            let mut matched = false;
-            if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-                for &(flag, max_args) in &[
-                    ("--password", 1usize),
-                    ("--authkey", 1usize),
-                    ("--user-data", 1usize),
-                    ("--creds", 2usize),
-                ] {
-                    let flen = flag.len();
-                    if i + flen < len && input[i..i + flen].eq_ignore_ascii_case(flag) {
-                        let sep_start = i + flen;
-                        let mut sep_end = sep_start;
-                        if bytes[sep_start] == b'=' {
-                            sep_end += 1;
-                        } else if bytes[sep_start].is_ascii_whitespace() {
-                            while sep_end < len && bytes[sep_end].is_ascii_whitespace() {
-                                sep_end += 1;
-                            }
-                        } else {
-                            continue;
-                        }
-                        let val_end = Self::consume_value_token(bytes, sep_end);
-                        if val_end > sep_end {
-                            let mut end = val_end;
-                            if max_args == 2 {
-                                let mut ws = val_end;
-                                while ws < len && bytes[ws].is_ascii_whitespace() {
-                                    ws += 1;
-                                }
-                                if ws > val_end && ws < len {
-                                    let second_end = Self::consume_value_token(bytes, ws);
-                                    if second_end > ws {
-                                        end = second_end;
-                                    }
-                                }
-                            }
-                            out.push_str(&input[i..sep_end]);
-                            out.push_str("[REDACTED]");
-                            i = end;
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // 2. Secret environment variable assignments (case-insensitive, word boundary)
-            let at_word_boundary = i == 0 || !Self::is_ident_byte(bytes[i - 1]);
-            if at_word_boundary {
-                for &key in ENV_KEYS {
-                    let klen = key.len();
-                    if i + klen < len && input[i..i + klen].eq_ignore_ascii_case(key) {
-                        let val_start = i + klen;
-                        let val_end = Self::consume_value_token(bytes, val_start);
-                        if val_end > val_start {
-                            out.push_str(&input[i..val_start]);
-                            out.push_str("[REDACTED]");
-                            i = val_end;
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // 3. Raw token prefixes: tskey-..., ghp_..., github_pat_...
-            for &prefix in TOKEN_PREFIXES {
-                if i + prefix.len() < len && bytes[i..].starts_with(prefix.as_bytes()) {
-                    let mut end = i + prefix.len();
-                    while end < len
-                        && (bytes[end].is_ascii_alphanumeric()
-                            || bytes[end] == b'-'
-                            || bytes[end] == b'_')
-                    {
-                        end += 1;
-                    }
-                    if end > i + prefix.len() {
-                        out.push_str("[REDACTED]");
-                        i = end;
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if matched {
-                continue;
-            }
-
-            // Copy next UTF-8 character verbatim
-            if let Some(ch) = input[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        out
-    }
-
     fn copy_log_line(&mut self, ui: &AppWindow, line: &str) {
         if line.is_empty() {
             return;
         }
-        let clean = Self::redact_secrets(&Self::ascii_safe(line), &self.config);
+        let clean = crate::redact::redact_secrets(&Self::ascii_safe(line), &self.config);
         let state = ui.global::<AppState>();
         match backend::copy_text_to_clipboard(&clean) {
             Ok(()) => {
@@ -6511,10 +6500,13 @@ impl AppController {
         out.push_str(&format!("Log Entries : {}\n", logs.len()));
         out.push_str("================================\n\n");
         for line in logs {
-            out.push_str(&Self::redact_secrets(&Self::ascii_safe(line), config));
+            out.push_str(&crate::redact::redact_secrets(
+                &Self::ascii_safe(line),
+                config,
+            ));
             out.push('\n');
         }
-        Self::redact_secrets(&out, config)
+        crate::redact::redact_secrets(&out, config)
     }
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
@@ -6588,7 +6580,7 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        let redacted = Self::redact_secrets(&line, &self.config);
+        let redacted = crate::redact::redact_secrets(&line, &self.config);
         self.logs.append(redacted)
     }
 
@@ -6962,6 +6954,14 @@ pub(crate) fn parse_rfc3339_to_unix_secs(raw: &str) -> Option<i64> {
     Some(utc_secs)
 }
 
+fn build_restart_command(exe_path: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe_path);
+    if let Some(dir) = exe_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
 fn restart_or_rollback(
     exe_path: &std::path::Path,
     spawn_fn: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
@@ -6969,7 +6969,7 @@ fn restart_or_rollback(
     match spawn_fn(exe_path) {
         Ok(()) => Ok(()),
         Err(spawn_err) => {
-            let old_path = std::path::PathBuf::from(format!("{}.old", exe_path.display()));
+            let old_path = updater::append_path_suffix(exe_path, ".old");
             if old_path.exists() {
                 match updater::replace_file_atomic(&old_path, exe_path) {
                     Ok(()) => Err(format!(
@@ -7731,6 +7731,52 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn restart_or_rollback_preserves_paths_with_spaces_and_native_os_segments() {
+        let dir = unique_temp_dir("rollback spaces");
+        #[cfg(unix)]
+        let exe = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let mut raw = dir.as_os_str().as_encoded_bytes().to_vec();
+            raw.extend_from_slice(b"/cloudrig-\xff-gui.exe");
+            PathBuf::from(OsString::from_vec(raw))
+        };
+        #[cfg(not(unix))]
+        let exe = dir.join("CloudRig App").join("cloudrig-gui.exe");
+
+        if let Some(parent) = exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let old = updater::append_path_suffix(&exe, ".old");
+        fs::write(&exe, b"broken-new").unwrap();
+        fs::write(&old, b"good-old").unwrap();
+
+        let err = restart_or_rollback(&exe, |p| {
+            assert_eq!(p, exe.as_path());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "spawn failed",
+            ))
+        })
+        .unwrap_err();
+
+        assert!(err.contains("Restored previous binary"));
+        assert_eq!(fs::read(&exe).unwrap(), b"good-old");
+        assert!(!old.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_restart_command_sets_current_dir_to_exe_directory() {
+        let dir = unique_temp_dir("restart-cwd").join("Folder With Spaces テスト");
+        let exe = dir.join("cloudrig-slint-gui.exe");
+        let cmd = build_restart_command(&exe);
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
     fn total_money_formats_rm_and_usd_without_duplication() {
         assert_eq!(
             format_total_money_value(Currency::Myr, 4.45, 22.92, None),
@@ -8407,7 +8453,7 @@ exit /b 0\r\n",
             "active creds ActiveSunPassExtended! and ActiveSunPass and github_pat_11ACTIVESECRET_XYZ in my-safe-project\n",
             "[cloudrig] Bootstrap complete"
         );
-        let redacted = AppController::redact_secrets(input, &config);
+        let redacted = crate::redact::redact_secrets(input, &config);
 
         for secret in [
             "MARKER_WIN_PASS_12345",
@@ -8481,6 +8527,75 @@ exit /b 0\r\n",
         assert!(bundle.contains("sunshine --creds [REDACTED]\""));
         assert!(bundle.contains("active values [REDACTED] and [REDACTED]"));
         assert!(bundle.contains("[cloudrig] Bootstrap complete"));
+    }
+
+    #[test]
+    fn append_log_and_diagnostics_bundle_redact_full_secret_catalog() {
+        let mut ctrl = AppController::new();
+        ctrl.config
+            .insert("SUNSHINE_PASS".into(), "ActiveCatalogPass42!".into());
+
+        let lines = vec![
+            "[12:00:00] pem:\n-----BEGIN PRIVATE KEY-----\nFAKE_CTRL_PEM_BODY\n-----END PRIVATE KEY-----".to_string(),
+            "[12:00:01] {\"private_key\": \"-----BEGIN PRIVATE KEY-----\\nFAKE_CTRL_JSON_PEM\\n-----END PRIVATE KEY-----\\n\"}".to_string(),
+            "[12:00:02] aws AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=CtrlAwsSecret AWS_SESSION_TOKEN=CtrlAwsSession".to_string(),
+            "[12:00:03] Authorization: Bearer eyJctrlBearer.part.sig ya29.a0CtrlOAuthToken_123".to_string(),
+            "[12:00:04] ghp_Ctrl1 gho_Ctrl2 ghu_Ctrl3 ghs_Ctrl4 ghr_Ctrl5 github_pat_11Ctrl6 tskey-api-k123-abc".to_string(),
+            "[12:00:05] active ActiveCatalogPass42! C:\\cloudrig-ready".to_string(),
+        ];
+
+        for line in &lines {
+            assert!(ctrl.append_log(line.clone()));
+        }
+
+        let stored: Vec<String> = ctrl.logs.iter_texts().map(str::to_string).collect();
+        let bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "asia-southeast1-b",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &lines,
+            &ctrl.config,
+        );
+
+        let forbidden = [
+            "FAKE_CTRL_PEM_BODY",
+            "FAKE_CTRL_JSON_PEM",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "CtrlAwsSecret",
+            "CtrlAwsSession",
+            "eyJctrlBearer.part.sig",
+            "ya29.a0CtrlOAuthToken_123",
+            "ghp_Ctrl1",
+            "gho_Ctrl2",
+            "ghu_Ctrl3",
+            "ghs_Ctrl4",
+            "ghr_Ctrl5",
+            "github_pat_11Ctrl6",
+            "tskey-api-k123-abc",
+            "ActiveCatalogPass42!",
+        ];
+
+        let joined_stored = stored.join("\n");
+        for secret in forbidden {
+            assert!(
+                !joined_stored.contains(secret),
+                "append_log leaked secret {secret} in:\n{joined_stored}"
+            );
+            assert!(
+                !bundle.contains(secret),
+                "format_diagnostics_bundle_from_fields leaked secret {secret} in:\n{bundle}"
+            );
+        }
+        assert!(joined_stored.contains("C:\\cloudrig-ready"));
+        assert!(bundle.contains("C:\\cloudrig-ready"));
     }
 
     #[test]
@@ -10064,6 +10179,297 @@ exit /b 0\r\n",
             assert!(!state.get_cloud_sync_busy());
             assert_ne!(state.get_monthly_total_text().as_str(), "--");
             assert_ne!(state.get_fx_rate_sub().as_str(), "Sync cloud to estimate");
+        });
+    }
+
+    #[test]
+    fn retry_backend_recovers_from_startup_failure_and_syncs_cloud() {
+        run_on_slint_thread(|_| {
+            let ui = AppWindow::new().unwrap();
+            let mut ctrl = new_test_controller();
+            let (tx, rx) = mpsc::channel();
+            ctrl.tx = tx.clone();
+            ctrl.rx = Some(rx);
+
+            // Simulate startup backend failure.
+            tx.send(BackendEvent::BackendChecked {
+                available: false,
+                bin_path: "/missing/cloudrig".into(),
+                source: crate::state::BackendSource::PathLookup,
+                extract_error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(!ctrl.backend_ok);
+            assert!(!state.get_backend_ok());
+            assert!(state.get_backend_check_done());
+            assert!(!state.get_checking_backend());
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("Retry to repair"),
+                "expected actionable retry banner, got: {}",
+                state.get_banner_text()
+            );
+
+            // Trigger Retry Backend (non-blocking).
+            ctrl.retry_backend(&ui);
+            assert!(ctrl.checking_backend);
+            assert!(state.get_checking_backend());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Retrying CloudRig backend..."
+            );
+
+            // Duplicate click while checking is ignored.
+            ctrl.retry_backend(&ui);
+            assert!(ctrl.checking_backend);
+
+            // Simulate successful re-probe after lock clears.
+            let (tx2, rx2) = mpsc::channel();
+            ctrl.tx = tx2.clone();
+            ctrl.rx = Some(rx2);
+            tx2.send(BackendEvent::BackendChecked {
+                available: true,
+                bin_path: "/repaired/cloudrig".into(),
+                source: crate::state::BackendSource::PathLookup,
+                extract_error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(ctrl.backend_ok);
+            assert!(!ctrl.checking_backend);
+            assert!(state.get_backend_ok());
+            assert!(!state.get_checking_backend());
+            assert!(state.get_banner_ok());
+            assert!(state.get_cloud_syncing());
+            assert!(state.get_cloud_sync_busy());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Syncing cloud status & configuration..."
+            );
+        });
+    }
+
+    #[test]
+    fn sync_update_ui_maps_capability_and_github_auth_independently() {
+        use crate::state::{UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo};
+
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // 1. ManualDownloadOnly (missing signing key or sig asset)
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::ManualDownloadOnly {
+                    reason: "This build has no embedded release signing key.".into(),
+                },
+                release_url: "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8".into(),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "manual");
+            assert_eq!(
+                state.get_update_manual_reason().as_str(),
+                "This build has no embedded release signing key."
+            );
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+            assert!(!state.get_update_failed());
+
+            // 2. VerifiedOneClickReady
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::VerifiedOneClickReady,
+                asset_size: 10 * 1024 * 1024,
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "one-click");
+            assert_eq!(state.get_update_manual_reason().as_str(), "");
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "ok");
+
+            // 3. RateLimited (unauthenticated HTTP 403) -> amber rate-limited, NOT auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::RateLimited,
+                    "Unauthenticated GitHub API rate limit reached.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_update_action_mode().as_str(), "none");
+            assert_eq!(state.get_github_auth_status().as_str(), "rate-limited");
+            assert_eq!(state.get_update_status_level().as_str(), "warn");
+
+            // 4. AuthInvalid -> auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::AuthInvalid,
+                    "GitHub token invalid or expired (HTTP 401).",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "auth-error");
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+
+            // 5. AuthForbidden -> auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::AuthForbidden,
+                    "GitHub token lacks permission (HTTP 403).",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "auth-error");
+
+            // 6. Network -> offline
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::Network,
+                    "Could not reach GitHub API.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "offline");
+
+            // 7. Private repo hint -> token-needed
+            ctrl.update_info = Some(UpdateInfo {
+                private_hint: Some("Private repo — add a GitHub PAT.".into()),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "token-needed");
+
+            // 8. VerifyFailed -> update error without overwriting github-auth-status to auth-error
+            ctrl.update_info = Some(UpdateInfo {
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::VerifyFailed,
+                    "Signature verification failed.",
+                )),
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+        });
+    }
+
+    #[test]
+    fn update_applied_failure_emits_persistent_toast_and_preserves_github_auth_status() {
+        use crate::state::{UpdateCapability, UpdateInfo};
+
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            // Seed connected verified 1-click state
+            ctrl.update_info = Some(UpdateInfo {
+                latest_version: "v0.9.8".into(),
+                update_available: true,
+                capability: UpdateCapability::VerifiedOneClickReady,
+                ..Default::default()
+            });
+            ctrl.sync_update_ui(&ui);
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+            assert_eq!(state.get_update_action_mode().as_str(), "one-click");
+
+            // Simulate UpdateApplied failure
+            let err_msg =
+                "Update rejected: release v0.9.8 is missing SHA256SUMS.txt.sig.".to_string();
+            tx.send(BackendEvent::UpdateApplied {
+                ok: false,
+                message: err_msg.clone(),
+                error_kind: Some(crate::state::UpdateErrorKind::VerifyFailed),
+                restart_exe: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_updating());
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(state.get_toast_text().as_str(), err_msg);
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+            assert_eq!(state.get_update_status_text().as_str(), err_msg);
+            assert!(state.get_update_failed());
+            assert_eq!(state.get_update_failure_text().as_str(), err_msg);
+            assert!(!state.get_banner_ok());
+            // GitHub Token pill must remain untouched ("connected", never overwritten to "auth-error")
+            assert_eq!(state.get_github_auth_status().as_str(), "connected");
+
+            // Also verify restart_or_rollback failure path via apply_update_failure_ui
+            state.set_github_auth_status("rate-limited".into());
+            let restart_err = "Failed to restart updated executable (rolled back).";
+            ctrl.apply_update_failure_ui(&ui, restart_err);
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert_eq!(state.get_toast_text().as_str(), restart_err);
+            assert_eq!(state.get_update_status_level().as_str(), "error");
+            assert_eq!(state.get_update_status_text().as_str(), restart_err);
+            assert!(state.get_update_failed());
+            assert_eq!(state.get_update_failure_text().as_str(), restart_err);
+            assert_eq!(state.get_github_auth_status().as_str(), "rate-limited");
+        });
+    }
+
+    #[test]
+    fn backend_checked_extraction_error_updates_banner_and_startup_log() {
+        run_on_ui_thread(|| {
+            let ui = AppWindow::new().expect("create AppWindow");
+            let mut ctrl = AppController::new();
+            let err_detail = "stage=create_dir path=C:\\Users\\test\\AppData\\Local\\CloudRig\\bin error=Access is denied.";
+
+            let dirty = ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BackendChecked {
+                    available: false,
+                    bin_path: "C:\\Users\\test\\AppData\\Local\\CloudRig\\bin".into(),
+                    source: crate::state::BackendSource::Embedded,
+                    extract_error: Some(err_detail.into()),
+                },
+            );
+
+            assert!(dirty, "startup extraction error should append a log entry");
+            assert!(!ctrl.backend_ok);
+            let state = ui.global::<AppState>();
+            assert!(!state.get_backend_ok());
+            assert!(!state.get_banner_ok());
+            let banner = state.get_banner_text().to_string();
+            assert!(
+                banner.contains("stage=create_dir") && banner.contains("Access is denied."),
+                "banner should include failing stage and OS error, got: {banner}"
+            );
+            assert!(
+                banner.contains("%LOCALAPPDATA%\\CloudRig\\bin"),
+                "banner should mention cache path for exclusions/permissions, got: {banner}"
+            );
+
+            let last_log = ctrl
+                .logs
+                .entries
+                .back()
+                .expect("expected startup error log entry");
+            assert_eq!(last_log.level, "error");
+            assert!(
+                last_log.text.contains("backend=extract_failed")
+                    && last_log.text.contains("source=embedded")
+                    && last_log.text.contains("stage=create_dir")
+                    && last_log.text.contains("Access is denied."),
+                "startup log should include structured extraction error details, got: {}",
+                last_log.text
+            );
         });
     }
 
