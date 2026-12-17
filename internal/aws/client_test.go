@@ -2855,3 +2855,87 @@ func TestLinuxUserDataSizeLimitAndHardening(t *testing.T) {
 		t.Fatalf("expected Linux bootstrap script to reference /var/lib/cloudrig/cloudrig-failed")
 	}
 }
+
+func TestBuildWindowsUserDataReadyGuardDriverRebootAndSizeLimit(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"VM_OS_MODE":             "windows",
+			"TAILSCALE_AUTH_KEY":     "tskey-auth-aws-single-use",
+			"TAILSCALE_HOSTNAME":     "aws-win-rig",
+			"SUNSHINE_USER":          "cloudrig",
+			"SUNSHINE_PASS":          "Str0ng!Pass#123456",
+			"WIN_PASSWORD":           "WinStr0ng!Pass#9876",
+			"GAME_IDLE_MIN":          "20",
+			"GAME_MAX_SESSION_HOURS": "6",
+		},
+	}
+
+	userData, err := buildWindowsUserData(env, "")
+	if err != nil {
+		t.Fatalf("buildWindowsUserData default failed: %v", err)
+	}
+	if len(userData) > maxUserDataBytes {
+		t.Fatalf("AWS default Windows user-data is %d bytes, exceeds maxUserDataBytes (%d)", len(userData), maxUserDataBytes)
+	}
+
+	decodeHeredoc := func(marker string) string {
+		t.Helper()
+		re := regexp.MustCompile(`(?s)<<'` + regexp.QuoteMeta(marker) + `'[^\n]*\n([A-Za-z0-9+/=\r\n]+)\n` + regexp.QuoteMeta(marker))
+		m := re.FindStringSubmatch(userData)
+		if len(m) < 2 {
+			t.Fatalf("heredoc marker %s not found in AWS user-data", marker)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(m[1]))
+		if err != nil {
+			t.Fatalf("base64 decode %s: %v", marker, err)
+		}
+		gz, err := gzip.NewReader(bytes.NewReader(decoded))
+		if err != nil {
+			t.Fatalf("gzip reader %s: %v", marker, err)
+		}
+		defer gz.Close()
+		raw, err := io.ReadAll(gz)
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", marker, err)
+		}
+		return string(raw)
+	}
+
+	stagedBootstrap := decodeHeredoc("CLOUDRIG_BOOTSTRAP_B64")
+	for _, want := range []string{
+		"if (Test-Path 'C:\\cloudrig-ready')",
+		"if (-not (Test-Path (Join-Path $sunConfDir 'sunshine.conf')))",
+		"$rebootMarker = Join-Path $crDir 'driver-reboot-done'",
+		"Restart-Computer -Force",
+	} {
+		if !strings.Contains(stagedBootstrap, want) {
+			t.Fatalf("AWS staged bootstrap.ps1 missing %q", want)
+		}
+	}
+
+	stagedBoot := decodeHeredoc("CLOUDRIG_BOOT_B64")
+	for _, want := range []string{
+		"$isReady = Test-Path 'C:\\cloudrig-ready'",
+		"if (-not $ranMeta -and -not $isReady -and (Test-Path 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'))",
+		"& 'C:\\ProgramData\\CloudRig\\bootstrap.ps1'",
+	} {
+		if !strings.Contains(stagedBoot, want) {
+			t.Fatalf("AWS staged boot.ps1 missing %q", want)
+		}
+	}
+
+	// Verify AWS_CUSTOM_AMI user-data stays lightweight and is not filtered out by boot.ps1.
+	customUserData, err := buildWindowsUserData(env, "ami-0123456789abcdef0")
+	if err != nil {
+		t.Fatalf("buildWindowsUserData custom AMI failed: %v", err)
+	}
+	if len(customUserData) > maxUserDataBytes {
+		t.Fatalf("AWS custom AMI user-data is %d bytes, exceeds maxUserDataBytes (%d)", len(customUserData), maxUserDataBytes)
+	}
+	if strings.Contains(customUserData, "Invoke-CloudRigInstaller") {
+		t.Fatalf("AWS custom AMI user-data must not contain Invoke-CloudRigInstaller marker")
+	}
+	if !strings.Contains(customUserData, "watchdog.json") {
+		t.Fatalf("expected AWS custom AMI user-data to update watchdog.json")
+	}
+}
