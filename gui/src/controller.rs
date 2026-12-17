@@ -653,6 +653,7 @@ pub struct AppController {
     own_check_manual: bool,
     own_waking: bool,
     config: BTreeMap<String, String>,
+    cached_secret_values: Vec<String>,
     deps: Vec<DepStatus>,
     bootstrap: BootstrapStatus,
     snapshots: Vec<SnapshotInfo>,
@@ -752,6 +753,7 @@ impl AppController {
             own_check_manual: false,
             own_waking: false,
             config: BTreeMap::new(),
+            cached_secret_values: Vec::new(),
             deps: Vec::new(),
             bootstrap: BootstrapStatus::default(),
             snapshots: Vec::new(),
@@ -2727,6 +2729,7 @@ impl AppController {
                 let key_count = map.len();
                 let dirty = DirtySections::from_state(&ui.global::<AppState>());
                 Self::merge_config_respecting_dirty(&mut self.config, map, dirty);
+                self.refresh_cached_secret_values();
                 let configured_provider = self
                     .config
                     .get("CLOUD_PROVIDER")
@@ -5486,6 +5489,7 @@ impl AppController {
         for (k, v) in entries {
             self.config.insert(k.clone(), v.clone());
         }
+        self.refresh_cached_secret_values();
     }
 
     fn gcp_settings_from_state(state: &AppState<'_>) -> settings::GcpSettings {
@@ -8249,11 +8253,18 @@ impl AppController {
             .replace('•', "*")
     }
 
+    fn refresh_cached_secret_values(&mut self) {
+        self.cached_secret_values = crate::redact::collect_secret_values(&self.config);
+    }
+
     fn copy_log_line(&mut self, line: &str) {
         if line.is_empty() {
             return;
         }
-        let clean = crate::redact::redact_secrets(&Self::ascii_safe(line), &self.config);
+        let clean = crate::redact::redact_secrets_with_values(
+            &Self::ascii_safe(line),
+            &self.cached_secret_values,
+        );
         backend::copy_text_to_clipboard_async(
             self.tx.clone(),
             clean,
@@ -8461,7 +8472,7 @@ impl AppController {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn format_diagnostics_bundle_from_fields(
+    fn format_diagnostics_bundle_with_secrets<'a>(
         app_version: &str,
         env_path: &str,
         backend_bin: &str,
@@ -8472,10 +8483,11 @@ impl AppController {
         os_mode: &str,
         storage: &str,
         streaming: &str,
-        logs: &[String],
-        config: &BTreeMap<String, String>,
+        log_count: usize,
+        logs: impl IntoIterator<Item = &'a str>,
+        secret_values: &[String],
     ) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(512 + log_count.saturating_mul(96));
         out.push_str("=== CloudRig Diagnostics Log ===\n");
         out.push_str(&format!("App Version : {}\n", app_version));
         out.push_str(&format!("Config File : {}\n", env_path));
@@ -8490,16 +8502,47 @@ impl AppController {
         out.push_str(&format!("OS Mode     : {}\n", Self::ascii_safe(os_mode)));
         out.push_str(&format!("Storage     : {}\n", Self::ascii_safe(storage)));
         out.push_str(&format!("Streaming   : {}\n", Self::ascii_safe(streaming)));
-        out.push_str(&format!("Log Entries : {}\n", logs.len()));
+        out.push_str(&format!("Log Entries : {}\n", log_count));
         out.push_str("================================\n\n");
         for line in logs {
-            out.push_str(&crate::redact::redact_secrets(
-                &Self::ascii_safe(line),
-                config,
-            ));
+            out.push_str(&Self::ascii_safe(line));
             out.push('\n');
         }
-        crate::redact::redact_secrets(&out, config)
+        crate::redact::redact_secrets_with_values(&out, secret_values)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn format_diagnostics_bundle_from_fields(
+        app_version: &str,
+        env_path: &str,
+        backend_bin: &str,
+        provider_label: &str,
+        vm_state: &str,
+        vm_location: &str,
+        machine: &str,
+        os_mode: &str,
+        storage: &str,
+        streaming: &str,
+        logs: &[String],
+        config: &BTreeMap<String, String>,
+    ) -> String {
+        let secret_values = crate::redact::collect_secret_values(config);
+        Self::format_diagnostics_bundle_with_secrets(
+            app_version,
+            env_path,
+            backend_bin,
+            provider_label,
+            vm_state,
+            vm_location,
+            machine,
+            os_mode,
+            storage,
+            streaming,
+            logs.len(),
+            logs.iter().map(String::as_str),
+            &secret_values,
+        )
     }
 
     fn format_diagnostics_bundle(&self, ui: &AppWindow) -> String {
@@ -8509,8 +8552,7 @@ impl AppController {
         } else {
             self.backend_bin_path.as_str()
         };
-        let logs: Vec<String> = self.logs.iter_texts().map(str::to_string).collect();
-        Self::format_diagnostics_bundle_from_fields(
+        Self::format_diagnostics_bundle_with_secrets(
             APP_VERSION,
             &self.env_path,
             backend_bin,
@@ -8521,8 +8563,9 @@ impl AppController {
             &state.get_spec_os_text(),
             &state.get_spec_storage_text(),
             &state.get_spec_stream_text(),
-            &logs,
-            &self.config,
+            self.logs.len(),
+            self.logs.iter_texts(),
+            &self.cached_secret_values,
         )
     }
 
@@ -8578,7 +8621,7 @@ impl AppController {
     }
 
     fn append_log(&mut self, line: String) -> bool {
-        let redacted = crate::redact::redact_secrets(&line, &self.config);
+        let redacted = crate::redact::redact_secrets_with_values(&line, &self.cached_secret_values);
         self.logs.append(redacted)
     }
 
@@ -10959,10 +11002,155 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn cached_secret_values_refresh_on_config_loaded_and_apply_config_entries() {
+        run_on_ui_thread(|| {
+            let (ui, mut ctrl) = setup_ui_and_controller();
+
+            // Log line containing a value that is not yet configured as a secret.
+            ctrl.append_log("pre-existing log with LaterSavedSecret#42".into());
+
+            let mut loaded = BTreeMap::new();
+            loaded.insert("SUNSHINE_PASS".into(), "LoadedSecret#1".into());
+            loaded.insert("GCP_PROJECT".into(), "my-safe-project".into());
+            ctrl.tx.send(BackendEvent::ConfigLoaded(loaded)).unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(ctrl.cached_secret_values, vec!["LoadedSecret#1"]);
+            ctrl.append_log("streamed line with LoadedSecret#1 in my-safe-project".into());
+            assert!(ctrl
+                .logs
+                .iter_texts()
+                .any(|line| line.ends_with("streamed line with [REDACTED] in my-safe-project")));
+            assert!(ctrl
+                .logs
+                .iter_texts()
+                .all(|line| !line.contains("LoadedSecret#1")));
+
+            // Apply a new secret entry; cache must refresh and export must retroactively mask earlier lines.
+            ctrl.apply_config_entries(&[("WIN_PASSWORD".into(), "LaterSavedSecret#42".into())]);
+            assert_eq!(
+                ctrl.cached_secret_values,
+                vec!["LaterSavedSecret#42", "LoadedSecret#1"]
+            );
+
+            let bundle = ctrl.format_diagnostics_bundle(&ui);
+            assert!(!bundle.contains("LoadedSecret#1"));
+            assert!(!bundle.contains("LaterSavedSecret#42"));
+            assert!(bundle.contains("pre-existing log with [REDACTED]"));
+            assert!(bundle.contains("streamed line with [REDACTED] in my-safe-project"));
+
+            // Clearing a secret removes it from the cache.
+            ctrl.apply_config_entries(&[("SUNSHINE_PASS".into(), "   ".into())]);
+            assert_eq!(ctrl.cached_secret_values, vec!["LaterSavedSecret#42"]);
+        });
+    }
+
+    #[test]
+    fn benchmark_redaction_and_export_600_lines_with_37_plus_config_keys() {
+        let mut config = BTreeMap::new();
+        for idx in 0..35 {
+            config.insert(
+                format!("CLOUDRIG_SETTING_{idx:02}"),
+                format!("value-{idx:02}"),
+            );
+        }
+        config.insert("SUNSHINE_PASS".into(), "BenchSunPass!99".into());
+        config.insert("WIN_PASSWORD".into(), "BenchSunPass!99Extended".into());
+        config.insert(
+            "TAILSCALE_AUTH_KEY".into(),
+            "tskey-auth-kBench12345-xyz".into(),
+        );
+        config.insert("GITHUB_TOKEN".into(), "github_pat_BenchToken987654".into());
+        config.insert("CUSTOM_API_KEY".into(), "bench_api_secret_value".into());
+        assert!(config.len() >= 37);
+
+        let raw_lines: Vec<String> = (0..MAX_LOG_LINES)
+            .map(|i| match i % 10 {
+                0 => format!(
+                    "[12:00:{:02}] ssh --password=BenchSunPass!99Extended --allow-ping",
+                    i % 60
+                ),
+                3 => format!(
+                    "[12:00:{:02}] active key BenchSunPass!99 and bench_api_secret_value",
+                    i % 60
+                ),
+                7 => format!(
+                    "[12:00:{:02}] tailscale up --authkey tskey-auth-kBench12345-xyz",
+                    i % 60
+                ),
+                _ => format!(
+                    "[12:00:{:02}] [cloudrig] Provisioning step {i} completed normally",
+                    i % 60
+                ),
+            })
+            .collect();
+
+        let cached_start = Instant::now();
+        let secret_values = crate::redact::collect_secret_values(&config);
+        let cached_lines: Vec<String> = raw_lines
+            .iter()
+            .map(|line| crate::redact::redact_secrets_with_values(line, &secret_values))
+            .collect();
+        let cached_bundle = AppController::format_diagnostics_bundle_with_secrets(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "us-central1-a",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            cached_lines.len(),
+            cached_lines.iter().map(String::as_str),
+            &secret_values,
+        );
+        let cached_elapsed = cached_start.elapsed();
+
+        let uncached_start = Instant::now();
+        let uncached_lines: Vec<String> = raw_lines
+            .iter()
+            .map(|line| crate::redact::redact_secrets(line, &config))
+            .collect();
+        let uncached_bundle = AppController::format_diagnostics_bundle_from_fields(
+            "v0.5.0",
+            ".env",
+            "cloudrig",
+            "GCP",
+            "RUNNING",
+            "us-central1-a",
+            "g2-standard-4",
+            "Windows 11 Pro",
+            "100 GB",
+            "Sunshine",
+            &uncached_lines,
+            &config,
+        );
+        let uncached_elapsed = uncached_start.elapsed();
+
+        eprintln!(
+            "benchmark 600 lines ({} config keys): cached+single-pass={:?}, uncached-lines+single-pass={:?}",
+            config.len(),
+            cached_elapsed,
+            uncached_elapsed
+        );
+
+        assert_eq!(cached_lines, uncached_lines);
+        assert_eq!(cached_bundle, uncached_bundle);
+        assert!(!cached_bundle.contains("BenchSunPass!99"));
+        assert!(!cached_bundle.contains("BenchSunPass!99Extended"));
+        assert!(!cached_bundle.contains("tskey-auth-kBench12345-xyz"));
+        assert!(!cached_bundle.contains("bench_api_secret_value"));
+        assert!(cached_bundle.contains("Log Entries : 600"));
+    }
+
+    #[test]
     fn append_log_and_diagnostics_bundle_redact_full_secret_catalog() {
         let mut ctrl = AppController::new();
         ctrl.config
             .insert("SUNSHINE_PASS".into(), "ActiveCatalogPass42!".into());
+        ctrl.refresh_cached_secret_values();
 
         let lines = vec![
             "[12:00:00] pem:\n-----BEGIN PRIVATE KEY-----\nFAKE_CTRL_PEM_BODY\n-----END PRIVATE KEY-----".to_string(),
