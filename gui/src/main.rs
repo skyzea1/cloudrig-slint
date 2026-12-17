@@ -20,7 +20,9 @@ pub const APP_VERSION: &str = match option_env!("CLOUDRIG_VERSION") {
 use slint::ComponentHandle;
 
 fn main() -> Result<(), slint::PlatformError> {
+    let _app_mutex = updater::acquire_app_mutex();
     updater::cleanup_old_binary();
+    updater::sync_uninstall_registry_version_for_current_exe(APP_VERSION);
 
     let ui = AppWindow::new()?;
     const ICON_RGBA_64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloudrig_icon_64.rgba"));
