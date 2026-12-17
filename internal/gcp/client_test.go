@@ -2390,6 +2390,82 @@ func TestCreateInstanceMultiZoneFallbackAndEnvPersistence(t *testing.T) {
 	}
 }
 
+func TestCreateInstanceExistingGamesDiskFailsClosedByDefault(t *testing.T) {
+	srv, st := newFakeGCPServer(t, fakeGCPOpts{
+		zones:            []string{"asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"},
+		stockoutZones:    map[string]bool{"asia-southeast1-c": true},
+		existingDiskZone: "asia-southeast1-c",
+		instanceName:     "cloudrig-box",
+	})
+	defer srv.Close()
+
+	envPath := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(envPath, []byte("GCP_ZONE=asia-southeast1-b\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	env := &config.Env{
+		Path: envPath,
+		Values: map[string]string{
+			"GCP_ZONE":          "asia-southeast1-b",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_MACHINE_TYPE":  "n1-standard-4",
+			"GCP_GPU_TYPE":      "nvidia-tesla-t4",
+			"GCP_DISK_GB":       "60",
+			"GCP_GAMES_DISK_GB": "100",
+			"GCP_DISK_TYPE":     "pd-balanced",
+			"GCP_NETWORK_TIER":  "STANDARD",
+			"GCP_SPOT":          "1",
+		},
+	}
+
+	var warnings []string
+	c := newFakeGCPClient(srv, "asia-southeast1", "asia-southeast1-b")
+	err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{
+		OnWarn: func(msg string) { warnings = append(warnings, msg) },
+	})
+	if err == nil {
+		t.Fatalf("expected stockout error when existing games disk zone is exhausted and AllowNewGamesDisk is false")
+	}
+	if !IsStockoutError(err) {
+		t.Fatalf("expected IsStockoutError(err) == true, got: %v", err)
+	}
+	errMsg := err.Error()
+	for _, want := range []string{
+		"ZONE_RESOURCE_POOL_EXHAUSTED",
+		"cloudrig-box-games",
+		"asia-southeast1-c",
+		"--on-demand",
+		"docs/VM_TRANSITIONS_AND_STORAGE.md",
+		"--allow-new-games-disk",
+	} {
+		if !strings.Contains(errMsg, want) {
+			t.Fatalf("expected error to contain %q, got: %v", want, errMsg)
+		}
+	}
+	// Must only attempt existing games disk zone (c) and never fall back to other zones.
+	if len(st.createdInstancesZones) != 1 || st.createdInstancesZones[0] != "asia-southeast1-c" {
+		t.Fatalf("expected only [asia-southeast1-c] to be attempted, got %v", st.createdInstancesZones)
+	}
+	// Existing games disk in asia-southeast1-c must remain intact and no disk may be created in other zones.
+	if len(st.deletedDisks) != 0 {
+		t.Fatalf("existing games disk must not be deleted on stockout, got deletedDisks=%v", st.deletedDisks)
+	}
+	if len(st.disksPresent) != 1 || !st.disksPresent["asia-southeast1-c/cloudrig-box-games"] {
+		t.Fatalf("expected only existing games disk in asia-southeast1-c, got disksPresent=%v", st.disksPresent)
+	}
+	// c.Zone and .env GCP_ZONE must remain unchanged on failed creation.
+	if c.Zone != "asia-southeast1-b" {
+		t.Fatalf("expected c.Zone restored to asia-southeast1-b, got %q", c.Zone)
+	}
+	reloaded := config.Load(envPath)
+	if got := reloaded.Get("GCP_ZONE"); got != "asia-southeast1-b" {
+		t.Fatalf("expected GCP_ZONE unchanged in .env (asia-southeast1-b), got %q", got)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("expected no fallback warnings when failing closed, got %v", warnings)
+	}
+}
+
 func TestCreateInstanceExistingGamesDiskZonePriorityAndWarning(t *testing.T) {
 	srv, st := newFakeGCPServer(t, fakeGCPOpts{
 		zones:            []string{"asia-southeast1-a", "asia-southeast1-b", "asia-southeast1-c"},
@@ -2415,7 +2491,8 @@ func TestCreateInstanceExistingGamesDiskZonePriorityAndWarning(t *testing.T) {
 	var warnings []string
 	c := newFakeGCPClient(srv, "asia-southeast1", "asia-southeast1-b")
 	err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{
-		OnWarn: func(msg string) { warnings = append(warnings, msg) },
+		AllowNewGamesDisk: true,
+		OnWarn:            func(msg string) { warnings = append(warnings, msg) },
 	})
 	if err != nil {
 		t.Fatalf("CreateInstanceWithOptions failed: %v", err)
@@ -2424,12 +2501,15 @@ func TestCreateInstanceExistingGamesDiskZonePriorityAndWarning(t *testing.T) {
 	if len(st.createdInstancesZones) != 2 || st.createdInstancesZones[0] != "asia-southeast1-c" || st.createdInstancesZones[1] != "asia-southeast1-b" {
 		t.Fatalf("expected [asia-southeast1-c, asia-southeast1-b], got %v", st.createdInstancesZones)
 	}
-	// Existing games disk in asia-southeast1-c must NOT be deleted!
+	// Existing games disk in asia-southeast1-c must NOT be deleted, and fallback disk is created in b.
 	if len(st.deletedDisks) != 0 {
 		t.Fatalf("existing games disk must not be deleted on stockout, got deletedDisks=%v", st.deletedDisks)
 	}
-	if len(warnings) == 0 || !strings.Contains(warnings[0], "asia-southeast1-c") {
-		t.Fatalf("expected warning about existing games disk in asia-southeast1-c, got %v", warnings)
+	if !st.disksPresent["asia-southeast1-c/cloudrig-box-games"] || !st.disksPresent["asia-southeast1-b/cloudrig-box-games"] {
+		t.Fatalf("expected both original and fallback games disks when AllowNewGamesDisk=true, got %v", st.disksPresent)
+	}
+	if len(warnings) == 0 || !strings.Contains(warnings[0], "asia-southeast1-c") || !strings.Contains(warnings[0], "asia-southeast1-b") {
+		t.Fatalf("expected warning naming existing and fallback zones, got %v", warnings)
 	}
 }
 
