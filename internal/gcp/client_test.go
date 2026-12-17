@@ -4563,6 +4563,252 @@ func TestBuildWindowsBootTaskScriptReadyAwareAndAWSResume(t *testing.T) {
 	}
 }
 
+func TestCreateInstancePerRegionScheduleAutoZoneAndCaching(t *testing.T) {
+	type insertRecord struct {
+		zone             string
+		resourcePolicies []string
+	}
+
+	newRegionalScheduleServer := func(t *testing.T, zones []string, stockoutZones map[string]bool, failPolicyRegions map[string]bool) (*httptest.Server, *sync.Mutex, *[]string, *[]insertRecord) {
+		t.Helper()
+		var (
+			mu            sync.Mutex
+			policyCreates []string
+			inserts       []insertRecord
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			p := r.URL.Path
+			mu.Lock()
+			defer mu.Unlock()
+
+			switch {
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+				items := make([]map[string]string, 0, len(zones))
+				for _, z := range zones {
+					items = append(items, map[string]string{"name": z, "status": "UP"})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+				return
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/machineTypes":
+				items := map[string]any{}
+				for _, z := range zones {
+					items["zones/"+z] = map[string]any{
+						"machineTypes": []map[string]any{{"name": "n1-standard-4"}},
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+				return
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/acceleratorTypes":
+				items := map[string]any{}
+				for _, z := range zones {
+					items["zones/"+z] = map[string]any{
+						"acceleratorTypes": []map[string]any{{"name": "nvidia-tesla-t4", "maximumCardsPerInstance": 4}},
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+				return
+			case strings.Contains(p, "/resourcePolicies"):
+				parts := strings.Split(p, "/")
+				region := parts[4]
+				if failPolicyRegions[region] {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{"code": 403, "message": "permission denied"},
+					})
+					return
+				}
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodPost {
+					policyCreates = append(policyCreates, region)
+					_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-policy-" + region, "status": "DONE"})
+					return
+				}
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/instances"):
+				parts := strings.Split(p, "/")
+				zone := parts[4]
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				var policies []string
+				if raw, ok := body["resourcePolicies"].([]any); ok {
+					for _, item := range raw {
+						if s, ok := item.(string); ok {
+							policies = append(policies, s)
+						}
+					}
+				}
+				inserts = append(inserts, insertRecord{zone: zone, resourcePolicies: policies})
+				if stockoutZones[zone] {
+					_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-stockout-" + zone, "status": "RUNNING"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": "op-ok-" + zone, "status": "DONE"})
+				return
+			case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+				opName := p[strings.LastIndex(p, "/")+1:]
+				if strings.HasPrefix(opName, "op-stockout-") {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"name":   opName,
+						"status": "DONE",
+						"error": map[string]any{
+							"errors": []map[string]string{{
+								"code":    "ZONE_RESOURCE_POOL_EXHAUSTED",
+								"message": "zone out of capacity",
+							}},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": opName, "status": "DONE"})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &mu, &policyCreates, &inserts
+	}
+
+	t.Run("default empty region and zone creates policy in candidate region and persists both", func(t *testing.T) {
+		srv, mu, policyCreates, inserts := newRegionalScheduleServer(
+			t,
+			[]string{"asia-southeast1-a", "us-central1-a"},
+			nil,
+			nil,
+		)
+		envPath := filepath.Join(t.TempDir(), ".env")
+		env := &config.Env{
+			Path: envPath,
+			Values: map[string]string{
+				"GCP_PROJECT":         "test-proj",
+				"GCP_REGION":          "",
+				"GCP_ZONE":            "",
+				"GCP_INSTANCE_NAME":   "cloudrig-box",
+				"GCP_MACHINE_TYPE":    "n1-standard-4",
+				"GCP_GPU_TYPE":        "nvidia-tesla-t4",
+				"GCP_DISK_GB":         "60",
+				"GCP_GAMES_DISK_GB":   "0",
+				"GCP_DISK_TYPE":       "pd-balanced",
+				"GCP_NETWORK_TIER":    "STANDARD",
+				"GCP_SPOT":            "1",
+				"GCP_DAILY_STOP_CRON": "0 4 * * *",
+				"GCP_TIMEZONE":        "Asia/Kuala_Lumpur",
+			},
+		}
+
+		c := newFakeGCPClient(srv, "", "")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+		}
+
+		if c.Zone != "asia-southeast1-a" || c.Region != "asia-southeast1" {
+			t.Fatalf("got zone=%q region=%q, want asia-southeast1-a / asia-southeast1", c.Zone, c.Region)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*policyCreates) != 1 || (*policyCreates)[0] != "asia-southeast1" {
+			t.Fatalf("policyCreates = %v, want [asia-southeast1]", *policyCreates)
+		}
+		wantRef := "projects/test-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop"
+		if len(*inserts) != 1 || len((*inserts)[0].resourcePolicies) != 1 || (*inserts)[0].resourcePolicies[0] != wantRef {
+			t.Fatalf("unexpected inserts: %+v", *inserts)
+		}
+
+		reloaded := config.Load(envPath)
+		if reloaded.Get("GCP_ZONE") != "asia-southeast1-a" || reloaded.Get("GCP_REGION") != "asia-southeast1" {
+			t.Fatalf("expected persisted GCP_ZONE=asia-southeast1-a and GCP_REGION=asia-southeast1, got zone=%q region=%q",
+				reloaded.Get("GCP_ZONE"), reloaded.Get("GCP_REGION"))
+		}
+	})
+
+	t.Run("same-region retry reuses cached policy and cross-region retry creates regional policy", func(t *testing.T) {
+		srv, mu, policyCreates, inserts := newRegionalScheduleServer(
+			t,
+			[]string{"asia-southeast1-a", "asia-southeast1-b", "us-central1-a"},
+			map[string]bool{
+				"asia-southeast1-a": true,
+				"asia-southeast1-b": true,
+			},
+			nil,
+		)
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_PROJECT":         "test-proj",
+				"GCP_REGION":          "",
+				"GCP_ZONE":            "",
+				"GCP_INSTANCE_NAME":   "cloudrig-box",
+				"GCP_MACHINE_TYPE":    "n1-standard-4",
+				"GCP_GPU_TYPE":        "nvidia-tesla-t4",
+				"GCP_DISK_GB":         "60",
+				"GCP_GAMES_DISK_GB":   "0",
+				"GCP_DISK_TYPE":       "pd-balanced",
+				"GCP_NETWORK_TIER":    "STANDARD",
+				"GCP_SPOT":            "1",
+				"GCP_DAILY_STOP_CRON": "0 4 * * *",
+				"GCP_TIMEZONE":        "",
+			},
+		}
+
+		c := newFakeGCPClient(srv, "", "")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+		}
+		if c.Zone != "us-central1-a" || c.Region != "us-central1" {
+			t.Fatalf("got zone=%q region=%q, want us-central1-a / us-central1", c.Zone, c.Region)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		// asia-southeast1-a and asia-southeast1-b share one policy create; us-central1-a creates a second.
+		if len(*policyCreates) != 2 || (*policyCreates)[0] != "asia-southeast1" || (*policyCreates)[1] != "us-central1" {
+			t.Fatalf("policyCreates = %v, want [asia-southeast1 us-central1]", *policyCreates)
+		}
+		if len(*inserts) != 3 {
+			t.Fatalf("expected 3 insert attempts, got %d", len(*inserts))
+		}
+		asiaRef := "projects/test-proj/regions/asia-southeast1/resourcePolicies/cloudrig-box-daily-stop"
+		usRef := "projects/test-proj/regions/us-central1/resourcePolicies/cloudrig-box-daily-stop"
+		if (*inserts)[0].resourcePolicies[0] != asiaRef || (*inserts)[1].resourcePolicies[0] != asiaRef || (*inserts)[2].resourcePolicies[0] != usRef {
+			t.Fatalf("unexpected attached policies across retries: %+v", *inserts)
+		}
+	})
+
+	t.Run("error and cancellation restore both origZone and origRegion", func(t *testing.T) {
+		srv, _, _, _ := newRegionalScheduleServer(
+			t,
+			[]string{"asia-southeast1-a"},
+			nil,
+			map[string]bool{"asia-southeast1": true},
+		)
+		env := &config.Env{
+			Values: map[string]string{
+				"GCP_PROJECT":         "test-proj",
+				"GCP_INSTANCE_NAME":   "cloudrig-box",
+				"GCP_MACHINE_TYPE":    "n1-standard-4",
+				"GCP_GPU_TYPE":        "nvidia-tesla-t4",
+				"GCP_DISK_GB":         "60",
+				"GCP_GAMES_DISK_GB":   "0",
+				"GCP_DISK_TYPE":       "pd-balanced",
+				"GCP_NETWORK_TIER":    "STANDARD",
+				"GCP_SPOT":            "1",
+				"GCP_DAILY_STOP_CRON": "0 4 * * *",
+				"GCP_TIMEZONE":        "UTC",
+			},
+		}
+
+		c := newFakeGCPClient(srv, "", "")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err == nil {
+			t.Fatalf("expected schedule API error")
+		}
+		if c.Zone != "" || c.Region != "" {
+			t.Fatalf("expected origZone/origRegion restored to empty, got zone=%q region=%q", c.Zone, c.Region)
+		}
+	})
+}
+
 func TestBuildWindowsBootstrapAndSetupCompleteACLsAndCleanup(t *testing.T) {
 	t.Run("SetupComplete_restricts_ACLs_and_deletes_bootstrap_when_ready", func(t *testing.T) {
 		cmd := BuildWindowsSetupCompleteCmd()

@@ -83,11 +83,9 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 	env := config.Load("")
 	cmd, rest := args[0], args[1:]
 
-	if cmd != "config" && cmd != "deps" && cmd != "latency" {
-		if err := env.Validate(); err != nil {
-			out.Fail(err)
-			return 1
-		}
+	if err := validateCommandConfig(env, cmd, rest, out); err != nil {
+		out.Fail(err)
+		return 1
 	}
 
 	deps := defaultCLIDeps()
@@ -137,6 +135,170 @@ func run(ctx context.Context, rawArgs []string) (rc int) {
 		out.Die(fmt.Sprintf("unknown command %q (run `cloudrig help`)", cmd))
 		return 1
 	}
+}
+
+var (
+	gcpTargetIdentityKeys = []string{
+		"GCP_PROJECT",
+		"GCP_REGION",
+		"GCP_ZONE",
+		"GCP_INSTANCE_NAME",
+		"GCP_CREDENTIALS_FILE",
+	}
+	awsTargetIdentityKeys = []string{
+		"AWS_REGION",
+		"AWS_INSTANCE_NAME",
+	}
+	sharedGuardKeys = []string{
+		"GAME_AUTO_STOP_ON_EXIT",
+		"GAME_IDLE_MIN",
+		"GAME_MAX_SESSION_HOURS",
+	}
+	gcpGuardKeys = append([]string{"GCP_DAILY_STOP_CRON", "GCP_TIMEZONE"}, sharedGuardKeys...)
+	awsGuardKeys = append([]string{"AWS_DAILY_STOP_CRON", "AWS_TIMEZONE"}, sharedGuardKeys...)
+)
+
+func commandValidationScope(env *config.Env, cmd string, rest []string) (keys []string, strictCronKey, strictTZKey string, warnUnrelated bool) {
+	switch cmd {
+	case "config", "deps", "latency":
+		return nil, "", "", false
+	case "gcp":
+		sub := "status"
+		if len(rest) > 0 {
+			sub = rest[0]
+		}
+		switch sub {
+		case "stop", "destroy", "delete", "status", "discover", "machines", "regions", "quota", "test":
+			return slices.Clone(gcpTargetIdentityKeys), "", "", false
+		case "init", "create", "start", "open":
+			keys := append(config.KeysForGroups("GCP", "General", "Streaming"), gcpGuardKeys...)
+			return keys, "", "", true
+		case "watchdog":
+			keys := append(config.KeysForGroups("GCP", "General"), gcpGuardKeys...)
+			return keys, "GCP_DAILY_STOP_CRON", "GCP_TIMEZONE", true
+		case "disk", "snapshot", "image":
+			keys := append(config.KeysForGroups("GCP", "General"), gcpGuardKeys...)
+			return keys, "", "", true
+		default:
+			return slices.Clone(gcpTargetIdentityKeys), "", "", false
+		}
+	case "aws":
+		sub := "status"
+		if len(rest) > 0 {
+			sub = rest[0]
+		}
+		switch sub {
+		case "stop", "destroy", "delete", "status", "discover", "quota", "spend":
+			return slices.Clone(awsTargetIdentityKeys), "", "", false
+		case "init", "create", "start", "open":
+			keys := append(config.KeysForGroups("AWS", "General", "Streaming"), awsGuardKeys...)
+			return keys, "", "", true
+		case "watchdog":
+			keys := append(config.KeysForGroups("AWS", "General"), awsGuardKeys...)
+			return keys, "AWS_DAILY_STOP_CRON", "AWS_TIMEZONE", true
+		default:
+			return slices.Clone(awsTargetIdentityKeys), "", "", false
+		}
+	case "own":
+		sub := "status"
+		if len(rest) > 0 {
+			sub = rest[0]
+		}
+		switch sub {
+		case "open", "start":
+			return config.KeysForGroups("Own PC", "Streaming"), "", "", true
+		default:
+			return config.KeysForGroups("Own PC"), "", "", false
+		}
+	case "stop", "destroy", "status":
+		keys := []string{"CLOUD_PROVIDER"}
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			keys = append(keys, awsTargetIdentityKeys...)
+		} else {
+			keys = append(keys, gcpTargetIdentityKeys...)
+		}
+		return keys, "", "", false
+	case "open":
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			keys := append(config.KeysForGroups("AWS", "General", "Streaming"), awsGuardKeys...)
+			return keys, "", "", true
+		}
+		keys := append(config.KeysForGroups("GCP", "General", "Streaming"), gcpGuardKeys...)
+		return keys, "", "", true
+	case "logs", "bootstrap-log":
+		flags := parseTargetFlags(rest)
+		if flags.InstanceID != "" {
+			return []string{"AWS_REGION", "VM_OS_MODE"}, "", "", false
+		}
+		if flags.Name != "" || flags.Zone != "" {
+			return append(slices.Clone(gcpTargetIdentityKeys), "VM_OS_MODE"), "", "", false
+		}
+		keys := []string{"CLOUD_PROVIDER", "VM_OS_MODE", "TAILSCALE_HOSTNAME"}
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			keys = append(keys, awsTargetIdentityKeys...)
+		} else {
+			keys = append(keys, gcpTargetIdentityKeys...)
+		}
+		return keys, "", "", false
+	case "pair":
+		keys := []string{"CLOUD_PROVIDER", "TAILSCALE_HOSTNAME", "SUNSHINE_USER", "SUNSHINE_PASS"}
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			keys = append(keys, awsTargetIdentityKeys...)
+		} else {
+			keys = append(keys, gcpTargetIdentityKeys...)
+		}
+		return keys, "", "", true
+	case "ssh":
+		keys := []string{"CLOUD_PROVIDER", "TAILSCALE_HOSTNAME"}
+		if env.Get("CLOUD_PROVIDER") == "aws" {
+			keys = append(keys, awsTargetIdentityKeys...)
+		} else {
+			keys = append(keys, gcpTargetIdentityKeys...)
+		}
+		return keys, "", "", true
+	default:
+		return nil, "", "", false
+	}
+}
+
+func validateCommandConfig(env *config.Env, cmd string, rest []string, out *output.Out) error {
+	keys, strictCronKey, strictTZKey, warnUnrelated := commandValidationScope(env, cmd, rest)
+	if len(keys) == 0 && strictCronKey == "" && strictTZKey == "" {
+		return nil
+	}
+	if err := env.ValidateKeys(keys...); err != nil {
+		return err
+	}
+	var strictErrs []string
+	if strictCronKey != "" {
+		if msg := config.ValidateCron(env.Get(strictCronKey)); msg != "" {
+			strictErrs = append(strictErrs, fmt.Sprintf("%s: %s", strictCronKey, msg))
+		}
+	}
+	if strictTZKey != "" {
+		if msg := config.ValidateTimezone(env.Get(strictTZKey)); msg != "" {
+			strictErrs = append(strictErrs, fmt.Sprintf("%s: %s", strictTZKey, msg))
+		}
+	}
+	if len(strictErrs) > 0 {
+		return fmt.Errorf("invalid configuration: %s", strings.Join(strictErrs, "; "))
+	}
+	if warnUnrelated && out != nil && len(env.LoadErrors) > 0 {
+		validatedSet := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			validatedSet[strings.ToUpper(strings.TrimSpace(k))] = true
+		}
+		var unrelated []string
+		for _, k := range slices.Sorted(maps.Keys(env.LoadErrors)) {
+			if !validatedSet[k] {
+				unrelated = append(unrelated, fmt.Sprintf("%s: %s", k, env.LoadErrors[k]))
+			}
+		}
+		if len(unrelated) > 0 {
+			out.Warn("ignoring unrelated config validation issue(s): " + strings.Join(unrelated, "; "))
+		}
+	}
+	return nil
 }
 
 func printJSONOrFail(out *output.Out, v any) int {

@@ -1378,6 +1378,196 @@ func TestRunGCPDiskRestoreValidationAndEnvSync(t *testing.T) {
 	})
 }
 
+func TestRunScopedValidationEmergencyAndReadOnlyCommands(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("gcp stop destroy and status succeed with malformed unrelated AWS and Own PC keys", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_INSTANCE_NAME=cloudrig-box",
+			"AWS_REGION=INVALID_REGION",
+			"AWS_DAILY_STOP_CRON=not-a-cron",
+			"OWN_HOST=--invalid-host",
+			"GCP_DAILY_STOP_CRON=",
+			"GCP_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		for _, args := range [][]string{
+			{"stop"},
+			{"destroy"},
+			{"status"},
+			{"gcp", "stop"},
+			{"gcp", "destroy"},
+			{"gcp", "status"},
+			{"gcp", "discover"},
+			{"gcp", "init"},
+		} {
+			if rc := run(ctx, args); rc != 0 {
+				t.Fatalf("run(%v) = %d, want 0", args, rc)
+			}
+		}
+		if len(*gcpCalls) != 8 {
+			t.Fatalf("expected 8 GCP calls, got %d (%v)", len(*gcpCalls), *gcpCalls)
+		}
+		if len(*awsCalls) != 0 {
+			t.Fatalf("expected 0 AWS calls, got %v", *awsCalls)
+		}
+	})
+
+	t.Run("aws stop and destroy succeed with malformed unrelated GCP and Own PC keys", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=aws",
+			"AWS_REGION=ap-southeast-1",
+			"AWS_INSTANCE_NAME=cloudrig-box",
+			"GCP_PROJECT=../../evil",
+			"GCP_DAILY_STOP_CRON=bad",
+			"OWN_HOST=host with spaces",
+			"AWS_DAILY_STOP_CRON=",
+			"AWS_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		for _, args := range [][]string{
+			{"stop"},
+			{"destroy"},
+			{"status"},
+			{"aws", "stop"},
+			{"aws", "destroy"},
+			{"aws", "init"},
+		} {
+			if rc := run(ctx, args); rc != 0 {
+				t.Fatalf("run(%v) = %d, want 0", args, rc)
+			}
+		}
+		if len(*awsCalls) != 6 {
+			t.Fatalf("expected 6 AWS calls, got %d (%v)", len(*awsCalls), *awsCalls)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected 0 GCP calls, got %v", *gcpCalls)
+		}
+	})
+
+	t.Run("malformed non-empty cron and timezone fail on config set and provisioning", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_DAILY_STOP_CRON=0 4 * *",
+			"GCP_TIMEZONE=Not/A_Zone",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, _ := stubCloudHandlers(t)
+
+		// Emergency stop still works even when cron/timezone are malformed.
+		if rc := run(ctx, []string{"stop"}); rc != 0 {
+			t.Fatalf("expected emergency stop to succeed, got rc=%d", rc)
+		}
+		// Provisioning command must fail on malformed non-empty cron/timezone.
+		if rc := run(ctx, []string{"gcp", "init"}); rc != 1 {
+			t.Fatalf("expected gcp init to fail on malformed cron/timezone, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 1 {
+			t.Fatalf("expected only stop to reach gcpHandler, got %v", *gcpCalls)
+		}
+
+		// config set must also reject malformed non-empty cron and timezone.
+		env := config.Load(envPath)
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+		if rc := handleConfigWithInput(env, []string{"set", "GCP_DAILY_STOP_CRON", "0 4 * *"}, strings.NewReader(""), out); rc != 1 {
+			t.Fatalf("expected config set to reject malformed cron, got rc=%d", rc)
+		}
+		if rc := handleConfigWithInput(env, []string{"set", "GCP_TIMEZONE", "Not/A_Zone"}, strings.NewReader(""), out); rc != 1 {
+			t.Fatalf("expected config set to reject invalid timezone, got rc=%d", rc)
+		}
+	})
+
+	t.Run("explicit watchdog commands keep cron and timezone strict", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_DAILY_STOP_CRON=",
+			"GCP_TIMEZONE=",
+			"AWS_REGION=ap-southeast-1",
+			"AWS_DAILY_STOP_CRON=",
+			"AWS_TIMEZONE=",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, awsCalls := stubCloudHandlers(t)
+		if rc := run(ctx, []string{"gcp", "watchdog"}); rc != 1 {
+			t.Fatalf("expected gcp watchdog with empty cron/tz to fail, got rc=%d", rc)
+		}
+		if rc := run(ctx, []string{"aws", "watchdog"}); rc != 1 {
+			t.Fatalf("expected aws watchdog with empty cron/tz to fail, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 0 || len(*awsCalls) != 0 {
+			t.Fatalf("expected handlers not to run when watchdog validation fails")
+		}
+	})
+
+	t.Run("provisioning emits non-blocking warning for unrelated LoadErrors without leaking secrets", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"AWS_REGION=BAD_REGION",
+			"OWN_HOST=--evil",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		env := config.Load(envPath)
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
+
+		if err := validateCommandConfig(env, "gcp", []string{"init"}, out); err != nil {
+			t.Fatalf("expected validateCommandConfig(gcp init) to pass, got: %v", err)
+		}
+		warnOut := stderr.String()
+		if !strings.Contains(warnOut, `"t":"warn"`) || !strings.Contains(warnOut, "AWS_REGION") || !strings.Contains(warnOut, "OWN_HOST") {
+			t.Fatalf("expected non-blocking warning mentioning AWS_REGION and OWN_HOST, got: %s", warnOut)
+		}
+	})
+
+	t.Run("security checks still reject bad target keys used by invoked command", func(t *testing.T) {
+		envPath := setupTestEnvFile(t, nil)
+		content := strings.Join([]string{
+			"CLOUD_PROVIDER=gcp",
+			"GCP_PROJECT=demo-proj",
+			"GCP_INSTANCE_NAME=../../zones/us-central1-a/instances/target-vm",
+		}, "\n") + "\n"
+		if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write .env: %v", err)
+		}
+
+		gcpCalls, _ := stubCloudHandlers(t)
+		if rc := run(ctx, []string{"gcp", "stop"}); rc != 1 {
+			t.Fatalf("expected gcp stop to reject path traversal in GCP_INSTANCE_NAME, got rc=%d", rc)
+		}
+		if len(*gcpCalls) != 0 {
+			t.Fatalf("expected gcpHandler not to run on invalid GCP_INSTANCE_NAME")
+		}
+	})
+}
+
 func TestLaunchMoonlightForEnv(t *testing.T) {
 	t.Parallel()
 

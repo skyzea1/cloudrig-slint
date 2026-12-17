@@ -2144,25 +2144,25 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		})
 	}
 
-	// Attach cloud-side daily stop schedule if configured and surface any API failure.
-	var policyRef string
-	if cron := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON")); cron != "" {
-		tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
-		ref, err := c.EnsureDailyStopSchedule(ctx, name, cron, tz)
-		if err != nil {
-			return fmt.Errorf("configure GCP daily stop schedule (%s %s): %w", cron, tz, err)
-		}
-		policyRef = ref
-	}
+	cronExpr := strings.TrimSpace(env.Get("GCP_DAILY_STOP_CRON"))
+	tz := cmp.Or(strings.TrimSpace(env.Get("GCP_TIMEZONE")), "UTC")
+	policyByRegion := make(map[string]string)
 
 	origZone := c.Zone
+	origRegion := c.Region
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			c.Zone = origZone
+			c.Region = origRegion
+		}
+	}()
 	var exhaustedZones []string
 	var lastStockoutErr error
 
 	for idx := 0; idx < len(candidates); idx++ {
 		zone := candidates[idx]
 		if ctx.Err() != nil {
-			c.Zone = origZone
 			return ctx.Err()
 		}
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
@@ -2176,6 +2176,25 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		}
 
 		c.Zone = zone
+		zoneRegion := RegionFromZone(zone)
+		if zoneRegion != "" {
+			c.Region = zoneRegion
+		}
+
+		// Attach cloud-side daily stop schedule if configured, ensuring once per region.
+		var policyRef string
+		if cronExpr != "" {
+			if cached, ok := policyByRegion[zoneRegion]; ok {
+				policyRef = cached
+			} else {
+				ref, err := c.EnsureDailyStopSchedule(ctx, name, cronExpr, tz)
+				if err != nil {
+					return fmt.Errorf("configure GCP daily stop schedule (%s %s): %w", cronExpr, tz, err)
+				}
+				policyByRegion[zoneRegion] = ref
+				policyRef = ref
+			}
+		}
 
 		disks := []map[string]any{
 			{
@@ -2198,7 +2217,6 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			}
 			diskSource, created, err := c.ensureGamesDiskWithCreated(ctx, name, gamesDiskGB, diskType, targetOS)
 			if err != nil {
-				c.Zone = origZone
 				return fmt.Errorf("ensure persistent games disk in %s: %w", zone, err)
 			}
 			createdGamesDisk = created
@@ -2285,14 +2303,18 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			if createdGamesDisk {
 				_ = c.DeleteDisk(ctx, cloudutil.GamesStorageName(name))
 			}
-			c.Zone = origZone
 			return err
 		}
 		createErr := c.postAndWait(ctx, reqURL, payload, c.waitOp)
 		if createErr == nil {
+			succeeded = true
 			if env != nil && env.Path != "" {
-				if err := env.Set("GCP_ZONE", c.Zone); err != nil && opts.OnWarn != nil {
-					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE to %s: %v", c.Zone, env.Path, err))
+				entries := [][2]string{{"GCP_ZONE", c.Zone}}
+				if strings.TrimSpace(env.Get("GCP_REGION")) == "" && c.Region != "" {
+					entries = append(entries, [2]string{"GCP_REGION", c.Region})
+				}
+				if err := env.SetBatch(entries); err != nil && opts.OnWarn != nil {
+					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE/GCP_REGION to %s: %v", c.Zone, env.Path, err))
 				}
 			}
 			return nil
@@ -2309,6 +2331,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			if !candidatesResolved {
 				candidatesResolved = true
 				c.Zone = origZone
+				c.Region = origRegion
 				if resolved, diskZone, accels, rErr := c.resolveCandidateZones(ctx, name, mt, gpuType, gamesDiskGB > 0); rErr == nil {
 					existingDiskZone = diskZone
 					accelByZone = accels
@@ -2322,11 +2345,9 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			continue
 		}
 
-		c.Zone = origZone
 		return createErr
 	}
 
-	c.Zone = origZone
 	shape := mt
 	if !BuiltInGPUMachine(mt) && gpuType != "" {
 		shape = fmt.Sprintf("%s + %s", mt, gpuType)
