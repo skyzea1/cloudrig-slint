@@ -605,6 +605,7 @@ type targetFlags struct {
 	MissingInstanceID bool
 	ImageName         string
 	IncludeAll        bool
+	Force             bool
 }
 
 func parseTargetFlags(args []string) targetFlags {
@@ -647,6 +648,8 @@ func parseTargetFlags(args []string) targetFlags {
 			}
 		case args[i] == "--include-disks" || args[i] == "--all" || args[i] == "--purge":
 			f.IncludeAll = true
+		case args[i] == "--force":
+			f.Force = true
 		}
 	}
 	return f
@@ -1162,7 +1165,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			action = args[1]
 		}
 		if action != "create" {
-			out.Die("usage: cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>]")
+			out.Die("usage: cloudrig gcp image create [--name <vm-name>] [--zone <zone>] [--image-name <image-name>] [--force]")
 			return 1
 		}
 		flags := parseTargetFlags(args[2:])
@@ -1174,8 +1177,10 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			c.Zone = flags.Zone
 		}
 		imgName := flags.ImageName
-		out.Step("gcp-image", fmt.Sprintf("Stopping %s in %s (if running) and baking reusable GCP Custom Image from boot disk...", targetName, c.Zone))
-		created, err := c.CreateImageFromBootDisk(ctx, targetName, imgName)
+		out.Step("gcp-image", fmt.Sprintf("Validating %s and baking reusable GCP Custom Image from boot disk...", targetName))
+		created, err := c.CreateImageFromBootDiskWithOptions(ctx, targetName, imgName, gcp.CreateImageOptions{
+			Force: flags.Force,
+		})
 		if err != nil {
 			out.Fail(err)
 			return 1
@@ -1193,8 +1198,44 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			return handleGCPDiskResize(ctx, &c.Zone, c.ResizeDisk, env, name, args[2:], out)
 		case "restore":
 			return runGCPDiskRestore(ctx, c, env, out, name, args, c.RestoreGamesDiskFromSnapshot)
+		case "attach":
+			flags := parseTargetFlags(args[2:])
+			targetName := name
+			if flags.Name != "" {
+				targetName = flags.Name
+			}
+			if flags.Zone != "" {
+				if strings.EqualFold(flags.Zone, "any") {
+					c.Zone = ""
+				} else {
+					c.Zone = flags.Zone
+				}
+			}
+			sizeGB := env.GetInt("GCP_GAMES_DISK_GB", 100)
+			for i := 2; i < len(args); i++ {
+				if args[i] == "--size" && i+1 < len(args) {
+					parsed, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+					if err != nil || parsed <= 0 {
+						out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", args[i+1]))
+						return 1
+					}
+					sizeGB = parsed
+					i++
+				}
+			}
+			if c.Zone != "" {
+				out.Step("gcp-disk-attach", fmt.Sprintf("Attaching persistent games disk %s to %s in %s...", cloudutil.GamesStorageName(targetName), targetName, c.Zone))
+			} else {
+				out.Step("gcp-disk-attach", fmt.Sprintf("Attaching persistent games disk %s to %s (resolving zone)...", cloudutil.GamesStorageName(targetName), targetName))
+			}
+			if err := c.AttachGamesDisk(ctx, targetName, sizeGB, env.Get("GCP_DISK_TYPE")); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			out.OK("gcp-disk-attach", fmt.Sprintf("Attached persistent games disk %s (cloudrig-games) to %s in %s", cloudutil.GamesStorageName(targetName), targetName, c.Zone))
+			return 0
 		default:
-			out.Die("usage: cloudrig gcp disk [resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
+			out.Die("usage: cloudrig gcp disk [attach [--name <vm-name>] [--zone <zone>] [--size <gb>] | resize <size-gb> [--games|--boot|--name <disk>] | restore <snapshot-name> [--size <gb>]]")
 			return 1
 		}
 	case "snapshot":

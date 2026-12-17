@@ -123,6 +123,70 @@ func (c *Client) ensureGamesDiskWithCreated(ctx context.Context, instanceName st
 	return fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName), true, nil
 }
 
+// AttachGamesDisk ensures the persistent games disk exists in the instance's
+// zone and attaches it to the instance as device "cloudrig-games" (READ_WRITE,
+// autoDelete: false). If the disk is already attached, it returns nil.
+func (c *Client) AttachGamesDisk(ctx context.Context, instanceName string, sizeGB int, diskType string) error {
+	if err := validateGCPName("instance", instanceName); err != nil {
+		return err
+	}
+	diskName := cloudutil.GamesStorageName(instanceName)
+	if err := validateGCPName("disk", diskName); err != nil {
+		return err
+	}
+	_, found, err := c.resolveInstanceZone(ctx, instanceName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("GCP instance %q not found in project %s", instanceName, c.Project)
+	}
+
+	disks, err := c.getInstanceDisks(ctx, instanceName)
+	if err != nil {
+		return err
+	}
+	for _, d := range disks {
+		if d.DeviceName == "cloudrig-games" || shortName(d.Source) == diskName {
+			return nil
+		}
+	}
+
+	var diskSource string
+	if sizeGB > 0 {
+		diskSource, err = c.EnsureGamesDisk(ctx, instanceName, sizeGB, diskType, "")
+		if err != nil {
+			return fmt.Errorf("ensure persistent games disk %q in %s: %w", diskName, c.Zone, err)
+		}
+	} else {
+		getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+		if err != nil {
+			return err
+		}
+		var existing gceDiskResp
+		if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err != nil {
+			if IsNotFound(err) {
+				return fmt.Errorf("games disk %q not found in zone %s; pass --size <gb> or set GCP_GAMES_DISK_GB to create it", diskName, c.Zone)
+			}
+			return err
+		}
+		diskSource = fmt.Sprintf("zones/%s/disks/%s", c.Zone, diskName)
+	}
+
+	attachURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "instances", instanceName, "attachDisk")
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"source":     diskSource,
+		"deviceName": "cloudrig-games",
+		"boot":       false,
+		"autoDelete": false,
+		"mode":       "READ_WRITE",
+	}
+	return c.postAndWait(ctx, attachURL, payload, c.waitOp)
+}
+
 // ResizeDisk increases the size of a GCP persistent disk in the client's zone.
 // Works both online (while attached to a running VM) and offline. GCP disks can
 // only be grown, never shrunk.

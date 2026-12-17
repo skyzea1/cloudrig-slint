@@ -37,6 +37,7 @@ const (
 	fieldsItemsNameOnly              = "items(name)"
 	fieldsOperation                  = "name,status,error(errors(code,message))"
 	fieldsInstanceStatus             = "name,status,machineType,lastStartTimestamp,networkInterfaces(networkIP,accessConfigs(natIP,networkTier)),guestAccelerators(acceleratorType,acceleratorCount),scheduling(provisioningModel,preemptible)"
+	fieldsInstanceDisks              = "disks(boot,source,deviceName)"
 	fieldsAggregatedInstanceStatus   = "items/*/instances(" + fieldsInstanceStatus + "),nextPageToken"
 	fieldsAggregatedInstanceName     = "items/*/instances(name),nextPageToken"
 	fieldsSerialPortOutput           = "contents"
@@ -52,6 +53,7 @@ const (
 	fieldsAggregatedAcceleratorTypes = "items/*/acceleratorTypes(name,description,maximumCardsPerInstance),nextPageToken"
 	fieldsAggregatedMachineTypes     = "items/*/machineTypes(name),nextPageToken"
 	fieldsMachineTypesList           = "items(name,guestCpus,memoryMb,accelerators(guestAcceleratorType,guestAcceleratorCount)),nextPageToken"
+	fieldsDiskSize                   = "sizeGb"
 	fieldsDiskResize                 = "sizeGb,status"
 	fieldsDiskSizeAndLabels          = "sizeGb,labels"
 	fieldsDiskStatus                 = "name,status"
@@ -114,6 +116,11 @@ type CreateOptions struct {
 	ForceOnDemand bool
 	OnProgress    func(string)
 	OnWarn        func(string)
+}
+
+// CreateImageOptions customizes GCP custom image creation from a VM boot disk.
+type CreateImageOptions struct {
+	Force bool
 }
 
 // IsStockoutError returns true when a GCP Compute API error indicates zonal Spot/capacity exhaustion.
@@ -1243,15 +1250,19 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	if ddURL == "" {
 		winPass = resolveNonDefaultPassword(env, "WIN_PASSWORD", true)
 	}
+	reinstallURL := cmp.Or(strings.TrimSpace(env.Get("REINSTALL_SCRIPT_URL")), reinstallScriptURL)
+	reinstallSHA256 := strings.ToLower(cmp.Or(strings.TrimSpace(env.Get("REINSTALL_SCRIPT_SHA256")), reinstallScriptSHA256))
 
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -euo pipefail\n")
 	b.WriteString("umask 077\n")
 	b.WriteString("exec > >(tee -a /var/log/cloudrig-reinstall.log) 2>&1\n")
-	b.WriteString("if [ -f /root/.cloudrig-reinstall-started ]; then exit 0; fi\n")
-	b.WriteString("touch /root/.cloudrig-reinstall-started\n")
-	b.WriteString("echo '[cloudrig] Starting Windows 11 Pro conversion via bin456789/reinstall...'\n")
+	b.WriteString("[ -f /root/.cloudrig-reinstall-started ] && exit 0\n")
+	b.WriteString("LOCK_DIR=/run/cloudrig-reinstall.lock\n")
+	b.WriteString("if ! mkdir \"$LOCK_DIR\" 2>/dev/null; then exit 0; fi\n")
+	b.WriteString("trap 'rmdir \"$LOCK_DIR\" 2>/dev/null || true' EXIT\n")
+	b.WriteString("echo '[cloudrig] Starting Windows 11 Pro reinstall...'\n")
 	b.WriteString("cd /root\n")
 
 	// Stage first-boot Windows handoff payloads before running reinstall.sh so both
@@ -1265,9 +1276,9 @@ func BuildWindowsReinstallScript(env *config.Env, isGCP bool, bootstrapScript st
 	b.WriteString("cp -f \"$H/boot.ps1\" \"$O\"'/$1/ProgramData/CloudRig/boot.ps1'\n")
 	b.WriteString("cp -f \"$H\"/{SetupComplete.cmd,bootstrap.ps1,boot.ps1} \"$O\"'/$$/Setup/Scripts/'\n")
 
-	fmt.Fprintf(&b, "REINSTALL_URL=%s\n", shellSingleQuote(reinstallScriptURL))
+	fmt.Fprintf(&b, "REINSTALL_URL=%s\n", shellSingleQuote(reinstallURL))
 	b.WriteString("curl -fsSL \"$REINSTALL_URL\" -o /root/reinstall.sh || wget -O /root/reinstall.sh \"$REINSTALL_URL\"\n")
-	fmt.Fprintf(&b, "printf '%%s  /root/reinstall.sh\\n' %s | sha256sum -c - || { echo '[cloudrig] [ERROR] reinstall.sh SHA-256 verification failed' >&2; rm -f /root/reinstall.sh; exit 1; }\n", shellSingleQuote(reinstallScriptSHA256))
+	fmt.Fprintf(&b, "printf '%%s  /root/reinstall.sh\\n' %s | sha256sum -c - || { echo '[cloudrig] reinstall.sh SHA256 mismatch' >&2; rm -f /root/reinstall.sh; exit 1; }\n", shellSingleQuote(reinstallSHA256))
 	b.WriteString("chmod +x /root/reinstall.sh\n")
 
 	b.WriteString(`redact_reinstall_output() {
@@ -1277,13 +1288,13 @@ awk -v p="${1:-}" 'BEGIN{w="";if(p!=""&&(getline w<p)>0)close(p)}{if(w!="")while
 
 	if ddURL != "" {
 		// Feature 2: DD raw/vhd/gz/xz/zst Windows 11 Pro image directly to hard disk
-		b.WriteString("echo '[cloudrig] Running reinstall.sh dd mode...'\n")
+		b.WriteString("echo '[cloudrig] reinstall.sh dd...'\n")
 		fmt.Fprintf(&b, "bash /root/reinstall.sh dd --img=%s --allow-ping 2>&1 | redact_reinstall_output ''\n",
 			shellSingleQuote(ddURL),
 		)
 	} else {
 		// Unattended official Windows 11 Pro ISO install (auto-bypasses TPM/CPU & injects VirtIO/cloud drivers)
-		b.WriteString("echo '[cloudrig] Running reinstall.sh windows mode (Windows 11 Pro)...'\n")
+		b.WriteString("echo '[cloudrig] reinstall.sh windows...'\n")
 		b.WriteString("WIN_PASS_FILE=\"$(mktemp /tmp/cloudrig-win-pass.XXXXXX)\"\n")
 		b.WriteString("chmod 600 \"$WIN_PASS_FILE\"\n")
 		b.WriteString("trap 'rm -f \"${WIN_PASS_FILE:-}\"' EXIT INT TERM\n")
@@ -1335,7 +1346,8 @@ fi
 fi
 }
 stage_cloudrig_windows_handoff
-echo '[cloudrig] Staged Windows first-boot handoff; rebooting...'
+echo '[cloudrig] Staged handoff; rebooting...'
+touch /root/.cloudrig-reinstall-started
 sync
 reboot
 `)
@@ -2107,10 +2119,12 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
+	isWindowsConversion := false
 
 	if isWindows {
 		customImg := strings.TrimSpace(env.Get("GCP_CUSTOM_IMAGE"))
 		if customImg == "" {
+			isWindowsConversion = true
 			// Boot free Ubuntu 22.04 and convert to Windows 11 Pro via bin456789/reinstall
 			sourceImage = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 			bootstrapScript := BuildWindowsBootstrapScript(env)
@@ -2163,6 +2177,8 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	var lastStockoutErr error
 	var rollbackErrs []error
 
+	attachGamesDisk := gamesDiskGB > 0 && !isWindowsConversion
+
 	for idx := 0; idx < len(candidates); idx++ {
 		zone := candidates[idx]
 		if ctx.Err() != nil {
@@ -2173,10 +2189,17 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 			return ctx.Err()
 		}
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
-			opts.OnWarn(fmt.Sprintf(
-				"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
-				cloudutil.GamesStorageName(name), existingDiskZone, zone,
-			))
+			if attachGamesDisk {
+				opts.OnWarn(fmt.Sprintf(
+					"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
+					cloudutil.GamesStorageName(name), existingDiskZone, zone,
+				))
+			} else {
+				opts.OnWarn(fmt.Sprintf(
+					"Existing persistent games disk %s is in %s; falling back to %s during Windows conversion.",
+					cloudutil.GamesStorageName(name), existingDiskZone, zone,
+				))
+			}
 		}
 		if idx > 0 && opts.OnProgress != nil {
 			opts.OnProgress(fmt.Sprintf("Zone %s out of capacity — retrying in %s (%d/%d)...", candidates[idx-1], zone, idx+1, len(candidates)))
@@ -2216,8 +2239,9 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		}
 
 		createdGamesDisk := false
-		// Attach persistent secondary games disk (survives VM deletion)
-		if gamesDiskGB > 0 {
+		// Attach persistent secondary games disk (survives VM deletion).
+		// Deferred during Windows in-place reinstall conversion so reinstall.sh cannot touch game data.
+		if attachGamesDisk {
 			targetOS := "linux"
 			if isWindows {
 				targetOS = "windows"
@@ -2325,6 +2349,12 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 				if err := env.SetBatch(entries); err != nil && opts.OnWarn != nil {
 					opts.OnWarn(fmt.Sprintf("VM created in %s, but could not persist GCP_ZONE/GCP_REGION to %s: %v", c.Zone, env.Path, err))
 				}
+			}
+			if isWindowsConversion && gamesDiskGB > 0 && opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf(
+					"Deferred persistent games disk %s (cloudrig-games) during Windows conversion; it will attach automatically on GCP_CUSTOM_IMAGE boots or via `cloudrig gcp disk attach`.",
+					cloudutil.GamesStorageName(name),
+				))
 			}
 			return nil
 		}
@@ -2502,20 +2532,44 @@ func (c *Client) GetSerialPortOutput(ctx context.Context, name string) (string, 
 	return resp.Contents, nil
 }
 
+type gceInstanceDisk struct {
+	Boot       bool   `json:"boot"`
+	Source     string `json:"source"`
+	DeviceName string `json:"deviceName"`
+}
+
+func (c *Client) getInstanceDisks(ctx context.Context, instanceName string) ([]gceInstanceDisk, error) {
+	reqURL, err := c.computeURLWithQuery(
+		url.Values{"fields": {fieldsInstanceDisks}},
+		"projects", c.Project, "zones", c.Zone, "instances", instanceName,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Disks []gceInstanceDisk `json:"disks"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, reqURL, nil, &resp); err != nil {
+		if IsNotFound(err) {
+			return nil, fmt.Errorf("GCP instance %q not found in zone %s", instanceName, c.Zone)
+		}
+		return nil, err
+	}
+	return resp.Disks, nil
+}
+
 // CreateImageFromBootDisk stops the VM (if running) and creates a reusable
 // global GCP Custom Image directly from its boot disk (zero local upload).
 func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imageName string) (string, error) {
-	st, err := c.GetStatus(ctx, instanceName)
-	if err != nil {
+	return c.CreateImageFromBootDiskWithOptions(ctx, instanceName, imageName, CreateImageOptions{})
+}
+
+// CreateImageFromBootDiskWithOptions validates image naming, collision, boot disk
+// metadata, and (unless opts.Force is true) Serial Port 1 bootstrap readiness
+// before stopping the VM and creating a reusable global GCP Custom Image.
+func (c *Client) CreateImageFromBootDiskWithOptions(ctx context.Context, instanceName, imageName string, opts CreateImageOptions) (string, error) {
+	if err := validateGCPName("instance", instanceName); err != nil {
 		return "", err
-	}
-	if !st.Exists {
-		return "", fmt.Errorf("GCP instance %q does not exist in zone %s", instanceName, c.Zone)
-	}
-	if st.Status != "TERMINATED" && st.Status != "STOPPED" {
-		if err := c.StopInstance(ctx, instanceName); err != nil {
-			return "", fmt.Errorf("stop VM before creating custom image: %w", err)
-		}
 	}
 	imageName = strings.TrimSpace(imageName)
 	if imageName == "" {
@@ -2525,9 +2579,73 @@ func (c *Client) CreateImageFromBootDisk(ctx context.Context, instanceName, imag
 	if err := validateGCPName("image", imageName); err != nil {
 		return "", err
 	}
+
+	// Check for existing image name collision before stopping the VM.
+	imgCheckURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsNameOnly}}, "projects", c.Project, "global", "images", imageName)
+	if err != nil {
+		return "", err
+	}
+	var existingImg struct {
+		Name string `json:"name"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, imgCheckURL, nil, &existingImg); err == nil {
+		return "", fmt.Errorf("GCP custom image %q already exists in project %s; choose a different --image-name", imageName, c.Project)
+	} else if !IsNotFound(err) {
+		return "", fmt.Errorf("check existing GCP image %q: %w", imageName, err)
+	}
+
+	st, err := c.GetStatus(ctx, instanceName)
+	if err != nil {
+		return "", err
+	}
+	if !st.Exists {
+		return "", fmt.Errorf("GCP instance %q does not exist in zone %s", instanceName, c.Zone)
+	}
+
+	// Fetch actual boot disk metadata before stopping the VM.
+	disks, err := c.getInstanceDisks(ctx, instanceName)
+	if err != nil {
+		return "", fmt.Errorf("fetch boot disk metadata for %q: %w", instanceName, err)
+	}
+	var bootDiskSource string
+	for _, d := range disks {
+		if d.Boot && strings.TrimSpace(d.Source) != "" {
+			bootDiskSource = strings.TrimSpace(d.Source)
+			break
+		}
+	}
+	if bootDiskSource == "" {
+		return "", fmt.Errorf("GCP instance %q in zone %s has no boot disk metadata", instanceName, c.Zone)
+	}
+
+	// Verify bootstrap readiness from Serial Port 1 unless --force is set.
+	if !opts.Force {
+		serialOut, err := c.GetSerialPortOutput(ctx, instanceName)
+		if err != nil {
+			return "", fmt.Errorf("read serial port output for %q before imaging (verify C:\\cloudrig-ready or pass --force): %w", instanceName, err)
+		}
+		if strings.TrimSpace(serialOut) == "" {
+			return "", fmt.Errorf("serial port output for %q is empty (stopped VMs may clear serial logs over time); verify C:\\cloudrig-ready on the VM or pass --force to bypass this check", instanceName)
+		}
+		completeIdx := strings.LastIndex(serialOut, "[cloudrig] Bootstrap complete")
+		failedIdx := strings.LastIndex(serialOut, "[cloudrig] Bootstrap failed")
+		if failedIdx >= 0 && failedIdx > completeIdx {
+			return "", fmt.Errorf("serial port output for %q shows `[cloudrig] Bootstrap failed` after any completion marker; inspect bootstrap logs, verify C:\\cloudrig-ready, or pass --force", instanceName)
+		}
+		if completeIdx < 0 {
+			return "", fmt.Errorf("serial port output for %q does not contain `[cloudrig] Bootstrap complete` yet; wait for bootstrap to finish, verify C:\\cloudrig-ready, or pass --force", instanceName)
+		}
+	}
+
+	if st.Status != "TERMINATED" && st.Status != "STOPPED" {
+		if err := c.StopInstance(ctx, instanceName); err != nil {
+			return "", fmt.Errorf("stop VM before creating custom image: %w", err)
+		}
+	}
+
 	payload := map[string]any{
 		"name":        imageName,
-		"sourceDisk":  fmt.Sprintf("zones/%s/disks/%s", c.Zone, instanceName),
+		"sourceDisk":  bootDiskSource,
 		"description": "CloudRig baked custom OS image (Windows/Linux + NVIDIA + Tailscale + Sunshine)",
 		"labels": map[string]string{
 			"managed-by": managedByLabelValue,

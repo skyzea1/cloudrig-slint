@@ -3036,6 +3036,20 @@ func TestMutatorsFailImmediatelyOn404(t *testing.T) {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"name":   "box",
 					"status": "TERMINATED",
+					"disks": []map[string]any{
+						{
+							"boot":       true,
+							"source":     "projects/test-proj/zones/us-central1-a/disks/box-boot",
+							"deviceName": "persistent-disk-0",
+						},
+					},
+				})
+				return
+			}
+		case "/projects/test-proj/zones/us-central1-a/instances/box/serialPort":
+			if r.Method == http.MethodGet {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"contents": "[cloudrig] Bootstrap complete\n",
 				})
 				return
 			}
@@ -4392,6 +4406,491 @@ func TestRestoreGamesDiskFromSnapshotPreflight(t *testing.T) {
 		}
 		if _, hasSize := gotPayload["sizeGb"]; hasSize {
 			t.Fatalf("expected sizeGb omitted from payload when sizeGB=0, got %+v", gotPayload)
+		}
+	})
+}
+
+func TestBuildWindowsReinstallScriptGuardrailsAndPinning(t *testing.T) {
+	env := &config.Env{
+		Values: map[string]string{
+			"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+			"TAILSCALE_HOSTNAME": "win-box",
+			"SUNSHINE_USER":      "cloudrig",
+			"SUNSHINE_PASS":      "secret123",
+			"WIN_PASSWORD":       "WinPass123!",
+		},
+	}
+	script := BuildWindowsReinstallScript(env, false, BuildWindowsBootstrapScript(env))
+
+	if len(script) >= 16384 {
+		t.Fatalf("reinstall script exceeds EC2 16384-byte limit: %d bytes", len(script))
+	}
+	if strings.Contains(script, "set -x") || strings.Contains(script, "set -euxo") {
+		t.Fatalf("reinstall script must not enable bash xtrace")
+	}
+	if strings.Contains(script, "/reinstall/main/reinstall.sh") {
+		t.Fatalf("reinstall.sh URL must be pinned to a commit SHA, not main")
+	}
+	if !strings.Contains(script, reinstallScriptURL) {
+		t.Fatalf("expected pinned reinstall.sh URL %q", reinstallScriptURL)
+	}
+	if !strings.Contains(script, reinstallScriptSHA256) || !strings.Contains(script, "sha256sum -c -") {
+		t.Fatalf("expected SHA-256 verification with sha256sum -c -")
+	}
+	if !strings.Contains(script, "LOCK_DIR=/run/cloudrig-reinstall.lock") || !strings.Contains(script, `if ! mkdir "$LOCK_DIR"`) {
+		t.Fatalf("expected runtime lock directory under /run")
+	}
+
+	reinstallIdx := strings.Index(script, "bash /root/reinstall.sh ")
+	stageIdx := strings.Index(script, "\nstage_cloudrig_windows_handoff\n")
+	touchIdx := strings.Index(script, "\ntouch /root/.cloudrig-reinstall-started\n")
+	syncIdx := strings.Index(script, "\nsync\n")
+	rebootIdx := strings.Index(script, "\nreboot\n")
+	if reinstallIdx < 0 || stageIdx < 0 || touchIdx < 0 || syncIdx < 0 || rebootIdx < 0 {
+		t.Fatalf("missing expected lifecycle markers: reinstall=%d stage=%d touch=%d sync=%d reboot=%d", reinstallIdx, stageIdx, touchIdx, syncIdx, rebootIdx)
+	}
+	if !(reinstallIdx < stageIdx && stageIdx < touchIdx && touchIdx < syncIdx && syncIdx < rebootIdx) {
+		t.Fatalf("expected sentinel touch after reinstall & handoff staging and before sync/reboot: reinstall=%d stage=%d touch=%d sync=%d reboot=%d", reinstallIdx, stageIdx, touchIdx, syncIdx, rebootIdx)
+	}
+	if strings.Count(script, "touch /root/.cloudrig-reinstall-started") != 1 {
+		t.Fatalf("expected exactly one touch /root/.cloudrig-reinstall-started")
+	}
+
+	overrideEnv := &config.Env{
+		Values: map[string]string{
+			"WIN_PASSWORD":            "WinPass123!",
+			"REINSTALL_SCRIPT_URL":    "https://example.com/custom-commit/reinstall.sh",
+			"REINSTALL_SCRIPT_SHA256": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+		},
+	}
+	overrideScript := BuildWindowsReinstallScript(overrideEnv, true, "")
+	if !strings.Contains(overrideScript, "REINSTALL_URL='https://example.com/custom-commit/reinstall.sh'") {
+		t.Fatalf("expected REINSTALL_SCRIPT_URL override in script")
+	}
+	if !strings.Contains(overrideScript, "printf '%s  /root/reinstall.sh\\n' 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'") {
+		t.Fatalf("expected lowercased REINSTALL_SCRIPT_SHA256 override in script")
+	}
+}
+
+func TestCreateInstanceDefersGamesDiskDuringWindowsConversion(t *testing.T) {
+	newCaptureServer := func(t *testing.T, existingDiskZone string) (*httptest.Server, *[]map[string]any, *[]string, *[]string) {
+		t.Helper()
+		var createdDisksPayloads []map[string]any
+		var createdZones []string
+		var ensuredDisks []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodGet && p == "/projects/test-proj/zones":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{
+						{"name": "asia-southeast1-a"},
+						{"name": "asia-southeast1-b"},
+						{"name": "asia-southeast1-c"},
+					},
+				})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/machineTypes":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-a": map[string]any{"machineTypes": []map[string]any{{"name": "n1-standard-4"}}},
+						"zones/asia-southeast1-b": map[string]any{"machineTypes": []map[string]any{{"name": "n1-standard-4"}}},
+						"zones/asia-southeast1-c": map[string]any{"machineTypes": []map[string]any{{"name": "n1-standard-4"}}},
+					},
+				})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/acceleratorTypes":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"items": map[string]any{
+						"zones/asia-southeast1-a": map[string]any{"acceleratorTypes": []map[string]any{{"name": "nvidia-tesla-t4", "maximumCardsPerInstance": 4}}},
+						"zones/asia-southeast1-b": map[string]any{"acceleratorTypes": []map[string]any{{"name": "nvidia-tesla-t4", "maximumCardsPerInstance": 4}}},
+						"zones/asia-southeast1-c": map[string]any{"acceleratorTypes": []map[string]any{{"name": "nvidia-tesla-t4", "maximumCardsPerInstance": 4}}},
+					},
+				})
+			case r.Method == http.MethodGet && p == "/projects/test-proj/aggregated/disks":
+				items := map[string]any{}
+				if existingDiskZone != "" {
+					items["zones/"+existingDiskZone] = map[string]any{
+						"disks": []map[string]any{
+							{"name": "cloudrig-box-games", "sizeGb": "100", "status": "READY"},
+						},
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"items": items})
+			case r.Method == http.MethodGet && strings.Contains(p, "/disks/"):
+				parts := strings.Split(p, "/")
+				zone, diskName := parts[4], parts[6]
+				if existingDiskZone == zone && diskName == "cloudrig-box-games" {
+					ensuredDisks = append(ensuredDisks, zone+"/"+diskName)
+					writeJSON(w, http.StatusOK, map[string]any{"name": diskName, "sizeGb": "100", "status": "READY"})
+					return
+				}
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/disks"):
+				parts := strings.Split(p, "/")
+				ensuredDisks = append(ensuredDisks, parts[4]+"/created")
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-disk", "status": "DONE"})
+			case r.Method == http.MethodPost && strings.HasSuffix(p, "/instances"):
+				parts := strings.Split(p, "/")
+				createdZones = append(createdZones, parts[4])
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if rawDisks, ok := body["disks"].([]any); ok {
+					for _, d := range rawDisks {
+						if dm, ok := d.(map[string]any); ok {
+							createdDisksPayloads = append(createdDisksPayloads, dm)
+						}
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-inst", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.Contains(p, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-done", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected path "+p, http.StatusNotFound)
+			}
+		}))
+		return srv, &createdDisksPayloads, &createdZones, &ensuredDisks
+	}
+
+	t.Run("windows conversion defers games disk but preserves zone affinity", func(t *testing.T) {
+		srv, disksPayloads, createdZones, ensuredDisks := newCaptureServer(t, "asia-southeast1-c")
+		defer srv.Close()
+
+		env := &config.Env{Values: map[string]string{
+			"VM_OS_MODE":        "windows",
+			"GCP_CUSTOM_IMAGE":  "",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_MACHINE_TYPE":  "n1-standard-4",
+			"GCP_GPU_TYPE":      "nvidia-tesla-t4",
+			"GCP_DISK_GB":       "60",
+			"GCP_GAMES_DISK_GB": "100",
+			"GCP_DISK_TYPE":     "pd-balanced",
+			"GCP_NETWORK_TIER":  "STANDARD",
+			"GCP_SPOT":          "1",
+			"WIN_PASSWORD":      "WinPass123!",
+		}}
+		var progress []string
+		c := newFakeGCPClient(srv, "asia-southeast1", "asia-southeast1-b")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{
+			OnProgress: func(msg string) { progress = append(progress, msg) },
+		}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+		}
+		if len(*createdZones) != 1 || (*createdZones)[0] != "asia-southeast1-c" {
+			t.Fatalf("expected VM in existing games disk zone asia-southeast1-c, got %v", *createdZones)
+		}
+		if len(*disksPayloads) != 1 {
+			t.Fatalf("expected only boot disk during Windows conversion, got %d disks: %+v", len(*disksPayloads), *disksPayloads)
+		}
+		if len(*ensuredDisks) != 0 {
+			t.Fatalf("expected no games disk ensure/attach calls during conversion, got %v", *ensuredDisks)
+		}
+		joinedProgress := strings.Join(progress, "\n")
+		if !strings.Contains(joinedProgress, "cloudrig-games") || !strings.Contains(joinedProgress, "cloudrig gcp disk attach") {
+			t.Fatalf("expected post-create deferral notice mentioning cloudrig-games and `cloudrig gcp disk attach`, got %v", progress)
+		}
+	})
+
+	t.Run("windows custom image still attaches games disk", func(t *testing.T) {
+		srv, disksPayloads, _, _ := newCaptureServer(t, "asia-southeast1-c")
+		defer srv.Close()
+
+		env := &config.Env{Values: map[string]string{
+			"VM_OS_MODE":        "windows",
+			"GCP_CUSTOM_IMAGE":  "win11-baked",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_MACHINE_TYPE":  "n1-standard-4",
+			"GCP_GPU_TYPE":      "nvidia-tesla-t4",
+			"GCP_DISK_GB":       "60",
+			"GCP_GAMES_DISK_GB": "100",
+			"GCP_DISK_TYPE":     "pd-balanced",
+			"GCP_NETWORK_TIER":  "STANDARD",
+			"GCP_SPOT":          "1",
+			"WIN_PASSWORD":      "WinPass123!",
+		}}
+		c := newFakeGCPClient(srv, "asia-southeast1", "asia-southeast1-b")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+		}
+		if len(*disksPayloads) != 2 {
+			t.Fatalf("expected boot + cloudrig-games disks for custom image Windows VM, got %d", len(*disksPayloads))
+		}
+		if (*disksPayloads)[1]["deviceName"] != "cloudrig-games" {
+			t.Fatalf("expected second disk deviceName=cloudrig-games, got %+v", (*disksPayloads)[1])
+		}
+	})
+
+	t.Run("linux still attaches games disk", func(t *testing.T) {
+		srv, disksPayloads, _, _ := newCaptureServer(t, "asia-southeast1-c")
+		defer srv.Close()
+
+		env := &config.Env{Values: map[string]string{
+			"VM_OS_MODE":        "linux",
+			"GCP_INSTANCE_NAME": "cloudrig-box",
+			"GCP_MACHINE_TYPE":  "n1-standard-4",
+			"GCP_GPU_TYPE":      "nvidia-tesla-t4",
+			"GCP_DISK_GB":       "60",
+			"GCP_GAMES_DISK_GB": "100",
+			"GCP_DISK_TYPE":     "pd-balanced",
+			"GCP_NETWORK_TIER":  "STANDARD",
+			"GCP_SPOT":          "1",
+		}}
+		c := newFakeGCPClient(srv, "asia-southeast1", "asia-southeast1-b")
+		if err := c.CreateInstanceWithOptions(context.Background(), env, CreateOptions{}); err != nil {
+			t.Fatalf("CreateInstanceWithOptions failed: %v", err)
+		}
+		if len(*disksPayloads) != 2 || (*disksPayloads)[1]["deviceName"] != "cloudrig-games" {
+			t.Fatalf("expected boot + cloudrig-games disks for Linux VM, got %+v", *disksPayloads)
+		}
+	})
+}
+
+func TestAttachGamesDisk(t *testing.T) {
+	t.Run("attaches existing games disk via instances.attachDisk", func(t *testing.T) {
+		var attachedBody map[string]any
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"disks": []map[string]any{
+						{"boot": true, "source": "projects/test-proj/zones/us-central1-a/disks/box", "deviceName": "persistent-disk-0"},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/disks/box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"name": "box-games", "status": "READY", "sizeGb": "100"})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box/attachDisk":
+				_ = json.NewDecoder(r.Body).Decode(&attachedBody)
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-attach", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-attach", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+		c.Zone = "us-central1-a"
+
+		if err := c.AttachGamesDisk(context.Background(), "box", 100, "pd-balanced"); err != nil {
+			t.Fatalf("AttachGamesDisk failed: %v", err)
+		}
+		if attachedBody["deviceName"] != "cloudrig-games" || attachedBody["mode"] != "READ_WRITE" || attachedBody["autoDelete"] != false {
+			t.Fatalf("unexpected attachDisk payload: %+v", attachedBody)
+		}
+		if attachedBody["source"] != "zones/us-central1-a/disks/box-games" {
+			t.Fatalf("unexpected attachDisk source: %+v", attachedBody["source"])
+		}
+	})
+
+	t.Run("no-op when already attached", func(t *testing.T) {
+		attachCalls := 0
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"disks": []map[string]any{
+						{"boot": true, "source": "projects/test-proj/zones/us-central1-a/disks/box", "deviceName": "persistent-disk-0"},
+						{"boot": false, "source": "projects/test-proj/zones/us-central1-a/disks/box-games", "deviceName": "cloudrig-games"},
+					},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/attachDisk"):
+				attachCalls++
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-attach", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+		c.Zone = "us-central1-a"
+
+		if err := c.AttachGamesDisk(context.Background(), "box", 100, "pd-balanced"); err != nil {
+			t.Fatalf("AttachGamesDisk failed: %v", err)
+		}
+		if attachCalls != 0 {
+			t.Fatalf("expected 0 attachDisk calls when already attached, got %d", attachCalls)
+		}
+	})
+}
+
+func TestCreateImageFromBootDiskPreStopChecks(t *testing.T) {
+	type mockState struct {
+		imageExists     bool
+		instanceStatus  string
+		disks           []map[string]any
+		serialOutput    string
+		stopCalls       int
+		serialCalls     int
+		createImageBody map[string]any
+		fieldsSeen      []string
+	}
+
+	newImageClient := func(t *testing.T, st *mockState) *Client {
+		t.Helper()
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/projects/test-proj/global/images/"):
+				if r.URL.Query().Get("fields") != fieldsNameOnly {
+					t.Errorf("expected fields=%q on image collision check, got %q", fieldsNameOnly, r.URL.Query().Get("fields"))
+				}
+				if st.imageExists {
+					writeJSON(w, http.StatusOK, map[string]any{"name": shortName(r.URL.Path)})
+					return
+				}
+				http.Error(w, "not found", http.StatusNotFound)
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box":
+				fields := r.URL.Query().Get("fields")
+				st.fieldsSeen = append(st.fieldsSeen, fields)
+				if fields == fieldsInstanceDisks {
+					writeJSON(w, http.StatusOK, map[string]any{"disks": st.disks})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"name":   "box",
+					"status": st.instanceStatus,
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box/serialPort":
+				st.serialCalls++
+				writeJSON(w, http.StatusOK, map[string]any{"contents": st.serialOutput})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/zones/us-central1-a/instances/box/stop":
+				st.stopCalls++
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-stop", "status": "DONE"})
+			case r.Method == http.MethodPost && r.URL.Path == "/projects/test-proj/global/images":
+				_ = json.NewDecoder(r.Body).Decode(&st.createImageBody)
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-img", "status": "DONE"})
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-done", "status": "DONE"})
+			default:
+				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+		c.Zone = "us-central1-a"
+		return c
+	}
+
+	defaultBootDisk := []map[string]any{
+		{
+			"boot":       true,
+			"source":     "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/disks/custom-boot-disk-1",
+			"deviceName": "persistent-disk-0",
+		},
+	}
+
+	t.Run("rejects invalid image name before stopping", func(t *testing.T) {
+		st := &mockState{instanceStatus: "RUNNING", disks: defaultBootDisk, serialOutput: "[cloudrig] Bootstrap complete\n"}
+		c := newImageClient(t, st)
+		if _, err := c.CreateImageFromBootDisk(context.Background(), "box", "INVALID_NAME!"); err == nil {
+			t.Fatalf("expected error for invalid image name")
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("rejects existing image collision before stopping", func(t *testing.T) {
+		st := &mockState{imageExists: true, instanceStatus: "RUNNING", disks: defaultBootDisk, serialOutput: "[cloudrig] Bootstrap complete\n"}
+		c := newImageClient(t, st)
+		if _, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked"); err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Fatalf("expected already exists error, got %v", err)
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called on image collision, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("rejects missing boot disk metadata before stopping", func(t *testing.T) {
+		st := &mockState{instanceStatus: "RUNNING", disks: nil, serialOutput: "[cloudrig] Bootstrap complete\n"}
+		c := newImageClient(t, st)
+		if _, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked"); err == nil || !strings.Contains(err.Error(), "boot disk") {
+			t.Fatalf("expected missing boot disk error, got %v", err)
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called when boot disk metadata is missing, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("rejects empty serial output before stopping with actionable hint", func(t *testing.T) {
+		st := &mockState{instanceStatus: "RUNNING", disks: defaultBootDisk, serialOutput: ""}
+		c := newImageClient(t, st)
+		_, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked")
+		if err == nil || !strings.Contains(err.Error(), `C:\cloudrig-ready`) || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("expected error mentioning C:\\cloudrig-ready and --force, got %v", err)
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called on empty serial output, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("rejects missing completion marker before stopping", func(t *testing.T) {
+		st := &mockState{instanceStatus: "RUNNING", disks: defaultBootDisk, serialOutput: "[cloudrig] Installing NVIDIA driver...\n"}
+		c := newImageClient(t, st)
+		_, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked")
+		if err == nil || !strings.Contains(err.Error(), "[cloudrig] Bootstrap complete") {
+			t.Fatalf("expected missing completion marker error, got %v", err)
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("rejects bootstrap failed after completion before stopping", func(t *testing.T) {
+		st := &mockState{
+			instanceStatus: "RUNNING",
+			disks:          defaultBootDisk,
+			serialOutput:   "[cloudrig] Bootstrap complete\n[cloudrig] Bootstrap failed: step=sunshine exit_code=1\n",
+		}
+		c := newImageClient(t, st)
+		_, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked")
+		if err == nil || !strings.Contains(err.Error(), "[cloudrig] Bootstrap failed") {
+			t.Fatalf("expected bootstrap failed error, got %v", err)
+		}
+		if st.stopCalls != 0 {
+			t.Fatalf("expected StopInstance not to be called, got %d", st.stopCalls)
+		}
+	})
+
+	t.Run("uses actual boot disk source when bootstrap completed after earlier failure", func(t *testing.T) {
+		st := &mockState{
+			instanceStatus: "RUNNING",
+			disks:          defaultBootDisk,
+			serialOutput:   "[cloudrig] Bootstrap failed: step=nvidia\n[cloudrig] Bootstrap complete\n",
+		}
+		c := newImageClient(t, st)
+		got, err := c.CreateImageFromBootDisk(context.Background(), "box", "win11-baked")
+		if err != nil {
+			t.Fatalf("CreateImageFromBootDisk failed: %v", err)
+		}
+		if got != "win11-baked" {
+			t.Fatalf("got image name %q, want win11-baked", got)
+		}
+		if st.stopCalls != 1 {
+			t.Fatalf("expected 1 StopInstance call, got %d", st.stopCalls)
+		}
+		wantSource := "https://www.googleapis.com/compute/v1/projects/test-proj/zones/us-central1-a/disks/custom-boot-disk-1"
+		if st.createImageBody["sourceDisk"] != wantSource {
+			t.Fatalf("sourceDisk = %v, want %q", st.createImageBody["sourceDisk"], wantSource)
+		}
+	})
+
+	t.Run("force bypasses serial check but enforces validation collision and boot disk lookup", func(t *testing.T) {
+		st := &mockState{instanceStatus: "RUNNING", disks: defaultBootDisk, serialOutput: ""}
+		c := newImageClient(t, st)
+		got, err := c.CreateImageFromBootDiskWithOptions(context.Background(), "box", "win11-forced", CreateImageOptions{Force: true})
+		if err != nil {
+			t.Fatalf("CreateImageFromBootDiskWithOptions(Force: true) failed: %v", err)
+		}
+		if got != "win11-forced" {
+			t.Fatalf("got %q, want win11-forced", got)
+		}
+		if st.serialCalls != 0 {
+			t.Fatalf("expected 0 serialPort calls when Force is true, got %d", st.serialCalls)
+		}
+		if st.stopCalls != 1 {
+			t.Fatalf("expected 1 StopInstance call, got %d", st.stopCalls)
+		}
+
+		// Force still rejects collisions without stopping.
+		stCollision := &mockState{imageExists: true, instanceStatus: "RUNNING", disks: defaultBootDisk}
+		cCollision := newImageClient(t, stCollision)
+		if _, err := cCollision.CreateImageFromBootDiskWithOptions(context.Background(), "box", "win11-forced", CreateImageOptions{Force: true}); err == nil {
+			t.Fatalf("expected Force: true to still reject image name collision")
+		}
+		if stCollision.stopCalls != 0 {
+			t.Fatalf("expected 0 StopInstance calls on collision even with Force: true")
 		}
 	})
 }
