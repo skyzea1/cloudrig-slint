@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
+import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -338,11 +338,21 @@ export component SpendingTab inherits VerticalLayout {
                 level: 3;
             }
 
-            if AppState.provider-index == 0 : ActionButton {
-                text: "Create Snapshot Now";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.create-gcp-snapshot(); }
+            if AppState.provider-index == 0 : HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
+                }
+
+                ActionButton {
+                    text: "Create Snapshot Now";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.create-gcp-snapshot(); }
+                }
             }
         }
 

@@ -2092,6 +2092,7 @@ enum JsonFetchErrorPolicy {
     Status {
         provider: Provider,
         generation: u64,
+        target_generation: u64,
     },
     OwnStatus,
     GcpDiscover {
@@ -2143,9 +2144,11 @@ impl JsonFetchErrorPolicy {
             Self::Status {
                 provider,
                 generation,
+                target_generation,
             } => Some(BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error: failure.format_typed("Could not parse status JSON"),
             }),
             Self::OwnStatus => Some(BackendEvent::OwnStatusError(
@@ -2234,21 +2237,39 @@ fn spawn_json_fetch<T, F, A>(
     });
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
-    spawn_json_fetch(
-        tx,
-        None,
-        [provider.as_str(), "status", "--json"],
-        move |status| BackendEvent::StatusLoaded {
-            provider,
-            generation,
-            status,
-        },
-        JsonFetchErrorPolicy::Status {
-            provider,
-            generation,
-        },
-    );
+pub fn fetch_status(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_generation: u64,
+    target_args: Vec<String>,
+) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        owned_args.extend(target_args);
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            move |status| BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                target_generation,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider,
+                generation,
+                target_generation,
+            },
+        );
+    });
 }
 
 pub fn fetch_own_status(tx: Sender<BackendEvent>) {
@@ -2882,11 +2903,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
             },
         );
         assert!(matches!(
@@ -2894,6 +2917,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 ..
             }
         ));
@@ -2904,11 +2928,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
             },
         );
         assert!(matches!(
@@ -2916,6 +2942,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 ..
             }
         ));
@@ -3165,11 +3192,13 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
             },
         );
 
@@ -3177,10 +3206,12 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                target_generation,
                 status: st,
             } => {
                 assert_eq!(provider, Provider::Gcp);
                 assert_eq!(generation, 1);
+                assert_eq!(target_generation, 2);
                 assert!(st.exists);
                 assert_eq!(st.state, "RUNNING");
                 assert_eq!(st.zone, "us-central1-a");
@@ -3199,21 +3230,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected parse StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert!(error.starts_with("Could not parse status JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
@@ -3225,21 +3260,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected cmd StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert_eq!(error, "auth expired");
             }
             other => panic!("unexpected event: {other:?}"),

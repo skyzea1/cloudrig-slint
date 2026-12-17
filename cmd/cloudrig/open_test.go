@@ -694,6 +694,47 @@ func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
 	}
 }
 
+func TestOpenWithMoonlightSkipsDefaultTailscaleForSecondaryVM(t *testing.T) {
+	t.Parallel()
+	tsCalled := false
+	var probedHosts []string
+	var launchedTarget string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(ctx context.Context, host string) string {
+			tsCalled = true
+			return "100.64.0.1"
+		},
+		ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			probedHosts = append(probedHosts, host+":"+port)
+			return host == "34.124.88.19" && port == "47989"
+		},
+		LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+			launchedTarget = opts.Host
+			return nil
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "vm-1-tailscale",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-123",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+	out, stderr := newTestOut()
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, nil, nil, deps)
+	if rc != 0 {
+		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if tsCalled {
+		t.Fatal("expected ResolveTailscaleIP not to be called when opening secondary VM")
+	}
+	if len(probedHosts) == 0 || probedHosts[0] != "34.124.88.19:47989" {
+		t.Fatalf("expected probe against vm-2 IP 34.124.88.19:47989, got %v", probedHosts)
+	}
+	if launchedTarget != "34.124.88.19" {
+		t.Fatalf("expected Moonlight launched against vm-2 IP 34.124.88.19, got %q", launchedTarget)
+	}
+}
+
 func TestRunStartOrOpenVM(t *testing.T) {
 	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
 		out, stderr := newTestOut()

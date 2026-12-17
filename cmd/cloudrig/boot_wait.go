@@ -66,10 +66,20 @@ func resolveStreamingTailscaleConfig(env *config.Env, target streamingTarget) (t
 }
 
 func defaultBootWaitConfig(env *config.Env, deps cliDeps) bootWaitConfig {
+	return defaultBootWaitConfigForTarget(env, true, deps)
+}
+
+func defaultBootWaitConfigForTarget(env *config.Env, useTailscale bool, deps cliDeps) bootWaitConfig {
 	deps = deps.withDefaults()
 	timeoutSec := env.GetInt("BOOT_WAIT_TIMEOUT_SEC", int(defaultBootWaitTimeout/time.Second))
 	if timeoutSec <= 0 {
 		timeoutSec = int(defaultBootWaitTimeout / time.Second)
+	}
+	tsHost := ""
+	tsKey := ""
+	if useTailscale {
+		tsHost = strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME"))
+		tsKey = strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY"))
 	}
 	return bootWaitConfig{
 		Timeout:                 time.Duration(timeoutSec) * time.Second,
@@ -77,8 +87,8 @@ func defaultBootWaitConfig(env *config.Env, deps cliDeps) bootWaitConfig {
 		ProbeTimeout:            defaultTCPProbeTimeout,
 		TailscaleResolveTimeout: defaultStatusTailscaleBudget,
 		ProgressInterval:        defaultProgressInterval,
-		TailscaleHost:           strings.TrimSpace(env.Get("TAILSCALE_HOSTNAME")),
-		TailscaleAuthKey:        strings.TrimSpace(env.Get("TAILSCALE_AUTH_KEY")),
+		TailscaleHost:           tsHost,
+		TailscaleAuthKey:        tsKey,
 		ResolveTailscale:        deps.ResolveTailscaleIP,
 		ProbeTCPCtx:             deps.ProbeTCP,
 		Now:                     deps.Now,
@@ -320,13 +330,19 @@ func formatBootTimeoutError(
 ) error {
 	secs := int(timeout.Seconds())
 	if !viaTailscale {
-		if tsKey == "" {
+		if tsHost == "" || tsKey == "" {
 			host := target
 			if host == "" {
 				host = fallbackIP
 			}
 			if host == "" {
 				host = vmLabel
+			}
+			if tsHost == "" {
+				return fmt.Errorf(
+					"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). Check bootstrap logs or stop %s to avoid idle GPU charges.",
+					secs, host, lastCompleted, vmLabel,
+				)
 			}
 			return fmt.Errorf(
 				"Timed out after %ds waiting for Sunshine on %s:47989 (last completed stage: %s). TAILSCALE_AUTH_KEY is not set — add a Tailscale Auth Key in Config, check bootstrap logs, or stop %s to avoid idle GPU charges.",

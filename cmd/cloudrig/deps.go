@@ -81,9 +81,7 @@ func (d cliDeps) withDefaults() cliDeps {
 			if err != nil {
 				return nil, err
 			}
-			if zone != "" {
-				c.Zone = normalizeZoneFlag(zone)
-			}
+			applyGCPZoneFlag(c, zone)
 			return c.GetStatus(ctx, name)
 		}
 	}
@@ -94,9 +92,7 @@ func (d cliDeps) withDefaults() cliDeps {
 			if err != nil {
 				return "", err
 			}
-			if zone != "" {
-				c.Zone = normalizeZoneFlag(zone)
-			}
+			applyGCPZoneFlag(c, zone)
 			return c.GetSerialPortOutput(ctx, name)
 		}
 	}

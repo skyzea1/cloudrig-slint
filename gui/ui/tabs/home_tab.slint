@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, Divider, StatusPill, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
+import { Card, SectionHeading, Divider, StatusPill, TargetBadge, ActionButton, MetricTile, CalloutBanner, LabeledLineEdit } from "../components.slint";
 
 export component HomeTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -267,7 +267,9 @@ export component HomeTab inherits VerticalLayout {
                 }
 
                 if AppState.boot-wait-active || AppState.vm-running : StatusPill {
-                    text: AppState.sunshine-ready ? "Sunshine: Online" : "Sunshine: Checking...";
+                    text: AppState.sunshine-ready
+                        ? (AppState.active-target-name != "" ? "Sunshine: Online (\{AppState.active-target-name})" : "Sunshine: Online")
+                        : "Sunshine: Checking...";
                     accent: AppState.sunshine-ready ? Theme.accent-green : Theme.text-muted;
                     bg: AppState.sunshine-ready ? Theme.accent-green-soft : Theme.bg-input;
                 }
@@ -557,6 +559,12 @@ export component HomeTab inherits VerticalLayout {
                 compact: true;
                 clicked => { AppLogic.copy-vm-public-ip(); }
             }
+            if AppState.active-target-is-selected && AppState.vm-tailscale-ip == "" && AppState.vm-public-ip != "" : Text {
+                text: "Direct IP (secondary VM)";
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+            }
             if AppState.vm-tailscale-ip != "" : ActionButton {
                 text: "Tailscale IP: \{AppState.vm-tailscale-ip} · Copy";
                 accessible-name: "Copy Tailscale IP \{AppState.vm-tailscale-ip}";
@@ -675,7 +683,9 @@ export component HomeTab inherits VerticalLayout {
                         clicked => { AppLogic.start-and-play(); }
                     }
                     Text {
-                        text: "Starts VM and opens Moonlight";
+                        text: AppState.active-target-name != ""
+                            ? "Starts \{AppState.active-target-name} and opens Moonlight"
+                            : "Starts VM and opens Moonlight";
                         color: Theme.text-muted;
                         font-size: Theme.font-xs;
                         horizontal-alignment: center;
@@ -912,9 +922,21 @@ export component HomeTab inherits VerticalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            SectionHeading {
-                text: "Moonlight Pairing & VM Bootstrap";
-                level: 3;
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: start;
+
+                SectionHeading {
+                    text: "Moonlight Pairing & VM Bootstrap";
+                    level: 3;
+                }
+
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: AppState.vm-public-ip != ""
+                        ? "Target: \{AppState.active-target-name} (\{AppState.vm-public-ip})"
+                        : "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
+                }
             }
 
             HorizontalLayout {
