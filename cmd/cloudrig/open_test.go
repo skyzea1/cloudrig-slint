@@ -213,35 +213,93 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 	}
 }
 
-func TestOpenSessionPreLaunchMoonlightErrorSkipsAutoStop(t *testing.T) {
-	out, stderr := newTestOut()
-	stopCalled := false
+func TestOpenSessionPreLaunchMoonlightErrorAutoStopsNewlyStartedVM(t *testing.T) {
+	t.Run("stops VM when StartedVM and AutoStop are true", func(t *testing.T) {
+		out, stderr := newTestOut()
+		stopCalled := false
 
-	rc := runOpenSession(context.Background(), out, openSessionConfig{
-		VMLabel:            "AWS EC2 VM",
-		FallbackIP:         "54.169.10.20",
-		StartedVM:          true,
-		AutoStop:           true,
-		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
-		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
-		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
-			return errors.New("moonlight client not found; install it from https://moonlight-stream.org")
-		},
-		StopVM: func(ctx context.Context) error {
-			stopCalled = true
-			return nil
-		},
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "AWS EC2 VM",
+			FallbackIP:         "54.169.10.20",
+			StartedVM:          true,
+			AutoStop:           true,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found; install it from https://moonlight-stream.org")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if !stopCalled {
+			t.Fatal("auto-stop MUST run on pre-launch error when StartedVM and AutoStop are true")
+		}
+		if !strings.Contains(stderr.String(), "not found") {
+			t.Fatalf("expected error message in stderr, got %s", stderr.String())
+		}
 	})
 
-	if rc != 1 {
-		t.Fatalf("expected rc=1, got %d", rc)
-	}
-	if stopCalled {
-		t.Fatal("auto-stop must NOT run on pre-launch error (missing Moonlight binary)")
-	}
-	if !strings.Contains(stderr.String(), "not found") {
-		t.Fatalf("expected error message in stderr, got %s", stderr.String())
-	}
+	t.Run("skips auto-stop when VM was already running (StartedVM=false)", func(t *testing.T) {
+		out, _ := newTestOut()
+		stopCalled := false
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "AWS EC2 VM",
+			FallbackIP:         "54.169.10.20",
+			StartedVM:          false,
+			AutoStop:           true,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if stopCalled {
+			t.Fatal("auto-stop must NOT run when StartedVM is false")
+		}
+	})
+
+	t.Run("skips auto-stop when AutoStop is false", func(t *testing.T) {
+		out, _ := newTestOut()
+		stopCalled := false
+
+		rc := runOpenSession(context.Background(), out, openSessionConfig{
+			VMLabel:            "GCP VM cloudrig",
+			FallbackIP:         "34.87.1.2",
+			StartedVM:          true,
+			AutoStop:           false,
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+			LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+				return errors.New("moonlight client not found")
+			},
+			StopVM: func(ctx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+
+		if rc != 1 {
+			t.Fatalf("expected rc=1, got %d", rc)
+		}
+		if stopCalled {
+			t.Fatal("auto-stop must NOT run when AutoStop is false")
+		}
+	})
 }
 
 func TestOpenSessionAbnormalMoonlightExitAfter5sTriggersAutoStop(t *testing.T) {
@@ -450,6 +508,233 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	}
 }
 
+func TestOpenSessionUnpairedHostSkipsLaunchAndAutoStopAndEmitsPairingRequired(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		TailscaleHost:      "cloudrig-ts",
+		StartedVM:          true,
+		AutoStop:           true,
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			if host != "100.64.0.10" {
+				t.Errorf("expected pairing check against 100.64.0.10, got %q", host)
+			}
+			return stream.PairingStatus{Host: host, Status: "unpaired", Paired: false, ClientCount: 0}, nil
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			return nil
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 0 {
+		t.Fatalf("expected rc=0 for unpaired guided prompt, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if launchCalled {
+		t.Fatal("Moonlight must not launch when Sunshine reports 0 paired clients")
+	}
+	if stopCalled {
+		t.Fatal("VM must stay running when pairing is required")
+	}
+
+	events := parseEvents(t, stderr)
+	foundPairingRequired := false
+	for _, ev := range events {
+		if ev.Type == "step" && ev.ID == "pairing-required" && ev.State == "warn" {
+			foundPairingRequired = true
+			break
+		}
+	}
+	if !foundPairingRequired {
+		t.Fatalf("expected pairing-required stage event, got %+v", events)
+	}
+}
+
+func TestOpenSessionPairedHostLaunchesDirectly(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+	fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		StartedVM:          false,
+		AutoStop:           true,
+		MinSessionDuration: 5 * time.Second,
+		Now:                func() time.Time { return fakeNow },
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			fakeNow = fakeNow.Add(15 * time.Second)
+			return nil
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 0 {
+		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if !launchCalled {
+		t.Fatal("expected Moonlight to launch directly when Sunshine is paired")
+	}
+	if !stopCalled {
+		t.Fatal("expected auto-stop after >=5s paired session")
+	}
+	for _, ev := range parseEvents(t, stderr) {
+		if ev.ID == "pairing-required" {
+			t.Fatalf("unexpected pairing-required event for paired host: %+v", ev)
+		}
+	}
+}
+
+func TestOpenSessionPairingCheckErrorFallsBackAndEmitsPairingRequiredOnFastExit(t *testing.T) {
+	out, stderr := newTestOut()
+	launchCalled := false
+	stopCalled := false
+	fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	rc := runOpenSession(context.Background(), out, openSessionConfig{
+		VMLabel:            "GCP VM cloudrig",
+		FallbackIP:         "34.87.1.2",
+		StartedVM:          false,
+		AutoStop:           true,
+		MinSessionDuration: 5 * time.Second,
+		Now:                func() time.Time { return fakeNow },
+		ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.10" },
+		ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
+		CheckPairing: func(ctx context.Context, host string) (stream.PairingStatus, error) {
+			return stream.PairingStatus{Host: host, Status: "unknown"}, errors.New("connection timed out")
+		},
+		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
+			launchCalled = true
+			fakeNow = fakeNow.Add(1 * time.Second)
+			return &stream.MoonlightExitError{Err: errors.New("exit status 1"), Cancelled: false}
+		},
+		StopVM: func(ctx context.Context) error {
+			stopCalled = true
+			return nil
+		},
+	})
+
+	if rc != 1 {
+		t.Fatalf("expected rc=1 for <5s non-zero exit, got %d", rc)
+	}
+	if !launchCalled {
+		t.Fatal("pairing check error must NOT block Moonlight launch")
+	}
+	if stopCalled {
+		t.Fatal("Layer 1 auto-stop must be skipped on <5s exit")
+	}
+	foundPairingRequired := false
+	for _, ev := range parseEvents(t, stderr) {
+		if ev.Type == "step" && ev.ID == "pairing-required" && ev.State == "warn" {
+			foundPairingRequired = true
+			break
+		}
+	}
+	if !foundPairingRequired {
+		t.Fatalf("expected pairing-required stage event on <5s exit, got stderr=%s", stderr.String())
+	}
+}
+
+func TestOpenWithMoonlightUsesPerVMTailscaleHostname(t *testing.T) {
+	t.Parallel()
+
+	var resolvedHost, launchedTarget string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(_ context.Context, host string) string {
+			resolvedHost = host
+			if host == "cloudrig-box-vm2" {
+				return "100.64.0.22"
+			}
+			return "100.64.0.11"
+		},
+		ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+			return host == "100.64.0.22" && port == "47989"
+		},
+		LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+			launchedTarget = opts.Host
+			return nil
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "cloudrig-box",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+	out, _ := newTestOut()
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm2", streamingTarget{VMName: "vm2", TailscaleHost: "cloudrig-box-vm2", ExternalIP: "34.1.2.2"}, false, nil, nil, deps)
+	if rc != 0 {
+		t.Fatalf("openWithMoonlight rc=%d, want 0", rc)
+	}
+	if resolvedHost != "cloudrig-box-vm2" {
+		t.Fatalf("resolvedHost = %q, want %q", resolvedHost, "cloudrig-box-vm2")
+	}
+	if launchedTarget != "100.64.0.22" {
+		t.Fatalf("launchedTarget = %q, want %q", launchedTarget, "100.64.0.22")
+	}
+}
+
+func TestOpenWithMoonlightSkipsDefaultTailscaleForSecondaryVM(t *testing.T) {
+	t.Parallel()
+	tsCalled := false
+	var probedHosts []string
+	var launchedTarget string
+	deps := cliDeps{
+		ResolveTailscaleIP: func(ctx context.Context, host string) string {
+			tsCalled = true
+			return "100.64.0.1"
+		},
+		ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+			probedHosts = append(probedHosts, host+":"+port)
+			return host == "34.124.88.19" && port == "47989"
+		},
+		LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+			launchedTarget = opts.Host
+			return nil
+		},
+	}
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "vm-1-tailscale",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-123",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+	out, stderr := newTestOut()
+	rc := openWithMoonlight(context.Background(), env, out, "GCP VM vm-2", streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, false, nil, nil, deps)
+	if rc != 0 {
+		t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+	}
+	if tsCalled {
+		t.Fatal("expected ResolveTailscaleIP not to be called when opening secondary VM")
+	}
+	if len(probedHosts) == 0 || probedHosts[0] != "34.124.88.19:47989" {
+		t.Fatalf("expected probe against vm-2 IP 34.124.88.19:47989, got %v", probedHosts)
+	}
+	if launchedTarget != "34.124.88.19" {
+		t.Fatalf("expected Moonlight launched against vm-2 IP 34.124.88.19, got %q", launchedTarget)
+	}
+}
+
 func TestRunStartOrOpenVM(t *testing.T) {
 	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
 		out, stderr := newTestOut()
@@ -626,6 +911,9 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
 				return host == "100.64.0.55" && port == "47989"
 			},
+			CheckSunshinePairing: func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error) {
+				return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
 				fakeNow = fakeNow.Add(15 * time.Second)
@@ -638,7 +926,7 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			env,
 			out,
 			"GCP VM cloudrig",
-			"34.1.2.3",
+			streamingTarget{IsDefault: true, ExternalIP: "34.1.2.3"},
 			true,
 			nil,
 			func(ctx context.Context) error {
@@ -673,6 +961,9 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
 			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return host == "54.1.2.3" },
+			CheckSunshinePairing: func(ctx context.Context, host, user, pass string) (stream.PairingStatus, error) {
+				return stream.PairingStatus{Host: host, Status: "paired", Paired: true, ClientCount: 1}, nil
+			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotWait = opts.WaitForExit
 				return nil
@@ -684,7 +975,7 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 			env,
 			out,
 			"AWS EC2 VM",
-			"54.1.2.3",
+			streamingTarget{IsDefault: true, ExternalIP: "54.1.2.3"},
 			false,
 			nil,
 			func(ctx context.Context) error {
@@ -701,6 +992,119 @@ func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {
 		}
 		if stopCalled {
 			t.Fatal("expected StopVM not to be called when GAME_AUTO_STOP_ON_EXIT=0")
+		}
+	})
+}
+
+func TestOpenWithMoonlightSecondaryVMNeverUsesDefaultTailscaleHost(t *testing.T) {
+	t.Parallel()
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME":     "default-primary-ts",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"GAME_AUTO_STOP_ON_EXIT": "0",
+	}}
+
+	t.Run("secondary VM falls back to ExternalIP when VM name is not on Tailscale", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "default-primary-ts" {
+					t.Fatalf("openWithMoonlight must NEVER resolve default TAILSCALE_HOSTNAME %q for secondary VM", host)
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "34.124.99.88"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "GCP VM secondary-vm", streamingTarget{
+			IsDefault:  false,
+			VMName:     "secondary-vm",
+			ExternalIP: "34.124.99.88",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "34.124.99.88" {
+			t.Fatalf("launchedTarget = %q, want 34.124.99.88", launchedTarget)
+		}
+	})
+
+	t.Run("secondary VM uses its own Tailscale name when resolvable", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "default-primary-ts" {
+					t.Fatalf("openWithMoonlight must NEVER resolve default TAILSCALE_HOSTNAME %q for secondary VM", host)
+				}
+				if host == "secondary-vm" {
+					return "100.64.0.77"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "100.64.0.77"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "GCP VM secondary-vm", streamingTarget{
+			IsDefault:  false,
+			VMName:     "secondary-vm",
+			ExternalIP: "34.124.99.88",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "100.64.0.77" {
+			t.Fatalf("launchedTarget = %q, want 100.64.0.77", launchedTarget)
+		}
+	})
+
+	t.Run("secondary VM honors explicit --tailscale-host override", func(t *testing.T) {
+		t.Parallel()
+		out, stderr := newTestOut()
+		var launchedTarget string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				if host == "override-sec-ts" {
+					return "100.64.0.88"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, _ string, _ time.Duration) bool {
+				return host == "100.64.0.88"
+			},
+			LaunchMoonlight: func(_ context.Context, opts stream.LaunchOptions) error {
+				launchedTarget = opts.Host
+				return nil
+			},
+		}
+
+		rc := openWithMoonlight(context.Background(), env, out, "AWS EC2 VM sec", streamingTarget{
+			IsDefault:     false,
+			VMName:        "secondary-vm",
+			TailscaleHost: "override-sec-ts",
+			ExternalIP:    "54.200.1.2",
+		}, false, nil, nil, deps)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		if launchedTarget != "100.64.0.88" {
+			t.Fatalf("launchedTarget = %q, want 100.64.0.88", launchedTarget)
 		}
 	})
 }
