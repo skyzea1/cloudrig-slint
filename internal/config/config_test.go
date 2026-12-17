@@ -899,6 +899,39 @@ func TestValidateSafetySettings(t *testing.T) {
 	}
 }
 
+func TestValidateOwnMAC(t *testing.T) {
+	valid := []string{
+		"",
+		"AA:BB:CC:DD:EE:FF",
+		"aa:bb:cc:dd:ee:ff",
+		"00-11-22-33-44-55",
+		"aabb.ccdd.eeff",
+	}
+	for _, mac := range valid {
+		if msg := Validate("OWN_MAC", mac); msg != "" {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want empty", mac, msg)
+		}
+	}
+
+	invalid := []string{
+		"not-a-mac",
+		"AA:BB:CC:DD:EE",
+		"AA:BB:CC:DD:EE:FF:00",
+		"AA:BB:CC:DD:EE:FF:00:11",
+		"GG:BB:CC:DD:EE:FF",
+		"AA:BB:CC:DD:EE:ZZ",
+		"192.168.1.50",
+	}
+	for _, mac := range invalid {
+		msg := Validate("OWN_MAC", mac)
+		if msg == "" {
+			t.Errorf("Validate(OWN_MAC, %q) = empty, want format error", mac)
+		} else if !strings.Contains(msg, "AA:BB:CC:DD:EE:FF") {
+			t.Errorf("Validate(OWN_MAC, %q) = %q, want format example AA:BB:CC:DD:EE:FF", mac, msg)
+		}
+	}
+}
+
 func TestSaveCreatesMissingNestedParentDirectories(t *testing.T) {
 	nestedPath := filepath.Join(t.TempDir(), "nested", "cloudrig", "config", ".env")
 	env := Load(nestedPath)

@@ -6,7 +6,7 @@ use crate::regions::{
 use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus, CloudVmInfo,
-    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, Provider, QuotaReport,
+    Currency, DepStatus, GcpDiscovery, GcpPreset, LatencyReport, OwnStatus, Provider, QuotaReport,
     SnapshotInfo, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
@@ -576,6 +576,10 @@ pub struct AppController {
     selected_vm_name: Option<String>,
 
     status: BoxStatus,
+    own_status: OwnStatus,
+    own_status_checking: bool,
+    own_check_manual: bool,
+    own_waking: bool,
     config: BTreeMap<String, String>,
     deps: Vec<DepStatus>,
     bootstrap: BootstrapStatus,
@@ -654,6 +658,10 @@ impl AppController {
             gpu_type_options: vec!["All GPUs".into()],
             selected_vm_name: None,
             status: BoxStatus::default(),
+            own_status: OwnStatus::default(),
+            own_status_checking: false,
+            own_check_manual: false,
+            own_waking: false,
             config: BTreeMap::new(),
             deps: Vec::new(),
             bootstrap: BootstrapStatus::default(),
@@ -1173,11 +1181,89 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_play_own_pc(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ctrl.borrow_mut().start_action(
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    if !state.get_own_reachable() && !state.get_own_mac().trim().is_empty() {
+                        c.own_waking = true;
+                        state.set_own_status("WAKING".into());
+                    }
+                    c.start_action(&ui, vec!["own".into(), "open".into()], "Play Own PC");
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_wake_own_pc(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    let mac = state.get_own_mac().trim().to_string();
+                    if mac.is_empty() {
+                        let msg = "Configure a Wake-on-LAN MAC address in Config -> Own PC first (same local network required).";
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                        return;
+                    }
+                    c.own_waking = true;
+                    state.set_own_status("WAKING".into());
+                    c.start_action(
                         &ui,
-                        vec!["own".into(), "open".into()],
-                        "Play Own PC",
+                        vec!["own".into(), "wake".into()],
+                        "Wake Own PC",
                     );
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_check_own_status(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().request_own_status(&ui, true);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_pair_own_pc(move |pin| {
+                if let Some(ui) = weak.upgrade() {
+                    let trimmed = pin.trim().to_string();
+                    let mut c = ctrl.borrow_mut();
+                    let state = ui.global::<AppState>();
+                    if state.get_own_host().trim().is_empty() {
+                        let msg = "Configure Own PC Host / IP in Config before pairing.";
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                    } else if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        c.start_action(
+                            &ui,
+                            vec!["own".into(), "pair".into(), trimmed],
+                            "Pair Own PC",
+                        );
+                    } else {
+                        let msg =
+                            "Enter the 4-digit PIN shown in Moonlight before clicking Pair Own PC.";
+                        state.set_banner_ok(false);
+                        state.set_banner_text(msg.into());
+                        c.show_toast(&ui, false, msg);
+                    }
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_validate_own_mac(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow().validate_own_mac_input(&ui);
                 }
             });
         }
@@ -2310,6 +2396,7 @@ impl AppController {
                     self.sync_multi_vm_and_inventory(ui);
                     self.sync_safety_schedule_controls(ui);
                 }
+                self.request_own_status(ui, false);
                 let skipped = dirty.dirty_labels();
                 if !skipped.is_empty() {
                     logs_dirty |= self.append_ui_log(
@@ -2365,6 +2452,8 @@ impl AppController {
                                 .map(|s| s.trim())
                                 .unwrap_or("");
                             state.set_saved_tailscale_auth_key(saved_ts.into());
+                            state.set_own_mac_error(SharedString::default());
+                            self.request_own_status(ui, false);
                         }
                         _ => {}
                     }
@@ -2478,6 +2567,64 @@ impl AppController {
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
                 self.schedule_status_poll_timer();
+            }
+            BackendEvent::OwnStatusLoaded(own_st) => {
+                let manual = self.own_check_manual;
+                self.own_status_checking = false;
+                self.own_check_manual = false;
+                self.own_status = own_st.clone();
+                let state = ui.global::<AppState>();
+                state.set_own_checking(false);
+                state.set_own_resolved_ip(own_st.resolved_ip.clone().into());
+                state.set_own_transport(own_st.transport.clone().into());
+                state.set_own_reachable(own_st.reachable);
+                if !self.own_waking {
+                    let status_label = if own_st.reachable {
+                        "ONLINE"
+                    } else {
+                        "OFFLINE"
+                    };
+                    state.set_own_status(status_label.into());
+                }
+                if manual {
+                    let msg = if own_st.reachable {
+                        format!(
+                            "Own PC is ONLINE on {}:47989 ({}).",
+                            own_st.resolved_ip, own_st.transport
+                        )
+                    } else {
+                        format!(
+                            "Own PC is OFFLINE on {}:47989 ({}).",
+                            own_st.resolved_ip, own_st.transport
+                        )
+                    };
+                    state.set_banner_ok(own_st.reachable);
+                    state.set_banner_text(msg.clone().into());
+                    logs_dirty |=
+                        self.append_ui_log(if own_st.reachable { "ok" } else { "warn" }, msg);
+                }
+            }
+            BackendEvent::OwnStatusError(err) => {
+                let manual = self.own_check_manual;
+                self.own_status_checking = false;
+                self.own_check_manual = false;
+                let state = ui.global::<AppState>();
+                state.set_own_checking(false);
+                state.set_own_reachable(false);
+                if !self.own_waking {
+                    state.set_own_status(if state.get_own_host().trim().is_empty() {
+                        SharedString::default()
+                    } else {
+                        "OFFLINE".into()
+                    });
+                }
+                if manual {
+                    let msg = format!("Own PC status check failed: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    logs_dirty |= self.append_ui_log("warn", msg);
+                }
             }
             BackendEvent::StageEvent {
                 action_id,
@@ -2861,6 +3008,7 @@ impl AppController {
                     return logs_dirty;
                 }
                 let was_dep_install = self.dep_installing;
+                self.own_waking = false;
                 self.finish_action();
                 if self.boot_wait_active {
                     self.reset_boot_stepper(ui, false);
@@ -2913,6 +3061,9 @@ impl AppController {
                     }
                 }
                 backend::fetch_deps(self.tx.clone());
+                if !ui.global::<AppState>().get_own_host().trim().is_empty() {
+                    self.request_own_status(ui, false);
+                }
                 if ok
                     && (message.contains("Custom")
                         || message.contains("Create")
@@ -3189,6 +3340,7 @@ impl AppController {
         );
         self.sync_hero_metrics(ui);
         self.request_status_poll();
+        self.request_own_status(ui, false);
         match self.provider {
             Provider::Gcp => {
                 backend::fetch_gcp_discover(self.tx.clone(), gen);
@@ -3244,6 +3396,45 @@ impl AppController {
         let gen = self.provider_generation;
         self.status_in_flight_gen[slot] = Some(gen);
         backend::fetch_status(self.tx.clone(), self.provider, gen);
+    }
+
+    fn request_own_status(&mut self, ui: &AppWindow, manual: bool) {
+        let state = ui.global::<AppState>();
+        let host = self
+            .config
+            .get("OWN_HOST")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if host.is_empty() {
+            self.own_status = OwnStatus::default();
+            self.own_status_checking = false;
+            self.own_check_manual = false;
+            state.set_own_checking(false);
+            state.set_own_reachable(false);
+            state.set_own_status(SharedString::default());
+            state.set_own_resolved_ip(SharedString::default());
+            state.set_own_transport(SharedString::default());
+            return;
+        }
+        if !self.backend_ok {
+            return;
+        }
+        if manual {
+            self.own_check_manual = true;
+        }
+        if self.own_status_checking {
+            return;
+        }
+        self.own_status_checking = true;
+        state.set_own_checking(true);
+        if !self.own_waking {
+            state.set_own_status("CHECKING".into());
+        }
+        if manual {
+            state.set_banner_ok(true);
+            state.set_banner_text(format!("Checking Own PC Sunshine readiness ({host})...").into());
+        }
+        backend::fetch_own_status(self.tx.clone());
     }
 
     /// Schedules the dedicated adaptive status polling `slint::Timer` (5s in
@@ -3323,10 +3514,30 @@ impl AppController {
             state.set_banner_ok(true);
             state.set_banner_text(text.into());
         }
+        let is_ok = step_state.eq_ignore_ascii_case("ok");
+        match id {
+            "own-wol" => {
+                self.own_waking = true;
+                state.set_own_status("WAKING".into());
+                return;
+            }
+            "own-sunshine-probe" => {
+                if is_ok {
+                    self.own_waking = false;
+                    state.set_own_reachable(true);
+                    state.set_own_status("ONLINE".into());
+                } else if self.own_waking {
+                    state.set_own_status("WAKING".into());
+                } else {
+                    state.set_own_status("CHECKING".into());
+                }
+                return;
+            }
+            _ => {}
+        }
         if !self.boot_wait_active {
             return;
         }
-        let is_ok = step_state.eq_ignore_ascii_case("ok");
         match id {
             "vm-start" | "gcp-start" | "aws-start" => {
                 if is_ok {
@@ -4313,6 +4524,14 @@ impl AppController {
         }
     }
 
+    fn validate_own_mac_input(&self, ui: &AppWindow) -> bool {
+        let state = ui.global::<AppState>();
+        let err = validation::validate_mac(&state.get_own_mac());
+        let ok = err.is_none();
+        state.set_own_mac_error(err.unwrap_or_default().into());
+        ok
+    }
+
     fn validate_safety_inputs(&self, ui: &AppWindow) -> bool {
         let state = ui.global::<AppState>();
         let idle_err = validation::validate_idle_min(&state.get_game_idle_min());
@@ -4412,6 +4631,15 @@ impl AppController {
             let state = ui.global::<AppState>();
             state.set_banner_ok(false);
             state.set_banner_text(msg.into());
+            self.show_toast(ui, false, msg);
+            return;
+        }
+        if !self.validate_own_mac_input(ui) {
+            let err = ui.global::<AppState>().get_own_mac_error().to_string();
+            let msg = format!("Invalid Wake-on-LAN MAC: {err}");
+            let state = ui.global::<AppState>();
+            state.set_banner_ok(false);
+            state.set_banner_text(msg.clone().into());
             self.show_toast(ui, false, msg);
             return;
         }
@@ -4515,6 +4743,7 @@ impl AppController {
         if !dirty.own {
             state.set_own_host(get("OWN_HOST", "").into());
             state.set_own_mac(get("OWN_MAC", "").into());
+            state.set_own_mac_error(SharedString::default());
         }
 
         let saved_ts_key = get("TAILSCALE_AUTH_KEY", "");
@@ -10921,6 +11150,129 @@ exit /b 0\r\n",
                     entry.text
                 );
             }
+        });
+    }
+
+    fn own_pc_status_updates_online_offline_and_waking_pills() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            state.set_own_host("192.168.1.50".into());
+            state.set_own_mac("AA:BB:CC:DD:EE:FF".into());
+            ctrl.config.insert("OWN_HOST".into(), "192.168.1.50".into());
+
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+
+            // OwnStatusLoaded ONLINE
+            tx.send(BackendEvent::OwnStatusLoaded(OwnStatus {
+                host: "192.168.1.50".into(),
+                resolved_ip: "192.168.1.50".into(),
+                via: "direct".into(),
+                transport: "LAN".into(),
+                reachable: true,
+                sunshine_ready: true,
+                status: "ONLINE".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                mac_configured: true,
+            }))
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_own_status().as_str(), "ONLINE");
+            assert_eq!(state.get_own_resolved_ip().as_str(), "192.168.1.50");
+            assert_eq!(state.get_own_transport().as_str(), "LAN");
+            assert!(state.get_own_reachable());
+
+            // OwnStatusLoaded OFFLINE
+            tx.send(BackendEvent::OwnStatusLoaded(OwnStatus {
+                host: "192.168.1.50".into(),
+                resolved_ip: "192.168.1.50".into(),
+                via: "direct".into(),
+                transport: "LAN".into(),
+                reachable: false,
+                sunshine_ready: false,
+                status: "OFFLINE".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                mac_configured: true,
+            }))
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_own_status().as_str(), "OFFLINE");
+            assert!(!state.get_own_reachable());
+
+            // StageEvent own-wol transitions to WAKING, then own-sunshine-probe ok transitions to ONLINE
+            let action_id = ctrl.begin_action();
+            tx.send(BackendEvent::StageEvent {
+                action_id,
+                id: "own-wol".into(),
+                state: "running".into(),
+                text: "Sending Wake-on-LAN magic packet...".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_own_status().as_str(), "WAKING");
+
+            tx.send(BackendEvent::StageEvent {
+                action_id,
+                id: "own-sunshine-probe".into(),
+                state: "ok".into(),
+                text: "Sunshine is online on 192.168.1.50:47989 (LAN)".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_own_status().as_str(), "ONLINE");
+            assert!(state.get_own_reachable());
+        });
+    }
+
+    fn own_pc_mac_validation_blocks_invalid_save_and_allows_valid() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            state.set_own_host("192.168.1.50".into());
+            state.set_own_mac("not-a-valid-mac".into());
+            ctrl.save_all_settings_with_refresh(&ui, false);
+
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(
+                state
+                    .get_own_mac_error()
+                    .as_str()
+                    .contains("AA:BB:CC:DD:EE:FF"),
+                "expected actionable MAC format error, got {:?}",
+                state.get_own_mac_error()
+            );
+            assert!(!state.get_banner_ok());
+
+            // Valid MAC clears error and starts save
+            state.set_own_mac("AA:BB:CC:DD:EE:FF".into());
+            ctrl.save_all_settings_with_refresh(&ui, false);
+            assert_eq!(state.get_own_mac_error().as_str(), "");
+            assert_eq!(ctrl.saving_config_count, 1);
+        });
+    }
+
+    fn pair_own_pc_validates_four_digit_pin_and_starts_action() {
+        run_on_slint_thread(|ui| {
+            let ctrl_rc = Rc::new(RefCell::new(new_test_controller()));
+            AppController::bind_callbacks(&ui, &ctrl_rc);
+            let state = ui.global::<AppState>();
+            let logic = ui.global::<AppLogic>();
+
+            state.set_own_host("192.168.1.50".into());
+
+            // Non-4-digit PIN is rejected without starting backend action
+            logic.invoke_pair_own_pc("12ab".into());
+            assert!(!ctrl_rc.borrow().action_in_flight);
+            assert!(!state.get_banner_ok());
+
+            // Valid 4-digit PIN starts `own pair <pin>` action
+            logic.invoke_pair_own_pc("4321".into());
+            assert!(ctrl_rc.borrow().action_in_flight);
+            assert_eq!(state.get_banner_text().as_str(), "Running Pair Own PC...");
         });
     }
 }

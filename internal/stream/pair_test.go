@@ -96,6 +96,17 @@ func TestPairSunshineRejectsPublicHost(t *testing.T) {
 	}
 }
 
+func TestPairSunshineEmptyHostAppliesToCloudAndOwnPC(t *testing.T) {
+	err := PairSunshine(context.Background(), "", "cloudrig", "secret", "1234")
+	if err == nil {
+		t.Fatal("expected error for empty host, got nil")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "Own PC") || !strings.Contains(msg, "cloud VM") {
+		t.Fatalf("expected error to mention both cloud VM and Own PC, got %q", msg)
+	}
+}
+
 func TestPairSunshineRejectsCraftedHostWithoutConnecting(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

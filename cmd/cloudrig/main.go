@@ -450,55 +450,15 @@ func resolveActiveHost(ctx context.Context, env *config.Env, provider string, de
 
 func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
-	sub := "status"
-	if len(args) > 0 {
-		sub = args[0]
+	own := defaultOwnDeps()
+	own.ResolveTailscale = deps.ResolveTailscaleIP
+	own.ProbeTCP = deps.ProbeTCP
+	own.PairSunshine = deps.PairSunshine
+	own.Now = deps.Now
+	own.LaunchMoonlight = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
+		return launchMoonlightForEnv(ctx, env, target, waitForExit, deps)
 	}
-	rawHost := strings.TrimSpace(env.Get("OWN_HOST"))
-	if rawHost == "" {
-		out.Die("OWN_HOST is not set (configure your home PC's Tailscale name or LAN IP in Cloud Config or .env)")
-		return 1
-	}
-	if err := stream.ValidateHost(rawHost); err != nil {
-		out.Die(fmt.Sprintf("invalid OWN_HOST: %v", err))
-		return 1
-	}
-	resolved := deps.ResolveTailscaleIP(ctx, rawHost)
-	target := rawHost
-	via := "direct"
-	if resolved != "" {
-		target = resolved
-		via = "tailscale"
-	}
-
-	switch sub {
-	case "status":
-		st := map[string]any{
-			"provider":     "own",
-			"host":         rawHost,
-			"resolved_ip":  target,
-			"via":          via,
-			"mac":          strings.TrimSpace(env.Get("OWN_MAC")),
-			"est_hourly":   0.0,
-			"billing_note": "Zero cloud cost (home PC / LAN / Tailscale)",
-		}
-		if out.JSON {
-			return printJSONOrFail(out, st)
-		}
-		fmt.Fprintf(stdoutWriter(out), "Own PC %s -> %s (%s) | $0.00/hr\n", rawHost, target, via)
-		return 0
-	case "open", "start":
-		out.Step("own-moonlight", fmt.Sprintf("Launching Moonlight -> %s (%s, zero cloud cost)", target, via))
-		if err := launchMoonlightForEnv(ctx, env, target, false, deps); err != nil {
-			out.Fail(err)
-			return 1
-		}
-		out.OK("own-moonlight", "Moonlight launched for Own PC")
-		return 0
-	default:
-		out.Die("usage: cloudrig own [status|open]")
-		return 1
-	}
+	return handleOwnWithDeps(ctx, env, args, out, own)
 }
 
 func handlePair(ctx context.Context, env *config.Env, args []string, out *output.Out, deps cliDeps) int {

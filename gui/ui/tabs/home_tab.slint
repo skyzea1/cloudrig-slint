@@ -608,88 +608,196 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
-    // Card 2: Compact Companion Card — Quick Launch & Pairing
+    // Card 2: Own PC / Home Server ($0.00/hr)
     Card {
-        accessible-title: "Quick Launch & Pairing";
+        accessible-title: "Own PC / Home Server";
 
-        SectionHeading {
-            text: "Quick Launch & Pairing";
-            level: 3;
-        }
-
-        // Top Row: Own PC / Home Server
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                alignment: start;
-
-                Text {
-                    text: "Own PC / Home Server ($0.00/hr)";
-                    color: Theme.text-primary;
-                    font-size: Theme.font-body;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-
-                Rectangle {
-                    background: Theme.bg-input;
-                    border-color: Theme.border-subtle;
-                    border-width: 1px;
-                    border-radius: Theme.radius-sm;
-                    height: 26px;
-                    vertical-stretch: 0;
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        Text {
-                            text: AppState.own-host != "" ? AppState.own-host : "Not configured";
-                            color: AppState.own-host != "" ? Theme.text-secondary : Theme.text-muted;
-                            font-size: Theme.font-xs;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
+            SectionHeading {
+                text: "Own PC / Home Server";
+                level: 2;
             }
 
             HorizontalLayout {
                 spacing: Theme.space-sm;
                 alignment: end;
 
-                if AppState.own-host != "" : ActionButton {
-                    text: "Play Own PC";
-                    variant: "primary";
-                    compact: true;
-                    enabled: !AppState.busy && AppState.backend-ok;
-                    clicked => { AppLogic.play-own-pc(); }
+                StatusPill {
+                    text: "$0.00/hr — Local / Tailscale";
+                    accent: Theme.accent-green;
+                    bg: Theme.accent-green-soft;
                 }
-                ActionButton {
-                    text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
-                    compact: true;
-                    clicked => {
-                        AppState.config-section = 0;
-                        AppLogic.request-tab-switch(5);
+
+                if AppState.own-host != "" : StatusPill {
+                    text: AppState.own-status == "ONLINE"
+                        ? "● ONLINE · Sunshine Ready"
+                        : AppState.own-status == "WAKING"
+                            ? "● WAKING"
+                            : AppState.own-status == "CHECKING"
+                                ? "● CHECKING"
+                                : "● OFFLINE";
+                    accent: AppState.own-status == "ONLINE" ? Theme.accent-green
+                        : AppState.own-status == "WAKING" ? Theme.accent-amber
+                        : AppState.own-status == "CHECKING" ? Theme.accent-sky
+                        : Theme.accent-amber;
+                    bg: AppState.own-status == "ONLINE" ? Theme.accent-green-soft
+                        : AppState.own-status == "WAKING" ? Theme.accent-amber-soft
+                        : AppState.own-status == "CHECKING" ? Theme.accent-sky-soft
+                        : Theme.accent-amber-soft;
+                }
+            }
+        }
+
+        // Target Host & Wake-on-LAN info bar
+        Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-lg;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        text: "Target Host:";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: AppState.own-host == ""
+                            ? "Not configured"
+                            : (AppState.own-resolved-ip != "" && AppState.own-resolved-ip != AppState.own-host)
+                                ? "\{AppState.own-host} -> \{AppState.own-resolved-ip}\{AppState.own-transport != "" ? " (\{AppState.own-transport})" : ""}"
+                                : "\{AppState.own-host}\{AppState.own-transport != "" ? " (\{AppState.own-transport})" : ""}";
+                        color: AppState.own-host != "" ? Theme.text-primary : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    alignment: start;
+
+                    Text {
+                        text: "Wake-on-LAN:";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: AppState.own-mac != "" ? AppState.own-mac : "Not configured";
+                        color: AppState.own-mac != "" ? Theme.text-primary : Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
             }
         }
 
-        Divider { }
+        // Own PC Action Buttons
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            alignment: start;
 
-        // Bottom Section: Moonlight Pairing & Bootstrap
+            ActionButton {
+                text: "Play Own PC";
+                variant: "primary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "";
+                clicked => { AppLogic.play-own-pc(); }
+            }
+
+            ActionButton {
+                text: "Wake PC";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-mac != "";
+                clicked => { AppLogic.wake-own-pc(); }
+            }
+
+            ActionButton {
+                text: AppState.own-checking ? "Checking..." : "Check Status";
+                variant: "secondary";
+                compact: true;
+                enabled: !AppState.own-checking && AppState.backend-ok && AppState.own-host != "";
+                clicked => { AppLogic.check-own-status(); }
+            }
+
+            ActionButton {
+                text: AppState.own-host != "" ? "Edit" : "Configure Own PC";
+                variant: "secondary";
+                compact: true;
+                clicked => {
+                    AppState.config-section = 0;
+                    AppLogic.request-tab-switch(5);
+                }
+            }
+        }
+
+        Text {
+            text: AppState.own-mac == ""
+                ? "Wake PC is disabled until a Wake-on-LAN MAC address is set in Config (same local network required)."
+                : "Wake-on-LAN broadcasts a magic packet on your local network (requires the same LAN; remote wake over Tailscale is not supported).";
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+        }
+
+        if AppState.own-host != "" : Divider { }
+
+        if AppState.own-host != "" : LabeledLineEdit {
+            label: "Pair Own PC (4-Digit PIN)";
+            accessible-name-override: "Own PC 4-Digit PIN";
+            hint: "Enter the 4-digit PIN displayed by Moonlight when clicking your Own PC host.";
+            show-hint: false;
+            label-color: Theme.text-primary;
+            label-font-weight: 600;
+            row-spacing: Theme.space-sm;
+            input-width: 110px;
+            input-height: 32px;
+            placeholder-text: "1234";
+            text <=> AppState.own-pair-pin;
+
+            ActionButton {
+                text: "Pair Own PC";
+                variant: "primary";
+                compact: true;
+                enabled: !AppState.busy && AppState.backend-ok && AppState.own-host != "" && AppState.own-pair-pin != "";
+                clicked => { AppLogic.pair-own-pc(AppState.own-pair-pin); }
+            }
+        }
+    }
+
+    // Card 3: Cloud VM Moonlight Pairing & Bootstrap
+    Card {
+        accessible-title: "Moonlight Pairing & VM Bootstrap";
+
         HorizontalLayout {
             spacing: Theme.space-sm;
             alignment: space-between;
 
-            Text {
-                text: "Moonlight Pairing";
-                color: Theme.text-primary;
-                font-size: Theme.font-body;
-                font-weight: 600;
-                vertical-alignment: center;
+            SectionHeading {
+                text: "Moonlight Pairing & VM Bootstrap";
+                level: 3;
             }
 
             if AppState.bootstrap-ready : StatusPill {

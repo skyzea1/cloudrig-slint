@@ -2304,6 +2304,7 @@ func TestHandleOwn(t *testing.T) {
 		}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 		}
 		rc := handleOwn(context.Background(), env, []string{"status"}, out, deps)
 		if rc != 0 {
@@ -2325,9 +2326,10 @@ func TestHandleOwn(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 		}
 		rc := handleOwn(context.Background(), env, nil, out, deps)
-		if rc != 0 || !strings.Contains(stdout.String(), "Own PC 192.168.1.42 -> 192.168.1.42 (direct)") {
+		if rc != 0 || !strings.Contains(stdout.String(), "Own PC 192.168.1.42 -> 192.168.1.42 (LAN)") {
 			t.Fatalf("rc=%d stdout=%q", rc, stdout.String())
 		}
 	})
@@ -2340,6 +2342,7 @@ func TestHandleOwn(t *testing.T) {
 		var gotOpts stream.LaunchOptions
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.1.2" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
 				return nil
@@ -2364,6 +2367,7 @@ func TestHandleOwn(t *testing.T) {
 		env := &config.Env{Values: map[string]string{"OWN_HOST": "192.168.1.42"}}
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "" },
+			ProbeTCP:           func(ctx context.Context, host, port string, timeout time.Duration) bool { return true },
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				return errors.New("moonlight not found")
 			},
