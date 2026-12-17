@@ -65,6 +65,11 @@ func (o *Out) Step(id, text string) {
 	o.emit(event{Type: "step", ID: id, State: "running", Text: text})
 }
 
+// Stage reports a named stage event with an explicit state (e.g. "running", "ok", "warn").
+func (o *Out) Stage(id, state, text string) {
+	o.emit(event{Type: "step", ID: id, State: state, Text: text})
+}
+
 // OK reports a completed stage or message.
 func (o *Out) OK(id, text string) {
 	o.emit(event{Type: "step", ID: id, State: "ok", Text: text})

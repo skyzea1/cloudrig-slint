@@ -5,6 +5,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -144,6 +145,24 @@ var findMoonlightFunc = FindMoonlight
 
 var resolveToolFunc = toolpath.Resolve
 
+// LaunchMoonlightGUI opens the Moonlight desktop window without stream
+// arguments so the user can initiate pairing or select a host manually.
+func LaunchMoonlightGUI() error {
+	return defaultStreamRuntime().launchMoonlightGUI()
+}
+
+func (r streamRuntime) launchMoonlightGUI() error {
+	rt := r.withDefaults()
+	bin := rt.findMoonlight()
+	if bin == "" {
+		return fmt.Errorf("moonlight client not found; install it from https://moonlight-stream.org")
+	}
+	if err := rt.startDetached(bin); err != nil {
+		return fmt.Errorf("start moonlight: %w", err)
+	}
+	return nil
+}
+
 // BuildMoonlightArgs validates opts.Host and constructs the CLI arguments for
 // launching Moonlight Qt with normalized options and bounded bitrate.
 func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
@@ -166,7 +185,6 @@ func BuildMoonlightArgs(opts LaunchOptions) ([]string, error) {
 	if displayMode != "fullscreen" {
 		captureKeys = "never"
 	}
-
 	args := []string{"stream", host, "Desktop"}
 	// Forward Alt+Tab and Windows key only in fullscreen; allow local Alt-Tab in borderless/windowed.
 	args = append(args, "--capture-system-keys", captureKeys)
@@ -365,8 +383,95 @@ func (r streamRuntime) probeCLI(parent context.Context, name string, versionArgs
 	return DepStatus{Name: name, Installed: true, Path: p, Required: req}
 }
 
+type tailscaleStatusJSON struct {
+	BackendState string `json:"BackendState"`
+}
+
+func formatTailscaleLoginHint(state string) string {
+	switch state {
+	case "NeedsLogin", "NoState", "LoggedOut":
+		return fmt.Sprintf("Tailscale is not signed in (state: %s) — open Tailscale and sign in", state)
+	case "Stopped":
+		return "Tailscale is stopped — open Tailscale and connect"
+	case "":
+		return "Tailscale is not connected — open Tailscale and sign in"
+	default:
+		return fmt.Sprintf("Tailscale is not connected (state: %s) — open Tailscale and sign in", state)
+	}
+}
+
+// CheckTailscaleStatus verifies that the local Tailscale CLI is installed,
+// healthy, and signed in (`BackendState == "Running"`) within a 5-second timeout.
+func CheckTailscaleStatus(parent context.Context) DepStatus {
+	return defaultStreamRuntime().checkTailscaleStatus(parent)
+}
+
+func (r streamRuntime) checkTailscaleStatus(parent context.Context) DepStatus {
+	const req = "Private encrypted tunnel to cloud VM"
+	if parent == nil {
+		parent = context.Background()
+	}
+	rt := r.withDefaults()
+	p := rt.resolveTool("tailscale")
+	if p == "" {
+		return DepStatus{Name: "tailscale", Installed: false, Required: req}
+	}
+
+	tctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+
+	if out, runErr := rt.combinedOutput(tctx, p, "--version"); runErr != nil {
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     summarizeDepFailure("tailscale", p, string(out), runErr, tctx.Err()),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	out, runErr := rt.combinedOutput(tctx, p, "status", "--json")
+	var st tailscaleStatusJSON
+	if jsonErr := json.Unmarshal(out, &st); jsonErr == nil && strings.TrimSpace(st.BackendState) != "" {
+		if st.BackendState == "Running" {
+			return DepStatus{Name: "tailscale", Installed: true, Path: p, Required: req}
+		}
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     formatTailscaleLoginHint(strings.TrimSpace(st.BackendState)),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	if runErr != nil {
+		detail := summarizeDepFailure("tailscale", p, string(out), runErr, tctx.Err())
+		return DepStatus{
+			Name:      "tailscale",
+			Installed: true,
+			Broken:    true,
+			Error:     fmt.Sprintf("Tailscale is not signed in or daemon is not running — open Tailscale and sign in (%s)", detail),
+			Path:      p,
+			Required:  req,
+		}
+	}
+
+	return DepStatus{
+		Name:      "tailscale",
+		Installed: true,
+		Broken:    true,
+		Error:     "Tailscale status could not be verified — open Tailscale and sign in",
+		Path:      p,
+		Required:  req,
+	}
+}
+
 // CheckDeps inspects local Windows/host tools needed for GCP, AWS, and streaming,
-// running a lightweight --version health check on binaries to detect broken shims.
+// running a lightweight --version health check on CLI binaries to detect broken shims
+// and verifying Tailscale login state via `tailscale status --json`.
 func CheckDeps(ctx context.Context) []DepStatus {
 	return defaultStreamRuntime().checkDeps(ctx)
 }
@@ -385,14 +490,18 @@ func (r streamRuntime) checkDeps(ctx context.Context) []DepStatus {
 	}
 	specs := []spec{
 		{0, "moonlight", []string{"--version"}, "Streaming games (all providers)"},
-		{1, "tailscale", []string{"--version"}, "Private encrypted tunnel to cloud VM"},
 		{2, "gcloud", []string{"--version"}, "GCP auth fallback (optional if using Service Account JSON)"},
 		{3, "aws", []string{"--version"}, "AWS EC2 Spot provisioning"},
 		{4, "ssh", []string{"-V"}, "Direct shell / own Linux host"},
 	}
 
-	results := make([]DepStatus, len(specs))
+	results := make([]DepStatus, 5)
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[1] = rt.checkTailscaleStatus(ctx)
+	}()
 	for _, s := range specs {
 		wg.Add(1)
 		go func(sp spec) {

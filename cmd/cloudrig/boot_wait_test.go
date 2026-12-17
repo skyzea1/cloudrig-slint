@@ -550,7 +550,7 @@ func TestPopulateStreamingReadiness(t *testing.T) {
 			},
 		}
 
-		tsIP, ready := populateStreamingReadiness(context.Background(), env, "34.1.2.3", deps)
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: true, ExternalIP: "34.1.2.3"}, deps)
 		if tsIP != "100.64.0.88" || !ready {
 			t.Fatalf("got tsIP=%q ready=%v, want 100.64.0.88 / true", tsIP, ready)
 		}
@@ -559,6 +559,37 @@ func TestPopulateStreamingReadiness(t *testing.T) {
 		}
 		if probedHost != "100.64.0.88" || probedPort != "47989" || probedTimeout != defaultStatusTCPProbeBudget {
 			t.Fatalf("unexpected ProbeTCP args: host=%q port=%q timeout=%v", probedHost, probedPort, probedTimeout)
+		}
+	})
+
+	t.Run("skips tailscale for secondary VM", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "vm-1-tailscale"}}
+		tsCalled := false
+		var probedHost, probedPort string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+				tsCalled = true
+				return "100.64.0.1"
+			},
+			ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+				probedHost, probedPort = host, port
+				return true
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: false, ExternalIP: "34.124.88.19"}, deps)
+		if tsCalled {
+			t.Fatal("expected ResolveTailscaleIP not to be called for secondary VM")
+		}
+		if tsIP != "" {
+			t.Fatalf("expected empty tailscaleIP for secondary VM, got %q", tsIP)
+		}
+		if !ready {
+			t.Fatal("expected sunshineReady=true when direct IP probe succeeds")
+		}
+		if probedHost != "34.124.88.19" || probedPort != "47989" {
+			t.Fatalf("expected probe on 34.124.88.19:47989, got %s:%s", probedHost, probedPort)
 		}
 	})
 
@@ -574,7 +605,7 @@ func TestPopulateStreamingReadiness(t *testing.T) {
 			},
 		}
 
-		tsIP, ready := populateStreamingReadiness(context.Background(), env, " 54.10.20.30 ", deps)
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: true, ExternalIP: " 54.10.20.30 "}, deps)
 		if tsIP != "" || ready {
 			t.Fatalf("got tsIP=%q ready=%v, want empty / false", tsIP, ready)
 		}
@@ -597,9 +628,118 @@ func TestPopulateStreamingReadiness(t *testing.T) {
 			},
 		}
 
-		tsIP, ready := populateStreamingReadiness(context.Background(), env, "", deps)
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{IsDefault: true}, deps)
 		if tsIP != "" || ready {
 			t.Fatalf("got tsIP=%q ready=%v, want empty / false", tsIP, ready)
+		}
+	})
+}
+
+func TestPopulateStreamingReadinessTargetIsolation(t *testing.T) {
+	t.Parallel()
+
+	env := &config.Env{Values: map[string]string{
+		"TAILSCALE_HOSTNAME": "default-primary-ts",
+		"TAILSCALE_AUTH_KEY": "tskey-auth-test",
+	}}
+
+	t.Run("default VM uses env TAILSCALE_HOSTNAME", func(t *testing.T) {
+		t.Parallel()
+		var resolvedHosts, probedHosts []string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				resolvedHosts = append(resolvedHosts, host)
+				if host == "default-primary-ts" {
+					return "100.64.0.1"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				probedHosts = append(probedHosts, host+":"+port)
+				return host == "100.64.0.1"
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{
+			IsDefault:  true,
+			VMName:     "primary-vm",
+			ExternalIP: "34.1.2.3",
+		}, deps)
+		if tsIP != "100.64.0.1" || !ready {
+			t.Fatalf("got (%q, %v), want (100.64.0.1, true)", tsIP, ready)
+		}
+		if len(resolvedHosts) != 1 || resolvedHosts[0] != "default-primary-ts" {
+			t.Fatalf("resolvedHosts = %v, want [default-primary-ts]", resolvedHosts)
+		}
+		if len(probedHosts) != 1 || probedHosts[0] != "100.64.0.1:47989" {
+			t.Fatalf("probedHosts = %v, want [100.64.0.1:47989]", probedHosts)
+		}
+	})
+
+	t.Run("secondary VM never probes default TAILSCALE_HOSTNAME and falls back to ExternalIP", func(t *testing.T) {
+		t.Parallel()
+		var resolvedHosts, probedHosts []string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				resolvedHosts = append(resolvedHosts, host)
+				if host == "default-primary-ts" {
+					t.Fatalf("secondary VM must NEVER resolve default TAILSCALE_HOSTNAME %q", host)
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				probedHosts = append(probedHosts, host+":"+port)
+				return host == "54.200.1.2"
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{
+			IsDefault:  false,
+			VMName:     "secondary-vm",
+			ExternalIP: "54.200.1.2",
+		}, deps)
+		if tsIP != "" || !ready {
+			t.Fatalf("got (%q, %v), want (\"\", true)", tsIP, ready)
+		}
+		if len(resolvedHosts) != 1 || resolvedHosts[0] != "secondary-vm" {
+			t.Fatalf("resolvedHosts = %v, want [secondary-vm]", resolvedHosts)
+		}
+		if len(probedHosts) != 1 || probedHosts[0] != "54.200.1.2:47989" {
+			t.Fatalf("probedHosts = %v, want [54.200.1.2:47989]", probedHosts)
+		}
+	})
+
+	t.Run("secondary VM honors explicit --tailscale-host override", func(t *testing.T) {
+		t.Parallel()
+		var resolvedHosts, probedHosts []string
+		deps := cliDeps{
+			ResolveTailscaleIP: func(_ context.Context, host string) string {
+				resolvedHosts = append(resolvedHosts, host)
+				if host == "custom-sec-ts" {
+					return "100.64.0.99"
+				}
+				return ""
+			},
+			ProbeTCP: func(_ context.Context, host, port string, _ time.Duration) bool {
+				probedHosts = append(probedHosts, host+":"+port)
+				return host == "100.64.0.99"
+			},
+		}
+
+		tsIP, ready := populateStreamingReadiness(context.Background(), env, streamingTarget{
+			IsDefault:     false,
+			VMName:        "secondary-vm",
+			TailscaleHost: "custom-sec-ts",
+			ExternalIP:    "54.200.1.2",
+		}, deps)
+		if tsIP != "100.64.0.99" || !ready {
+			t.Fatalf("got (%q, %v), want (100.64.0.99, true)", tsIP, ready)
+		}
+		if len(resolvedHosts) != 1 || resolvedHosts[0] != "custom-sec-ts" {
+			t.Fatalf("resolvedHosts = %v, want [custom-sec-ts]", resolvedHosts)
+		}
+		if len(probedHosts) != 1 || probedHosts[0] != "100.64.0.99:47989" {
+			t.Fatalf("probedHosts = %v, want [100.64.0.99:47989]", probedHosts)
 		}
 	})
 }
