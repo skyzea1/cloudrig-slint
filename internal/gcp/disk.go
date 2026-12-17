@@ -90,23 +90,29 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	if err := validateGCPName("disk", diskName); err != nil {
 		return err
 	}
-	_, found, err := c.resolveDiskZone(ctx, diskName)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
-	}
-	getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
-	if err != nil {
-		return err
-	}
 	var existing gceDiskResp
-	if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err != nil {
-		if IsNotFound(err) {
-			return fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
+	if z := strings.TrimSpace(c.Zone); z != "" {
+		c.Zone = z
+		getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+		if err != nil {
+			return err
 		}
-		return err
+		if _, err := c.doJSON(ctx, http.MethodGet, getURL, nil, &existing); err != nil {
+			if IsNotFound(err) {
+				return fmt.Errorf("disk %q not found in zone %s", diskName, c.Zone)
+			}
+			return err
+		}
+	} else {
+		resolved, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskSize)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("disk %q not found in project %s", diskName, c.Project)
+		}
+		c.Zone = zone
+		existing = resolved
 	}
 	curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
 	if curGB > 0 && newSizeGB <= curGB {
