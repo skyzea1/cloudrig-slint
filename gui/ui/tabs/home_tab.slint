@@ -430,19 +430,92 @@ export component HomeTab inherits VerticalLayout {
         }
 
         if AppState.vm-public-ip != "" || AppState.vm-tailscale-ip != "" : HorizontalLayout {
-            spacing: Theme.space-lg;
+            spacing: Theme.space-sm;
             alignment: start;
 
-            if AppState.vm-public-ip != "" : Text {
-                text: "Public IP: \{AppState.vm-public-ip}";
-                color: Theme.text-muted;
-                font-size: Theme.font-sm;
+            if AppState.vm-public-ip != "" : ActionButton {
+                text: "Public IP: \{AppState.vm-public-ip} · Copy";
+                accessible-name: "Copy Public IP \{AppState.vm-public-ip}";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppLogic.copy-vm-public-ip(); }
             }
-            if AppState.vm-tailscale-ip != "" : Text {
-                text: "Tailscale IP: \{AppState.vm-tailscale-ip}";
-                color: Theme.accent-sky;
-                font-size: Theme.font-sm;
-                font-weight: 600;
+            if AppState.vm-tailscale-ip != "" : ActionButton {
+                text: "Tailscale IP: \{AppState.vm-tailscale-ip} · Copy";
+                accessible-name: "Copy Tailscale IP \{AppState.vm-tailscale-ip}";
+                variant: "secondary";
+                compact: true;
+                clicked => { AppLogic.copy-vm-tailscale-ip(); }
+            }
+        }
+
+        if AppState.vm-running : Rectangle {
+            background: Theme.bg-input;
+            border-color: Theme.border-subtle;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "REMOTE ACCESS";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    if AppState.vm-os-mode-index == 1 : ActionButton {
+                        text: "Open RDP";
+                        accessible-name: "Open Remote Desktop over Tailscale";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-vm-rdp(); }
+                    }
+                    ActionButton {
+                        text: "Open SSH";
+                        accessible-name: "Open interactive SSH terminal";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-vm-ssh(); }
+                    }
+                    ActionButton {
+                        text: "Open Sunshine UI";
+                        accessible-name: "Open Sunshine web UI over Tailscale";
+                        variant: "secondary";
+                        compact: true;
+                        clicked => { AppLogic.open-sunshine-ui(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    alignment: start;
+
+                    ActionButton {
+                        text: "Copy Sunshine Pass";
+                        accessible-name: "Copy Sunshine Password";
+                        variant: "secondary";
+                        compact: true;
+                        enabled: AppState.sunshine-pass != "";
+                        clicked => { AppLogic.copy-sunshine-password(); }
+                    }
+                    if AppState.vm-os-mode-index == 1 : ActionButton {
+                        text: "Copy Win Pass";
+                        accessible-name: "Copy Windows Admin Password";
+                        variant: "secondary";
+                        compact: true;
+                        enabled: AppState.win-password != "";
+                        clicked => { AppLogic.copy-win-password(); }
+                    }
+                }
             }
         }
 

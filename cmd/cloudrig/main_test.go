@@ -2525,24 +2525,28 @@ func TestHandleLogs(t *testing.T) {
 func TestHandleSSHAndHandleDeps(t *testing.T) {
 	t.Parallel()
 
-	t.Run("handleSSH passes resolved host and propagates error", func(t *testing.T) {
+	t.Run("handleSSH passes resolved host and osMode and propagates error", func(t *testing.T) {
 		t.Parallel()
-		env := &config.Env{Values: map[string]string{"TAILSCALE_HOSTNAME": "cloudrig-box"}}
-		var gotHost string
+		env := &config.Env{Values: map[string]string{
+			"TAILSCALE_HOSTNAME": "cloudrig-box",
+			"VM_OS_MODE":         "windows",
+		}}
+		var gotHost, gotOSMode string
 		deps := cliDeps{
 			ResolveTailscaleIP: func(ctx context.Context, hostname string) string { return "100.64.0.22" },
-			OpenSSH: func(ctx context.Context, host string) error {
+			OpenSSH: func(ctx context.Context, host, osMode string) error {
 				gotHost = host
+				gotOSMode = osMode
 				return nil
 			},
 		}
 		var stdout, stderr bytes.Buffer
 		out := &output.Out{Stdout: &stdout, Stderr: &stderr, JSON: true}
-		if rc := handleSSH(context.Background(), env, out, deps); rc != 0 || gotHost != "100.64.0.22" {
-			t.Fatalf("rc=%d host=%q stderr=%s", rc, gotHost, stderr.String())
+		if rc := handleSSH(context.Background(), env, out, deps); rc != 0 || gotHost != "100.64.0.22" || gotOSMode != "windows" {
+			t.Fatalf("rc=%d host=%q osMode=%q stderr=%s", rc, gotHost, gotOSMode, stderr.String())
 		}
 
-		deps.OpenSSH = func(ctx context.Context, host string) error { return errors.New("ssh failed") }
+		deps.OpenSSH = func(ctx context.Context, host, osMode string) error { return errors.New("ssh failed") }
 		if rc := handleSSH(context.Background(), env, out, deps); rc != 1 || !strings.Contains(stderr.String(), "ssh failed") {
 			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
 		}

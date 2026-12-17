@@ -343,7 +343,7 @@ func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bo
 func handleSSH(ctx context.Context, env *config.Env, out *output.Out, deps cliDeps) int {
 	deps = deps.withDefaults()
 	host := resolveActiveHost(ctx, env, "", deps)
-	if err := deps.OpenSSH(ctx, host); err != nil {
+	if err := deps.OpenSSH(ctx, host, env.Get("VM_OS_MODE")); err != nil {
 		out.Fail(err)
 		return 1
 	}
