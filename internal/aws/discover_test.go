@@ -946,3 +946,278 @@ func TestDiscoverListInstancesAndVolumesErrorPropagation(t *testing.T) {
 		}
 	})
 }
+
+func stubPricingClock(t *testing.T, start time.Time) *time.Time {
+	t.Helper()
+	now := start.UTC()
+	orig := pricingNowFunc
+	pricingNowFunc = func() time.Time { return now }
+	t.Cleanup(func() {
+		pricingNowFunc = orig
+	})
+	return &now
+}
+
+func TestAWSSpotCachePathUsesUserCacheDir(t *testing.T) {
+	dir := t.TempDir()
+	stubSpotCacheRoot(t, func() (string, error) { return dir, nil })
+
+	got, err := awsSpotCachePath("ap-southeast-1")
+	if err != nil {
+		t.Fatalf("awsSpotCachePath: %v", err)
+	}
+	want := filepath.Join(dir, "cloudrig", "cloudrig-aws-spot-ap-southeast-1.json")
+	if got != want {
+		t.Fatalf("awsSpotCachePath = %q, want %q", got, want)
+	}
+}
+
+func TestFetchOnDemandPricesNegativeBackoffCache(t *testing.T) {
+	pricingPayload := `{"PriceList":["{\"terms\":{\"OnDemand\":{\"SKU.OFFER\":{\"priceDimensions\":{\"SKU.OFFER.DIM\":{\"unit\":\"Hrs\",\"pricePerUnit\":{\"USD\":\"0.7360000000\"}}}}}}}"]}`
+
+	t.Run("IAM error backs off for 1h, preserves warning, and recovers after expiry", func(t *testing.T) {
+		now := stubPricingClock(t, time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+		var calls atomic.Int32
+		shouldFail := true
+
+		stubDiscoverDeps(
+			t,
+			func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if subcommandFromArgs(args) != "get-products" {
+					t.Fatalf("unexpected aws call: %v", args)
+				}
+				calls.Add(1)
+				if shouldFail {
+					return nil, errors.New("AccessDeniedException: User is not authorized to perform: pricing:GetProducts")
+				}
+				return []byte(pricingPayload), nil
+			},
+			func(_ context.Context, _ *http.Client) float64 { return 0 },
+		)
+
+		// First call fails and writes 1h negative backoff.
+		prices, warn := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if len(prices) != 0 {
+			t.Fatalf("expected empty prices on error, got %v", prices)
+		}
+		if !strings.Contains(warn, "pricing:GetProducts") || !strings.Contains(warn, "AccessDeniedException") {
+			t.Fatalf("expected IAM permission warning, got %q", warn)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+
+		// Verify backoff TTL is 1 hour (still active at +59m).
+		*now = now.Add(59 * time.Minute)
+		prices2, warn2 := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if len(prices2) != 0 {
+			t.Fatalf("expected empty prices during backoff, got %v", prices2)
+		}
+		if !strings.Contains(warn2, "pricing:GetProducts") || !strings.Contains(warn2, "AccessDeniedException") {
+			t.Fatalf("expected cached IAM permission warning to be preserved, got %q", warn2)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 0 new subprocesses during 1h backoff, got %d total calls", calls.Load())
+		}
+
+		// Advance past 1 hour expiry and succeed -> clears negative backoff immediately.
+		*now = now.Add(2 * time.Minute)
+		shouldFail = false
+		prices3, warn3 := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if warn3 != "" || prices3["g4dn.xlarge"] != 0.74 {
+			t.Fatalf("after expiry got prices=%v warn=%q, want 0.74 and empty warn", prices3, warn3)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected retry after expiry, calls = %d, want 2", calls.Load())
+		}
+
+		entry := loadOnDemandPriceCacheEntry("ap-southeast-1")
+		if _, stillFailed := entry.FailedUntil["g4dn.xlarge"]; stillFailed {
+			t.Fatalf("expected FailedUntil to be cleared after successful lookup, got %+v", entry.FailedUntil)
+		}
+		if _, stillErr := entry.LastError["g4dn.xlarge"]; stillErr {
+			t.Fatalf("expected LastError to be cleared after successful lookup, got %+v", entry.LastError)
+		}
+	})
+
+	t.Run("timeout backs off for 5m and retries after expiry", func(t *testing.T) {
+		now := stubPricingClock(t, time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+		var calls atomic.Int32
+		shouldFail := true
+
+		stubDiscoverDeps(
+			t,
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				calls.Add(1)
+				if shouldFail {
+					return nil, context.DeadlineExceeded
+				}
+				return []byte(pricingPayload), nil
+			},
+			func(_ context.Context, _ *http.Client) float64 { return 0 },
+		)
+
+		prices, _ := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if len(prices) != 0 || calls.Load() != 1 {
+			t.Fatalf("initial timeout call: prices=%v calls=%d", prices, calls.Load())
+		}
+
+		// Still in 5m backoff at +4m.
+		*now = now.Add(4 * time.Minute)
+		_, _ = fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if calls.Load() != 1 {
+			t.Fatalf("expected skip during 5m backoff, calls=%d", calls.Load())
+		}
+
+		// Past 5m backoff at +6m -> retries.
+		*now = now.Add(2 * time.Minute)
+		shouldFail = false
+		prices2, warn2 := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if warn2 != "" || prices2["g4dn.xlarge"] != 0.74 || calls.Load() != 2 {
+			t.Fatalf("retry after 5m backoff: prices=%v warn=%q calls=%d", prices2, warn2, calls.Load())
+		}
+	})
+
+	t.Run("never overwrites valid positive cached prices with negative entry", func(t *testing.T) {
+		now := stubPricingClock(t, time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+		var calls atomic.Int32
+
+		stubDiscoverDeps(
+			t,
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				calls.Add(1)
+				return nil, errors.New("AccessDeniedException: denied")
+			},
+			func(_ context.Context, _ *http.Client) float64 { return 0 },
+		)
+
+		saveOnDemandPriceCache("ap-southeast-1", map[string]float64{"g4dn.xlarge": 0.74})
+
+		// Query both cached positive type and failing new type.
+		prices, _ := fetchOnDemandPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge", "g5.xlarge"})
+		if prices["g4dn.xlarge"] != 0.74 {
+			t.Fatalf("expected cached positive price 0.74 to be returned, got %v", prices)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected only 1 call for cache miss g5.xlarge, got %d", calls.Load())
+		}
+
+		// Even direct saveOnDemandPriceCacheUpdate with failure for g4dn.xlarge must not overwrite positive price.
+		saveOnDemandPriceCacheUpdate("ap-southeast-1", nil, map[string]pricingFailure{
+			"g4dn.xlarge": {until: now.Add(time.Hour), lastErr: "AccessDeniedException: denied"},
+		})
+
+		entry := loadOnDemandPriceCacheEntry("ap-southeast-1")
+		if entry.Prices["g4dn.xlarge"] != 0.74 {
+			t.Fatalf("positive cached price was overwritten: %+v", entry.Prices)
+		}
+		if _, hasNeg := entry.FailedUntil["g4dn.xlarge"]; hasNeg {
+			t.Fatalf("valid positive price must not receive a negative backoff entry: %+v", entry.FailedUntil)
+		}
+		if _, hasNeg := entry.FailedUntil["g5.xlarge"]; !hasNeg {
+			t.Fatalf("expected g5.xlarge to have negative backoff entry: %+v", entry.FailedUntil)
+		}
+	})
+}
+
+func TestFetchSpotPricesNegativeBackoffCache(t *testing.T) {
+	spotPayload := `{"SpotPriceHistory":[{"InstanceType":"g4dn.xlarge","SpotPrice":"0.2210"}]}`
+
+	t.Run("IAM permission error backs off for 1h and retries after expiry", func(t *testing.T) {
+		now := stubPricingClock(t, time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+		var calls atomic.Int32
+		shouldFail := true
+
+		stubDiscoverDeps(
+			t,
+			func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				if subcommandFromArgs(args) != "describe-spot-price-history" {
+					t.Fatalf("unexpected aws call: %v", args)
+				}
+				calls.Add(1)
+				if shouldFail {
+					return nil, errors.New("UnauthorizedOperation: You are not authorized to perform this operation")
+				}
+				return []byte(spotPayload), nil
+			},
+			func(_ context.Context, _ *http.Client) float64 { return 0 },
+		)
+
+		got := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if len(got) != 0 || calls.Load() != 1 {
+			t.Fatalf("first spot failure: got=%v calls=%d", got, calls.Load())
+		}
+
+		// Still in 1h backoff at +59m.
+		*now = now.Add(59 * time.Minute)
+		got2 := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if len(got2) != 0 || calls.Load() != 1 {
+			t.Fatalf("expected skip during 1h spot backoff: got=%v calls=%d", got2, calls.Load())
+		}
+
+		// After 1h expiry, retries and clears negative backoff.
+		*now = now.Add(2 * time.Minute)
+		shouldFail = false
+		got3 := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge"})
+		if got3["g4dn.xlarge"] != 0.22 || calls.Load() != 2 {
+			t.Fatalf("retry after spot backoff expiry: got=%v calls=%d", got3, calls.Load())
+		}
+		entry := loadAWSSpotCacheEntry("ap-southeast-1")
+		if _, stillFailed := entry.FailedUntil["g4dn.xlarge"]; stillFailed {
+			t.Fatalf("expected spot FailedUntil to be cleared on success: %+v", entry.FailedUntil)
+		}
+	})
+
+	t.Run("timeout backs off for 5m and preserves existing positive spot prices", func(t *testing.T) {
+		now := stubPricingClock(t, time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+		var calls atomic.Int32
+		shouldFail := true
+
+		stubDiscoverDeps(
+			t,
+			func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				calls.Add(1)
+				if shouldFail {
+					return nil, context.DeadlineExceeded
+				}
+				return []byte(`{"SpotPriceHistory":[{"InstanceType":"g5.xlarge","SpotPrice":"0.354"}]}`), nil
+			},
+			func(_ context.Context, _ *http.Client) float64 { return 0 },
+		)
+
+		saveAWSSpotCache("ap-southeast-1", map[string]float64{"g4dn.xlarge": 0.21})
+
+		// g4dn.xlarge comes from positive cache; g5.xlarge times out and gets 5m backoff.
+		got := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge", "g5.xlarge"})
+		if got["g4dn.xlarge"] != 0.21 || got["g5.xlarge"] != 0 || calls.Load() != 1 {
+			t.Fatalf("mixed spot lookup: got=%v calls=%d", got, calls.Load())
+		}
+
+		// During 5m backoff, no subprocesses are invoked and positive cache still serves g4dn.xlarge.
+		*now = now.Add(4 * time.Minute)
+		got2 := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge", "g5.xlarge"})
+		if got2["g4dn.xlarge"] != 0.21 || calls.Load() != 1 {
+			t.Fatalf("during 5m spot backoff: got=%v calls=%d", got2, calls.Load())
+		}
+
+		// Attempt to write negative entry for g4dn.xlarge must not overwrite its valid positive price.
+		saveAWSSpotCacheUpdate("ap-southeast-1", nil, map[string]pricingFailure{
+			"g4dn.xlarge": {until: now.Add(5 * time.Minute), lastErr: "timeout"},
+		})
+		entry := loadAWSSpotCacheEntry("ap-southeast-1")
+		if entry.Spot["g4dn.xlarge"] != 0.21 {
+			t.Fatalf("positive spot cache was overwritten: %+v", entry.Spot)
+		}
+		if _, hasNeg := entry.FailedUntil["g4dn.xlarge"]; hasNeg {
+			t.Fatalf("positive spot price must not have negative backoff entry: %+v", entry.FailedUntil)
+		}
+
+		// After 5m backoff expires, g5.xlarge retries and succeeds.
+		*now = now.Add(2 * time.Minute)
+		shouldFail = false
+		got3 := fetchSpotPrices(context.Background(), "ap-southeast-1", []string{"g4dn.xlarge", "g5.xlarge"})
+		if got3["g4dn.xlarge"] != 0.21 || got3["g5.xlarge"] != 0.35 || calls.Load() != 2 {
+			t.Fatalf("after 5m spot backoff expiry: got=%v calls=%d", got3, calls.Load())
+		}
+	})
+}

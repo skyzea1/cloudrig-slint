@@ -405,12 +405,50 @@ func fetchSpotPrices(ctx context.Context, region string, offered []string) map[s
 	if len(offered) == 0 {
 		return nil
 	}
-	args := make([]string, 0, 7+len(offered))
+
+	now := pricingNowFunc()
+	entry := loadAWSSpotCacheEntry(region)
+	positiveValid := !entry.UpdatedAt.IsZero() && now.Sub(entry.UpdatedAt) <= awsSpotCacheTTL
+
+	best := make(map[string]float64, len(offered))
+	var misses []string
+	for _, mt := range offered {
+		if positiveValid {
+			if p, found := entry.Spot[mt]; found && p > 0 {
+				best[mt] = math.Round(p*100) / 100
+				continue
+			}
+		}
+		if until, found := entry.FailedUntil[mt]; found && now.Before(until) {
+			continue
+		}
+		misses = append(misses, mt)
+	}
+	if len(misses) == 0 {
+		if len(best) == 0 {
+			return nil
+		}
+		return best
+	}
+
+	args := make([]string, 0, 7+len(misses))
 	args = append(args, "ec2", "describe-spot-price-history", "--product-descriptions", "Linux/UNIX", "--instance-types")
-	args = append(args, offered...)
+	args = append(args, misses...)
 	args = append(args, "--max-items", "60")
 	raw, err := runAWSFunc(ctx, region, args...)
 	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+			failed := make(map[string]pricingFailure, len(misses))
+			until := pricingNowFunc().Add(pricingBackoffTTL(err))
+			errMsg := err.Error()
+			for _, mt := range misses {
+				failed[mt] = pricingFailure{until: until, lastErr: errMsg}
+			}
+			saveAWSSpotCacheUpdate(region, nil, failed)
+		}
+		if len(best) > 0 {
+			return best
+		}
 		return nil
 	}
 	var pResp struct {
@@ -419,33 +457,76 @@ func fetchSpotPrices(ctx context.Context, region string, offered []string) map[s
 			SpotPrice    string `json:"SpotPrice"`
 		} `json:"SpotPriceHistory"`
 	}
-	if json.Unmarshal(raw, &pResp) != nil {
+	if unmarshalErr := json.Unmarshal(raw, &pResp); unmarshalErr != nil {
+		failed := make(map[string]pricingFailure, len(misses))
+		until := pricingNowFunc().Add(pricingBackoffTTL(unmarshalErr))
+		errMsg := unmarshalErr.Error()
+		for _, mt := range misses {
+			failed[mt] = pricingFailure{until: until, lastErr: errMsg}
+		}
+		saveAWSSpotCacheUpdate(region, nil, failed)
+		if len(best) > 0 {
+			return best
+		}
 		return nil
 	}
-	best := make(map[string]float64)
+	fetched := make(map[string]float64)
 	for _, h := range pResp.SpotPriceHistory {
 		if p, err := strconv.ParseFloat(h.SpotPrice, 64); err == nil && p > 0 {
 			rounded := math.Round(p*100) / 100
-			if cur, ok := best[h.InstanceType]; !ok || rounded < cur {
-				best[h.InstanceType] = rounded
+			if cur, ok := fetched[h.InstanceType]; !ok || rounded < cur {
+				fetched[h.InstanceType] = rounded
 			}
 		}
 	}
-	if len(best) > 0 {
-		saveAWSSpotCache(region, best)
+	for k, v := range fetched {
+		best[k] = v
+	}
+	if len(fetched) > 0 {
+		saveAWSSpotCacheUpdate(region, fetched, nil)
 	}
 	return best
 }
 
-const awsOnDemandCacheTTL = 6 * time.Hour
+const (
+	awsOnDemandCacheTTL            = 6 * time.Hour
+	awsPricingTransientBackoffTTL  = 5 * time.Minute
+	awsPricingPermissionBackoffTTL = time.Hour
+)
 
-var awsPricingCacheDir = os.TempDir
-var awsSpotUserCacheDir = os.UserCacheDir
+var (
+	awsPricingCacheDir  = os.TempDir
+	awsSpotUserCacheDir = os.UserCacheDir
+	pricingNowFunc      = func() time.Time { return time.Now().UTC() }
+	awsPricingCacheMu   sync.Mutex
+)
+
+type pricingFailure struct {
+	until   time.Time
+	lastErr string
+}
+
+func isAWSPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "AccessDeniedException") || strings.Contains(msg, "UnauthorizedOperation")
+}
+
+func pricingBackoffTTL(err error) time.Duration {
+	if isAWSPermissionError(err) {
+		return awsPricingPermissionBackoffTTL
+	}
+	return awsPricingTransientBackoffTTL
+}
 
 type awsSpotCacheEntry struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Region    string             `json:"region"`
-	Spot      map[string]float64 `json:"spot"`
+	UpdatedAt   time.Time            `json:"updated_at"`
+	Region      string               `json:"region"`
+	Spot        map[string]float64   `json:"spot,omitempty"`
+	FailedUntil map[string]time.Time `json:"failed_until,omitempty"`
+	LastError   map[string]string    `json:"last_error,omitempty"`
 }
 
 func sanitizeCacheRegion(region string) string {
@@ -500,37 +581,55 @@ func ensureAWSSpotCacheDir(cacheDir string) error {
 	return nil
 }
 
-func loadAWSSpotCache(region string) (map[string]float64, bool) {
+func loadAWSSpotCacheEntry(region string) awsSpotCacheEntry {
+	awsPricingCacheMu.Lock()
+	defer awsPricingCacheMu.Unlock()
+	return loadAWSSpotCacheEntryLocked(region)
+}
+
+func loadAWSSpotCacheEntryLocked(region string) awsSpotCacheEntry {
 	cachePath, err := awsSpotCachePath(region)
 	if err != nil {
-		return nil, false
+		return awsSpotCacheEntry{Region: region}
 	}
 	dirInfo, err := os.Lstat(filepath.Dir(cachePath))
 	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return nil, false
+		return awsSpotCacheEntry{Region: region}
 	}
 	info, err := os.Lstat(cachePath)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, false
+		return awsSpotCacheEntry{Region: region}
 	}
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
-		return nil, false
+		return awsSpotCacheEntry{Region: region}
 	}
 	var entry awsSpotCacheEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
-		return nil, false
+	if err := json.Unmarshal(raw, &entry); err != nil || entry.Region != region {
+		return awsSpotCacheEntry{Region: region}
 	}
-	if entry.Region != region || time.Since(entry.UpdatedAt) > awsSpotCacheTTL || len(entry.Spot) == 0 {
+	return entry
+}
+
+func loadAWSSpotCache(region string) (map[string]float64, bool) {
+	entry := loadAWSSpotCacheEntry(region)
+	if entry.Region != region || entry.UpdatedAt.IsZero() || pricingNowFunc().Sub(entry.UpdatedAt) > awsSpotCacheTTL || len(entry.Spot) == 0 {
 		return nil, false
 	}
 	return entry.Spot, true
 }
 
 func saveAWSSpotCache(region string, spot map[string]float64) {
-	if len(spot) == 0 {
+	saveAWSSpotCacheUpdate(region, spot, nil)
+}
+
+func saveAWSSpotCacheUpdate(region string, spot map[string]float64, failures map[string]pricingFailure) {
+	if len(spot) == 0 && len(failures) == 0 {
 		return
 	}
+	awsPricingCacheMu.Lock()
+	defer awsPricingCacheMu.Unlock()
+
 	cachePath, err := awsSpotCachePath(region)
 	if err != nil {
 		return
@@ -546,24 +645,66 @@ func saveAWSSpotCache(region string, spot map[string]float64) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	merged := map[string]float64{}
-	if existing, ok := loadAWSSpotCache(region); ok {
-		for k, v := range existing {
-			merged[k] = v
+
+	now := pricingNowFunc()
+	existing := loadAWSSpotCacheEntryLocked(region)
+
+	mergedSpot := map[string]float64{}
+	var updatedAt time.Time
+	if !existing.UpdatedAt.IsZero() && now.Sub(existing.UpdatedAt) <= awsSpotCacheTTL {
+		updatedAt = existing.UpdatedAt
+		for k, v := range existing.Spot {
+			if v > 0 {
+				mergedSpot[k] = math.Round(v*100) / 100
+			}
 		}
 	}
+
+	mergedFailedUntil := map[string]time.Time{}
+	mergedLastError := map[string]string{}
+	for k, until := range existing.FailedUntil {
+		if now.Before(until) {
+			mergedFailedUntil[k] = until
+			if msg := existing.LastError[k]; msg != "" {
+				mergedLastError[k] = msg
+			}
+		}
+	}
+
+	wrotePositive := false
 	for k, v := range spot {
 		if v > 0 {
-			merged[k] = math.Round(v*100) / 100
+			mergedSpot[k] = math.Round(v*100) / 100
+			delete(mergedFailedUntil, k)
+			delete(mergedLastError, k)
+			wrotePositive = true
 		}
 	}
-	if len(merged) == 0 {
+	if wrotePositive {
+		updatedAt = now
+	}
+
+	for k, f := range failures {
+		if _, hasPositive := mergedSpot[k]; hasPositive {
+			continue
+		}
+		if f.until.After(now) {
+			mergedFailedUntil[k] = f.until
+			if f.lastErr != "" {
+				mergedLastError[k] = f.lastErr
+			}
+		}
+	}
+
+	if len(mergedSpot) == 0 && len(mergedFailedUntil) == 0 {
 		return
 	}
 	entry := awsSpotCacheEntry{
-		UpdatedAt: time.Now().UTC(),
-		Region:    region,
-		Spot:      merged,
+		UpdatedAt:   updatedAt,
+		Region:      region,
+		Spot:        mergedSpot,
+		FailedUntil: mergedFailedUntil,
+		LastError:   mergedLastError,
 	}
 	b, err := json.Marshal(entry)
 	if err != nil {
@@ -594,54 +735,113 @@ func saveAWSSpotCache(region string, spot map[string]float64) {
 }
 
 type onDemandPriceCacheEntry struct {
-	UpdatedAt time.Time          `json:"updated_at"`
-	Region    string             `json:"region"`
-	Prices    map[string]float64 `json:"prices"`
+	UpdatedAt   time.Time            `json:"updated_at"`
+	Region      string               `json:"region"`
+	Prices      map[string]float64   `json:"prices,omitempty"`
+	FailedUntil map[string]time.Time `json:"failed_until,omitempty"`
+	LastError   map[string]string    `json:"last_error,omitempty"`
 }
 
 func onDemandPriceCachePath(region string) string {
 	return filepath.Join(awsPricingCacheDir(), fmt.Sprintf("cloudrig-aws-ondemand-%s.json", sanitizeCacheRegion(region)))
 }
 
-func loadOnDemandPriceCache(region string) (map[string]float64, bool) {
+func loadOnDemandPriceCacheEntry(region string) onDemandPriceCacheEntry {
+	awsPricingCacheMu.Lock()
+	defer awsPricingCacheMu.Unlock()
+	return loadOnDemandPriceCacheEntryLocked(region)
+}
+
+func loadOnDemandPriceCacheEntryLocked(region string) onDemandPriceCacheEntry {
 	raw, err := os.ReadFile(onDemandPriceCachePath(region))
 	if err != nil {
-		return nil, false
+		return onDemandPriceCacheEntry{Region: region}
 	}
 	var entry onDemandPriceCacheEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
-		return nil, false
+	if err := json.Unmarshal(raw, &entry); err != nil || entry.Region != region {
+		return onDemandPriceCacheEntry{Region: region}
 	}
-	if entry.Region != region || time.Since(entry.UpdatedAt) > awsOnDemandCacheTTL || len(entry.Prices) == 0 {
+	return entry
+}
+
+func loadOnDemandPriceCache(region string) (map[string]float64, bool) {
+	entry := loadOnDemandPriceCacheEntry(region)
+	if entry.Region != region || entry.UpdatedAt.IsZero() || pricingNowFunc().Sub(entry.UpdatedAt) > awsOnDemandCacheTTL || len(entry.Prices) == 0 {
 		return nil, false
 	}
 	return entry.Prices, true
 }
 
 func saveOnDemandPriceCache(region string, prices map[string]float64) {
-	if len(prices) == 0 {
+	saveOnDemandPriceCacheUpdate(region, prices, nil)
+}
+
+func saveOnDemandPriceCacheUpdate(region string, prices map[string]float64, failures map[string]pricingFailure) {
+	if len(prices) == 0 && len(failures) == 0 {
 		return
 	}
-	merged := make(map[string]float64, len(prices))
-	if existing, ok := loadOnDemandPriceCache(region); ok {
-		for k, v := range existing {
+	awsPricingCacheMu.Lock()
+	defer awsPricingCacheMu.Unlock()
+
+	now := pricingNowFunc()
+	existing := loadOnDemandPriceCacheEntryLocked(region)
+
+	mergedPrices := make(map[string]float64, len(prices))
+	var updatedAt time.Time
+	if !existing.UpdatedAt.IsZero() && now.Sub(existing.UpdatedAt) <= awsOnDemandCacheTTL {
+		updatedAt = existing.UpdatedAt
+		for k, v := range existing.Prices {
 			if v > 0 {
-				merged[k] = v
+				mergedPrices[k] = v
 			}
 		}
 	}
-	for k, v := range prices {
-		if v > 0 {
-			merged[k] = v
+
+	mergedFailedUntil := map[string]time.Time{}
+	mergedLastError := map[string]string{}
+	for k, until := range existing.FailedUntil {
+		if now.Before(until) {
+			mergedFailedUntil[k] = until
+			if msg := existing.LastError[k]; msg != "" {
+				mergedLastError[k] = msg
+			}
 		}
 	}
-	if len(merged) == 0 {
+
+	wrotePositive := false
+	for k, v := range prices {
+		if v > 0 {
+			mergedPrices[k] = v
+			delete(mergedFailedUntil, k)
+			delete(mergedLastError, k)
+			wrotePositive = true
+		}
+	}
+	if wrotePositive {
+		updatedAt = now
+	}
+
+	for k, f := range failures {
+		if _, hasPositive := mergedPrices[k]; hasPositive {
+			continue
+		}
+		if f.until.After(now) {
+			mergedFailedUntil[k] = f.until
+			if f.lastErr != "" {
+				mergedLastError[k] = f.lastErr
+			}
+		}
+	}
+
+	if len(mergedPrices) == 0 && len(mergedFailedUntil) == 0 {
 		return
 	}
 	entry := onDemandPriceCacheEntry{
-		UpdatedAt: time.Now().UTC(),
-		Region:    region,
-		Prices:    merged,
+		UpdatedAt:   updatedAt,
+		Region:      region,
+		Prices:      mergedPrices,
+		FailedUntil: mergedFailedUntil,
+		LastError:   mergedLastError,
 	}
 	if b, err := json.Marshal(entry); err == nil {
 		_ = os.WriteFile(onDemandPriceCachePath(region), b, 0o600)
@@ -685,21 +885,33 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 		return nil, ""
 	}
 
+	now := pricingNowFunc()
+	entry := loadOnDemandPriceCacheEntry(region)
+	positiveValid := !entry.UpdatedAt.IsZero() && now.Sub(entry.UpdatedAt) <= awsOnDemandCacheTTL
+
 	prices := make(map[string]float64, len(instanceTypes))
 	var misses []string
-	if cached, ok := loadOnDemandPriceCache(region); ok {
-		for _, mt := range instanceTypes {
-			if p, found := cached[mt]; found && p > 0 {
+	var cachedErr string
+	for _, mt := range instanceTypes {
+		if positiveValid {
+			if p, found := entry.Prices[mt]; found && p > 0 {
 				prices[mt] = p
-			} else {
-				misses = append(misses, mt)
+				continue
 			}
 		}
-		if len(misses) == 0 {
-			return prices, ""
+		if until, found := entry.FailedUntil[mt]; found && now.Before(until) {
+			if cachedErr == "" {
+				cachedErr = entry.LastError[mt]
+			}
+			continue
 		}
-	} else {
-		misses = instanceTypes
+		misses = append(misses, mt)
+	}
+	if len(misses) == 0 {
+		if len(prices) == 0 && cachedErr != "" && ctx.Err() == nil {
+			return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %s", cachedErr)
+		}
+		return prices, ""
 	}
 
 	const maxWorkers = 6
@@ -707,6 +919,7 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 	var (
 		mu       sync.Mutex
 		fetched  = make(map[string]float64, len(misses))
+		failed   = make(map[string]pricingFailure)
 		firstErr error
 		wg       sync.WaitGroup
 	)
@@ -718,6 +931,17 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = ctx.Err()
+					}
+					failed[instanceType] = pricingFailure{
+						until:   pricingNowFunc().Add(pricingBackoffTTL(ctx.Err())),
+						lastErr: ctx.Err().Error(),
+					}
+					mu.Unlock()
+				}
 				return
 			}
 			p, err := fetchOnDemandPrice(ctx, region, instanceType)
@@ -726,6 +950,12 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
+				}
+				if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+					failed[instanceType] = pricingFailure{
+						until:   pricingNowFunc().Add(pricingBackoffTTL(err)),
+						lastErr: err.Error(),
+					}
 				}
 				return
 			}
@@ -737,12 +967,17 @@ func fetchOnDemandPrices(ctx context.Context, region string, instanceTypes []str
 	}
 	wg.Wait()
 
-	if len(fetched) > 0 {
-		saveOnDemandPriceCache(region, fetched)
+	if len(fetched) > 0 || len(failed) > 0 {
+		saveOnDemandPriceCacheUpdate(region, fetched, failed)
 	}
 
-	if len(prices) == 0 && firstErr != nil && ctx.Err() == nil {
-		return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %v", firstErr)
+	if len(prices) == 0 && ctx.Err() == nil {
+		if firstErr != nil {
+			return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %v", firstErr)
+		}
+		if cachedErr != "" {
+			return prices, fmt.Sprintf("AWS On-Demand pricing unavailable (check pricing:GetProducts IAM permission): %s", cachedErr)
+		}
 	}
 	return prices, ""
 }
