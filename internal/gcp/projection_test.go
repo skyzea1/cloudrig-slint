@@ -534,7 +534,7 @@ func TestDiskAndSnapshotProjections(t *testing.T) {
 		t.Fatalf("ResizeDisk missing: expected not found, got %v", err)
 	}
 
-	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil || !resizedCalled || diskGetFields != fieldsDiskSize {
+	if err := c.ResizeDisk(ctx, "rig-1-games", 300); err != nil || !resizedCalled || diskGetFields != fieldsDiskResize {
 		t.Fatalf("ResizeDisk: err=%v resized=%v fields=%q", err, resizedCalled, diskGetFields)
 	}
 
@@ -864,7 +864,7 @@ func TestResizeDiskEmptyZoneSingleFilteredRequest(t *testing.T) {
 			_, _ = w.Write([]byte(`{
 				"items":{
 					"zones/us-central1-a":{
-						"disks":[{"name":"rig-1-games","sizeGb":"200"}]
+						"disks":[{"name":"rig-1-games","sizeGb":"200","status":"READY"}]
 					}
 				}
 			}`))
@@ -892,14 +892,14 @@ func TestResizeDiskEmptyZoneSingleFilteredRequest(t *testing.T) {
 	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 1 {
 		t.Fatalf("expected 1 agg GET, 0 zonal GETs, 1 resize POST; got agg=%d zonal=%d post=%d", aggGETs, zonalGETs, resizePOSTs)
 	}
-	if gotFilter != `name="rig-1-games"` || gotFields != fieldsAggregatedDiskSize || gotMaxResults != "500" {
+	if gotFilter != `name="rig-1-games"` || gotFields != fieldsAggregatedDiskResize || gotMaxResults != "500" {
 		t.Fatalf("unexpected query: filter=%q fields=%q maxResults=%q", gotFilter, gotFields, gotMaxResults)
 	}
 	if c.Zone != "us-central1-a" {
 		t.Fatalf("expected c.Zone mutated to us-central1-a, got %q", c.Zone)
 	}
 
-	// Requesting <= current size fails directly from aggregated sizeGb without zonal GET or resize POST.
+	// Requesting the same size is a clean no-op without zonal GET or resize POST.
 	mu.Lock()
 	aggGETs = 0
 	zonalGETs = 0
@@ -907,7 +907,22 @@ func TestResizeDiskEmptyZoneSingleFilteredRequest(t *testing.T) {
 	mu.Unlock()
 	c.Zone = ""
 
-	if err := c.ResizeDisk(ctx, "rig-1-games", 200); err == nil || !strings.Contains(err.Error(), "already 200 GB") {
+	if err := c.ResizeDisk(ctx, "rig-1-games", 200); err != nil {
+		t.Fatalf("expected same-size no-op nil error, got %v", err)
+	}
+	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 0 {
+		t.Fatalf("same-size check expected 1 agg GET, 0 zonal GETs, 0 POSTs; got agg=%d zonal=%d post=%d", aggGETs, zonalGETs, resizePOSTs)
+	}
+
+	// Requesting < current size fails directly from aggregated sizeGb without zonal GET or resize POST.
+	mu.Lock()
+	aggGETs = 0
+	zonalGETs = 0
+	resizePOSTs = 0
+	mu.Unlock()
+	c.Zone = ""
+
+	if err := c.ResizeDisk(ctx, "rig-1-games", 150); err == nil || !strings.Contains(err.Error(), "already 200 GB") {
 		t.Fatalf("expected already-200-GB error, got %v", err)
 	}
 	if aggGETs != 1 || zonalGETs != 0 || resizePOSTs != 0 {

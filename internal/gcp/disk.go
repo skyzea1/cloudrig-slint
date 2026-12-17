@@ -136,7 +136,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 	var existing gceDiskResp
 	if z := strings.TrimSpace(c.Zone); z != "" {
 		c.Zone = z
-		getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskSize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
+		getURL, err := c.computeURLWithQuery(url.Values{"fields": {fieldsDiskResize}}, "projects", c.Project, "zones", c.Zone, "disks", diskName)
 		if err != nil {
 			return err
 		}
@@ -147,7 +147,7 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 			return err
 		}
 	} else {
-		resolved, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskSize)
+		resolved, zone, found, err := c.lookupAggregatedDisk(ctx, diskName, fieldsAggregatedDiskResize)
 		if err != nil {
 			return err
 		}
@@ -157,9 +157,21 @@ func (c *Client) ResizeDisk(ctx context.Context, diskName string, newSizeGB int)
 		c.Zone = zone
 		existing = resolved
 	}
+	status := strings.ToUpper(strings.TrimSpace(existing.Status))
+	if status != "READY" {
+		if status == "" {
+			status = "UNKNOWN"
+		}
+		return fmt.Errorf("disk %q in zone %s is not READY (status=%s); wait until the disk is READY before resizing", diskName, c.Zone, status)
+	}
 	curGB, _ := strconv.Atoi(strings.TrimSpace(existing.SizeGb))
-	if curGB > 0 && newSizeGB <= curGB {
-		return fmt.Errorf("disk %q is already %d GB; GCP persistent disks can only be increased in size (requested %d GB)", diskName, curGB, newSizeGB)
+	if curGB > 0 {
+		if newSizeGB == curGB {
+			return nil
+		}
+		if newSizeGB < curGB {
+			return fmt.Errorf("disk %q is already %d GB; GCP persistent disks can only be increased in size (requested %d GB)", diskName, curGB, newSizeGB)
+		}
 	}
 
 	resizeURL, err := c.computeURL("projects", c.Project, "zones", c.Zone, "disks", diskName, "resize")

@@ -13,7 +13,49 @@ exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
 FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
+mount_games_disk() {
+  local dev="" fs_type="" pt_type="" uuid=""
+  for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
+    if [ -b "$candidate" ]; then
+      dev="$candidate"
+      break
+    fi
+  done
+  [ -n "$dev" ] || return 0
+  fs_type=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+  pt_type=$(blkid -o value -s PTTYPE "$dev" 2>/dev/null || true)
+  if [ -n "$pt_type" ]; then
+    echo "[cloudrig] [ERROR] Games disk $dev has partition table ($pt_type); refusing to format or mount raw device." >&2
+    return 1
+  fi
+  if [ -z "$fs_type" ]; then
+    echo "[cloudrig] Formatting new persistent games disk $dev as ext4..."
+    mkfs.ext4 -F "$dev"
+  elif [ "$fs_type" != "ext4" ]; then
+    echo "[cloudrig] [ERROR] Games disk $dev has unsupported filesystem '$fs_type' (expected ext4)." >&2
+    return 1
+  fi
+  mkdir -p /home/gamer/Games
+  if ! mountpoint -q /home/gamer/Games; then
+    mount -o defaults,noatime "$dev" /home/gamer/Games
+  fi
+  resize2fs "$dev"
+  if id -u gamer >/dev/null 2>&1; then
+    chown gamer:gamer /home/gamer/Games
+  fi
+  uuid=$(blkid -o value -s UUID "$dev")
+  if [ -z "$uuid" ]; then
+    echo "[cloudrig] [ERROR] Could not read UUID for games disk $dev." >&2
+    return 1
+  fi
+  if ! grep -q "/home/gamer/Games" /etc/fstab; then
+    echo "UUID=$uuid /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+  fi
+  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games (UUID=$uuid)"
+}
+
 if [ -f "$READY_FILE" ]; then
+  mount_games_disk
   echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — skipping."
   exit 0
 fi
@@ -145,27 +187,9 @@ chown root:gamer "$LOG" && chmod 0640 "$LOG"
 
 # 3. Mount persistent secondary games disk if attached (/dev/disk/by-id/google-cloudrig-games)
 echo "[cloudrig] [3/8] Checking for persistent games disk..."
-GAMES_DEV=""
-for candidate in /dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1; do
-  if [ -b "$candidate" ]; then
-    GAMES_DEV="$candidate"
-    break
-  fi
-done
-if [ -n "$GAMES_DEV" ]; then
-  if ! blkid "$GAMES_DEV" >/dev/null 2>&1; then
-    echo "[cloudrig] Formatting new persistent games disk $GAMES_DEV as ext4..."
-    mkfs.ext4 -F "$GAMES_DEV"
-  fi
-  mkdir -p /home/gamer/Games
-  mount -o defaults,noatime "$GAMES_DEV" /home/gamer/Games || true
-  # Online-expand ext4 filesystem if the persistent GCP disk was upgraded to a larger size
-  resize2fs "$GAMES_DEV" >/dev/null 2>&1 || true
+mount_games_disk
+if mountpoint -q /home/gamer/Games 2>/dev/null; then
   chown -R gamer:gamer /home/gamer/Games
-  if ! grep -q "/home/gamer/Games" /etc/fstab; then
-    echo "$GAMES_DEV /home/gamer/Games ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
-  fi
-  echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games"
 fi
 
 # 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)

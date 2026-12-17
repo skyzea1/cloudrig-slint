@@ -203,6 +203,7 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 			t.Fatal(err)
 		}
 		custom := strings.Replace(section, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+		custom = strings.Replace(custom, `if [ -f "$READY_FILE" ]; then`, "mount_games_disk() { :; }\n"+`if [ -f "$READY_FILE" ]; then`, 1)
 		cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom+"\necho SHOULD_NOT_RUN\n")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -308,6 +309,232 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("mount_games_disk reboot expansion, ext4 validation, and UUID fstab", func(t *testing.T) {
+		writeExec := func(dir, name, body string) {
+			t.Helper()
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		setupEnv := func(t *testing.T, withDevice bool, readyExists bool, mountpointRC int, blkidScript string, mountRC int, resizeRC int) (string, string, string, string) {
+			t.Helper()
+			tmpDir := t.TempDir()
+			binDir := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			logFile := filepath.Join(tmpDir, "calls.log")
+			fstabFile := filepath.Join(tmpDir, "fstab")
+			if err := os.WriteFile(fstabFile, []byte("# mock fstab\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mountDir := filepath.Join(tmpDir, "Games")
+			readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+			if readyExists {
+				if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fakeDev := filepath.Join(tmpDir, "fake-games-dev")
+			if withDevice {
+				if err := os.WriteFile(fakeDev, []byte("dev"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeExec(binDir, "blkid", blkidScript)
+			writeExec(binDir, "mkfs.ext4", fmt.Sprintf(`echo "mkfs.ext4 $*" >> %s`, shellSingleQuote(logFile)))
+			writeExec(binDir, "mountpoint", fmt.Sprintf(`echo "mountpoint $*" >> %s; exit %d`, shellSingleQuote(logFile), mountpointRC))
+			writeExec(binDir, "mount", fmt.Sprintf(`echo "mount $*" >> %s; exit %d`, shellSingleQuote(logFile), mountRC))
+			writeExec(binDir, "resize2fs", fmt.Sprintf(`echo "resize2fs $*" >> %s; exit %d`, shellSingleQuote(logFile), resizeRC))
+			writeExec(binDir, "chown", fmt.Sprintf(`echo "chown $*" >> %s`, shellSingleQuote(logFile)))
+
+			custom := section
+			custom = strings.Replace(custom, `READY_FILE="/var/lib/cloudrig/cloudrig-ready"`, `READY_FILE=`+shellSingleQuote(readyFile), 1)
+			custom = strings.ReplaceAll(custom, `/dev/disk/by-id/google-cloudrig-games /dev/sdb /dev/nvme1n1`, fakeDev)
+			custom = strings.ReplaceAll(custom, `[ -b "$candidate" ]`, `[ -e "$candidate" ]`)
+			custom = strings.ReplaceAll(custom, `/home/gamer/Games`, mountDir)
+			custom = strings.ReplaceAll(custom, `/etc/fstab`, fstabFile)
+			return custom, binDir, logFile, fstabFile
+		}
+
+		t.Run("reboot expands already-mounted ext4 disk and writes UUID fstab", func(t *testing.T) {
+			blkid := `
+case "$*" in
+  *"-s TYPE"*) echo "ext4" ;;
+  *"-s PTTYPE"*) ;;
+  *"-s UUID"*) echo "1111-2222-3333" ;;
+esac`
+			custom, binDir, logFile, fstabFile := setupEnv(t, true, true, 0, blkid, 0, 0)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom+"\necho SHOULD_NOT_RUN\n")
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected exit 0, got %v\noutput: %s", err, out)
+			}
+			if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+				t.Fatalf("expected reboot guard to exit before continuing, got:\n%s", out)
+			}
+			calls, _ := os.ReadFile(logFile)
+			callStr := string(calls)
+			if strings.Contains(callStr, "mkfs.ext4") {
+				t.Errorf("should not format existing ext4 disk, calls:\n%s", callStr)
+			}
+			if strings.Contains(callStr, "\nmount ") || strings.HasPrefix(callStr, "mount ") {
+				t.Errorf("should skip mount when already mounted, calls:\n%s", callStr)
+			}
+			if !strings.Contains(callStr, "resize2fs ") {
+				t.Errorf("expected resize2fs on reboot, calls:\n%s", callStr)
+			}
+			fstab, _ := os.ReadFile(fstabFile)
+			if !strings.Contains(string(fstab), "UUID=1111-2222-3333 ") {
+				t.Errorf("expected UUID= entry in fstab, got:\n%s", fstab)
+			}
+		})
+
+		t.Run("blank disk formats as ext4, mounts, resizes, and writes UUID fstab", func(t *testing.T) {
+			tmpFlag := filepath.Join(t.TempDir(), "formatted")
+			blkid := fmt.Sprintf(`
+if [ -f %s ]; then
+  case "$*" in
+    *"-s TYPE"*) echo "ext4" ;;
+    *"-s PTTYPE"*) ;;
+    *"-s UUID"*) echo "aaaa-bbbb-cccc" ;;
+  esac
+else
+  exit 2
+fi`, shellSingleQuote(tmpFlag))
+			custom, binDir, logFile, fstabFile := setupEnv(t, true, true, 1, blkid, 0, 0)
+			writeExec(binDir, "mkfs.ext4", fmt.Sprintf(`echo "mkfs.ext4 $*" >> %s; touch %s`, shellSingleQuote(logFile), shellSingleQuote(tmpFlag)))
+
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom)
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected exit 0, got %v\noutput: %s", err, out)
+			}
+			calls, _ := os.ReadFile(logFile)
+			callStr := string(calls)
+			for _, want := range []string{"mkfs.ext4 -F ", "mount -o defaults,noatime ", "resize2fs "} {
+				if !strings.Contains(callStr, want) {
+					t.Errorf("expected %q in calls:\n%s", want, callStr)
+				}
+			}
+			fstab, _ := os.ReadFile(fstabFile)
+			if !strings.Contains(string(fstab), "UUID=aaaa-bbbb-cccc ") {
+				t.Errorf("expected UUID= entry in fstab, got:\n%s", fstab)
+			}
+			if strings.Contains(string(fstab), "fake-games-dev") {
+				t.Errorf("fstab should not contain raw device path, got:\n%s", fstab)
+			}
+		})
+
+		t.Run("partitioned disk fails without formatting or mounting", func(t *testing.T) {
+			blkid := `
+case "$*" in
+  *"-s TYPE"*) ;;
+  *"-s PTTYPE"*) echo "gpt" ;;
+esac`
+			custom, binDir, logFile, fstabFile := setupEnv(t, true, true, 1, blkid, 0, 0)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom)
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected non-zero exit for partitioned disk, output:\n%s", out)
+			}
+			if !strings.Contains(string(out), "partition table") {
+				t.Errorf("expected partition table error, got:\n%s", out)
+			}
+			calls, _ := os.ReadFile(logFile)
+			if len(calls) != 0 {
+				t.Errorf("expected no mkfs/mount/resize calls, got:\n%s", calls)
+			}
+			fstab, _ := os.ReadFile(fstabFile)
+			if strings.Contains(string(fstab), "UUID=") {
+				t.Errorf("expected fstab unchanged, got:\n%s", fstab)
+			}
+		})
+
+		t.Run("non-ext4 filesystem fails without formatting or mounting", func(t *testing.T) {
+			blkid := `
+case "$*" in
+  *"-s TYPE"*) echo "ntfs" ;;
+  *"-s PTTYPE"*) ;;
+esac`
+			custom, binDir, logFile, fstabFile := setupEnv(t, true, true, 1, blkid, 0, 0)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom)
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected non-zero exit for ntfs disk, output:\n%s", out)
+			}
+			if !strings.Contains(string(out), "unsupported filesystem") {
+				t.Errorf("expected unsupported filesystem error, got:\n%s", out)
+			}
+			calls, _ := os.ReadFile(logFile)
+			if len(calls) != 0 {
+				t.Errorf("expected no mkfs/mount/resize calls, got:\n%s", calls)
+			}
+			fstab, _ := os.ReadFile(fstabFile)
+			if strings.Contains(string(fstab), "UUID=") {
+				t.Errorf("expected fstab unchanged, got:\n%s", fstab)
+			}
+		})
+
+		t.Run("mount failure fails script and does not write fstab", func(t *testing.T) {
+			blkid := `
+case "$*" in
+  *"-s TYPE"*) echo "ext4" ;;
+  *"-s PTTYPE"*) ;;
+  *"-s UUID"*) echo "1111-2222-3333" ;;
+esac`
+			custom, binDir, _, fstabFile := setupEnv(t, true, true, 1, blkid, 32, 0)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom)
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected mount failure to abort script, output:\n%s", out)
+			}
+			fstab, _ := os.ReadFile(fstabFile)
+			if strings.Contains(string(fstab), "UUID=") {
+				t.Errorf("expected fstab not written when mount fails, got:\n%s", fstab)
+			}
+		})
+
+		t.Run("resize2fs failure fails script", func(t *testing.T) {
+			blkid := `
+case "$*" in
+  *"-s TYPE"*) echo "ext4" ;;
+  *"-s PTTYPE"*) ;;
+  *"-s UUID"*) echo "1111-2222-3333" ;;
+esac`
+			custom, binDir, _, _ := setupEnv(t, true, true, 0, blkid, 0, 1)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom)
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected resize2fs failure to abort script, output:\n%s", out)
+			}
+		})
+
+		t.Run("no secondary disk returns 0 cleanly on reboot", func(t *testing.T) {
+			custom, binDir, logFile, _ := setupEnv(t, false, true, 1, "", 0, 0)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", custom+"\necho SHOULD_NOT_RUN\n")
+			cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected clean exit 0 without secondary disk, got %v\noutput: %s", err, out)
+			}
+			if strings.Contains(string(out), "SHOULD_NOT_RUN") {
+				t.Fatalf("expected reboot guard exit, got:\n%s", out)
+			}
+			calls, _ := os.ReadFile(logFile)
+			if len(calls) != 0 {
+				t.Errorf("expected no disk tool calls without secondary disk, got:\n%s", calls)
+			}
+		})
 	})
 
 	t.Run("watchdog config parser safely validates allowed keys without sourcing", func(t *testing.T) {
@@ -2955,7 +3182,7 @@ func TestEmptyZoneResolutionAcrossLifecycleMethods(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"items": map[string]any{
 					"zones/asia-southeast1-b": map[string]any{
-						"disks": []map[string]any{{"name": "cloudrig-box-games", "sizeGb": "100"}},
+						"disks": []map[string]any{{"name": "cloudrig-box-games", "sizeGb": "100", "status": "READY"}},
 					},
 				},
 			})
@@ -3036,6 +3263,83 @@ func TestEmptyZoneResolutionAcrossLifecycleMethods(t *testing.T) {
 	if err := c.AttachDailyStopSchedule(ctx, "cloudrig-box", "0 4 * * *", "Asia/Kuala_Lumpur"); err != nil || c.Zone != "asia-southeast1-b" {
 		t.Fatalf("AttachDailyStopSchedule: err=%v zone=%q", err, c.Zone)
 	}
+}
+
+func TestResizeDiskValidationAndNoOp(t *testing.T) {
+	t.Run("rejects non-READY disk without calling resize", func(t *testing.T) {
+		for _, status := range []string{"CREATING", "RESTORING", ""} {
+			t.Run("status="+status, func(t *testing.T) {
+				var resizeCalled bool
+				c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games":
+						if got := r.URL.Query().Get("fields"); got != fieldsDiskResize {
+							t.Errorf("GET fields = %q, want %q", got, fieldsDiskResize)
+						}
+						writeJSON(w, http.StatusOK, map[string]any{"sizeGb": "100", "status": status})
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/resize"):
+						resizeCalled = true
+						writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+					default:
+						http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+					}
+				})
+				c.Zone = "asia-southeast1-b"
+				err := c.ResizeDisk(context.Background(), "cloudrig-box-games", 200)
+				if err == nil || !strings.Contains(err.Error(), "not READY") {
+					t.Fatalf("expected not READY error, got %v", err)
+				}
+				if resizeCalled {
+					t.Fatalf("expected /resize not to be called when disk is not READY")
+				}
+			})
+		}
+	})
+
+	t.Run("same-size request is a clean no-op without calling resize", func(t *testing.T) {
+		var resizeCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"sizeGb": "200", "status": "READY"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/resize"):
+				resizeCalled = true
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+		c.Zone = "asia-southeast1-b"
+		if err := c.ResizeDisk(context.Background(), "cloudrig-box-games", 200); err != nil {
+			t.Fatalf("expected nil for same-size resize, got %v", err)
+		}
+		if resizeCalled {
+			t.Fatalf("expected /resize not to be called for same-size request")
+		}
+	})
+
+	t.Run("shrink request returns error without calling resize", func(t *testing.T) {
+		var resizeCalled bool
+		c, _ := newMockGCPClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/projects/test-proj/zones/asia-southeast1-b/disks/cloudrig-box-games":
+				writeJSON(w, http.StatusOK, map[string]any{"sizeGb": "200", "status": "READY"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/resize"):
+				resizeCalled = true
+				writeJSON(w, http.StatusOK, map[string]any{"name": "op-resize"})
+			default:
+				http.Error(w, "unexpected: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+			}
+		})
+		c.Zone = "asia-southeast1-b"
+		err := c.ResizeDisk(context.Background(), "cloudrig-box-games", 150)
+		if err == nil || !strings.Contains(err.Error(), "only be increased") {
+			t.Fatalf("expected shrink error, got %v", err)
+		}
+		if resizeCalled {
+			t.Fatalf("expected /resize not to be called for shrink request")
+		}
+	})
 }
 
 func TestRegionPreferenceAndMultiZoneAmbiguity(t *testing.T) {
@@ -4155,7 +4459,7 @@ func TestAggregatedLookupPaginationAndDisambiguation(t *testing.T) {
 					writeJSON(w, http.StatusOK, map[string]any{
 						"items": map[string]any{
 							"zones/asia-southeast1-c": map[string]any{
-								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "150"}},
+								"disks": []map[string]any{{"name": "rig-page2-games", "sizeGb": "150", "status": "READY"}},
 							},
 						},
 					})

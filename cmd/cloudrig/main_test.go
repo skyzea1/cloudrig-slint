@@ -1568,6 +1568,96 @@ func TestRunScopedValidationEmergencyAndReadOnlyCommands(t *testing.T) {
 	})
 }
 
+func TestHandleGCPDiskResize(t *testing.T) {
+	t.Run("env.Set failure returns exit 1 and reports disk resized but .env persistence failed", func(t *testing.T) {
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := config.Load(filepath.Join(blockingFile, ".env"))
+		zone := "asia-southeast1-b"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		var gotDisk string
+		var gotSize int
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			gotDisk = disk
+			gotSize = size
+			return nil
+		}, env, "cloudrig-box", []string{"250"}, out)
+
+		if rc != 1 {
+			t.Fatalf("rc = %d, want 1; stdout=%s stderr=%s", rc, stdout.String(), stderr.String())
+		}
+		if gotDisk != "cloudrig-box-games" || gotSize != 250 {
+			t.Fatalf("resize called with (%q, %d), want (cloudrig-box-games, 250)", gotDisk, gotSize)
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "resized") || !strings.Contains(combined, ".env") {
+			t.Fatalf("expected error explaining GCP disk resized but .env persistence failed, got:\n%s", combined)
+		}
+		if strings.Contains(combined, "auto-expanded on next boot") {
+			t.Fatalf("should not report success when .env write fails, got:\n%s", combined)
+		}
+	})
+
+	t.Run("persists GCP_GAMES_DISK_GB and GCP_DISK_GB on success", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), ".env")
+		env := config.Load(envPath)
+		zone := "us-central1-a"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "cloudrig-box-games" || size != 300 {
+				t.Fatalf("unexpected games resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"300"}, out)
+		if rc != 0 {
+			t.Fatalf("games resize rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if got := config.Load(envPath).Get("GCP_GAMES_DISK_GB"); got != "300" {
+			t.Fatalf("GCP_GAMES_DISK_GB = %q, want 300", got)
+		}
+
+		rc = handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "cloudrig-box" || size != 100 {
+				t.Fatalf("unexpected boot resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"100", "--boot"}, out)
+		if rc != 0 {
+			t.Fatalf("boot resize rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+		if got := config.Load(envPath).Get("GCP_DISK_GB"); got != "100" {
+			t.Fatalf("GCP_DISK_GB = %q, want 100", got)
+		}
+	})
+
+	t.Run("custom --name skips .env write", func(t *testing.T) {
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := config.Load(filepath.Join(blockingFile, ".env"))
+		zone := "us-central1-a"
+		var stdout, stderr bytes.Buffer
+		out := &output.Out{Stdout: &stdout, Stderr: &stderr}
+
+		rc := handleGCPDiskResize(context.Background(), &zone, func(_ context.Context, disk string, size int) error {
+			if disk != "custom-disk" || size != 400 {
+				t.Fatalf("unexpected custom resize args: %s %d", disk, size)
+			}
+			return nil
+		}, env, "cloudrig-box", []string{"400", "--name", "custom-disk"}, out)
+		if rc != 0 {
+			t.Fatalf("custom --name rc = %d, want 0; stderr=%s", rc, stderr.String())
+		}
+	})
+}
+
 func TestLaunchMoonlightForEnv(t *testing.T) {
 	t.Parallel()
 

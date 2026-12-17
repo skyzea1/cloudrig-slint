@@ -849,6 +849,61 @@ func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.Qu
 	return rep
 }
 
+func handleGCPDiskResize(
+	ctx context.Context,
+	zone *string,
+	resizeDisk func(context.Context, string, int) error,
+	env *config.Env,
+	name string,
+	args []string,
+	out *output.Out,
+) int {
+	if len(args) < 1 {
+		out.Die("usage: cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>]")
+		return 1
+	}
+	newSize, err := strconv.Atoi(strings.TrimSpace(args[0]))
+	if err != nil || newSize <= 0 {
+		out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", args[0]))
+		return 1
+	}
+	diskName := cloudutil.GamesStorageName(name)
+	configKey := "GCP_GAMES_DISK_GB"
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--boot":
+			diskName = name
+			configKey = "GCP_DISK_GB"
+		case "--games":
+			diskName = cloudutil.GamesStorageName(name)
+			configKey = "GCP_GAMES_DISK_GB"
+		case "--name":
+			if i+1 < len(args) {
+				diskName = args[i+1]
+				configKey = ""
+				i++
+			}
+		}
+	}
+	if *zone != "" {
+		out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, *zone, newSize))
+	} else {
+		out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s (resolving zone) to %d GB...", diskName, newSize))
+	}
+	if err := resizeDisk(ctx, diskName, newSize); err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if configKey != "" {
+		if err := env.Set(configKey, strconv.Itoa(newSize)); err != nil {
+			out.Fail(fmt.Errorf("GCP disk %s in %s resized to %d GB, but failed to persist %s to .env: %w", diskName, *zone, newSize, configKey, err))
+			return 1
+		}
+	}
+	out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s in %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, *zone, newSize))
+	return 0
+}
+
 func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.Out) int {
 	sub := "status"
 	if len(args) > 0 {
@@ -1135,47 +1190,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		switch action {
 		case "resize":
-			if len(args) < 3 {
-				out.Die("usage: cloudrig gcp disk resize <size-gb> [--games|--boot|--name <disk>]")
-				return 1
-			}
-			newSize, err := strconv.Atoi(strings.TrimSpace(args[2]))
-			if err != nil || newSize <= 0 {
-				out.Die(fmt.Sprintf("invalid disk size %q (expected positive integer GB)", args[2]))
-				return 1
-			}
-			diskName := cloudutil.GamesStorageName(name)
-			configKey := "GCP_GAMES_DISK_GB"
-			for i := 3; i < len(args); i++ {
-				switch args[i] {
-				case "--boot":
-					diskName = name
-					configKey = "GCP_DISK_GB"
-				case "--games":
-					diskName = cloudutil.GamesStorageName(name)
-					configKey = "GCP_GAMES_DISK_GB"
-				case "--name":
-					if i+1 < len(args) {
-						diskName = args[i+1]
-						configKey = ""
-						i++
-					}
-				}
-			}
-			if c.Zone != "" {
-				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s in %s to %d GB...", diskName, c.Zone, newSize))
-			} else {
-				out.Step("gcp-disk-resize", fmt.Sprintf("Resizing GCP disk %s (resolving zone) to %d GB...", diskName, newSize))
-			}
-			if err := c.ResizeDisk(ctx, diskName, newSize); err != nil {
-				out.Fail(err)
-				return 1
-			}
-			if configKey != "" {
-				_ = env.Set(configKey, strconv.Itoa(newSize))
-			}
-			out.OK("gcp-disk-resize", fmt.Sprintf("Disk %s in %s resized to %d GB (expand filesystem inside guest OS if already running; auto-expanded on next boot)", diskName, c.Zone, newSize))
-			return 0
+			return handleGCPDiskResize(ctx, &c.Zone, c.ResizeDisk, env, name, args[2:], out)
 		case "restore":
 			return runGCPDiskRestore(ctx, c, env, out, name, args, c.RestoreGamesDiskFromSnapshot)
 		default:
