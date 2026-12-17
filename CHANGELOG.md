@@ -2,6 +2,23 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2)
+
+### Wave 3A: Backend Performance, Storage Safety & Provisioning Guardrails (#107, #116, #117, #118, #119, #120, #121, #126, #127, #128, #130, #134, #135, #137, #142, #144, #148, #149, #170, #182)
+
+- **Cloud Backend Performance & CLI Consolidation (#107, #116, #117, #118, #119, #120, #121, #126):**
+  - Parallelized GCP discovery dependency pipelines (#116), single-pass billing SKU classification with deferred price parsing (#120), filtered paginated aggregated GCP lookups with matched-resource reuse (#118), and concurrent independent AWS EC2 launch/post-launch stages (#117).
+  - Decoupled AWS status lookups from pricing subprocesses (`GetStatusWithoutPricing` / `GetStatusByIDWithoutPricing`) with retry backoff and caching (#119), skipped firewalled public IP probes while bounding Tailscale lookups (#107), scoped config validation per command with per-region schedule auto-zone caching (#126), and consolidated shared VM start/open, bootstrap log, and target-flag helpers (#121).
+- **Persistent Games Disk & Snapshot Safety (#127, #130, #148, #149, #170, #182):**
+  - Added `READY` and active-attachment preflight guards before reusing, resizing, or deleting GCP disks, plus detached failed-create disk rollback with joined error reporting (#127, #149, #182).
+  - Hardened Windows and Linux persistent games disk setup: OS-mode label checks (`os-mode`), raw-disk header & ext4/partition-table (`PTTYPE`) refusal guards, UUID `/etc/fstab` mounting with reboot `resize2fs`, and snapshot restore preflight validation (#130, #148, #149).
+  - Pinned GCP Spot zone fallback to the existing persistent games disk's zone by default (requiring explicit `--allow-new-games-disk` to create a new empty disk in another zone) and surfaced `WarnEvent` toasts and disk-zone recovery guidance in the Slint GUI (#170).
+  - Made GCP snapshot deletion strictly opt-in (`--include-snapshots`) during `destroy --all` and updated the GUI destroy confirmation modal to clarify that global snapshots are preserved (#182).
+- **Bootstrap, Reinstall & Streaming Tool Hardening (#128, #134, #135, #137, #142, #144):**
+  - Hardened AWS EC2 launch block-device mappings, NVMe EBS sysfs filtering (`Amazon Elastic Block Store` vs ephemeral instance storage), `CLOUDRIG_EXPECT_GAMES_DISK` readiness polling, and volume rollback (#142).
+  - Hardened Windows `reinstall.sh` conversion guardrails, deferred games-disk attach (`cloudrig gcp disk attach`), custom-image pre-stop checks (#137), one-time driver-install reboot ordering, `C:\cloudrig-ready` guards, and Sunshine config preservation (#144), while compacting embedded PowerShell handoff payloads to stay safely under EC2's 16 KiB user-data limit.
+  - Hardened Linux `i386` Sunshine installs and SSH failure handling (#128), Windows tool path precedence & Moonlight health checks (#134), and extracted `BuildMoonlightArgs` with strict `GAME_BITRATE_KBPS` bounds (#135).
+
 ## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
 
 ### Wave 2B: Packaging, Path Canonicalization, Updater State Machine & Wave Automation (#174, #192, #193, #210, #217, #222, #226, #203)
