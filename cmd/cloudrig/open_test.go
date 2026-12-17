@@ -47,6 +47,7 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 	out, stderr := newTestOut()
 
 	refreshCalls := 0
+	tsAttempts := 0
 	probeAttempts := 0
 	var probedHosts []string
 	launchedTarget := ""
@@ -68,10 +69,12 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 		MinSessionDuration: 5 * time.Second,
 		Now:                func() time.Time { return fakeNow },
 		ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+			tsAttempts++
 			// Tailscale comes up on the 3rd attempt
-			if probeAttempts >= 2 {
+			if tsAttempts >= 3 {
 				return "100.64.0.42"
 			}
+			fakeNow = fakeNow.Add(6 * time.Second)
 			return ""
 		},
 		RefreshIP: func(ctx context.Context) (string, error) {
@@ -81,10 +84,6 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 		ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
 			probeAttempts++
 			probedHosts = append(probedHosts, host)
-			if probeAttempts < 3 {
-				fakeNow = fakeNow.Add(6 * time.Second)
-				return false
-			}
 			return true
 		},
 		LaunchMoonlight: func(ctx context.Context, target string, waitForExit bool) error {
@@ -104,8 +103,8 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 	if refreshCalls != 1 {
 		t.Fatalf("expected 1 RefreshIP call, got %d", refreshCalls)
 	}
-	if len(probedHosts) != 3 || probedHosts[0] != "34.87.1.2" || probedHosts[2] != "100.64.0.42" {
-		t.Fatalf("unexpected probed hosts: %v", probedHosts)
+	if len(probedHosts) != 1 || probedHosts[0] != "100.64.0.42" {
+		t.Fatalf("expected ProbeTCP only on Tailscale IP 100.64.0.42, got %v", probedHosts)
 	}
 	if launchedTarget != "100.64.0.42" {
 		t.Fatalf("expected Moonlight to launch against 100.64.0.42, got %q", launchedTarget)
@@ -128,25 +127,28 @@ func TestOpenSessionColdBootIPRefreshAndReadinessRetries(t *testing.T) {
 
 func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.T) {
 	cases := []struct {
-		name       string
-		tsIP       string
-		tsKey      string
-		fallbackIP string
-		wantSubstr string
+		name           string
+		tsIP           string
+		tsKey          string
+		fallbackIP     string
+		wantSubstr     string
+		wantProbeCalls bool
 	}{
 		{
-			name:       "tailscale peer not online yet",
-			tsIP:       "",
-			tsKey:      "tskey-auth-123",
-			fallbackIP: "34.87.1.2",
-			wantSubstr: "not online yet",
+			name:           "tailscale peer not online yet",
+			tsIP:           "",
+			tsKey:          "tskey-auth-123",
+			fallbackIP:     "34.87.1.2",
+			wantSubstr:     "not online yet",
+			wantProbeCalls: false,
 		},
 		{
-			name:       "tailscale connected but sunshine not listening",
-			tsIP:       "100.64.0.99",
-			tsKey:      "tskey-auth-123",
-			fallbackIP: "34.87.1.2",
-			wantSubstr: "not listening on port 47989",
+			name:           "tailscale connected but sunshine not listening",
+			tsIP:           "100.64.0.99",
+			tsKey:          "tskey-auth-123",
+			fallbackIP:     "34.87.1.2",
+			wantSubstr:     "not listening on port 47989",
+			wantProbeCalls: true,
 		},
 	}
 
@@ -155,6 +157,7 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 			out, stderr := newTestOut()
 			stopCalled := false
 			launchCalled := false
+			probeCalls := 0
 			fakeNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 
 			rc := runOpenSession(context.Background(), out, openSessionConfig{
@@ -168,9 +171,13 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 				PollInterval:     time.Millisecond,
 				Now:              func() time.Time { return fakeNow },
 				ResolveTailscaleIP: func(ctx context.Context, hostname string) string {
+					if tc.tsIP == "" {
+						fakeNow = fakeNow.Add(6 * time.Second)
+					}
 					return tc.tsIP
 				},
 				ProbeTCP: func(ctx context.Context, host, port string, timeout time.Duration) bool {
+					probeCalls++
 					fakeNow = fakeNow.Add(6 * time.Second)
 					return false
 				},
@@ -192,6 +199,12 @@ func TestOpenSessionReadinessTimeoutLeavesVMRunningWithBootstrapHint(t *testing.
 			}
 			if stopCalled {
 				t.Fatal("VM must be left running on readiness timeout (first-boot bootstrap)")
+			}
+			if tc.wantProbeCalls && probeCalls == 0 {
+				t.Fatal("expected ProbeTCP to be called when Tailscale is connected")
+			}
+			if !tc.wantProbeCalls && probeCalls != 0 {
+				t.Fatalf("expected ProbeTCP not to be called before Tailscale resolves, got %d calls", probeCalls)
 			}
 			if !strings.Contains(stderr.String(), tc.wantSubstr) {
 				t.Fatalf("expected stderr to contain %q for GUI error hint matching, got %s", tc.wantSubstr, stderr.String())
@@ -435,6 +448,148 @@ func TestProbeTCPContextRespectsLiveListenerAndCancel(t *testing.T) {
 	if probeTCPContext(cancelledCtx, host, port, time.Second) {
 		t.Fatal("expected probeTCPContext to return false for cancelled context")
 	}
+}
+
+func TestRunStartOrOpenVM(t *testing.T) {
+	t.Run("start stopped VM refreshes IP and returns 0", func(t *testing.T) {
+		out, stderr := newTestOut()
+		startCalled := false
+		fetchCount := 0
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			VMLabel:          "GCP VM rig-1",
+			NotExistsMsg:     "missing",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				fetchCount++
+				if fetchCount == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "TERMINATED", Zone: "us-central1-a"}, nil
+				}
+				return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: "34.1.2.3", Zone: "us-central1-a"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				startCalled = true
+				return nil
+			},
+		})
+		if rc != 0 || !startCalled {
+			t.Fatalf("rc=%d startCalled=%v stderr=%s", rc, startCalled, stderr.String())
+		}
+		events := parseEvents(t, stderr)
+		if len(events) < 4 || events[0].ID != "vm-start" || events[1].ID != "vm-start" || events[2].ID != "ip-refresh" || events[3].ID != "ip-refresh" {
+			t.Fatalf("unexpected events: %+v", events)
+		}
+	})
+
+	t.Run("already running skips StartVM and invokes OpenSession", func(t *testing.T) {
+		out, stderr := newTestOut()
+		startCalled := false
+		var gotLabel, gotIP string
+		var gotStarted bool
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			Open:             true,
+			VMLabel:          "AWS EC2 VM",
+			NotExistsMsg:     "missing",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				return vmStatusSnapshot{Exists: true, Status: "RUNNING", ExternalIP: "54.1.2.3", VMLabel: "AWS EC2 VM my-rig"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				startCalled = true
+				return nil
+			},
+			OpenSession: func(_ context.Context, _ *config.Env, _ *output.Out, vmLabel, fallbackIP string, startedVM bool, _ func(context.Context) (string, error), _ func(context.Context) error) int {
+				gotLabel, gotIP, gotStarted = vmLabel, fallbackIP, startedVM
+				return 0
+			},
+		})
+		if rc != 0 || startCalled || gotLabel != "AWS EC2 VM my-rig" || gotIP != "54.1.2.3" || gotStarted {
+			t.Fatalf("unexpected result: rc=%d startCalled=%v label=%q ip=%q started=%v stderr=%s", rc, startCalled, gotLabel, gotIP, gotStarted, stderr.String())
+		}
+	})
+
+	t.Run("cancellation during StartVM auto-stops with detached context and returns 130", func(t *testing.T) {
+		out, _ := newTestOut()
+		ctx, cancel := context.WithCancel(context.Background())
+		stopCalled := false
+		var stopCtxErr error
+
+		rc := runStartOrOpenVM(ctx, &config.Env{Values: map[string]string{"GAME_AUTO_STOP_ON_EXIT": "1"}}, out, startOrOpenVMConfig{
+			Open:        true,
+			VMLabel:     "GCP VM rig-1",
+			StopTimeout: time.Second,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				return vmStatusSnapshot{Exists: true, Status: "TERMINATED", Zone: "us-central1-a"}, nil
+			},
+			StartVM: func(ctx context.Context) error {
+				cancel()
+				return context.Canceled
+			},
+			StopVM: func(stopCtx context.Context) error {
+				stopCalled = true
+				stopCtxErr = stopCtx.Err()
+				return nil
+			},
+		})
+		if rc != 130 || !stopCalled || stopCtxErr != nil {
+			t.Fatalf("rc=%d stopCalled=%v stopCtxErr=%v", rc, stopCalled, stopCtxErr)
+		}
+	})
+
+	t.Run("cancellation during IP refresh auto-stops newly started VM and returns 130", func(t *testing.T) {
+		out, _ := newTestOut()
+		ctx, cancel := context.WithCancel(context.Background())
+		stopCalled := false
+		calls := 0
+
+		rc := runStartOrOpenVM(ctx, &config.Env{Values: map[string]string{"GAME_AUTO_STOP_ON_EXIT": "1"}}, out, startOrOpenVMConfig{
+			Open:             true,
+			VMLabel:          "AWS EC2 VM rig-2",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: time.Second,
+			StopTimeout:      time.Second,
+			FetchStatus: func(fctx context.Context) (vmStatusSnapshot, error) {
+				calls++
+				if calls == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "STOPPED"}, nil
+				}
+				cancel()
+				return vmStatusSnapshot{}, context.Canceled
+			},
+			StartVM: func(ctx context.Context) error { return nil },
+			StopVM: func(stopCtx context.Context) error {
+				stopCalled = true
+				return nil
+			},
+		})
+		if rc != 130 || !stopCalled {
+			t.Fatalf("rc=%d stopCalled=%v", rc, stopCalled)
+		}
+	})
+
+	t.Run("IP refresh failure returns 1", func(t *testing.T) {
+		out, stderr := newTestOut()
+		calls := 0
+
+		rc := runStartOrOpenVM(context.Background(), &config.Env{Values: map[string]string{}}, out, startOrOpenVMConfig{
+			VMLabel:          "GCP VM rig-1",
+			PollInterval:     time.Millisecond,
+			IPRefreshTimeout: 50 * time.Millisecond,
+			FetchStatus: func(ctx context.Context) (vmStatusSnapshot, error) {
+				calls++
+				if calls == 1 {
+					return vmStatusSnapshot{Exists: true, Status: "RUNNING", Zone: "us-central1-a"}, nil
+				}
+				return vmStatusSnapshot{}, errors.New("api unreachable")
+			},
+		})
+		if rc != 1 || !strings.Contains(stderr.String(), "api unreachable") {
+			t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+		}
+	})
 }
 
 func TestOpenWithMoonlightWiresEnvAndDeps(t *testing.T) {

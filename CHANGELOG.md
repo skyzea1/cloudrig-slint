@@ -2,12 +2,29 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2) — 2026-12-16
+## [v1.0.3](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.3) — 2026-12-17
 - **Local Spend Ledger, Client Budget Caps, Storage Burn & FX Fallback Visibility:**
   - **Budget Guard Configuration & Enforcement (`internal/config/config.go`, `cmd/cloudrig/open.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/safety_tab.slint`, `gui/ui/app.slint`, `gui/src/controller.rs`, `gui/src/settings.rs`, `gui/src/validation.rs`):** Added `MONTHLY_BUDGET_USD`, `SESSION_BUDGET_USD` (default `0` to disable), and `BUDGET_ALERT_PCT` (default `80`, `0–100`) with strict validation in both Go and Rust, an editable **Budget Guard** card in the **Safety** tab, pre-launch monthly cap checks with an explicit override modal (GUI) / `--override-budget` flag (CLI), alert threshold notifications, and automated session VM stop with logged reason when session spend reaches `SESSION_BUDGET_USD`.
   - **Atomic Local Spend Ledger & Unified GCP/AWS Spend Card (`internal/ledger/ledger.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/spending_tab.slint`, `gui/src/backend.rs`, `gui/src/state.rs`):** Added an atomic temp-file JSON spend ledger (`spend-ledger.json` under the CloudRig app data directory) recording VM start/stop sessions, hourly rates, and discovered storage burn, plus `cloudrig gcp spend [--json]`. Removed the AWS-only gate in **Spending** so GCP displays local ledger spend (explicitly labeled **Estimated**) alongside an **Open GCP Billing** button, AWS displays live Cost Explorer spend, and both providers render a monthly budget `ProgressBar`.
   - **Per-Resource Storage Cost & Ongoing Monthly Storage Burn (`gui/src/state.rs`, `gui/src/settings.rs`, `gui/src/controller.rs`, `gui/ui/tabs/spending_tab.slint`):** Deserialized `SnapshotInfo.storage_mb`, computed per-disk and per-snapshot monthly costs (`$0.026/GB/mo` for GCP snapshots and configured disk rates from `gui/src/settings.rs`), and added an ongoing monthly storage burn total banner in **Spending**.
   - **FX Fallback Status Propagation (`internal/fx/fx.go`, `internal/gcp/discover.go`, `internal/aws/discover.go`, `internal/aws/spend.go`, `gui/src/controller.rs`):** Returned an explicit `fallback` boolean from `fx.FetchUSDToMYRWithStatus`, propagated `fx_fallback` across discovery and spend payloads, and surfaced a visible fallback-rate indicator in `AppState.fx-rate-sub` when offline/fallback FX rates are active while preserving clean single `$X.XX` USD formatting.
+
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2)
+
+### Wave 3A: Backend Performance, Storage Safety & Provisioning Guardrails (#107, #116, #117, #118, #119, #120, #121, #126, #127, #128, #130, #134, #135, #137, #142, #144, #148, #149, #170, #182)
+
+- **Cloud Backend Performance & CLI Consolidation (#107, #116, #117, #118, #119, #120, #121, #126):**
+  - Parallelized GCP discovery dependency pipelines (#116), single-pass billing SKU classification with deferred price parsing (#120), filtered paginated aggregated GCP lookups with matched-resource reuse (#118), and concurrent independent AWS EC2 launch/post-launch stages (#117).
+  - Decoupled AWS status lookups from pricing subprocesses (`GetStatusWithoutPricing` / `GetStatusByIDWithoutPricing`) with retry backoff and caching (#119), skipped firewalled public IP probes while bounding Tailscale lookups (#107), scoped config validation per command with per-region schedule auto-zone caching (#126), and consolidated shared VM start/open, bootstrap log, and target-flag helpers (#121).
+- **Persistent Games Disk & Snapshot Safety (#127, #130, #148, #149, #170, #182):**
+  - Added `READY` and active-attachment preflight guards before reusing, resizing, or deleting GCP disks, plus detached failed-create disk rollback with joined error reporting (#127, #149, #182).
+  - Hardened Windows and Linux persistent games disk setup: OS-mode label checks (`os-mode`), raw-disk header & ext4/partition-table (`PTTYPE`) refusal guards, UUID `/etc/fstab` mounting with reboot `resize2fs`, and snapshot restore preflight validation (#130, #148, #149).
+  - Pinned GCP Spot zone fallback to the existing persistent games disk's zone by default (requiring explicit `--allow-new-games-disk` to create a new empty disk in another zone) and surfaced `WarnEvent` toasts and disk-zone recovery guidance in the Slint GUI (#170).
+  - Made GCP snapshot deletion strictly opt-in (`--include-snapshots`) during `destroy --all` and updated the GUI destroy confirmation modal to clarify that global snapshots are preserved (#182).
+- **Bootstrap, Reinstall & Streaming Tool Hardening (#128, #134, #135, #137, #142, #144):**
+  - Hardened AWS EC2 launch block-device mappings, NVMe EBS sysfs filtering (`Amazon Elastic Block Store` vs ephemeral instance storage), `CLOUDRIG_EXPECT_GAMES_DISK` readiness polling, and volume rollback (#142).
+  - Hardened Windows `reinstall.sh` conversion guardrails, deferred games-disk attach (`cloudrig gcp disk attach`), custom-image pre-stop checks (#137), one-time driver-install reboot ordering, `C:\cloudrig-ready` guards, and Sunshine config preservation (#144), while compacting embedded PowerShell handoff payloads to stay safely under EC2's 16 KiB user-data limit.
+  - Hardened Linux `i386` Sunshine installs and SSH failure handling (#128), Windows tool path precedence & Moonlight health checks (#134), and extracted `BuildMoonlightArgs` with strict `GAME_BITRATE_KBPS` bounds (#135).
 
 ## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
 

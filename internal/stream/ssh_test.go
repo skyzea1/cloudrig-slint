@@ -27,8 +27,11 @@ func TestBuildBootstrapLogSSHSpecOSModes(t *testing.T) {
 	if linTarget != "gamer@100.64.0.10" {
 		t.Fatalf("linux SSH target = %q, want gamer@100.64.0.10", linTarget)
 	}
-	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
-		t.Fatalf("linux SSH cmd missing Linux paths: %s", linCmd)
+	if !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-failed") || !strings.Contains(linCmd, "__FAILED__") || !strings.Contains(linCmd, "/var/lib/cloudrig/cloudrig-ready") || !strings.Contains(linCmd, "/var/run/cloudrig-ready") || !strings.Contains(linCmd, "/var/log/cloudrig-bootstrap.log") {
+		t.Fatalf("linux SSH cmd missing Linux paths or __FAILED__: %s", linCmd)
+	}
+	if strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-failed") >= strings.Index(linCmd, "/var/lib/cloudrig/cloudrig-ready") {
+		t.Fatalf("linux SSH cmd must check cloudrig-failed before cloudrig-ready: %s", linCmd)
 	}
 }
 
@@ -42,11 +45,24 @@ func TestParseBootstrapLogOutput(t *testing.T) {
 	}
 
 	bs2 := parseBootstrapLogOutput("100.64.0.10", "__INSTALLING__\nWaiting for bootstrap log...\n")
-	if bs2.Ready {
-		t.Fatalf("expected Ready=false")
+	if bs2.Ready || bs2.Failed {
+		t.Fatalf("expected Ready=false, Failed=false; got Ready=%v Failed=%v", bs2.Ready, bs2.Failed)
 	}
 	if len(bs2.Lines) != 1 || bs2.Lines[0] != "Waiting for bootstrap log..." {
 		t.Fatalf("unexpected installing lines: %#v", bs2.Lines)
+	}
+
+	bs3 := parseBootstrapLogOutput("100.64.0.10", "__FAILED__\n[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22\n")
+	if bs3.Ready || !bs3.Failed {
+		t.Fatalf("expected Ready=false, Failed=true; got Ready=%v Failed=%v", bs3.Ready, bs3.Failed)
+	}
+	if len(bs3.Lines) != 1 || !strings.Contains(bs3.Lines[0], "Bootstrap failed") {
+		t.Fatalf("unexpected failed lines: %#v", bs3.Lines)
+	}
+
+	bs4 := parseBootstrapLogOutput("100.64.0.10", "__READY__\n__FAILED__\n[cloudrig] Bootstrap failed\n")
+	if bs4.Ready || !bs4.Failed {
+		t.Fatalf("expected __FAILED__ to take precedence over __READY__; got Ready=%v Failed=%v", bs4.Ready, bs4.Failed)
 	}
 }
 
@@ -137,16 +153,36 @@ func TestFetchBootstrapLogReadinessAndParsing(t *testing.T) {
 		if gotTarget != "gamer@100.64.0.10" {
 			t.Errorf("target = %q, want gamer@100.64.0.10", gotTarget)
 		}
+		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-failed") {
+			t.Errorf("remoteCmd missing failure marker check: %q", gotCmd)
+		}
 		if !strings.Contains(gotCmd, "/var/lib/cloudrig/cloudrig-ready") {
 			t.Errorf("remoteCmd missing persistent marker check: %q", gotCmd)
 		}
 		if !strings.Contains(gotCmd, "/var/run/cloudrig-ready") {
 			t.Errorf("remoteCmd missing legacy marker check: %q", gotCmd)
 		}
-		if !status.Ready {
-			t.Errorf("expected Ready=true")
+		if !status.Ready || status.Failed {
+			t.Errorf("expected Ready=true, Failed=false; got Ready=%v Failed=%v", status.Ready, status.Failed)
 		}
 		if len(status.Lines) != 1 || status.Lines[0] != "[cloudrig] Bootstrap complete" {
+			t.Errorf("unexpected lines: %#v", status.Lines)
+		}
+	})
+
+	t.Run("parses failed state", func(t *testing.T) {
+		runSSHOutput = func(_ context.Context, _, _ string) ([]byte, error) {
+			return []byte("__FAILED__\n[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22\n"), nil
+		}
+
+		status, err := FetchBootstrapLog(context.Background(), "100.64.0.10", "linux")
+		if err != nil {
+			t.Fatalf("FetchBootstrapLog returned unexpected error: %v", err)
+		}
+		if status.Ready || !status.Failed {
+			t.Errorf("expected Ready=false, Failed=true; got Ready=%v Failed=%v", status.Ready, status.Failed)
+		}
+		if len(status.Lines) != 1 || !strings.Contains(status.Lines[0], "Bootstrap failed") {
 			t.Errorf("unexpected lines: %#v", status.Lines)
 		}
 	})
@@ -192,6 +228,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
+	failed := filepath.Join(tmpDir, "lib-failed")
 	persistent := filepath.Join(tmpDir, "lib-ready")
 	legacy := filepath.Join(tmpDir, "run-ready")
 	logFile := filepath.Join(tmpDir, "bootstrap.log")
@@ -199,7 +236,8 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-ready", persistent)
+	cmdStr := strings.ReplaceAll(bootstrapLogRemoteCmd, "/var/lib/cloudrig/cloudrig-failed", failed)
+	cmdStr = strings.ReplaceAll(cmdStr, "/var/lib/cloudrig/cloudrig-ready", persistent)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/run/cloudrig-ready", legacy)
 	cmdStr = strings.ReplaceAll(cmdStr, "/var/log/cloudrig-bootstrap.log", logFile)
 
@@ -209,7 +247,7 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 		t.Fatalf("bash failed: %v\n%s", err, out)
 	}
 	if !strings.HasPrefix(string(out), "__INSTALLING__\n") {
-		t.Fatalf("expected __INSTALLING__ when neither marker exists, got: %q", string(out))
+		t.Fatalf("expected __INSTALLING__ when no marker exists, got: %q", string(out))
 	}
 
 	// Only persistent exists -> __READY__
@@ -237,6 +275,30 @@ func TestBootstrapRemoteCmdShellEvaluation(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(out), "__READY__\n") {
 		t.Fatalf("expected __READY__ when legacy marker exists, got: %q", string(out))
+	}
+
+	// Failed marker takes precedence even when legacy /var/run/cloudrig-ready exists -> __FAILED__
+	if err := os.WriteFile(failed, []byte("step=sunshine-install\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__FAILED__\n") {
+		t.Fatalf("expected __FAILED__ to take precedence over legacy ready marker, got: %q", string(out))
+	}
+
+	// Failed marker also takes precedence when persistent ready marker exists -> __FAILED__
+	if err := os.WriteFile(persistent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("bash", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(string(out), "__FAILED__\n") {
+		t.Fatalf("expected __FAILED__ to take precedence over persistent ready marker, got: %q", string(out))
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,156 @@ func stopVMDetached(ctx context.Context, out *output.Out, vmLabel string, timeou
 	}
 	out.OK("auto-stop", fmt.Sprintf("%s stopped (GPU billing halted)", vmLabel))
 	return nil
+}
+
+type startOrOpenVMConfig struct {
+	Open bool
+
+	VMLabel           string
+	NotExistsMsg      string
+	StartingMsg       string
+	StartedMsg        string
+	AlreadyRunningMsg string
+
+	Provider       string
+	OverrideBudget bool
+	OnStartLedger  func(st vmStatusSnapshot)
+	OnStopLedger   func(st vmStatusSnapshot, reason string)
+
+	FetchStatus func(ctx context.Context) (vmStatusSnapshot, error)
+	StartVM     func(ctx context.Context) error
+	StopVM      func(ctx context.Context) error
+	Deps        cliDeps
+
+	// Optional overrides for unit tests.
+	PollInterval     time.Duration
+	IPRefreshTimeout time.Duration
+	StopTimeout      time.Duration
+	OpenSession      func(
+		ctx context.Context,
+		env *config.Env,
+		out *output.Out,
+		vmLabel, fallbackIP string,
+		startedVM bool,
+		refreshIP func(context.Context) (string, error),
+		stopFn func(context.Context) error,
+	) int
+}
+
+func runStartOrOpenVM(ctx context.Context, env *config.Env, out *output.Out, cfg startOrOpenVMConfig) int {
+	st, err := cfg.FetchStatus(ctx)
+	if err != nil {
+		out.Fail(err)
+		return 1
+	}
+	if !st.Exists {
+		out.Die(cfg.NotExistsMsg)
+		return 1
+	}
+
+	vmLabel := cmp.Or(st.VMLabel, cfg.VMLabel)
+	autoStop := env != nil && env.Get("GAME_AUTO_STOP_ON_EXIT") == "1"
+	pollInterval := cmp.Or(cfg.PollInterval, defaultBootPollInterval)
+	ipRefreshTimeout := cmp.Or(cfg.IPRefreshTimeout, defaultIPRefreshTimeout)
+	stopTimeout := cmp.Or(cfg.StopTimeout, defaultStopTimeout)
+
+	startingMsg := cfg.StartingMsg
+	startedMsg := cfg.StartedMsg
+	alreadyRunningMsg := cfg.AlreadyRunningMsg
+	if st.Zone != "" {
+		startingMsg = cmp.Or(startingMsg, fmt.Sprintf("Starting %s in %s...", vmLabel, st.Zone))
+		startedMsg = cmp.Or(startedMsg, fmt.Sprintf("%s is running in %s", vmLabel, st.Zone))
+		alreadyRunningMsg = cmp.Or(alreadyRunningMsg, fmt.Sprintf("%s is already running in %s", vmLabel, st.Zone))
+	} else {
+		startingMsg = cmp.Or(startingMsg, fmt.Sprintf("Starting %s and waiting for running state...", vmLabel))
+		startedMsg = cmp.Or(startedMsg, fmt.Sprintf("%s is running", vmLabel))
+		alreadyRunningMsg = cmp.Or(alreadyRunningMsg, fmt.Sprintf("%s is already running", vmLabel))
+	}
+
+	startedVM := false
+	if st.Status != "RUNNING" {
+		if cfg.Provider != "" && env != nil {
+			if err := checkMonthlyBudgetBeforeLaunch(env, out, cfg.Provider, cfg.OverrideBudget, time.Now().UTC()); err != nil {
+				out.Die(err.Error())
+				return 1
+			}
+		}
+		out.Step("vm-start", startingMsg)
+		if err := cfg.StartVM(ctx); err != nil {
+			if cfg.Open && ctx.Err() != nil && autoStop && cfg.StopVM != nil {
+				_ = stopVMDetached(ctx, out, vmLabel, stopTimeout,
+					fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+					cfg.StopVM)
+				return 130
+			}
+			out.Fail(err)
+			return 1
+		}
+		startedVM = true
+		if cfg.OnStartLedger != nil {
+			cfg.OnStartLedger(st)
+		}
+		out.OK("vm-start", startedMsg)
+	} else {
+		out.OK("vm-start", alreadyRunningMsg)
+	}
+
+	freshIP, err := refreshPostStartIP(ctx, out, cfg.FetchStatus, pollInterval, ipRefreshTimeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			if cfg.Open && startedVM && autoStop && cfg.StopVM != nil {
+				_ = stopVMDetached(ctx, out, vmLabel, stopTimeout,
+					fmt.Sprintf("Startup cancelled — auto-stopping %s to halt GPU billing...", vmLabel),
+					cfg.StopVM)
+			}
+			return 130
+		}
+		out.Fail(err)
+		return 1
+	}
+
+	if cfg.Open {
+		refreshIP := func(rctx context.Context) (string, error) {
+			refreshed, err := cfg.FetchStatus(rctx)
+			if err != nil {
+				return "", err
+			}
+			return refreshed.ExternalIP, nil
+		}
+		stopWithLedger := cfg.StopVM
+		if cfg.StopVM != nil && cfg.OnStopLedger != nil {
+			baseStop := cfg.StopVM
+			stopWithLedger = func(stopCtx context.Context) error {
+				err := baseStop(stopCtx)
+				if err == nil {
+					cfg.OnStopLedger(st, "auto-stop")
+				}
+				return err
+			}
+		}
+		var onBudgetStop func(reason string)
+		if cfg.OnStopLedger != nil {
+			onBudgetStop = func(reason string) {
+				cfg.OnStopLedger(st, reason)
+			}
+		}
+		openFn := cfg.OpenSession
+		if openFn == nil {
+			openFn = func(
+				ctx context.Context,
+				env *config.Env,
+				out *output.Out,
+				vmLabel, fallbackIP string,
+				startedVM bool,
+				refreshIP func(context.Context) (string, error),
+				stopFn func(context.Context) error,
+			) int {
+				return openWithMoonlight(ctx, env, out, vmLabel, fallbackIP, startedVM, st.EstHourlyUSD, refreshIP, stopFn, onBudgetStop, cfg.Deps)
+			}
+		}
+		return openFn(ctx, env, out, vmLabel, freshIP, startedVM, refreshIP, stopWithLedger)
+	}
+	return 0
 }
 
 type openSessionConfig struct {
