@@ -1,7 +1,8 @@
-use crate::state::{BackendEvent, UpdateInfo};
+use crate::state::{BackendEvent, UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,10 @@ pub const GITHUB_REPO: &str = "skyzea1/cloudrig-slint";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skyzea1/cloudrig-slint/releases";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+#[cfg(any(windows, test))]
+pub const APP_MUTEX_NAME: &str = "CloudRigAppMutex";
+#[cfg(any(windows, test))]
+pub const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B6F5C4A-8D2E-4C1B-9F3A-2E7D6C8B1A90}_is1";
 
 /// Fallback hex-encoded 32-byte Ed25519 public key used when `CLOUDRIG_RELEASE_PUBKEY`
 /// is not injected at compile time by the release workflow.
@@ -23,6 +28,7 @@ const DEFAULT_RELEASE_PUBLIC_KEY_HEX: &str = "";
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4096;
+const MIN_PE_FILE_BYTES: u64 = 100_000;
 
 const GUI_ASSET_PREFIX: &str = "cloudrig-slint-gui-";
 const GUI_ASSET_SUFFIX: &str = ".exe";
@@ -448,19 +454,29 @@ impl Drop for TempFilesGuard {
 
 /// Cleans a user-pasted GitHub token (strips whitespace, quotes, newlines, and Bearer/token prefix).
 pub fn sanitize_token(raw: &str) -> String {
-    let mut s = raw
-        .replace(['\r', '\n'], "")
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim()
-        .to_string();
-    for prefix in ["Bearer ", "bearer ", "token ", "Token "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim().to_string();
+    let cleaned = raw.replace(['\r', '\n'], "");
+    let mut s = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+    loop {
+        let mut stripped = false;
+        for prefix in ["bearer ", "token "] {
+            if s.len() >= prefix.len()
+                && s.is_char_boundary(prefix.len())
+                && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                s = s[prefix.len()..]
+                    .trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
-    s
+    if s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("token") {
+        return String::new();
+    }
+    s.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,6 +522,7 @@ pub(crate) fn format_curl_auth_config(raw_token: &str) -> Option<String> {
 fn build_check_release_args(url: &str, has_auth: bool) -> Vec<String> {
     let mut args: Vec<String> = [
         "-sS",
+        "-i",
         "--proto",
         "=https",
         "--connect-timeout",
@@ -533,8 +550,12 @@ fn build_check_release_args(url: &str, has_auth: bool) -> Vec<String> {
     args
 }
 
-fn build_resolve_asset_args(asset_api_url: &str, dest_path: &Path, has_auth: bool) -> Vec<String> {
-    let mut args: Vec<String> = [
+fn build_resolve_asset_args(
+    asset_api_url: &str,
+    dest_path: &Path,
+    has_auth: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
         "-sS",
         "--proto",
         "=https",
@@ -550,23 +571,23 @@ fn build_resolve_asset_args(asset_api_url: &str, dest_path: &Path, has_auth: boo
         "User-Agent: CloudRig-Updater",
     ]
     .into_iter()
-    .map(String::from)
+    .map(OsString::from)
     .collect();
     if has_auth {
-        args.push("--config".to_string());
-        args.push("-".to_string());
+        args.push(OsString::from("--config"));
+        args.push(OsString::from("-"));
     }
-    args.push("-o".to_string());
-    args.push(dest_path.display().to_string());
-    args.push("-w".to_string());
-    args.push("\n%{http_code}\n%{redirect_url}".to_string());
-    args.push("--".to_string());
-    args.push(asset_api_url.to_string());
+    args.push(OsString::from("-o"));
+    args.push(dest_path.as_os_str().to_os_string());
+    args.push(OsString::from("-w"));
+    args.push(OsString::from("\n%{http_code}\n%{redirect_url}"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(asset_api_url));
     args
 }
 
 fn run_curl_output(
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     auth_config: Option<&str>,
 ) -> std::io::Result<std::process::Output> {
     let curl_path = curl_bin().map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
@@ -644,46 +665,475 @@ fn curl_bin() -> Result<PathBuf, String> {
     crate::sysbin::resolve_system_binary(name)
 }
 
-/// Removes any leftover `*.exe.old` left behind after an in-app self-update.
-/// Retries briefly in the background if the previous process is still releasing its file handle.
-pub fn cleanup_old_binary() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.exists() && fs::remove_file(&old).is_err() {
-            thread::spawn(move || {
-                for _ in 0..10 {
-                    thread::sleep(Duration::from_millis(250));
-                    if !old.exists() || fs::remove_file(&old).is_ok() {
-                        break;
-                    }
-                }
-            });
+pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut out = OsString::from(path.as_os_str());
+    out.push(suffix);
+    PathBuf::from(out)
+}
+
+fn remove_file_with_retries(
+    path: &Path,
+    attempts: usize,
+    delay: Duration,
+    mut remove_fn: impl FnMut(&Path) -> std::io::Result<()>,
+) -> bool {
+    for _ in 0..attempts {
+        if !path.exists() {
+            return true;
         }
+        if remove_fn(path).is_ok() {
+            return true;
+        }
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    !path.exists()
+}
+
+fn cleanup_update_artifacts_for_exe(exe: &Path) {
+    for suffix in [
+        ".new",
+        &format!(".{CHECKSUMS_ASSET_NAME}"),
+        &format!(".{CHECKSUMS_SIG_ASSET_NAME}"),
+    ] {
+        let artifact = append_path_suffix(exe, suffix);
+        if artifact.exists() {
+            let _ = fs::remove_file(&artifact);
+        }
+    }
+
+    let old = append_path_suffix(exe, ".old");
+    if old.exists() && fs::remove_file(&old).is_err() {
+        thread::spawn(move || {
+            let _ = remove_file_with_retries(&old, 10, Duration::from_millis(250), |p| {
+                fs::remove_file(p)
+            });
+        });
     }
 }
 
-fn env_file_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CLOUDRIG_ENV") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p.trim());
+/// Removes any leftover `*.exe.old`, `*.exe.new`, and updater manifest files left behind after
+/// an in-app self-update or interrupted download.
+/// Retries briefly in the background if the previous process is still releasing `.old`.
+pub fn cleanup_old_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_update_artifacts_for_exe(&exe);
+    }
+}
+
+#[cfg(windows)]
+mod win_mutex {
+    use super::APP_MUTEX_NAME;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    static APP_MUTEX_HANDLE: Mutex<Option<usize>> = Mutex::new(None);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn acquire() {
+        let Ok(mut slot) = APP_MUTEX_HANDLE.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let name: Vec<u16> = APP_MUTEX_NAME.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `name` is a valid NUL-terminated UTF-16 string that outlives `CreateMutexW`.
+        let handle = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+        if !handle.is_null() {
+            *slot = Some(handle as usize);
         }
     }
-    let cwd = PathBuf::from(".env");
-    if cwd.exists() {
-        return cwd;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(".env");
-            if candidate.exists() {
-                return candidate;
+
+    pub fn release() {
+        let Ok(mut slot) = APP_MUTEX_HANDLE.lock() else {
+            return;
+        };
+        if let Some(raw) = slot.take() {
+            // SAFETY: `raw` is a valid Win32 handle returned by `CreateMutexW` and owned exclusively by `slot`.
+            unsafe {
+                let _ = CloseHandle(raw as *mut c_void);
             }
         }
     }
-    cwd
 }
 
-/// Reads optional `GITHUB_TOKEN` from environment or local `.env` (for private repo updates).
+#[cfg(not(windows))]
+mod win_mutex {
+    use std::sync::Mutex;
+
+    static APP_MUTEX_HELD: Mutex<bool> = Mutex::new(false);
+
+    pub fn acquire() {
+        if let Ok(mut held) = APP_MUTEX_HELD.lock() {
+            *held = true;
+        }
+    }
+
+    pub fn release() {
+        if let Ok(mut held) = APP_MUTEX_HELD.lock() {
+            *held = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_held() -> bool {
+        APP_MUTEX_HELD.lock().map(|g| *g).unwrap_or(false)
+    }
+}
+
+/// RAII guard holding the per-user named Windows mutex (`CloudRigAppMutex`) so Inno Setup
+/// detects running GUI instances during upgrades and uninstalls.
+pub struct AppMutexGuard;
+
+impl Drop for AppMutexGuard {
+    fn drop(&mut self) {
+        release_app_mutex();
+    }
+}
+
+/// Creates and holds the per-user session-local `CloudRigAppMutex` until the returned guard
+/// drops or [`release_app_mutex`] is called.
+pub fn acquire_app_mutex() -> AppMutexGuard {
+    win_mutex::acquire();
+    AppMutexGuard
+}
+
+/// Re-acquires `CloudRigAppMutex` without creating a new guard (used if an update restart fails
+/// and the current process remains open).
+pub fn reacquire_app_mutex() {
+    win_mutex::acquire();
+}
+
+/// Releases `CloudRigAppMutex` immediately (called right before spawning the updated binary).
+pub fn release_app_mutex() {
+    win_mutex::release();
+}
+
+/// Normalizes a release tag or semantic version string into the `DisplayVersion` format
+/// written by Inno Setup (without a leading `v`).
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_display_version(version: &str) -> Option<String> {
+    let trimmed = version.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped.contains('\0') {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_dir_for_compare(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', "\\");
+    let without_extended = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let trimmed = without_extended.trim_end_matches('\\');
+    trimmed.to_lowercase()
+}
+
+/// Returns `true` only when `exe_path` resides directly inside the Inno Setup `InstallLocation`.
+/// Ensures portable executions never mutate Windows Uninstall registry metadata.
+#[cfg(any(windows, test))]
+pub(crate) fn install_location_matches_exe(install_location: &str, exe_path: &Path) -> bool {
+    let exe_raw = exe_path.to_string_lossy().replace('/', "\\");
+    let Some((exe_dir, _)) = exe_raw.rsplit_once('\\') else {
+        return false;
+    };
+    let norm_install = normalize_windows_dir_for_compare(install_location);
+    let norm_exe_dir = normalize_windows_dir_for_compare(exe_dir);
+    !norm_install.is_empty() && norm_install == norm_exe_dir
+}
+
+#[cfg(windows)]
+mod win_registry {
+    use super::{install_location_matches_exe, normalize_display_version, INNO_UNINSTALL_SUBKEY};
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::ptr;
+
+    type Hkey = *mut c_void;
+    // Matches winreg.h: ((HKEY)(ULONG_PTR)((LONG)0x80000001)) with proper sign extension on x64.
+    const HKEY_CURRENT_USER: Hkey = (-2_147_483_647i32) as isize as Hkey;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: Hkey) -> i32;
+    }
+
+    struct RegKeyGuard(Hkey);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed once on drop.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn open_hkcu_subkey(subkey: &str, access: u32) -> Option<RegKeyGuard> {
+        let subkey_w = to_wide_null(subkey);
+        let mut handle: Hkey = ptr::null_mut();
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16 and `handle` is a valid out-pointer.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, access, &mut handle) };
+        if status == ERROR_SUCCESS && !handle.is_null() {
+            Some(RegKeyGuard(handle))
+        } else {
+            None
+        }
+    }
+
+    fn read_reg_sz(key: &RegKeyGuard, value_name: &str) -> Option<String> {
+        let name_w = to_wide_null(value_name);
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: Querying required buffer size with null data pointer.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 || byte_len > 65_536 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        // SAFETY: `buf` has capacity for at least `byte_len` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || reg_type != REG_SZ {
+            return None;
+        }
+        let u16_len = ((byte_len as usize) / 2).min(buf.len());
+        buf.truncate(u16_len);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Some(String::from_utf16_lossy(&buf))
+    }
+
+    pub fn sync_uninstall_display_version(exe_path: &Path, version: &str) {
+        let Some(target_version) = normalize_display_version(version) else {
+            return;
+        };
+        let Some(read_key) = open_hkcu_subkey(INNO_UNINSTALL_SUBKEY, KEY_QUERY_VALUE) else {
+            return;
+        };
+        let Some(install_location) = read_reg_sz(&read_key, "InstallLocation") else {
+            return;
+        };
+        if !install_location_matches_exe(&install_location, exe_path) {
+            return;
+        }
+        if read_reg_sz(&read_key, "DisplayVersion").as_deref() == Some(target_version.as_str()) {
+            return;
+        }
+        drop(read_key);
+
+        let Some(write_key) = open_hkcu_subkey(INNO_UNINSTALL_SUBKEY, KEY_SET_VALUE) else {
+            return;
+        };
+        let name_w = to_wide_null("DisplayVersion");
+        let val_w = to_wide_null(&target_version);
+        let cb_data = (val_w.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: `name_w` and `val_w` are NUL-terminated UTF-16 buffers valid for the call.
+        unsafe {
+            let _ = RegSetValueExW(
+                write_key.0,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                val_w.as_ptr().cast::<u8>(),
+                cb_data,
+            );
+        }
+    }
+}
+
+/// Updates `DisplayVersion` in the per-user Inno Setup Uninstall registry key when `exe_path`
+/// matches the installed `{app}` `InstallLocation`. Portable runs are never modified.
+pub fn sync_uninstall_registry_version(exe_path: &Path, version: &str) {
+    #[cfg(windows)]
+    win_registry::sync_uninstall_display_version(exe_path, version);
+
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_path, version);
+    }
+}
+
+/// Convenience wrapper for startup synchronization of `DisplayVersion` using `current_exe()`.
+pub fn sync_uninstall_registry_version_for_current_exe(version: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        sync_uninstall_registry_version(&exe, version);
+    }
+}
+
+fn user_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(appdata));
+        }
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+fn is_extracted_backend_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    let normalized = lower.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == "cloudrig" && w[1] == "bin")
+}
+
+fn to_absolute_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.join(path);
+    }
+    path
+}
+
+fn parse_env_override(override_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = override_env?;
+    if let Some(s) = raw.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(to_absolute_path(PathBuf::from(trimmed)));
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    Some(to_absolute_path(PathBuf::from(raw)))
+}
+
+fn resolve_env_file_path(
+    override_env: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    cfg_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = parse_env_override(override_env) {
+        return path;
+    }
+    if let Some(dir) = exe_path.and_then(|p| p.parent()) {
+        if !dir.as_os_str().is_empty() && !is_extracted_backend_dir(dir) {
+            let candidate = dir.join(".env");
+            let portable_marker = dir.join(".portable");
+            if candidate.is_file() || portable_marker.is_file() {
+                return to_absolute_path(candidate);
+            }
+        }
+    }
+    if let Some(dir) = cfg_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return to_absolute_path(dir.join("CloudRig").join(".env"));
+    }
+    to_absolute_path(PathBuf::from("CloudRig").join(".env"))
+}
+
+/// Resolves the absolute `.env` path using the shared CloudRig precedence:
+/// 1. `CLOUDRIG_ENV` when set and non-empty after trimming whitespace.
+/// 2. `<exe_dir>/.env` when `<exe_dir>/.env` or `<exe_dir>/.portable` exists
+///    and `<exe_dir>` is not inside `cloudrig/bin`.
+/// 3. Per-user OS config path (`%APPDATA%\CloudRig\.env` on Windows).
+pub fn env_file_path() -> PathBuf {
+    let override_env = std::env::var_os("CLOUDRIG_ENV");
+    let exe_path = std::env::current_exe().ok();
+    let cfg_dir = user_config_dir();
+    resolve_env_file_path(
+        override_env.as_deref(),
+        exe_path.as_deref(),
+        cfg_dir.as_deref(),
+    )
+}
+
+/// Reads optional `GITHUB_TOKEN` from the process environment or the resolved `.env` file.
 pub fn read_github_token() -> String {
     if let Ok(v) = std::env::var("GITHUB_TOKEN") {
         let clean = sanitize_token(&v);
@@ -691,27 +1141,112 @@ pub fn read_github_token() -> String {
             return clean;
         }
     }
-    for path in [
-        env_file_path(),
-        PathBuf::from(".env"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(".env")))
-            .unwrap_or_else(|| PathBuf::from(".env")),
-    ] {
-        if let Ok(content) = fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
-                    let val = sanitize_token(rest);
-                    if !val.is_empty() {
-                        return val;
-                    }
+    let path = env_file_path();
+    if let Ok(content) = fs::read_to_string(&path) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("GITHUB_TOKEN=") {
+                let val = sanitize_token(rest);
+                if !val.is_empty() {
+                    return val;
                 }
             }
         }
     }
     String::new()
+}
+
+fn ensure_parent_dir(parent: &Path) -> Result<(), String> {
+    if parent.as_os_str().is_empty() || parent == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|e| format!("create config directory {}: {e}", parent.display()))
+}
+
+fn migrate_legacy_env(
+    override_env: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    cfg_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if parse_env_override(override_env).is_some() {
+        return Ok(None);
+    }
+    let Some(exe_dir) = exe_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+    else {
+        return Ok(None);
+    };
+    if is_extracted_backend_dir(exe_dir) {
+        return Ok(None);
+    }
+    if exe_dir.join(".portable").is_file() {
+        return Ok(None);
+    }
+    let legacy_env = exe_dir.join(".env");
+    if !legacy_env.is_file() {
+        return Ok(None);
+    }
+    let Some(cfg_root) = cfg_dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let target_env = to_absolute_path(cfg_root.join("CloudRig").join(".env"));
+    if target_env == to_absolute_path(legacy_env.clone()) || target_env.exists() {
+        return Ok(None);
+    }
+
+    let bytes = fs::read(&legacy_env)
+        .map_err(|e| format!("read legacy .env {}: {e}", legacy_env.display()))?;
+    let parent = match target_env.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    ensure_parent_dir(parent)?;
+    let (tmp, mut file) = create_unique_temp_file(parent)?;
+    let write_res = (|| -> Result<(), String> {
+        restrict_env_permissions(&tmp, Some(&file))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("write migrated .env temp file: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("flush migrated .env temp file: {e}"))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file_atomic(&tmp, &target_env) {
+        let _ = fs::remove_file(&tmp);
+        if target_env.exists() {
+            return Ok(None);
+        }
+        write_direct_restricted_bytes(&target_env, &bytes)
+            .map_err(|direct_err| format!("{err}; direct fallback: {direct_err}"))?;
+    }
+    Ok(Some(target_env))
+}
+
+/// Performs one-time legacy `.env` migration on startup when the per-user config
+/// `.env` is absent and `<gui_exe_dir>/.env` exists without a `.portable` marker.
+pub fn migrate_legacy_env_if_needed() -> Result<Option<PathBuf>, String> {
+    let override_env = std::env::var_os("CLOUDRIG_ENV");
+    let exe_path = std::env::current_exe().ok();
+    let cfg_dir = user_config_dir();
+    migrate_legacy_env(
+        override_env.as_deref(),
+        exe_path.as_deref(),
+        cfg_dir.as_deref(),
+    )
 }
 
 static ENV_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -844,13 +1379,14 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
         let res = (|| -> Result<(), String> {
             let mut buf_len: u32 = 0;
             GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut buf_len);
-            if buf_len == 0 {
+            if (buf_len as usize) < std::mem::size_of::<TokenUser>() {
                 return Err(format!(
                     "query token user size: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-            let mut buf = vec![0u8; buf_len as usize];
+            let word_len = (buf_len as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; word_len];
             if GetTokenInformation(
                 token,
                 TOKEN_USER_CLASS,
@@ -864,7 +1400,10 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
                     std::io::Error::last_os_error()
                 ));
             }
-            let token_user = &*(buf.as_ptr() as *const TokenUser);
+            if (buf_len as usize) < std::mem::size_of::<TokenUser>() {
+                return Err(format!("token user buffer too small ({buf_len} bytes)"));
+            }
+            let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TokenUser);
             let mut sid_ptr: *mut u16 = null_mut();
             if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
                 return Err(format!(
@@ -942,7 +1481,7 @@ fn apply_owner_only_dacl(path: &Path) -> Result<(), String> {
     }
 }
 
-fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
+fn write_direct_restricted_bytes(path: &Path, contents: &[u8]) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -952,10 +1491,14 @@ fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
     }
     let mut file = opts.open(path).map_err(|e| format!("write .env: {e}"))?;
     restrict_env_permissions(path, Some(&file))?;
-    file.write_all(contents.as_bytes())
+    file.write_all(contents)
         .map_err(|e| format!("write .env: {e}"))?;
     file.flush().map_err(|e| format!("flush .env: {e}"))?;
     Ok(())
+}
+
+fn write_direct_restricted(path: &Path, contents: &str) -> Result<(), String> {
+    write_direct_restricted_bytes(path, contents.as_bytes())
 }
 
 /// Saves or updates `GITHUB_TOKEN` in `.env` atomically without disturbing other settings.
@@ -983,9 +1526,14 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
         out.push('\n');
     }
     let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("create config directory {}: {e}", p.display()))?;
+            p
+        }
         _ => Path::new("."),
     };
+    ensure_parent_dir(parent)?;
     let (tmp, mut file) = create_unique_temp_file(parent)?;
     let write_res = (|| -> Result<(), String> {
         restrict_env_permissions(&tmp, Some(&file))?;
@@ -1006,14 +1554,91 @@ pub fn save_github_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_semver(tag: &str) -> (u64, u64, u64) {
-    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
-    let core = clean.split('-').next().unwrap_or(clean);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreReleaseIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let core_cmp =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_cmp != std::cmp::Ordering::Equal {
+            return core_cmp;
+        }
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => self.pre.cmp(&other.pre),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(tag: &str) -> SemVer {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
+    let pre = pre_str
+        .map(|p| {
+            p.split('.')
+                .map(|ident| {
+                    if !ident.is_empty() && ident.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(n) = ident.parse::<u64>() {
+                            return PreReleaseIdent::Numeric(n);
+                        }
+                    }
+                    PreReleaseIdent::AlphaNumeric(ident.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    }
 }
 
 fn is_newer(current: &str, latest: &str) -> bool {
@@ -1050,6 +1675,38 @@ pub(crate) fn classify_curl_error(exit_code: Option<i32>, _stderr: &str, context
             "{context}: Network request to GitHub was terminated unexpectedly. Check your internet connection and try again."
         ),
     }
+}
+
+fn is_valid_pe_file(path: &Path) -> bool {
+    File::open(path)
+        .and_then(|mut f| {
+            let len = f.metadata()?.len();
+            if len <= MIN_PE_FILE_BYTES {
+                return Ok(false);
+            }
+            let mut magic = [0u8; 2];
+            f.read_exact(&mut magic)?;
+            Ok(&magic == b"MZ")
+        })
+        .unwrap_or(false)
+}
+
+fn swap_binary_with_rollback(
+    exe_path: &Path,
+    new_path: &Path,
+    old_path: &Path,
+) -> Result<(), String> {
+    let _ = fs::remove_file(old_path);
+    if let Err(e) = replace_file_atomic(exe_path, old_path) {
+        return Err(format!("Could not stage current exe for replacement: {e}"));
+    }
+
+    if let Err(e) = replace_file_atomic(new_path, exe_path) {
+        let _ = replace_file_atomic(old_path, exe_path);
+        return Err(format!("Could not activate new exe (rolled back): {e}"));
+    }
+
+    Ok(())
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -1294,10 +1951,9 @@ fn download_small_asset(
             "-H",
             "User-Agent: CloudRig-Updater",
             "-o",
-            &dest_path.display().to_string(),
-            "--",
-            &redirect_url,
-        ]);
+        ])
+        .arg(dest_path)
+        .args(["--", &redirect_url]);
         let out = cmd
             .output()
             .map_err(|e| format!("Failed to invoke curl: {e}"))?;
@@ -1325,7 +1981,101 @@ fn download_small_asset(
     fs::read(dest_path).map_err(|e| format!("Failed to read downloaded asset: {e}"))
 }
 
-fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
+/// Splits `curl -i` output (after removing the trailing `\n%{http_code}` line)
+/// into the final HTTP response header block and the response body.
+pub(crate) fn split_curl_headers_and_body(raw: &str) -> (&str, &str) {
+    let mut rest = raw;
+    let mut last_headers = "";
+    while rest.starts_with("HTTP/") {
+        let sep = rest
+            .find("\r\n\r\n")
+            .map(|idx| (idx, 4))
+            .or_else(|| rest.find("\n\n").map(|idx| (idx, 2)));
+        let Some((idx, sep_len)) = sep else {
+            return (rest, "");
+        };
+        last_headers = &rest[..idx];
+        rest = &rest[idx + sep_len..];
+    }
+    (last_headers, rest)
+}
+
+/// Returns `true` when an HTTP 403 from the GitHub API is due to rate limiting
+/// rather than a token lacking repository permissions.
+pub(crate) fn is_rate_limit_403(token_empty: bool, headers: &str, body: &str) -> bool {
+    if token_empty {
+        return true;
+    }
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            let val = value.trim();
+            if key == "x-ratelimit-remaining" && val == "0" {
+                return true;
+            }
+            if key == "retry-after" && !val.is_empty() {
+                return true;
+            }
+        }
+    }
+    let body_low = body.to_ascii_lowercase();
+    body_low.contains("rate limit") || body_low.contains("abuse detection")
+}
+
+/// Computes the typed update capability based on version freshness, embedded
+/// Ed25519 public key presence, and validated release/signature assets.
+pub(crate) fn classify_update_capability(
+    update_available: bool,
+    has_valid_pubkey: bool,
+    asset_api_url: &str,
+    checksums_api_url: &str,
+    signature_api_url: &str,
+) -> UpdateCapability {
+    if !update_available {
+        return UpdateCapability::UpToDate;
+    }
+    if !has_valid_pubkey {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: "This build has no embedded release signing key — download manually from GitHub Releases."
+                .to_string(),
+        };
+    }
+    if asset_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: "Release is missing the Windows GUI executable — download manually from GitHub Releases."
+                .to_string(),
+        };
+    }
+    if checksums_api_url.is_empty() && signature_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_ASSET_NAME} and {CHECKSUMS_SIG_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    if checksums_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    if signature_api_url.is_empty() {
+        return UpdateCapability::ManualDownloadOnly {
+            reason: format!(
+                "Release is missing {CHECKSUMS_SIG_ASSET_NAME} — download manually from GitHub Releases."
+            ),
+        };
+    }
+    UpdateCapability::VerifiedOneClickReady
+}
+
+fn evaluate_release_with_pubkey(
+    current_version: &str,
+    rel: GhRelease,
+    has_valid_pubkey: bool,
+) -> UpdateInfo {
     let mut info = UpdateInfo {
         release_url: RELEASES_PAGE_URL.to_string(),
         latest_version: rel.tag_name.clone(),
@@ -1341,8 +2091,9 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
         match validate_asset_api_url(&sums.url) {
             Ok(()) => info.checksums_api_url = sums.url.clone(),
             Err(e) => {
-                info.error = Some(format!(
-                    "Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Rejected untrusted {CHECKSUMS_ASSET_NAME} URL: {e}"),
                 ));
             }
         }
@@ -1357,8 +2108,9 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
             Ok(()) => info.signature_api_url = sig.url.clone(),
             Err(e) => {
                 if info.error.is_none() {
-                    info.error = Some(format!(
-                        "Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
+                    info.error = Some(UpdateError::new(
+                        UpdateErrorKind::ReleaseInvalid,
+                        format!("Rejected untrusted {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"),
                     ));
                 }
             }
@@ -1366,9 +2118,12 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
     }
 
     if parse_strict_semver(&rel.tag_name).is_none() {
-        info.error = Some(format!(
-            "Rejected release with invalid version tag '{}' (expected vMAJOR.MINOR.PATCH).",
-            rel.tag_name
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::ReleaseInvalid,
+            format!(
+                "Rejected release with invalid version tag '{}' (expected vMAJOR.MINOR.PATCH).",
+                rel.tag_name
+            ),
         ));
         return info;
     }
@@ -1390,14 +2145,123 @@ fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
                 info.asset_size = asset.size;
             }
             Err(e) => {
-                info.error = Some(format!("Rejected untrusted release asset URL: {e}"));
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Rejected untrusted release asset URL: {e}"),
+                ));
             }
         }
     } else {
-        info.error = Some(format!(
-            "Rejected release {}: no matching versioned GUI executable asset (expected cloudrig-slint-gui-{}.exe).",
-            rel.tag_name,
-            rel.tag_name.to_ascii_lowercase()
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::ReleaseInvalid,
+            format!(
+                "Rejected release {}: no matching versioned GUI executable asset (expected cloudrig-slint-gui-{}.exe).",
+                rel.tag_name,
+                rel.tag_name.to_ascii_lowercase()
+            ),
+        ));
+    }
+
+    info.capability = classify_update_capability(
+        info.update_available,
+        has_valid_pubkey,
+        &info.asset_api_url,
+        &info.checksums_api_url,
+        &info.signature_api_url,
+    );
+
+    info
+}
+
+#[cfg(test)]
+fn evaluate_release(current_version: &str, rel: GhRelease) -> UpdateInfo {
+    evaluate_release_with_pubkey(current_version, rel, release_public_key_bytes().is_ok())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_release_check_response(
+    current_version: &str,
+    token: &str,
+    http_code: &str,
+    headers: &str,
+    body: &str,
+    curl_ok: bool,
+    stderr: &str,
+    has_valid_pubkey: bool,
+) -> UpdateInfo {
+    let mut info = UpdateInfo {
+        release_url: RELEASES_PAGE_URL.to_string(),
+        ..Default::default()
+    };
+
+    if http_code == "200" {
+        match serde_json::from_str::<GhRelease>(body) {
+            Ok(rel) => {
+                info = evaluate_release_with_pubkey(current_version, rel, has_valid_pubkey);
+            }
+            Err(e) => {
+                info.error = Some(UpdateError::new(
+                    UpdateErrorKind::ReleaseInvalid,
+                    format!("Failed to parse release metadata: {e}"),
+                ));
+            }
+        }
+    } else if (http_code == "404" || http_code == "401") && token.is_empty() {
+        info.private_hint = Some(
+            "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
+                .to_string(),
+        );
+    } else if http_code == "401" {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::AuthInvalid,
+            "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read.",
+        ));
+    } else if http_code == "403" {
+        if is_rate_limit_403(token.is_empty(), headers, body) {
+            let msg = if token.is_empty() {
+                "Unauthenticated GitHub API rate limit reached. Wait a few minutes or add a GitHub PAT in Cloud & Streaming."
+                    .to_string()
+            } else {
+                "GitHub API rate limit reached (HTTP 403). Wait a few minutes before retrying."
+                    .to_string()
+            };
+            info.error = Some(UpdateError::new(UpdateErrorKind::RateLimited, msg));
+        } else {
+            info.error = Some(UpdateError::new(
+                UpdateErrorKind::AuthForbidden,
+                format!(
+                    "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
+                ),
+            ));
+        }
+    } else if http_code == "429" {
+        let msg = if token.is_empty() {
+            "Unauthenticated GitHub API rate limit reached. Wait a few minutes or add a GitHub PAT in Cloud & Streaming."
+                .to_string()
+        } else {
+            "GitHub API rate limit reached (HTTP 429). Wait a few minutes before retrying."
+                .to_string()
+        };
+        info.error = Some(UpdateError::new(UpdateErrorKind::RateLimited, msg));
+    } else if http_code == "404" {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::AuthForbidden,
+            format!(
+                "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
+            ),
+        ));
+    } else if http_code.is_empty() || http_code == "000" || !curl_ok {
+        let detail = redact_curl_stderr(stderr, token);
+        let msg = if detail.is_empty() {
+            "Could not reach GitHub API (check internet connection).".to_string()
+        } else {
+            format!("Update check failed: {detail}")
+        };
+        info.error = Some(UpdateError::new(UpdateErrorKind::Network, msg));
+    } else {
+        info.error = Some(UpdateError::new(
+            UpdateErrorKind::Network,
+            format!("GitHub API returned HTTP {http_code}"),
         ));
     }
 
@@ -1419,62 +2283,47 @@ pub fn check_for_updates(
         let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
         let auth_cfg = format_curl_auth_config(&token);
         let args = build_check_release_args(&url, auth_cfg.is_some());
+        let has_valid_pubkey = release_public_key_bytes().is_ok();
 
-        let mut info = UpdateInfo {
-            release_url: RELEASES_PAGE_URL.to_string(),
-            ..Default::default()
-        };
-
-        match run_curl_output(&args, auth_cfg.as_deref()) {
+        let info = match run_curl_output(&args, auth_cfg.as_deref()) {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                let mut lines: Vec<&str> = text.lines().collect();
-                let code = lines.pop().unwrap_or("").trim().to_string();
-                let body = lines.join("\n");
-
-                if code == "200" {
-                    match serde_json::from_str::<GhRelease>(&body) {
-                        Ok(rel) => {
-                            info = evaluate_release(&current_version, rel);
-                        }
-                        Err(e) => {
-                            info.error = Some(format!("Failed to parse release metadata: {e}"));
-                        }
-                    }
-                } else if (code == "404" || code == "401") && token.is_empty() {
-                    info.private_hint = Some(
-                        "Private repo — add a GitHub PAT (Contents: Read) in Config to enable 1-click updates."
-                            .to_string(),
-                    );
-                } else if code == "401" {
-                    info.error = Some(
-                        "GitHub token invalid or expired (HTTP 401). Generate a fine-grained PAT with Contents: Read."
-                            .to_string(),
-                    );
-                } else if code == "403" {
-                    info.error = Some(format!(
-                        "GitHub token lacks permission (HTTP 403) — grant Contents: Read on {GITHUB_REPO}."
+                let (raw_response, code) = match text.rsplit_once('\n') {
+                    Some((prefix, last)) => (prefix, last.trim()),
+                    None => ("", text.trim()),
+                };
+                let (headers, body) = split_curl_headers_and_body(raw_response);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut info = parse_release_check_response(
+                    &current_version,
+                    &token,
+                    code,
+                    headers,
+                    body,
+                    out.status.success(),
+                    &stderr,
+                    has_valid_pubkey,
+                );
+                if !matches!(code, "200" | "401" | "403" | "429" | "404")
+                    && (code.is_empty() || code == "000" || !out.status.success())
+                {
+                    let detail = redact_curl_stderr(&stderr, &token);
+                    info.error = Some(UpdateError::new(
+                        UpdateErrorKind::Network,
+                        classify_curl_error(out.status.code(), &detail, "Update check failed"),
                     ));
-                } else if code == "404" {
-                    info.error = Some(format!(
-                        "GitHub returned HTTP 404 — verify your token has repository access to {GITHUB_REPO}."
-                    ));
-                } else if code.is_empty() || code == "000" || !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let detail = redact_curl_stderr(&err, &token);
-                    info.error = Some(classify_curl_error(
-                        out.status.code(),
-                        &detail,
-                        "Update check failed",
-                    ));
-                } else {
-                    info.error = Some(format!("GitHub API returned HTTP {code}"));
                 }
+                info
             }
-            Err(e) => {
-                info.error = Some(format!("Update check failed (curl): {e}"));
-            }
-        }
+            Err(e) => UpdateInfo {
+                release_url: RELEASES_PAGE_URL.to_string(),
+                error: Some(UpdateError::new(
+                    UpdateErrorKind::Network,
+                    format!("Update check failed (curl): {e}"),
+                )),
+                ..Default::default()
+            },
+        };
 
         let _ = tx.send(BackendEvent::UpdateChecked(info));
     });
@@ -1492,51 +2341,69 @@ pub fn apply_update(
     token_override: String,
 ) {
     thread::spawn(move || {
-        let send_error = |msg: String| {
+        let send_error = |kind: UpdateErrorKind, msg: String| {
             let _ = tx.send(BackendEvent::UpdateApplied {
                 ok: false,
                 message: msg,
+                error_kind: Some(kind),
                 restart_exe: None,
             });
         };
 
         if let Err(e) = validate_asset_api_url(&asset_api_url) {
-            send_error(format!("Update rejected: invalid asset URL: {e}"));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid asset URL: {e}"),
+            );
             return;
         }
         if asset_name.trim().is_empty() {
-            send_error("Update rejected: missing release asset filename.".to_string());
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                "Update rejected: missing release asset filename.".to_string(),
+            );
             return;
         }
         if let Err(e) =
             validate_signed_update_version(crate::APP_VERSION, &new_version, &asset_name)
         {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
         if checksums_api_url.is_empty() || signature_api_url.is_empty() {
-            send_error(format!(
-                "Update rejected: release {new_version} is missing {CHECKSUMS_ASSET_NAME} or {CHECKSUMS_SIG_ASSET_NAME}."
-            ));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!(
+                    "Update rejected: release {new_version} is missing {CHECKSUMS_ASSET_NAME} or {CHECKSUMS_SIG_ASSET_NAME}."
+                ),
+            );
             return;
         }
         if let Err(e) = validate_asset_api_url(&checksums_api_url) {
-            send_error(format!(
-                "Update rejected: invalid {CHECKSUMS_ASSET_NAME} URL: {e}"
-            ));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid {CHECKSUMS_ASSET_NAME} URL: {e}"),
+            );
             return;
         }
         if let Err(e) = validate_asset_api_url(&signature_api_url) {
-            send_error(format!(
-                "Update rejected: invalid {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"
-            ));
+            send_error(
+                UpdateErrorKind::ReleaseInvalid,
+                format!("Update rejected: invalid {CHECKSUMS_SIG_ASSET_NAME} URL: {e}"),
+            );
             return;
         }
 
         let pubkey_bytes = match release_public_key_bytes() {
             Ok(k) => k,
             Err(e) => {
-                send_error(format!("Update rejected: {e}"));
+                send_error(
+                    UpdateErrorKind::VerifyFailed,
+                    format!("Update rejected: {e}"),
+                );
                 return;
             }
         };
@@ -1544,15 +2411,18 @@ pub fn apply_update(
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
-                send_error(format!("Cannot locate current executable: {e}"));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Cannot locate current executable: {e}"),
+                );
                 return;
             }
         };
 
-        let new_path = PathBuf::from(format!("{}.new", exe_path.display()));
-        let sums_path = PathBuf::from(format!("{}.{CHECKSUMS_ASSET_NAME}", exe_path.display()));
-        let sig_path = PathBuf::from(format!("{}.{CHECKSUMS_SIG_ASSET_NAME}", exe_path.display()));
-        let old_path = PathBuf::from(format!("{}.old", exe_path.display()));
+        let new_path = append_path_suffix(&exe_path, ".new");
+        let sums_path = append_path_suffix(&exe_path, &format!(".{CHECKSUMS_ASSET_NAME}"));
+        let sig_path = append_path_suffix(&exe_path, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
+        let old_path = append_path_suffix(&exe_path, ".old");
 
         let _ = fs::remove_file(&new_path);
         let _ = fs::remove_file(&sums_path);
@@ -1585,7 +2455,10 @@ pub fn apply_update(
         ) {
             Ok(b) => b,
             Err(e) => {
-                send_error(format!("Failed to download {CHECKSUMS_ASSET_NAME}: {e}"));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Failed to download {CHECKSUMS_ASSET_NAME}: {e}"),
+                );
                 return;
             }
         };
@@ -1598,28 +2471,36 @@ pub fn apply_update(
         ) {
             Ok(b) => b,
             Err(e) => {
-                send_error(format!(
-                    "Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"
-                ));
+                send_error(
+                    UpdateErrorKind::Network,
+                    format!("Failed to download {CHECKSUMS_SIG_ASSET_NAME}: {e}"),
+                );
                 return;
             }
         };
 
         if let Err(e) = verify_manifest_signature(&manifest_bytes, &sig_bytes, &pubkey_bytes) {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
         let manifest_text = match std::str::from_utf8(&manifest_bytes) {
             Ok(s) => s,
             Err(_) => {
-                send_error(format!(
-                    "Update rejected: {CHECKSUMS_ASSET_NAME} is not valid UTF-8."
-                ));
+                send_error(
+                    UpdateErrorKind::VerifyFailed,
+                    format!("Update rejected: {CHECKSUMS_ASSET_NAME} is not valid UTF-8."),
+                );
                 return;
             }
         };
         if let Err(e) = find_expected_sha256(manifest_text, &asset_name) {
-            send_error(format!("Update rejected: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update rejected: {e}"),
+            );
             return;
         }
 
@@ -1636,7 +2517,7 @@ pub fn apply_update(
         let redirect_opt = match resolve_asset_download(&asset_api_url, &token, &new_path) {
             Ok(r) => r,
             Err(e) => {
-                send_error(format!("Download failed: {e}"));
+                send_error(UpdateErrorKind::Network, format!("Download failed: {e}"));
                 return;
             }
         };
@@ -1645,7 +2526,10 @@ pub fn apply_update(
             let curl_path = match curl_bin() {
                 Ok(p) => p,
                 Err(e) => {
-                    send_error(format!("Failed to locate curl: {e}"));
+                    send_error(
+                        UpdateErrorKind::Network,
+                        format!("Failed to locate curl: {e}"),
+                    );
                     return;
                 }
             };
@@ -1663,10 +2547,9 @@ pub fn apply_update(
                 "-H",
                 "User-Agent: CloudRig-Updater",
                 "-o",
-                &new_path.display().to_string(),
-                "--",
-                &redirect_url,
-            ]);
+            ])
+            .arg(&new_path)
+            .args(["--", &redirect_url]);
             cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::null());
             cmd.stderr(Stdio::piped());
@@ -1674,7 +2557,10 @@ pub fn apply_update(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    send_error(format!("Failed to invoke curl: {e}"));
+                    send_error(
+                        UpdateErrorKind::Network,
+                        format!("Failed to invoke curl: {e}"),
+                    );
                     return;
                 }
             };
@@ -1715,7 +2601,10 @@ pub fn apply_update(
                         if let Some(h) = stderr_handle {
                             let _ = h.join();
                         }
-                        send_error(format!("Download wait error: {e}"));
+                        send_error(
+                            UpdateErrorKind::Network,
+                            format!("Download wait error: {e}"),
+                        );
                         return;
                     }
                 }
@@ -1727,11 +2616,10 @@ pub fn apply_update(
 
             if !status.success() {
                 let detail = redact_curl_stderr(&err_buf, &token);
-                send_error(classify_curl_error(
-                    status.code(),
-                    &detail,
-                    "Download failed",
-                ));
+                send_error(
+                    UpdateErrorKind::Network,
+                    classify_curl_error(status.code(), &detail, "Download failed"),
+                );
                 return;
             }
         }
@@ -1746,16 +2634,9 @@ pub fn apply_update(
             stage: format!("Verifying signature & SHA-256 for CloudRig {new_version}..."),
         });
 
-        let valid_pe = File::open(&new_path)
-            .and_then(|mut f| {
-                let len = f.metadata()?.len();
-                let mut magic = [0u8; 2];
-                f.read_exact(&mut magic)?;
-                Ok(len > 100_000 && &magic == b"MZ")
-            })
-            .unwrap_or(false);
-        if !valid_pe {
+        if !is_valid_pe_file(&new_path) {
             send_error(
+                UpdateErrorKind::VerifyFailed,
                 "Downloaded file was not a valid Windows executable (check token/network)."
                     .to_string(),
             );
@@ -1769,27 +2650,25 @@ pub fn apply_update(
             &asset_name,
             &new_path,
         ) {
-            send_error(format!("Update verification failed: {e}"));
+            send_error(
+                UpdateErrorKind::VerifyFailed,
+                format!("Update verification failed: {e}"),
+            );
             return;
         }
 
-        let _ = fs::remove_file(&old_path);
-        if let Err(e) = replace_file_atomic(&exe_path, &old_path) {
-            send_error(format!("Could not stage current exe for replacement: {e}"));
-            return;
-        }
-
-        if let Err(e) = replace_file_atomic(&new_path, &exe_path) {
-            let _ = replace_file_atomic(&old_path, &exe_path);
-            send_error(format!("Could not activate new exe (rolled back): {e}"));
+        if let Err(e) = swap_binary_with_rollback(&exe_path, &new_path, &old_path) {
+            send_error(UpdateErrorKind::Network, e);
             return;
         }
         temp_guard.keep(&new_path);
+        sync_uninstall_registry_version(&exe_path, &new_version);
 
         let _ = tx.send(BackendEvent::UpdateApplied {
             ok: true,
             message: format!("Updated to CloudRig {new_version} — restarting..."),
-            restart_exe: Some(exe_path.display().to_string()),
+            error_kind: None,
+            restart_exe: Some(exe_path),
         });
     });
 }
@@ -2106,11 +2985,16 @@ mod tests {
 
         let asset_url = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/42";
         let resolve_args = build_resolve_asset_args(asset_url, Path::new("/tmp/test.new"), true);
-        assert!(resolve_args.windows(2).any(|w| w == ["--config", "-"]));
-        assert!(resolve_args.windows(2).any(|w| w == ["--", asset_url]));
-        assert!(!resolve_args
-            .iter()
-            .any(|a| a.contains(secret) || a.contains("Authorization")));
+        assert!(resolve_args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--config") && w[1] == OsStr::new("-")));
+        assert!(resolve_args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("--") && w[1] == OsStr::new(asset_url)));
+        assert!(!resolve_args.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s.contains(secret) || s.contains("Authorization")
+        }));
 
         let no_auth_args = build_check_release_args(check_url, false);
         assert!(!no_auth_args.iter().any(|a| a == "--config"));
@@ -2661,6 +3545,433 @@ mod tests {
         }
     }
 
+    #[test]
+    fn classify_update_capability_covers_all_states() {
+        let asset = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/1";
+        let sums = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/2";
+        let sig = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/3";
+
+        assert_eq!(
+            classify_update_capability(false, true, asset, sums, sig),
+            UpdateCapability::UpToDate
+        );
+        assert_eq!(
+            classify_update_capability(true, true, asset, sums, sig),
+            UpdateCapability::VerifiedOneClickReady
+        );
+        assert!(matches!(
+            classify_update_capability(true, false, asset, sums, sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains("signing key")
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, "", sums, sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains("executable")
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, "", sig),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_ASSET_NAME)
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, sums, ""),
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+        assert!(matches!(
+            classify_update_capability(true, true, asset, "", ""),
+            UpdateCapability::ManualDownloadOnly { ref reason }
+                if reason.contains(CHECKSUMS_ASSET_NAME) && reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+    }
+
+    #[test]
+    fn split_curl_headers_and_body_handles_multi_block_headers() {
+        let raw = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 403\r\nx-ratelimit-remaining: 0\r\ncontent-type: application/json\r\n\r\n{\"message\":\"API rate limit exceeded\"}";
+        let (headers, body) = split_curl_headers_and_body(raw);
+        assert!(headers.contains("x-ratelimit-remaining: 0"));
+        assert_eq!(body, "{\"message\":\"API rate limit exceeded\"}");
+
+        let (no_headers, plain) = split_curl_headers_and_body("not-http");
+        assert_eq!(no_headers, "");
+        assert_eq!(plain, "not-http");
+    }
+
+    #[test]
+    fn parse_release_check_response_classifies_http_403_rate_limit_vs_permission() {
+        // Unauthenticated HTTP 403 -> RateLimited
+        let unauth_403 = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "403",
+            "HTTP/2 403\r\ncontent-type: application/json",
+            "{\"message\":\"API rate limit exceeded\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            unauth_403.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+        assert!(unauth_403
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Unauthenticated GitHub API rate limit"));
+
+        // Authenticated HTTP 403 with X-RateLimit-Remaining: 0 -> RateLimited
+        let auth_header_rl = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_header_rl.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 with Retry-After header -> RateLimited
+        let auth_retry_after = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nRetry-After: 60",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_retry_after.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 with secondary rate limit body -> RateLimited
+        let auth_body_rl = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 4999",
+            "{\"message\":\"You have exceeded a secondary rate limit.\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_body_rl.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::RateLimited)
+        );
+
+        // Authenticated HTTP 403 permission denied -> AuthForbidden
+        let auth_forbidden = parse_release_check_response(
+            "v0.9.7",
+            "ghp_valid_token",
+            "403",
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 4999",
+            "{\"message\":\"Resource not accessible by personal access token\"}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_forbidden.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::AuthForbidden)
+        );
+    }
+
+    #[test]
+    fn parse_release_check_response_handles_signed_vs_unsigned_releases_and_errors() {
+        let signed_body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "- Improved updater",
+            "assets": [
+                {"name": "cloudrig-slint-gui-v0.9.8.exe", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101", "size": 10485760},
+                {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102", "size": 256},
+                {"name": "SHA256SUMS.txt.sig", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103", "size": 128}
+            ]
+        }"#;
+
+        // Signed release + valid embedded pubkey -> VerifiedOneClickReady
+        let ready = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            signed_body,
+            true,
+            "",
+            true,
+        );
+        assert!(ready.error.is_none());
+        assert!(ready.update_available);
+        assert_eq!(ready.capability, UpdateCapability::VerifiedOneClickReady);
+
+        // Signed release + missing embedded pubkey -> ManualDownloadOnly
+        let no_pubkey = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            signed_body,
+            true,
+            "",
+            false,
+        );
+        assert!(no_pubkey.error.is_none());
+        assert!(no_pubkey.update_available);
+        assert!(matches!(
+            no_pubkey.capability,
+            UpdateCapability::ManualDownloadOnly { .. }
+        ));
+
+        // Release missing SHA256SUMS.txt.sig -> ManualDownloadOnly even with valid pubkey
+        let unsigned_body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "",
+            "assets": [
+                {"name": "cloudrig-slint-gui-v0.9.8.exe", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101", "size": 10485760},
+                {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102", "size": 256}
+            ]
+        }"#;
+        let unsigned = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            unsigned_body,
+            true,
+            "",
+            true,
+        );
+        assert!(unsigned.error.is_none());
+        assert!(matches!(
+            unsigned.capability,
+            UpdateCapability::ManualDownloadOnly { ref reason } if reason.contains(CHECKSUMS_SIG_ASSET_NAME)
+        ));
+
+        // Authenticated HTTP 401 -> AuthInvalid
+        let auth_401 = parse_release_check_response(
+            "v0.9.7",
+            "ghp_bad",
+            "401",
+            "HTTP/2 401",
+            "{}",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            auth_401.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::AuthInvalid)
+        );
+
+        // Network failure -> Network
+        let net_err = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "000",
+            "",
+            "",
+            false,
+            "Could not resolve host",
+            true,
+        );
+        assert_eq!(
+            net_err.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::Network)
+        );
+
+        // Malformed JSON -> ReleaseInvalid
+        let bad_json = parse_release_check_response(
+            "v0.9.7",
+            "",
+            "200",
+            "HTTP/2 200",
+            "not json",
+            true,
+            "",
+            true,
+        );
+        assert_eq!(
+            bad_json.error.as_ref().map(|e| e.kind),
+            Some(UpdateErrorKind::ReleaseInvalid)
+        );
+    }
+
+    #[test]
+    fn resolve_env_file_path_precedence_portable_and_unicode() {
+        let base = make_test_dir("resolve-precedence");
+        let cfg_dir = base.join("AppData Roaming").join("José Müller テスト");
+        let exe_dir = base.join("Portable App").join("CloudRig アプリ");
+        fs::create_dir_all(&exe_dir).expect("create exe_dir");
+        let exe_path = exe_dir.join("cloudrig-slint-gui.exe");
+
+        // 1. Default resolves to per-user config dir (CloudRig/.env), never relative ".env".
+        let expected_default = cfg_dir.join("CloudRig").join(".env");
+        let got_default = resolve_env_file_path(
+            Some(std::ffi::OsStr::new("   ")),
+            Some(&exe_path),
+            Some(&cfg_dir),
+        );
+        assert_eq!(got_default, expected_default);
+        assert!(got_default.is_absolute());
+
+        // 2. Portable mode via .portable marker.
+        let portable_marker = exe_dir.join(".portable");
+        fs::write(&portable_marker, "").expect("write .portable");
+        let expected_portable = exe_dir.join(".env");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&exe_path), Some(&cfg_dir)),
+            expected_portable
+        );
+
+        // 3. CLOUDRIG_ENV override wins over portable mode and trims whitespace.
+        let override_path = base.join("Custom Env").join("Ümlaut 空間").join("my.env");
+        let padded = format!("  {}  ", override_path.display());
+        assert_eq!(
+            resolve_env_file_path(
+                Some(std::ffi::OsStr::new(&padded)),
+                Some(&exe_path),
+                Some(&cfg_dir),
+            ),
+            override_path
+        );
+
+        // 4. Portable mode via .env beside exe (without .portable marker).
+        fs::remove_file(&portable_marker).expect("remove .portable");
+        fs::write(&expected_portable, "GCP_PROJECT=portable\n").expect("write .env");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&exe_path), Some(&cfg_dir)),
+            expected_portable
+        );
+
+        // 5. Extracted backend cache inside CloudRig/bin is excluded from portable mode.
+        let extracted_dir = base.join("LocalAppData").join("CloudRig").join("bin");
+        fs::create_dir_all(&extracted_dir).expect("create extracted_dir");
+        fs::write(extracted_dir.join(".portable"), "").expect("write extracted .portable");
+        fs::write(extracted_dir.join(".env"), "GCP_PROJECT=bad\n").expect("write extracted .env");
+        let extracted_exe = extracted_dir.join("cloudrig-v1.0.0.exe");
+        assert_eq!(
+            resolve_env_file_path(None, Some(&extracted_exe), Some(&cfg_dir)),
+            expected_default
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_github_token_creates_missing_parent_dirs_and_reads_single_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = make_test_dir("first-run");
+        let target = base
+            .join("User Config")
+            .join("José テスト")
+            .join("CloudRig")
+            .join(".env");
+        assert!(!target.parent().unwrap().exists());
+
+        let prev_gh = std::env::var("GITHUB_TOKEN").ok();
+        std::env::remove_var("GITHUB_TOKEN");
+
+        let _guard = EnvGuard::set(&target);
+        save_github_token("ghp_first_run_token_123").expect("save_github_token first run");
+        assert!(target.is_file());
+        assert_eq!(read_github_token(), "ghp_first_run_token_123");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("stat .env")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        if let Some(v) = prev_gh {
+            std::env::set_var("GITHUB_TOKEN", v);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_env_copies_atomically_and_respects_portable_marker() {
+        let base = make_test_dir("migrate");
+        let cfg_dir = base.join("AppData Roaming").join("José テスト");
+        let exe_dir = base.join("Programs").join("CloudRig");
+        fs::create_dir_all(&exe_dir).expect("create exe_dir");
+        let exe_path = exe_dir.join("cloudrig-slint-gui.exe");
+        let legacy_env = exe_dir.join(".env");
+        fs::write(
+            &legacy_env,
+            "GCP_PROJECT=legacy-proj\nGITHUB_TOKEN=tok123\n",
+        )
+        .expect("write legacy .env");
+
+        // Skipped when .portable marker is present.
+        let portable_marker = exe_dir.join(".portable");
+        fs::write(&portable_marker, "").expect("write .portable");
+        assert_eq!(
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate portable"),
+            None
+        );
+        let expected_target = cfg_dir.join("CloudRig").join(".env");
+        assert!(!expected_target.exists());
+
+        // Skipped when CLOUDRIG_ENV override is set.
+        fs::remove_file(&portable_marker).expect("remove .portable");
+        assert_eq!(
+            migrate_legacy_env(
+                Some(std::ffi::OsStr::new("/tmp/custom.env")),
+                Some(&exe_path),
+                Some(&cfg_dir),
+            )
+            .expect("migrate override"),
+            None
+        );
+        assert!(!expected_target.exists());
+
+        // Migrates when target is absent and no .portable marker exists.
+        let migrated =
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate legacy .env");
+        assert_eq!(migrated, Some(expected_target.clone()));
+        assert_eq!(
+            fs::read_to_string(&expected_target).expect("read migrated .env"),
+            "GCP_PROJECT=legacy-proj\nGITHUB_TOKEN=tok123\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&expected_target)
+                .expect("stat migrated .env")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Idempotent: does not overwrite existing target on subsequent startups.
+        fs::write(&expected_target, "GCP_PROJECT=updated-proj\n").expect("update target");
+        assert_eq!(
+            migrate_legacy_env(None, Some(&exe_path), Some(&cfg_dir)).expect("migrate idempotent"),
+            None
+        );
+        assert_eq!(
+            fs::read_to_string(&expected_target).expect("read target"),
+            "GCP_PROJECT=updated-proj\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[cfg(windows)]
     fn current_user_sid_string() -> String {
         use std::ffi::c_void;
@@ -2927,6 +4238,456 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_update_artifacts_removes_old_new_and_manifests_but_keeps_exe_and_env() {
+        let dir = make_test_dir("cleanup-artifacts");
+        let exe = dir.join("cloudrig-slint-gui.exe");
+        let old = append_path_suffix(&exe, ".old");
+        let new = append_path_suffix(&exe, ".new");
+        let sums = append_path_suffix(&exe, &format!(".{CHECKSUMS_ASSET_NAME}"));
+        let sig = append_path_suffix(&exe, &format!(".{CHECKSUMS_SIG_ASSET_NAME}"));
+        let env_file = dir.join(".env");
+
+        fs::write(&exe, b"active-exe").unwrap();
+        fs::write(&old, b"old-exe").unwrap();
+        fs::write(&new, b"partial-new-exe").unwrap();
+        fs::write(&sums, b"checksums").unwrap();
+        fs::write(&sig, b"signature").unwrap();
+        fs::write(&env_file, b"GCP_PROJECT=demo\n").unwrap();
+
+        cleanup_update_artifacts_for_exe(&exe);
+
+        assert!(exe.exists(), "active executable must be preserved");
+        assert!(env_file.exists(), "user .env must be preserved");
+        assert!(!old.exists(), ".old artifact should be removed");
+        assert!(!new.exists(), ".new artifact should be removed");
+        assert!(!sums.exists(), "SHA256SUMS.txt artifact should be removed");
+        assert!(
+            !sig.exists(),
+            "SHA256SUMS.txt.sig artifact should be removed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_file_with_retries_bounds_attempts_and_succeeds_after_unlock() {
+        let dir = make_test_dir("retry-remove");
+        let locked = dir.join("cloudrig-slint-gui.exe.old");
+        fs::write(&locked, b"old-exe").unwrap();
+
+        let mut calls = 0usize;
+        let removed = remove_file_with_retries(&locked, 5, Duration::ZERO, |p| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "simulated file lock",
+                ))
+            } else {
+                fs::remove_file(p)
+            }
+        });
+        assert!(removed, "should succeed once file lock releases");
+        assert_eq!(calls, 3, "should stop immediately once removal succeeds");
+        assert!(!locked.exists());
+
+        // Persistently locked file must stop after bounded attempts.
+        fs::write(&locked, b"still-locked").unwrap();
+        let mut bounded_calls = 0usize;
+        let still_locked = remove_file_with_retries(&locked, 4, Duration::ZERO, |_| {
+            bounded_calls += 1;
+            Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "persistent lock",
+            ))
+        });
+        assert!(!still_locked);
+        assert_eq!(bounded_calls, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_display_version_strips_v_prefix_and_rejects_empty() {
+        assert_eq!(APP_MUTEX_NAME, "CloudRigAppMutex");
+        assert!(INNO_UNINSTALL_SUBKEY.ends_with("{7B6F5C4A-8D2E-4C1B-9F3A-2E7D6C8B1A90}_is1"));
+        assert_eq!(
+            normalize_display_version("v0.8.1").as_deref(),
+            Some("0.8.1")
+        );
+        assert_eq!(
+            normalize_display_version("V1.2.3").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            normalize_display_version(" 0.9.0 ").as_deref(),
+            Some("0.9.0")
+        );
+        assert_eq!(normalize_display_version(""), None);
+        assert_eq!(normalize_display_version("v"), None);
+        assert_eq!(normalize_display_version("0.8.1\0"), None);
+    }
+
+    #[test]
+    fn install_location_matching_accepts_installed_dir_and_rejects_portable_dir() {
+        let installed_exe =
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\CloudRig\cloudrig-slint-gui.exe");
+        assert!(install_location_matches_exe(
+            r"C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            installed_exe
+        ));
+        assert!(install_location_matches_exe(
+            r"c:\users\alice\appdata\local\programs\cloudrig",
+            installed_exe
+        ));
+        assert!(install_location_matches_exe(
+            r"\\?\C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            installed_exe
+        ));
+
+        let portable_exe = Path::new(r"D:\Portable\CloudRig\cloudrig-slint-gui.exe");
+        assert!(!install_location_matches_exe(
+            r"C:\Users\Alice\AppData\Local\Programs\CloudRig\",
+            portable_exe
+        ));
+        assert!(!install_location_matches_exe("", installed_exe));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn app_mutex_acquire_release_and_reacquire_lifecycle() {
+        let guard = acquire_app_mutex();
+        assert!(win_mutex::is_held());
+        release_app_mutex();
+        assert!(!win_mutex::is_held());
+        reacquire_app_mutex();
+        assert!(win_mutex::is_held());
+        drop(guard);
+        assert!(!win_mutex::is_held());
+    }
+
+    #[test]
+    fn semver_parsing_handles_prerelease_and_build_metadata() {
+        // Basic major/minor/patch and v/V prefixes
+        assert!(is_newer("v0.5.0", "v0.5.1"));
+        assert!(is_newer("0.5.9", "V0.6.0"));
+        assert!(!is_newer("v1.2.3", "v1.2.3"));
+        assert!(!is_newer("v1.2.4", "v1.2.3"));
+
+        // Pre-release vs stable (SemVer 2.0.0 §11.3)
+        assert!(is_newer("v0.5.1-rc.1", "v0.5.1"));
+        assert!(!is_newer("v0.5.1", "v0.5.1-rc.1"));
+
+        // Build metadata is ignored and does not corrupt patch parsing (SemVer 2.0.0 §10)
+        assert!(is_newer("1.2.2", "1.2.3+build"));
+        assert!(!is_newer("1.2.3+build.1", "1.2.3+build.2"));
+        assert!(!is_newer("1.2.3+build", "1.2.3"));
+        assert!(is_newer("v0.5.1-rc.1+sha.abc", "v0.5.1+sha.def"));
+
+        // Full SemVer 2.0.0 §11.4 precedence chain
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                is_newer(pair[0], pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                !is_newer(pair[1], pair[0]),
+                "expected {} not < {}",
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_token_handles_case_insensitive_prefixes_and_quotes() {
+        assert_eq!(sanitize_token("  ghp_plain  \r\n"), "ghp_plain");
+        assert_eq!(sanitize_token("Bearer \"tok\""), "tok");
+        assert_eq!(sanitize_token("BEARER tok"), "tok");
+        assert_eq!(sanitize_token("bEaReR 'tok'"), "tok");
+        assert_eq!(sanitize_token("TOKEN \"tok\""), "tok");
+        assert_eq!(sanitize_token("token 'ghp_123'"), "ghp_123");
+        assert_eq!(sanitize_token("\"Bearer 'ghp_456'\""), "ghp_456");
+        assert_eq!(sanitize_token("Bearer   \"  ghp_789  \""), "ghp_789");
+        assert_eq!(sanitize_token("Bearer "), "");
+        assert_eq!(sanitize_token("bearer_not_a_prefix"), "bearer_not_a_prefix");
+        assert_eq!(sanitize_token("token_not_a_prefix"), "token_not_a_prefix");
+    }
+
+    fn parse_stdout_check_response(
+        stdout: &str,
+        stderr: &str,
+        cmd_success: bool,
+        current_version: &str,
+        active_token: &str,
+    ) -> UpdateInfo {
+        let (body, code) = match stdout.rsplit_once('\n') {
+            Some((prefix, last)) => (prefix, last.trim()),
+            None => ("", stdout.trim()),
+        };
+        parse_release_check_response(
+            current_version,
+            active_token,
+            code,
+            "",
+            body,
+            cmd_success,
+            stderr,
+            true,
+        )
+    }
+
+    #[test]
+    fn parse_release_check_response_handles_200_and_assets() {
+        let body = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8",
+            "body": "Release notes here",
+            "assets": [
+                {
+                    "name": "cloudrig-slint-gui-v0.9.8.exe",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101",
+                    "size": 5242880
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102",
+                    "size": 256
+                },
+                {
+                    "name": "SHA256SUMS.txt.sig",
+                    "url": "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103",
+                    "size": 128
+                }
+            ]
+        }"#;
+        let stdout = format!("{body}\n200");
+        let info = parse_stdout_check_response(&stdout, "", true, "v0.9.7", "");
+
+        assert!(info.error.is_none());
+        assert!(info.private_hint.is_none());
+        assert_eq!(info.latest_version, "v0.9.8");
+        assert!(info.update_available);
+        assert_eq!(
+            info.release_url,
+            "https://github.com/skyzea1/cloudrig-slint/releases/tag/v0.9.8"
+        );
+        assert_eq!(info.release_notes, "Release notes here");
+        assert_eq!(info.asset_name, "cloudrig-slint-gui-v0.9.8.exe");
+        assert_eq!(
+            info.asset_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/101"
+        );
+        assert_eq!(info.asset_size, 5_242_880);
+        assert_eq!(
+            info.checksums_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/102"
+        );
+        assert_eq!(
+            info.signature_api_url,
+            "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/103"
+        );
+
+        // Already up to date
+        let up_to_date = parse_stdout_check_response(&stdout, "", true, "v0.9.8", "");
+        assert!(!up_to_date.update_available);
+    }
+
+    #[test]
+    fn parse_release_check_response_rejects_untrusted_urls_and_bad_json() {
+        let untrusted = r#"{
+            "tag_name": "v0.9.8",
+            "html_url": "https://evil.example.com/releases/tag/v0.9.8",
+            "assets": [
+                {
+                    "name": "cloudrig-slint-gui-v0.9.8.exe",
+                    "url": "https://evil.example.com/assets/1",
+                    "size": 100
+                }
+            ]
+        }"#;
+        let info =
+            parse_stdout_check_response(&format!("{untrusted}\n200"), "", true, "v0.9.7", "");
+        assert_eq!(info.release_url, RELEASES_PAGE_URL);
+        assert!(info.asset_api_url.is_empty());
+        assert!(info
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("Rejected untrusted release asset URL"));
+
+        let bad_json = parse_stdout_check_response("{not-json\n200", "", true, "v0.9.7", "");
+        assert!(bad_json
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("Failed to parse release metadata"));
+    }
+
+    #[test]
+    fn parse_release_check_response_dispatches_http_status_codes() {
+        // 401 and 404 without token produce private_hint
+        let no_tok_401 = parse_stdout_check_response("\n401", "", true, "v0.9.7", "");
+        assert!(no_tok_401.private_hint.is_some());
+        assert!(no_tok_401.error.is_none());
+
+        let no_tok_404 = parse_stdout_check_response("\n404", "", true, "v0.9.7", "");
+        assert!(no_tok_404.private_hint.is_some());
+        assert!(no_tok_404.error.is_none());
+
+        // 401, 403, 404 with token produce actionable errors
+        let tok_401 = parse_stdout_check_response("\n401", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_401.private_hint.is_none());
+        assert!(tok_401
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 401"));
+
+        let tok_403 = parse_stdout_check_response("\n403", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_403
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 403"));
+
+        let tok_404 = parse_stdout_check_response("\n404", "", true, "v0.9.7", "ghp_testtoken");
+        assert!(tok_404
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("HTTP 404"));
+
+        // Network failure (000 / empty / failed command) redacts active token in stderr
+        let net_err = parse_stdout_check_response(
+            "000",
+            "curl: (6) Could not resolve host with secret_active_tok_123",
+            false,
+            "v0.9.7",
+            "secret_active_tok_123",
+        );
+        let net_err_msg = net_err
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("");
+        assert!(net_err_msg.contains("Could not resolve host"));
+        assert!(!net_err_msg.contains("secret_active_tok_123"));
+        assert!(net_err_msg.contains("[REDACTED]"));
+
+        let net_empty = parse_stdout_check_response("", "", false, "v0.9.7", "");
+        assert!(net_empty
+            .error
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("")
+            .contains("Could not reach GitHub API"));
+
+        // Unexpected HTTP status
+        let err_500 = parse_stdout_check_response("\n500", "", true, "v0.9.7", "");
+        assert_eq!(
+            err_500.error.as_ref().map(|e| e.message.as_str()),
+            Some("GitHub API returned HTTP 500")
+        );
+    }
+
+    #[test]
+    fn is_valid_pe_file_checks_size_and_mz_header() {
+        let dir = make_test_dir("pe_check");
+
+        // Valid PE: > 100_000 bytes starting with MZ
+        let valid_path = dir.join("valid.exe");
+        let mut valid_bytes = vec![0u8; (MIN_PE_FILE_BYTES as usize) + 1];
+        valid_bytes[0] = b'M';
+        valid_bytes[1] = b'Z';
+        fs::write(&valid_path, &valid_bytes).unwrap();
+        assert!(is_valid_pe_file(&valid_path));
+
+        // Exact boundary (100_000 bytes) is rejected
+        let boundary_path = dir.join("boundary.exe");
+        fs::write(&boundary_path, &valid_bytes[..MIN_PE_FILE_BYTES as usize]).unwrap();
+        assert!(!is_valid_pe_file(&boundary_path));
+
+        // Truncated file
+        let truncated_path = dir.join("truncated.exe");
+        fs::write(&truncated_path, b"MZ").unwrap();
+        assert!(!is_valid_pe_file(&truncated_path));
+
+        // Empty file
+        let empty_path = dir.join("empty.exe");
+        fs::write(&empty_path, b"").unwrap();
+        assert!(!is_valid_pe_file(&empty_path));
+
+        // Large non-PE file (wrong magic)
+        let non_pe_path = dir.join("not_pe.bin");
+        let mut non_pe = vec![0u8; (MIN_PE_FILE_BYTES as usize) + 16];
+        non_pe[..4].copy_from_slice(b"\x7fELF");
+        fs::write(&non_pe_path, &non_pe).unwrap();
+        assert!(!is_valid_pe_file(&non_pe_path));
+
+        // Missing file
+        assert!(!is_valid_pe_file(&dir.join("does_not_exist.exe")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_binary_with_rollback_handles_success_and_failures() {
+        let dir = make_test_dir("swap");
+        let exe_path = dir.join("cloudrig.exe");
+        let new_path = dir.join("cloudrig.exe.new");
+        let old_path = dir.join("cloudrig.exe.old");
+
+        // 1. Happy path replaces stale .old and activates new binary
+        fs::write(&exe_path, b"v1-binary").unwrap();
+        fs::write(&new_path, b"v2-binary").unwrap();
+        fs::write(&old_path, b"stale-old").unwrap();
+
+        swap_binary_with_rollback(&exe_path, &new_path, &old_path).expect("swap should succeed");
+        assert_eq!(fs::read(&exe_path).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&old_path).unwrap(), b"v1-binary");
+        assert!(!new_path.exists());
+
+        // 2. Rollback path when new_path is missing restores original binary
+        let err = swap_binary_with_rollback(&exe_path, &new_path, &old_path).unwrap_err();
+        assert!(
+            err.contains("Could not activate new exe (rolled back)"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(&exe_path).unwrap(), b"v2-binary");
+        assert!(!old_path.exists());
+
+        // 3. Staging failure when current exe_path is missing
+        let missing_exe = dir.join("missing.exe");
+        fs::write(&new_path, b"v3-binary").unwrap();
+        let stage_err = swap_binary_with_rollback(&missing_exe, &new_path, &old_path).unwrap_err();
+        assert!(
+            stage_err.contains("Could not stage current exe for replacement"),
+            "unexpected error: {stage_err}"
+        );
+        assert_eq!(fs::read(&new_path).unwrap(), b"v3-binary");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_gui_asset_version_accepts_only_strict_versioned_gui_exe() {
         assert_eq!(
             extract_gui_asset_version("cloudrig-slint-gui-v0.7.0.exe"),
@@ -3010,7 +4771,8 @@ mod tests {
         assert!(info.asset_name.is_empty());
         assert!(
             info.error
-                .as_deref()
+                .as_ref()
+                .map(|e| e.message.as_str())
                 .unwrap_or("")
                 .contains("no matching versioned GUI executable asset"),
             "unexpected error: {:?}",
@@ -3033,7 +4795,8 @@ mod tests {
         assert!(info.asset_api_url.is_empty());
         assert!(
             info.error
-                .as_deref()
+                .as_ref()
+                .map(|e| e.message.as_str())
                 .unwrap_or("")
                 .contains("invalid version tag"),
             "unexpected error: {:?}",
@@ -3145,6 +4908,7 @@ mod tests {
                 BackendEvent::UpdateApplied {
                     ok,
                     message,
+                    error_kind: _,
                     restart_exe,
                 } => {
                     assert!(
@@ -3213,5 +4977,65 @@ mod tests {
             "curl: (6) Could not resolve host: api.github.com — réseau indisponible"
         );
         assert_eq!(redact_curl_stderr("   \n\t ", "secret"), "");
+    }
+
+    #[test]
+    fn append_path_suffix_preserves_spaces_extensions_and_native_path() {
+        let base = Path::new("/Program Files/CloudRig/cloudrig-gui.exe");
+        assert_eq!(
+            append_path_suffix(base, ".old"),
+            PathBuf::from("/Program Files/CloudRig/cloudrig-gui.exe.old")
+        );
+        assert_eq!(
+            append_path_suffix(base, ".new"),
+            PathBuf::from("/Program Files/CloudRig/cloudrig-gui.exe.new")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let raw = OsString::from_vec(b"/tmp/cloudrig-\xff/app.exe".to_vec());
+            let suffixed = append_path_suffix(Path::new(&raw), ".old");
+            assert_eq!(
+                suffixed.as_os_str().as_bytes(),
+                b"/tmp/cloudrig-\xff/app.exe.old"
+            );
+        }
+    }
+
+    #[test]
+    fn build_resolve_asset_args_preserves_osstring_output_path() {
+        let asset_url = "https://api.github.com/repos/skyzea1/cloudrig-slint/releases/assets/99";
+        let spaced = Path::new("/Program Files/CloudRig/cloudrig-gui.exe.new");
+        let args = build_resolve_asset_args(asset_url, spaced, false);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == OsStr::new("-o") && w[1] == spaced.as_os_str()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw_path = PathBuf::from(OsString::from_vec(b"/tmp/dir-\xfe/app.new".to_vec()));
+            let raw_args = build_resolve_asset_args(asset_url, &raw_path, false);
+            assert!(raw_args
+                .windows(2)
+                .any(|w| w[0] == OsStr::new("-o") && w[1] == raw_path.as_os_str()));
+        }
+    }
+
+    #[test]
+    fn save_github_token_creates_missing_nested_parent_directories() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = make_test_dir("nested");
+        let env_path = dir.join("missing").join("nested").join(".env");
+        assert!(!env_path.parent().unwrap().exists());
+
+        let _guard = EnvGuard::set(&env_path);
+        save_github_token("ghp_nested_token_123").expect("save_github_token into missing dirs");
+
+        let content = fs::read_to_string(&env_path).expect("read nested .env");
+        assert_eq!(content, "GITHUB_TOKEN=ghp_nested_token_123\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
