@@ -1,4 +1,4 @@
-import { ScrollView, CheckBox } from "std-widgets.slint";
+import { ScrollView, CheckBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     AppState,
@@ -11,6 +11,7 @@ import {
     LogRow,
     ActiveVmRow,
     ResourceRow,
+    BootstrapStageRow,
 } from "types.slint";
 import { ActionButton, NavItem, SectionHeading, SegmentedOption, ProgressBar, AccessibleToast } from "components.slint";
 import { HomeTab } from "tabs/home_tab.slint";
@@ -33,6 +34,7 @@ export {
     LogRow,
     ActiveVmRow,
     ResourceRow,
+    BootstrapStageRow,
 }
 
 component UnsavedChangesModal inherits Rectangle {
@@ -1118,8 +1120,10 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: AppState.destroy-include-resources
-                                    ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
-                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+                                    ? (AppState.provider-index == 0
+                                        ? "This permanently deletes your \{AppState.provider-short} cloud VM AND related CloudRig resources (persistent games disk and daily stop schedule). Global snapshots are kept. This cannot be undone."
+                                        : "This permanently deletes your \{AppState.provider-short} cloud VM AND detached CloudRig EBS volumes and related resources. This cannot be undone.")
+                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below (global snapshots are always kept).";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-body;
                                 wrap: word-wrap;
@@ -1136,7 +1140,7 @@ export component AppWindow inherits Window {
                                     padding: 10px;
                                     confirm-destroy-checkbox := CheckBox {
                                         text: AppState.provider-index == 0
-                                            ? "Include disks and related resources (games disk, snapshots, daily schedule)"
+                                            ? "Include disks and related resources (games disk, daily schedule; keeps snapshots)"
                                             : "Include detached CloudRig EBS volumes and related resources";
                                         checked <=> AppState.destroy-include-resources;
                                     }
@@ -1163,6 +1167,367 @@ export component AppWindow inherits Window {
                                         AppLogic.confirm-destroy-box(AppState.destroy-include-resources);
                                         AppState.destroy-include-resources = false;
                                         nav-home.focus-nav();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Storage Resize Modal Overlay (focus-trapped & Escape-closeable)
+    if AppState.storage-modal-open && AppState.storage-modal-mode == "resize" : storage-resize-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        init => {
+            storage-size-input.focus();
+        }
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                AppLogic.cancel-storage-modal();
+                root.restore-focus-after-unsaved-modal();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    if (storage-resize-cancel.has-focus) {
+                        storage-size-input.focus();
+                    } else if (storage-resize-confirm.has-focus) {
+                        storage-resize-cancel.focus-button();
+                    } else if (storage-resize-confirm.enabled) {
+                        storage-resize-confirm.focus-button();
+                    } else {
+                        storage-resize-cancel.focus-button();
+                    }
+                    return accept;
+                }
+                if (event.text == Key.Tab) {
+                    if (storage-size-input.has-focus) {
+                        storage-resize-cancel.focus-button();
+                    } else if (storage-resize-cancel.has-focus) {
+                        if (storage-resize-confirm.enabled) {
+                            storage-resize-confirm.focus-button();
+                        } else {
+                            storage-size-input.focus();
+                        }
+                    } else {
+                        storage-size-input.focus();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000aa;
+
+            TouchArea { } // swallow background clicks
+
+            VerticalLayout {
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: min(490px, root.width - 32px);
+                        vertical-stretch: 0;
+                        background: Theme.bg-card;
+                        border-color: Theme.accent-sky;
+                        border-width: 1px;
+                        border-radius: Theme.radius-lg;
+
+                        accessible-role: groupbox;
+                        accessible-label: "Resize Cloud Storage";
+
+                        VerticalLayout {
+                            padding: Theme.space-xl;
+                            spacing: Theme.space-md;
+                            alignment: start;
+
+                            SectionHeading {
+                                text: AppState.provider-index == 0 ? "Resize GCP Persistent Disk" : "Resize AWS EBS Volume";
+                                level: 2;
+                            }
+
+                            Rectangle {
+                                background: Theme.bg-input;
+                                border-color: Theme.border-subtle;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: "TARGET STORAGE";
+                                        color: Theme.accent-sky;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+
+                                    Text {
+                                        text: AppState.storage-modal-name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-sm;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if AppState.storage-modal-detail != "" : Text {
+                                        text: AppState.storage-modal-location != ""
+                                            ? "\{AppState.storage-modal-location}  ·  \{AppState.storage-modal-detail}"
+                                            : AppState.storage-modal-detail;
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "Current size: \{AppState.storage-modal-current-size-gb} GB. Enter a larger size in GB (cloud disks can only grow, never shrink).";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+                                alignment: start;
+
+                                Text {
+                                    text: "New Size (GB):";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                storage-size-input := LineEdit {
+                                    width: 140px;
+                                    height: 34px;
+                                    placeholder-text: "e.g. 200";
+                                    accessible-label: "New disk size in GB";
+                                    text <=> AppState.storage-modal-new-size-gb;
+                                    edited(val) => { AppLogic.validate-storage-resize(val); }
+                                    accepted => {
+                                        if (AppState.storage-modal-error == "" && !AppState.busy && AppState.backend-ok) {
+                                            AppLogic.confirm-storage-modal();
+                                            root.restore-focus-after-unsaved-modal();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if AppState.storage-modal-error != "" : Text {
+                                text: AppState.storage-modal-error;
+                                color: Theme.accent-red;
+                                font-size: Theme.font-xs;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            Text {
+                                text: "After resizing, the guest OS filesystem expands automatically on next boot (or you can extend it immediately inside Windows Disk Management).";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+                                alignment: end;
+
+                                storage-resize-cancel := ActionButton {
+                                    text: "Cancel";
+                                    clicked => {
+                                        AppLogic.cancel-storage-modal();
+                                        root.restore-focus-after-unsaved-modal();
+                                    }
+                                }
+                                storage-resize-confirm := ActionButton {
+                                    text: "Resize Disk";
+                                    variant: "primary";
+                                    enabled: !AppState.busy && AppState.backend-ok && AppState.storage-modal-error == "";
+                                    clicked => {
+                                        AppLogic.confirm-storage-modal();
+                                        root.restore-focus-after-unsaved-modal();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Storage Delete & Restore Confirmation Modal Overlay (focus-trapped & Escape-closeable)
+    if AppState.storage-modal-open && AppState.storage-modal-mode != "resize" : storage-confirm-scope := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        init => {
+            storage-confirm-cancel.focus-button();
+        }
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                AppLogic.cancel-storage-modal();
+                root.restore-focus-after-unsaved-modal();
+                return accept;
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Backtab || event.text == Key.Tab) {
+                    if (storage-confirm-cancel.has-focus && storage-confirm-submit.enabled) {
+                        storage-confirm-submit.focus-button();
+                    } else {
+                        storage-confirm-cancel.focus-button();
+                    }
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000aa;
+
+            TouchArea { } // swallow background clicks
+
+            VerticalLayout {
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: min(490px, root.width - 32px);
+                        vertical-stretch: 0;
+                        background: Theme.bg-card;
+                        border-color: AppState.storage-modal-mode == "restore-snapshot" ? Theme.accent-sky : Theme.accent-red;
+                        border-width: 1px;
+                        border-radius: Theme.radius-lg;
+
+                        accessible-role: groupbox;
+                        accessible-label: AppState.storage-modal-mode == "restore-snapshot"
+                            ? "Restore Games Disk from Snapshot"
+                            : "Confirm Storage Deletion";
+
+                        VerticalLayout {
+                            padding: Theme.space-xl;
+                            spacing: Theme.space-md;
+                            alignment: start;
+
+                            SectionHeading {
+                                text: AppState.storage-modal-mode == "restore-snapshot"
+                                    ? "Restore Games Disk from Snapshot"
+                                    : (AppState.storage-modal-mode == "delete-snapshot"
+                                        ? "Confirm Delete Snapshot"
+                                        : (AppState.provider-index == 0 ? "Confirm Delete GCP Disk" : "Confirm Delete AWS EBS Volume"));
+                                level: 2;
+                            }
+
+                            Rectangle {
+                                background: Theme.bg-input;
+                                border-color: AppState.storage-modal-mode == "restore-snapshot" ? Theme.border-subtle : Theme.accent-red;
+                                border-width: 1px;
+                                border-radius: Theme.radius-sm;
+                                vertical-stretch: 0;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: AppState.storage-modal-mode == "restore-snapshot" ? "SOURCE SNAPSHOT" : "RESOURCE TO DELETE";
+                                        color: AppState.storage-modal-mode == "restore-snapshot" ? Theme.accent-sky : Theme.accent-red;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+
+                                    Text {
+                                        text: AppState.storage-modal-name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-sm;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if AppState.storage-modal-detail != "" : Text {
+                                        text: AppState.storage-modal-location != ""
+                                            ? "\{AppState.storage-modal-location}  ·  \{AppState.storage-modal-detail}"
+                                            : AppState.storage-modal-detail;
+                                        color: Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            if AppState.storage-modal-mode == "delete-disk" : Text {
+                                text: "This permanently deletes this unattached \{AppState.provider-short} disk/volume and all data stored on it. This cannot be undone.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            if AppState.storage-modal-mode == "delete-snapshot" : Text {
+                                text: "This permanently deletes this \{AppState.provider-short} snapshot. This cannot be undone.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            if AppState.storage-modal-mode == "restore-snapshot" : Text {
+                                text: "Restores a persistent GCP games disk from this snapshot for the active target VM (\{AppState.active-target-name != "" ? AppState.active-target-name : AppState.gcp-instance-name}) in \{AppState.active-target-location != "" ? AppState.active-target-location : "the configured zone"}.";
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-body;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+                                alignment: end;
+
+                                storage-confirm-cancel := ActionButton {
+                                    text: "Cancel";
+                                    clicked => {
+                                        AppLogic.cancel-storage-modal();
+                                        root.restore-focus-after-unsaved-modal();
+                                    }
+                                }
+                                storage-confirm-submit := ActionButton {
+                                    text: AppState.storage-modal-mode == "restore-snapshot"
+                                        ? "Restore Games Disk"
+                                        : "Yes, Delete Permanently";
+                                    variant: AppState.storage-modal-mode == "restore-snapshot" ? "primary" : "danger";
+                                    enabled: !AppState.busy && AppState.backend-ok;
+                                    clicked => {
+                                        AppLogic.confirm-storage-modal();
+                                        root.restore-focus-after-unsaved-modal();
                                     }
                                 }
                             }
