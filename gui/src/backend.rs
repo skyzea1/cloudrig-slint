@@ -1107,7 +1107,9 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
 
     if is_gcp_stockout || is_aws_stockout || is_generic_stockout {
         let exhausted_zones = extract_exhausted_zones(raw);
-        let hint = if !exhausted_zones.is_empty() {
+        let hint = if lower.contains("existing games disk") {
+            raw.trim().to_string()
+        } else if !exhausted_zones.is_empty() {
             format!(
                 "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
                 exhausted_zones.join(", ")
@@ -1502,6 +1504,11 @@ fn run_action_command_blocking(
                         let clean = clean_log_message(&ev.text);
                         if ev.t == "error" {
                             last_error_text = clean.clone();
+                        } else if ev.t == "warn" {
+                            let _ = stderr_tx.send(BackendEvent::WarnEvent {
+                                action_id,
+                                message: clean.clone(),
+                            });
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -2906,6 +2913,23 @@ for ($i = 0; $i -lt 2048; $i++) {
     }
 
     #[test]
+    fn classifies_gcp_existing_games_disk_stockout_guard_and_preserves_recovery_details() {
+        let raw = r#"Spot capacity exhausted across asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk "cloudrig-box-games" in asia-southeast1-c. Recovery options: (1) retry with --on-demand in asia-southeast1-c, (2) migrate via snapshot (see docs/VM_TRANSITIONS_AND_STORAGE.md), or (3) rerun with --allow-new-games-disk to create a new empty games disk in another zone"#;
+        let (hint, recovery) = classify_error_hint(raw);
+        let hint_str = hint.expect("expected actionable hint for disk-zone stockout guard");
+        assert!(hint_str.contains("cloudrig-box-games"));
+        assert!(hint_str.contains("asia-southeast1-c"));
+        assert!(hint_str.contains("--on-demand"));
+        assert!(hint_str.contains("--allow-new-games-disk"));
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec!["asia-southeast1-c".to_string()],
+            })
+        );
+    }
+
+    #[test]
     fn classifies_aws_insufficient_instance_capacity() {
         let raw = "Spot capacity exhausted across ap-southeast-1a and ap-southeast-1b for g4dn.xlarge (InsufficientInstanceCapacity): capacity unavailable";
         let (hint, recovery) = classify_error_hint(raw);
@@ -3327,6 +3351,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
         let mut saw_warn_ndjson = false;
+        let mut saw_warn_event = false;
         let mut finished = None;
 
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -3340,6 +3365,11 @@ for ($i = 0; $i -lt 2048; $i++) {
                             saw_ok_ndjson = true;
                         } else if line == "[WARN] almost done" {
                             saw_warn_ndjson = true;
+                        }
+                    }
+                    BackendEvent::WarnEvent { action_id, message } => {
+                        if action_id == 101 && message == "almost done" {
+                            saw_warn_event = true;
                         }
                     }
                     BackendEvent::ActionFinished {
@@ -3363,6 +3393,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         assert_eq!(stdout_count, 6000);
         assert!(saw_ok_ndjson, "expected formatted NDJSON [OK] log line");
         assert!(saw_warn_ndjson, "expected formatted NDJSON [WARN] log line");
+        assert!(saw_warn_event, "expected WarnEvent for NDJSON warn line");
         let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted");
         assert!(ok, "action should succeed: {message}");
         assert_eq!(message, "Large output test completed.");

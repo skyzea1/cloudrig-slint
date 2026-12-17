@@ -69,11 +69,11 @@ Filename: "{app}\cloudrig-slint-gui.exe"; WorkingDir: "{app}"; Description: "{cm
 
 [Code]
 const
-  GENERIC_WRITE = $40000000;
-  OPEN_EXISTING = 3;
-  FILE_ATTRIBUTE_NORMAL = $80;
-  INVALID_HANDLE_VALUE = $FFFFFFFF;
-  ERROR_SHARING_VIOLATION = 32;
+  WIN_GENERIC_WRITE = $40000000;
+  WIN_OPEN_EXISTING = 3;
+  WIN_FILE_ATTRIBUTE_NORMAL = $80;
+  WIN_INVALID_HANDLE_VALUE = $FFFFFFFF;
+  WIN_ERROR_SHARING_VIOLATION = 32;
 
 function WinCreateFile(
   lpFileName: string;
@@ -102,15 +102,15 @@ begin
         begin
           FileHandle := WinCreateFile(
             BinDir + FindRec.Name,
-            GENERIC_WRITE,
+            WIN_GENERIC_WRITE,
             0,
             0,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            WIN_OPEN_EXISTING,
+            WIN_FILE_ATTRIBUTE_NORMAL,
             0);
-          if FileHandle <> INVALID_HANDLE_VALUE then
+          if FileHandle <> WIN_INVALID_HANDLE_VALUE then
             WinCloseHandle(FileHandle)
-          else if DLLGetLastError = ERROR_SHARING_VIOLATION then
+          else if DLLGetLastError = WIN_ERROR_SHARING_VIOLATION then
           begin
             Result := True;
             Exit;

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skyzea1/cloudrig-slint/internal/config"
@@ -199,38 +200,67 @@ func mapCronDOWToAWS(d int) int {
 // Amazon EventBridge Scheduler with permission to stop only the specified
 // CloudRig-managed EC2 instance.
 func EnsureSchedulerRole(ctx context.Context, region, instanceName, instanceID string) (string, bool, error) {
-	identRaw, err := runAWSFunc(ctx, region, "sts", "get-caller-identity")
-	if err != nil {
-		return "", false, fmt.Errorf("resolve AWS account ID: %w", err)
-	}
-	var ident struct {
-		Account string `json:"Account"`
-	}
-	if err := json.Unmarshal(identRaw, &ident); err != nil || strings.TrimSpace(ident.Account) == "" {
-		return "", false, fmt.Errorf("parse AWS account ID from sts get-caller-identity")
-	}
+	roleCtx, roleCancel := context.WithCancel(ctx)
+	defer roleCancel()
 
-	var roleARN string
-	createdRole := false
-	roleRaw, err := runAWSFunc(ctx, region, "iam", "get-role", "--role-name", schedulerRoleName)
-	if err == nil {
-		var resp struct {
-			Role struct {
-				Arn string `json:"Arn"`
-			} `json:"Role"`
+	var (
+		wg          sync.WaitGroup
+		accountID   string
+		identErr    error
+		roleARN     string
+		createdRole bool
+		roleErr     error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		identRaw, err := runAWSFunc(roleCtx, region, "sts", "get-caller-identity")
+		if err != nil {
+			identErr = fmt.Errorf("resolve AWS account ID: %w", err)
+			roleCancel()
+			return
 		}
-		if json.Unmarshal(roleRaw, &resp) == nil {
-			roleARN = strings.TrimSpace(resp.Role.Arn)
+		var ident struct {
+			Account string `json:"Account"`
 		}
-	} else {
+		if err := json.Unmarshal(identRaw, &ident); err != nil || strings.TrimSpace(ident.Account) == "" {
+			identErr = fmt.Errorf("parse AWS account ID from sts get-caller-identity")
+			roleCancel()
+			return
+		}
+		accountID = strings.TrimSpace(ident.Account)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		roleRaw, err := runAWSFunc(roleCtx, region, "iam", "get-role", "--role-name", schedulerRoleName)
+		if err == nil {
+			var resp struct {
+				Role struct {
+					Arn string `json:"Arn"`
+				} `json:"Role"`
+			}
+			if json.Unmarshal(roleRaw, &resp) == nil {
+				roleARN = strings.TrimSpace(resp.Role.Arn)
+			}
+			return
+		}
+		if roleCtx.Err() != nil {
+			roleErr = roleCtx.Err()
+			return
+		}
 		trustDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"scheduler.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
-		createRaw, cErr := runAWSFunc(ctx, region, "iam", "create-role",
+		createRaw, cErr := runAWSFunc(roleCtx, region, "iam", "create-role",
 			"--role-name", schedulerRoleName,
 			"--assume-role-policy-document", trustDoc,
 			"--description", "CloudRig EventBridge Scheduler role for daily EC2 auto-stop",
 		)
 		if cErr != nil {
-			return "", false, fmt.Errorf("create IAM role %s: %w", schedulerRoleName, cErr)
+			roleErr = fmt.Errorf("create IAM role %s: %w", schedulerRoleName, cErr)
+			roleCancel()
+			return
 		}
 		var resp struct {
 			Role struct {
@@ -238,13 +268,22 @@ func EnsureSchedulerRole(ctx context.Context, region, instanceName, instanceID s
 			} `json:"Role"`
 		}
 		if err := json.Unmarshal(createRaw, &resp); err != nil || strings.TrimSpace(resp.Role.Arn) == "" {
-			return "", false, fmt.Errorf("parse ARN for created IAM role %s", schedulerRoleName)
+			roleErr = fmt.Errorf("parse ARN for created IAM role %s", schedulerRoleName)
+			roleCancel()
+			return
 		}
 		roleARN = strings.TrimSpace(resp.Role.Arn)
 		createdRole = true
+	}()
+
+	wg.Wait()
+	roleCancel()
+
+	if err := firstError(ctx, identErr, roleErr); err != nil {
+		return "", createdRole, err
 	}
 
-	instanceARN := fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", region, ident.Account, instanceID)
+	instanceARN := fmt.Sprintf("arn:aws:ec2:%s:%s:instance/%s", region, accountID, instanceID)
 	policyDoc, err := json.Marshal(map[string]any{
 		"Version": "2012-10-17",
 		"Statement": []map[string]any{
@@ -313,8 +352,44 @@ func ensureDailyStopScheduleNamed(ctx context.Context, env *config.Env, schedNam
 
 	region := env.Get("AWS_REGION")
 
-	roleARN, createdRole, err := EnsureSchedulerRole(ctx, region, policySuffix, instanceID)
-	if err != nil {
+	schedCtx, schedCancel := context.WithCancel(ctx)
+	defer schedCancel()
+
+	var (
+		wg          sync.WaitGroup
+		roleARN     string
+		createdRole bool
+		roleErr     error
+		action      = "create-schedule"
+		getSchedErr error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var err error
+		roleARN, createdRole, err = EnsureSchedulerRole(schedCtx, region, policySuffix, instanceID)
+		if err != nil {
+			roleErr = err
+			schedCancel()
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, getErr := runAWSFunc(schedCtx, region, "scheduler", "get-schedule", "--name", schedName); getErr == nil {
+			action = "update-schedule"
+		} else if !isScheduleNotFound(getErr) {
+			getSchedErr = fmt.Errorf("check existing EventBridge schedule %s: %w", schedName, getErr)
+			schedCancel()
+		}
+	}()
+
+	wg.Wait()
+	schedCancel()
+
+	if err := firstError(ctx, roleErr, getSchedErr); err != nil {
 		return err
 	}
 
@@ -331,13 +406,6 @@ func ensureDailyStopScheduleNamed(ctx context.Context, env *config.Env, schedNam
 	})
 	if err != nil {
 		return err
-	}
-
-	action := "create-schedule"
-	if _, getErr := runAWSFunc(ctx, region, "scheduler", "get-schedule", "--name", schedName); getErr == nil {
-		action = "update-schedule"
-	} else if !isScheduleNotFound(getErr) {
-		return fmt.Errorf("check existing EventBridge schedule %s: %w", schedName, getErr)
 	}
 
 	args := []string{

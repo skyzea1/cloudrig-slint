@@ -83,10 +83,10 @@ func (d cliDeps) withDefaults() cliDeps {
 		}
 	}
 	if d.GetAWSStatus == nil {
-		d.GetAWSStatus = aws.GetStatus
+		d.GetAWSStatus = aws.GetStatusWithoutPricing
 	}
 	if d.GetAWSStatusByID == nil {
-		d.GetAWSStatusByID = aws.GetStatusByID
+		d.GetAWSStatusByID = aws.GetStatusByIDWithoutPricing
 	}
 	if d.GetAWSConsoleOutput == nil {
 		d.GetAWSConsoleOutput = aws.GetConsoleOutput
