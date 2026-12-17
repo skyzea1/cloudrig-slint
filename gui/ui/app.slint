@@ -255,7 +255,8 @@ export component AppWindow inherits Window {
                     }
                     nav-setup := NavItem {
                         label: "Setup";
-                        badge: AppState.setup-incomplete ? "!" : "";
+                        badge: AppState.setup-remaining-count > 0 ? "\{AppState.setup-remaining-count}" : "";
+                        badge-warn: AppState.setup-remaining-count > 0;
                         active: AppState.active-tab == 1;
                         clicked => { AppLogic.request-tab-switch(1); }
                     }
@@ -324,12 +325,13 @@ export component AppWindow inherits Window {
                                 y: 4px;
                                 border-radius: 3px;
                                 background: !AppState.backend-ok ? Theme.accent-red
-                                    : AppState.setup-incomplete ? Theme.accent-amber
+                                    : (!AppState.cloud-auth-ready || AppState.setup-incomplete) ? Theme.accent-amber
                                     : Theme.accent-green;
                             }
                             Text {
                                 text: !AppState.backend-ok ? "Offline"
-                                    : AppState.setup-incomplete ? "Setup needed"
+                                    : !AppState.cloud-auth-ready ? "Cloud auth needed"
+                                    : AppState.setup-incomplete ? "Setup: \{3 - AppState.setup-remaining-count}/3 ready"
                                     : "Connected";
                                 color: Theme.text-muted;
                                 font-size: Theme.font-xs;

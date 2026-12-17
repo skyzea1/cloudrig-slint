@@ -3342,6 +3342,7 @@ impl AppController {
                 }
                 self.snapshots = disc.snapshots.clone();
                 self.gcp_disc = Some(disc);
+                self.update_setup_incomplete(ui);
                 self.discovery_synced = true;
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_multi_vm_and_inventory(ui);
@@ -6716,7 +6717,7 @@ impl AppController {
         }
 
         let raw_state = if self.status.state.is_empty() {
-            if state.get_setup_incomplete() {
+            if !state.get_cloud_auth_ready() {
                 "SETUP NEEDED"
             } else {
                 "NOT CREATED"
@@ -8358,6 +8359,7 @@ impl AppController {
         state.set_dep_rows(ModelRc::new(VecModel::from(rows)));
         state.set_deps_all_ready(all_ready);
         state.set_deps_status_text(status_text.into());
+        self.update_setup_incomplete(ui);
     }
 
     fn format_release_notes(raw: &str) -> String {
@@ -8490,36 +8492,63 @@ impl AppController {
     }
 
     fn is_setup_incomplete(&self) -> bool {
-        let missing_tailscale_key = self
+        let (deps_all_ready, _) = compute_deps_readiness(&self.deps);
+        let (cloud_auth_ready, _) = self.resolve_cloud_auth();
+        let tailscale_key_ready = self
             .config
             .get("TAILSCALE_AUTH_KEY")
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        let missing_cloud_creds = match self.provider {
-            Provider::Gcp => {
-                self.config
-                    .get("GCP_PROJECT")
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true)
-                    || self
-                        .config
-                        .get("GCP_CREDENTIALS_FILE")
-                        .map(|s| s.trim().is_empty())
-                        .unwrap_or(true)
-            }
-            Provider::Aws => !self.has_aws_credentials(),
-        };
-        missing_cloud_creds || missing_tailscale_key
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        !deps_all_ready || !cloud_auth_ready || !tailscale_key_ready
     }
 
     fn update_setup_incomplete(&self, ui: &AppWindow) {
-        ui.global::<AppState>()
-            .set_setup_incomplete(self.is_setup_incomplete());
+        let (deps_all_ready, _) = compute_deps_readiness(&self.deps);
+        let (cloud_auth_ready, cloud_auth_source) = self.resolve_cloud_auth();
+        let tailscale_key_ready = self
+            .config
+            .get("TAILSCALE_AUTH_KEY")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let missing_summary = build_setup_missing_summary(
+            self.provider,
+            deps_all_ready,
+            cloud_auth_ready,
+            tailscale_key_ready,
+        );
+
+        let state = ui.global::<AppState>();
+        state.set_deps_all_ready(deps_all_ready);
+        state.set_cloud_auth_ready(cloud_auth_ready);
+        state.set_cloud_auth_source(cloud_auth_source.into());
+        state.set_tailscale_key_ready(tailscale_key_ready);
+        state.set_setup_missing_summary(missing_summary.into());
     }
 
-    fn has_aws_credentials(&self) -> bool {
+    fn resolve_cloud_auth(&self) -> (bool, &'static str) {
+        match self.provider {
+            Provider::Gcp => {
+                let env_google_creds = std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok();
+                resolve_gcp_cloud_auth(
+                    &self.config,
+                    env_google_creds.as_deref(),
+                    self.status.exists,
+                    self.gcp_disc.as_ref(),
+                    &self.deps,
+                    detect_gcloud_on_path(),
+                )
+            }
+            Provider::Aws => self.resolve_aws_auth(),
+        }
+    }
+
+    fn resolve_aws_auth(&self) -> (bool, &'static str) {
+        let (detected, source) = detect_aws_credentials_source(&self.config);
+        if detected {
+            return (true, source);
+        }
         if self.status.exists {
-            return true;
+            return (true, "AWS CLI");
         }
         if let Some(disc) = &self.aws_disc {
             let has_auth_warn = disc.warnings.iter().any(|w| {
@@ -8531,10 +8560,10 @@ impl AppController {
                     || low.contains("access key")
             });
             if !has_auth_warn && (!disc.instances.is_empty() || !disc.disks.is_empty()) {
-                return true;
+                return (true, "AWS CLI");
             }
         }
-        detect_aws_credentials(&self.config)
+        (false, "")
     }
 
     fn utc_hms() -> String {
@@ -9277,6 +9306,20 @@ fn config_section_matches_profile(header: &str, profile: &str) -> bool {
     false
 }
 
+pub(crate) fn detect_gcloud_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for bin in ["gcloud", "gcloud.cmd", "gcloud.exe"] {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn ini_profile_has_aws_credentials(content: &str, profile: &str, is_config: bool) -> bool {
     let mut in_active_section = false;
     let mut has_access_key = false;
@@ -9322,7 +9365,115 @@ fn ini_profile_has_aws_credentials(content: &str, profile: &str, is_config: bool
         || (is_config && (has_sso_start_url || has_sso_session || has_role_arn))
 }
 
-pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool {
+pub(crate) fn resolve_gcp_cloud_auth(
+    config: &BTreeMap<String, String>,
+    env_google_creds: Option<&str>,
+    status_exists: bool,
+    gcp_disc: Option<&GcpDiscovery>,
+    deps: &[DepStatus],
+    gcloud_on_path: bool,
+) -> (bool, &'static str) {
+    let has_project = config
+        .get("GCP_PROJECT")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_project {
+        return (false, "");
+    }
+
+    if config
+        .get("GCP_CREDENTIALS_FILE")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return (true, "Service Account JSON");
+    }
+
+    if env_google_creds
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return (true, "Env Credentials");
+    }
+
+    if status_exists {
+        return (true, "gcloud CLI");
+    }
+
+    if let Some(disc) = gcp_disc {
+        let has_auth_warn = disc.warnings.iter().any(|w| {
+            let low = w.to_ascii_lowercase();
+            low.contains("credential")
+                || low.contains("auth")
+                || low.contains("token")
+                || low.contains("gcloud")
+                || low.contains("permission")
+                || low.contains("unauthenticated")
+                || low.contains("401")
+        });
+        if has_auth_warn {
+            return (false, "");
+        }
+        if !disc.zones.is_empty()
+            || !disc.presets.is_empty()
+            || !disc.instances.is_empty()
+            || !disc.disks.is_empty()
+            || !disc.snapshots.is_empty()
+        {
+            return (true, "gcloud CLI");
+        }
+    }
+
+    if let Some(gcloud_dep) = deps.iter().find(|d| d.name.eq_ignore_ascii_case("gcloud")) {
+        if gcloud_dep.installed && !gcloud_dep.broken {
+            return (true, "gcloud CLI");
+        }
+        return (false, "");
+    }
+
+    if gcloud_on_path {
+        return (true, "gcloud CLI");
+    }
+
+    (false, "")
+}
+
+pub(crate) fn build_setup_missing_summary(
+    provider: Provider,
+    deps_all_ready: bool,
+    cloud_auth_ready: bool,
+    tailscale_key_ready: bool,
+) -> String {
+    let mut missing: Vec<String> = Vec::new();
+    if !deps_all_ready {
+        missing.push("install required local tools (Moonlight & Tailscale)".to_string());
+    }
+    if !cloud_auth_ready {
+        missing.push(format!(
+            "connect {} cloud credentials",
+            provider.short_label()
+        ));
+    }
+    if !tailscale_key_ready {
+        missing.push("add a Tailscale Auth Key".to_string());
+    }
+    match missing.len() {
+        0 => String::new(),
+        1 => format!("Finish setup to get started: {}.", missing[0]),
+        2 => format!(
+            "Finish setup to get started: {} and {}.",
+            missing[0], missing[1]
+        ),
+        _ => format!(
+            "Finish setup to get started: {}, {}, and {}.",
+            missing[0], missing[1], missing[2]
+        ),
+    }
+}
+
+pub(crate) fn detect_aws_credentials_source(
+    config: &BTreeMap<String, String>,
+) -> (bool, &'static str) {
     let env_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
     let env_secret = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
     let shared_creds_env = std::env::var("AWS_SHARED_CREDENTIALS_FILE").ok();
@@ -9342,7 +9493,7 @@ pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool 
         aws_profile_env.as_deref(),
         aws_default_profile_env.as_deref(),
     );
-    has_aws_credentials_in(
+    resolve_aws_credentials_in(
         config,
         env_key.as_deref(),
         env_secret.as_deref(),
@@ -9352,6 +9503,7 @@ pub(crate) fn detect_aws_credentials(config: &BTreeMap<String, String>) -> bool 
     )
 }
 
+#[cfg(test)]
 pub(crate) fn has_aws_credentials_in(
     config: &BTreeMap<String, String>,
     env_key: Option<&str>,
@@ -9360,6 +9512,25 @@ pub(crate) fn has_aws_credentials_in(
     config_path: Option<&std::path::Path>,
     profile: &str,
 ) -> bool {
+    resolve_aws_credentials_in(
+        config,
+        env_key,
+        env_secret,
+        credentials_path,
+        config_path,
+        profile,
+    )
+    .0
+}
+
+pub(crate) fn resolve_aws_credentials_in(
+    config: &BTreeMap<String, String>,
+    env_key: Option<&str>,
+    env_secret: Option<&str>,
+    credentials_path: Option<&std::path::Path>,
+    config_path: Option<&std::path::Path>,
+    profile: &str,
+) -> (bool, &'static str) {
     let cfg_key = config
         .get("AWS_ACCESS_KEY_ID")
         .map(|s| s.trim())
@@ -9369,12 +9540,12 @@ pub(crate) fn has_aws_credentials_in(
         .map(|s| s.trim())
         .unwrap_or("");
     if !cfg_key.is_empty() && !cfg_secret.is_empty() {
-        return true;
+        return (true, "Access Keys");
     }
     if env_key.map(|s| !s.trim().is_empty()).unwrap_or(false)
         && env_secret.map(|s| !s.trim().is_empty()).unwrap_or(false)
     {
-        return true;
+        return (true, "Env Keys");
     }
     let active_profile = {
         let trimmed = profile.trim();
@@ -9387,18 +9558,18 @@ pub(crate) fn has_aws_credentials_in(
     if let Some(path) = credentials_path {
         if let Ok(content) = std::fs::read_to_string(path) {
             if ini_profile_has_aws_credentials(&content, active_profile, false) {
-                return true;
+                return (true, "AWS CLI");
             }
         }
     }
     if let Some(path) = config_path {
         if let Ok(content) = std::fs::read_to_string(path) {
             if ini_profile_has_aws_credentials(&content, active_profile, true) {
-                return true;
+                return (true, "AWS CLI");
             }
         }
     }
-    false
+    (false, "")
 }
 
 /// Parses an RFC 3339 timestamp (e.g. `2026-12-12T18:15:30Z`,
@@ -10911,12 +11082,31 @@ exit /b 0\r\n",
 
     #[test]
     fn aws_setup_incomplete_refreshes_on_sync_status_and_discover_error() {
-        run_on_ui_thread(|| {
+        let ready_deps = || {
+            vec![
+                DepStatus {
+                    name: "Moonlight".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "Tailscale".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+            ]
+        };
+        run_on_ui_thread(move || {
             // 1. refresh_all immediately refreshes setup_incomplete.
             let (ui, mut ctrl) = setup_ui_and_controller();
             ctrl.provider = Provider::Aws;
             ctrl.backend_ok = false; // avoid spawning background processes during unit test
-            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.deps = ready_deps();
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-sync".into());
+            ui.global::<AppState>().set_cloud_auth_ready(false);
             ctrl.config
                 .insert("AWS_ACCESS_KEY_ID".into(), "AKIA_SYNC".into());
             ctrl.config
@@ -10931,7 +11121,10 @@ exit /b 0\r\n",
             let (ui, mut ctrl) = setup_ui_and_controller();
             ctrl.provider = Provider::Aws;
             ctrl.provider_generation = 1;
-            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.deps = ready_deps();
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-status".into());
+            ui.global::<AppState>().set_cloud_auth_ready(false);
             ctrl.tx
                 .send(BackendEvent::StatusLoaded {
                     provider: Provider::Aws,
@@ -10953,7 +11146,10 @@ exit /b 0\r\n",
             let (ui, mut ctrl) = setup_ui_and_controller();
             ctrl.provider = Provider::Aws;
             ctrl.provider_generation = 2;
-            ui.global::<AppState>().set_setup_incomplete(true);
+            ctrl.deps = ready_deps();
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-err".into());
+            ui.global::<AppState>().set_cloud_auth_ready(false);
             ctrl.config
                 .insert("AWS_ACCESS_KEY_ID".into(), "AKIA_ERR".into());
             ctrl.config
@@ -14389,6 +14585,183 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn gcp_cloud_auth_supports_json_env_discovery_status_and_gcloud_fallback() {
+        let empty = BTreeMap::new();
+        assert_eq!(
+            resolve_gcp_cloud_auth(&empty, Some("/tmp/adc.json"), true, None, &[], true),
+            (false, ""),
+            "GCP_PROJECT is required even when credentials exist"
+        );
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("GCP_PROJECT".into(), "my-gaming-rig".into());
+
+        // Without any auth signal -> not ready
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, None, &[], false),
+            (false, "")
+        );
+
+        // GOOGLE_APPLICATION_CREDENTIALS fallback
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, Some("/tmp/adc.json"), false, None, &[], false),
+            (true, "Env Credentials")
+        );
+
+        // Active VM status fallback
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, true, None, &[], false),
+            (true, "gcloud CLI")
+        );
+
+        // Clean GCP discovery fallback
+        let clean_disc = GcpDiscovery {
+            zones: vec!["asia-southeast1-b".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, Some(&clean_disc), &[], false),
+            (true, "gcloud CLI")
+        );
+
+        // Discovery with auth warning suppresses installed gcloud fallback
+        let auth_err_disc = GcpDiscovery {
+            warnings: vec!["gcp auth failed: run gcloud auth login".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, Some(&auth_err_disc), &[], true),
+            (false, "")
+        );
+
+        // Installed gcloud in deps fallback
+        let gcloud_installed = vec![DepStatus {
+            name: "gcloud".into(),
+            installed: true,
+            broken: false,
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, None, &gcloud_installed, false),
+            (true, "gcloud CLI")
+        );
+
+        // Broken gcloud in deps does not fall back to PATH
+        let gcloud_broken = vec![DepStatus {
+            name: "gcloud".into(),
+            installed: true,
+            broken: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, None, &gcloud_broken, true),
+            (false, "")
+        );
+
+        // PATH fallback when deps have not reported gcloud yet
+        assert_eq!(
+            resolve_gcp_cloud_auth(&cfg, None, false, None, &[], true),
+            (true, "gcloud CLI")
+        );
+
+        // Explicit GCP_CREDENTIALS_FILE takes priority
+        cfg.insert("GCP_CREDENTIALS_FILE".into(), "/tmp/sa.json".into());
+        assert_eq!(
+            resolve_gcp_cloud_auth(
+                &cfg,
+                Some("/tmp/adc.json"),
+                true,
+                Some(&clean_disc),
+                &[],
+                true
+            ),
+            (true, "Service Account JSON")
+        );
+    }
+
+    #[test]
+    fn setup_readiness_tracks_missing_tools_tailscale_key_and_full_readiness() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Gcp;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status_synced = true;
+            ctrl.config
+                .insert("GCP_PROJECT".into(), "my-gaming-rig".into());
+            ctrl.config
+                .insert("GCP_CREDENTIALS_FILE".into(), "/tmp/sa.json".into());
+
+            // Step 2 ready, Steps 1 & 3 missing
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "Moonlight".into(),
+                    installed: false,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "Tailscale".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+            ];
+            ctrl.sync_deps_model(&ui);
+            ctrl.sync_hero_metrics(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(!state.get_deps_all_ready());
+            assert!(state.get_cloud_auth_ready());
+            assert_eq!(
+                state.get_cloud_auth_source().as_str(),
+                "Service Account JSON"
+            );
+            assert!(!state.get_tailscale_key_ready());
+            assert!(state.get_setup_incomplete());
+            assert_eq!(state.get_setup_remaining_count(), 2);
+            let summary = state.get_setup_missing_summary().to_string();
+            assert!(summary.contains("local tools"), "summary was: {summary}");
+            assert!(
+                summary.contains("Tailscale Auth Key"),
+                "summary was: {summary}"
+            );
+            assert!(
+                !summary.contains("cloud credentials"),
+                "summary was: {summary}"
+            );
+            // vm-state must remain NOT CREATED (tied to cloud-auth-ready, not setup-incomplete)
+            assert_eq!(state.get_vm_state().as_str(), "NOT CREATED");
+
+            // Install Moonlight -> Step 1 ready, only Tailscale Auth Key missing
+            ctrl.deps[0].installed = true;
+            ctrl.sync_deps_model(&ui);
+            assert!(state.get_deps_all_ready());
+            assert!(state.get_cloud_auth_ready());
+            assert!(!state.get_tailscale_key_ready());
+            assert!(state.get_setup_incomplete());
+            assert_eq!(state.get_setup_remaining_count(), 1);
+            let summary = state.get_setup_missing_summary().to_string();
+            assert!(
+                summary.contains("Tailscale Auth Key"),
+                "summary was: {summary}"
+            );
+            assert!(!summary.contains("local tools"), "summary was: {summary}");
+
+            // Add Tailscale Auth Key -> all 3 steps ready
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test123".into());
+            ctrl.update_setup_incomplete(&ui);
+            assert!(state.get_deps_all_ready());
+            assert!(state.get_cloud_auth_ready());
+            assert!(state.get_tailscale_key_ready());
+            assert!(!state.get_setup_incomplete());
+            assert_eq!(state.get_setup_remaining_count(), 0);
+            assert_eq!(state.get_setup_missing_summary().as_str(), "");
+        });
+    }
+
+    #[test]
     fn selecting_secondary_vm_polls_status_with_target_flags() {
         run_on_slint_thread(|ui| {
             let fake = FakeBackend::new();
@@ -14595,94 +14968,6 @@ exit /b 0\r\n",
             assert!(!state.get_checking_bootstrap());
             assert!(state.get_bootstrap_failed());
             assert!(!state.get_bootstrap_ready());
-        });
-    }
-
-    #[test]
-    fn busy_or_saving_derived_flag_tracks_busy_and_saving_config_independently() {
-        run_on_slint_thread(|ui| {
-            let mut ctrl = new_test_controller();
-            let state = ui.global::<AppState>();
-
-            ctrl.sync_busy_state(&ui);
-            assert!(!state.get_busy());
-            assert!(!state.get_saving_config());
-            assert!(!state.get_busy_or_saving());
-
-            // Active config save sets saving-config and busy-or-saving while keeping busy false
-            ctrl.begin_save_settings();
-            ctrl.sync_busy_state(&ui);
-            assert!(!state.get_busy());
-            assert!(state.get_saving_config());
-            assert!(state.get_busy_or_saving());
-
-            // Active action sets busy and busy-or-saving even after save completes
-            ctrl.action_in_flight = true;
-            ctrl.finish_save_settings();
-            ctrl.sync_busy_state(&ui);
-            assert!(state.get_busy());
-            assert!(!state.get_saving_config());
-            assert!(state.get_busy_or_saving());
-
-            // Clearing both resets busy-or-saving
-            ctrl.action_in_flight = false;
-            ctrl.sync_busy_state(&ui);
-            assert!(!state.get_busy());
-            assert!(!state.get_saving_config());
-            assert!(!state.get_busy_or_saving());
-        });
-    }
-
-    #[test]
-    fn blocked_actions_during_config_save_show_warning_toast_and_banner() {
-        run_on_slint_thread(|ui| {
-            let mut ctrl = new_test_controller();
-            let state = ui.global::<AppState>();
-            state.set_gcp_daily_stop_cron("0 4 * * *".into());
-            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
-
-            // Simulate an in-flight config save
-            ctrl.begin_save_settings();
-            ctrl.sync_busy_state(&ui);
-            assert!(ctrl.effective_busy());
-            assert!(state.get_saving_config());
-            assert!(state.get_busy_or_saving());
-
-            // 1. start_action must show warning toast & banner
-            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
-            assert!(!ctrl.action_in_flight);
-            assert!(!state.get_banner_ok());
-            assert!(
-                state.get_banner_text().as_str().contains("Stop VM"),
-                "banner should name blocked action, got: {}",
-                state.get_banner_text()
-            );
-            assert!(state.get_toast_visible());
-            assert!(!state.get_toast_ok());
-            assert!(state.get_toast_text().as_str().contains("saving"));
-
-            // Reset toast/banner state before checking start_boot_wait_action
-            state.set_toast_visible(false);
-            state.set_banner_ok(true);
-            state.set_banner_text("Ready".into());
-
-            // 2. start_boot_wait_action must show warning toast & banner
-            ctrl.start_boot_wait_action(&ui, vec!["gcp".into(), "play".into()], "Start & Play");
-            assert!(!ctrl.action_in_flight);
-            assert!(!state.get_boot_wait_active());
-            assert!(!state.get_banner_ok());
-            assert!(state.get_banner_text().as_str().contains("Start & Play"));
-            assert!(state.get_toast_visible());
-            assert!(!state.get_toast_ok());
-
-            // Reset toast/banner state before checking arm_daily_stop
-            state.set_toast_visible(false);
-            state.set_banner_ok(true);
-            state.set_banner_text("Ready".into());
-
-            // 3. arm_daily_stop must show warning toast & banner
-            ctrl.arm_daily_stop(&ui);
-            assert!(!ctrl.action_in_flight);
             assert!(!state.get_banner_ok());
             assert!(state
                 .get_banner_text()
@@ -14834,10 +15119,109 @@ exit /b 0\r\n",
                 ok: true,
                 line_count: 12,
                 error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!ctrl.copying_logs);
+            assert!(state.get_banner_ok());
+            assert_eq!(
+                state.get_banner_text().as_str(),
+                "Copied system & backend logs to clipboard."
+            );
+            assert_eq!(ctrl.logs.len(), initial_logs + 1);
         });
     }
 
     #[test]
+    fn busy_or_saving_derived_flag_tracks_busy_and_saving_config_independently() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
+
+            // Active config save sets saving-config and busy-or-saving while keeping busy false
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // Active action sets busy and busy-or-saving even after save completes
+            ctrl.action_in_flight = true;
+            ctrl.finish_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // Clearing both resets busy-or-saving
+            ctrl.action_in_flight = false;
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
+        });
+    }
+
+    #[test]
+    fn blocked_actions_during_config_save_show_warning_toast_and_banner() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+            state.set_gcp_daily_stop_cron("0 4 * * *".into());
+            state.set_gcp_timezone("Asia/Kuala_Lumpur".into());
+
+            // Simulate an in-flight config save
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(ctrl.effective_busy());
+            assert!(state.get_saving_config());
+            assert!(state.get_busy_or_saving());
+
+            // 1. start_action must show warning toast & banner
+            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(
+                state.get_banner_text().as_str().contains("Stop VM"),
+                "banner should name blocked action, got: {}",
+                state.get_banner_text()
+            );
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+            assert!(state.get_toast_text().as_str().contains("saving"));
+
+            // Reset toast/banner state before checking start_boot_wait_action
+            state.set_toast_visible(false);
+            state.set_banner_ok(true);
+            state.set_banner_text("Ready".into());
+
+            // 2. start_boot_wait_action must show warning toast & banner
+            ctrl.start_boot_wait_action(&ui, vec!["gcp".into(), "play".into()], "Start & Play");
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_boot_wait_active());
+            assert!(!state.get_banner_ok());
+            assert!(state.get_banner_text().as_str().contains("Start & Play"));
+            assert!(state.get_toast_visible());
+            assert!(!state.get_toast_ok());
+
+            // Reset toast/banner state before checking arm_daily_stop
+            state.set_toast_visible(false);
+            state.set_banner_ok(true);
+            state.set_banner_text("Ready".into());
+
+            // 3. arm_daily_stop must show warning toast & banner
+            ctrl.arm_daily_stop(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
                 .contains("Arm GCP Daily Stop"));
             assert!(state.get_toast_visible());
             assert!(!state.get_toast_ok());
@@ -14855,13 +15239,10 @@ exit /b 0\r\n",
             .unwrap();
             ctrl.poll_events(&ui);
 
-            assert!(!ctrl.copying_logs);
-            assert!(state.get_banner_ok());
-            assert_eq!(
-                state.get_banner_text().as_str(),
-                "Copied system & backend logs to clipboard."
-            );
-            assert_eq!(ctrl.logs.len(), initial_logs + 1);
+            assert_eq!(ctrl.saving_config_count, 0);
+            assert!(!ctrl.effective_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_busy_or_saving());
         });
     }
 
@@ -15275,10 +15656,64 @@ exit /b 0\r\n",
     }
 
     #[test]
-            assert_eq!(ctrl.saving_config_count, 0);
-            assert!(!ctrl.effective_busy());
-            assert!(!state.get_saving_config());
-            assert!(!state.get_busy_or_saving());
+    fn setup_readiness_recomputes_on_gcp_discovery_for_gcloud_users() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.provider = Provider::Gcp;
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            ctrl.status_synced = true;
+            ctrl.config
+                .insert("GCP_PROJECT".into(), "my-gaming-rig".into());
+            ctrl.config
+                .insert("TAILSCALE_AUTH_KEY".into(), "tskey-auth-test123".into());
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "Moonlight".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "Tailscale".into(),
+                    installed: true,
+                    broken: false,
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "gcloud".into(),
+                    installed: false,
+                    broken: false,
+                    ..Default::default()
+                },
+            ];
+            ctrl.sync_deps_model(&ui);
+            ctrl.sync_hero_metrics(&ui);
+
+            let state = ui.global::<AppState>();
+            assert!(!state.get_cloud_auth_ready());
+            assert!(state.get_setup_incomplete());
+            assert_eq!(state.get_setup_remaining_count(), 1);
+            assert_eq!(state.get_vm_state().as_str(), "SETUP NEEDED");
+
+            // Simulate clean GCP discovery arriving for current generation
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::GcpDiscovered {
+                generation: ctrl.provider_generation,
+                discovery: GcpDiscovery {
+                    zones: vec!["asia-southeast1-b".into()],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(state.get_cloud_auth_ready());
+            assert_eq!(state.get_cloud_auth_source().as_str(), "gcloud CLI");
+            assert!(!state.get_setup_incomplete());
+            assert_eq!(state.get_setup_remaining_count(), 0);
+            assert_eq!(state.get_vm_state().as_str(), "NOT CREATED");
         });
     }
 
@@ -15669,6 +16104,20 @@ exit /b 0\r\n",
     fn update_setup_incomplete_requires_tailscale_auth_key_for_gcp_and_aws() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "Moonlight".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "Tailscale".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+            ];
             let state = ui.global::<AppState>();
 
             // GCP with credentials but no TAILSCALE_AUTH_KEY -> incomplete
@@ -16216,6 +16665,20 @@ exit /b 0\r\n",
             assert_eq!(ctrl.provider_generation, 1);
 
             // First ConfigLoaded with CLOUD_PROVIDER=aws restores AWS mode and clears setup_incomplete
+            ctrl.deps = vec![
+                DepStatus {
+                    name: "Moonlight".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+                DepStatus {
+                    name: "Tailscale".into(),
+                    installed: true,
+                    required_for: "all".into(),
+                    ..Default::default()
+                },
+            ];
             let mut incoming = BTreeMap::new();
             incoming.insert("CLOUD_PROVIDER".into(), "AWS".into());
             incoming.insert("AWS_ACCESS_KEY_ID".into(), "AKIA_TEST_KEY".into());

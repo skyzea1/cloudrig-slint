@@ -98,7 +98,9 @@ export component HomeTab inherits VerticalLayout {
     alignment: start;
 
     if AppState.setup-incomplete : CalloutBanner {
-        message: "Finish setup to get started: add your cloud credentials and Tailscale Auth Key.";
+        message: AppState.setup-missing-summary != ""
+            ? AppState.setup-missing-summary
+            : "Finish setup to get started: complete the remaining setup steps.";
         action-label: "Open Setup";
         accent: Theme.accent-amber;
         bg: Theme.accent-amber-soft;
