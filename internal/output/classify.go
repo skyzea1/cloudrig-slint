@@ -57,6 +57,8 @@ func ClassifyError(raw string) ErrorMetadata {
 		zones := extractExhaustedZones(raw)
 		var hint string
 		switch {
+		case strings.Contains(lower, "existing games disk"):
+			hint = strings.TrimSpace(raw)
 		case len(zones) > 0:
 			hint = fmt.Sprintf("Spot capacity exhausted across %s. Retry Spot or launch On-Demand.", strings.Join(zones, ", "))
 		case isAWSStockout:

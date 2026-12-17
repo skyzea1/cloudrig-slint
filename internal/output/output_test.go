@@ -180,6 +180,17 @@ func TestOutNDJSONv7ClassifiedErrorsAndWarnings(t *testing.T) {
 			wantHintSub:  "asia-southeast1-a, asia-southeast1-b",
 		},
 		{
+			name: "GCP spot stockout with existing games disk preserves recovery details",
+			emit: func(o *Out) {
+				o.Fail(errors.New(`Spot capacity exhausted across asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk "cloudrig-box-games" in asia-southeast1-c. Recovery options: (1) retry with --on-demand in asia-southeast1-c`))
+			},
+			wantType:     "error",
+			wantCode:     "SPOT_STOCKOUT",
+			wantCategory: "capacity",
+			wantRecovery: "spot_stockout",
+			wantHintSub:  "cloudrig-box-games",
+		},
+		{
 			name:         "GPU quota warning via Warn",
 			emit:         func(o *Out) { o.Warn("PREEMPTIBLE_NVIDIA_L4_GPUS quota limit is 0") },
 			wantType:     "warn",
