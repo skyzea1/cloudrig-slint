@@ -549,7 +549,13 @@ func TestDefaultEnvPath(t *testing.T) {
 		}
 	})
 
-	t.Run("cwd .env used when present", func(t *testing.T) {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir: %v", err)
+	}
+	wantDefault := filepath.Join(cfgDir, "CloudRig", ".env")
+
+	t.Run("cwd .env is ignored in favor of per-user config dir", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GCP_PROJECT=demo\n"), 0o600); err != nil {
 			t.Fatalf("write cwd .env: %v", err)
@@ -559,12 +565,12 @@ func TestDefaultEnvPath(t *testing.T) {
 		executablePathFunc = func() (string, error) {
 			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
 		}
-		if got := DefaultEnvPath(); got != ".env" {
-			t.Fatalf("DefaultEnvPath() = %q, want .env", got)
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, wantDefault)
 		}
 	})
 
-	t.Run("executable directory .env used when cwd lacks .env", func(t *testing.T) {
+	t.Run("executable directory .env used when present", func(t *testing.T) {
 		emptyWD := t.TempDir()
 		exeDir := filepath.Join(t.TempDir(), "CloudRig Install")
 		if err := os.MkdirAll(exeDir, 0o755); err != nil {
@@ -598,20 +604,20 @@ func TestDefaultEnvPath(t *testing.T) {
 		executablePathFunc = func() (string, error) {
 			return filepath.Join(cacheDir, "cloudrig-v0.9.7.exe"), nil
 		}
-		if got := DefaultEnvPath(); got != ".env" {
-			t.Fatalf("DefaultEnvPath() = %q, want .env (must ignore CloudRig/bin cache)", got)
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q (must ignore CloudRig/bin cache)", got, wantDefault)
 		}
 	})
 
-	t.Run("falls back to .env when no file exists anywhere", func(t *testing.T) {
+	t.Run("falls back to per-user config dir when no file exists anywhere", func(t *testing.T) {
 		emptyWD := t.TempDir()
 		t.Chdir(emptyWD)
 		t.Setenv("CLOUDRIG_ENV", "")
 		executablePathFunc = func() (string, error) {
 			return filepath.Join(t.TempDir(), "cloudrig.exe"), nil
 		}
-		if got := DefaultEnvPath(); got != ".env" {
-			t.Fatalf("DefaultEnvPath() = %q, want .env", got)
+		if got := DefaultEnvPath(); got != wantDefault {
+			t.Fatalf("DefaultEnvPath() = %q, want %q", got, wantDefault)
 		}
 	})
 }
@@ -655,6 +661,106 @@ func TestLoadAndSavePathsWithSpacesAndNonASCII(t *testing.T) {
 	if got := reloaded.Get("GITHUB_TOKEN"); got != "github_pat_unicode_test_123" {
 		t.Fatalf("GITHUB_TOKEN = %q, want github_pat_unicode_test_123", got)
 	}
+}
+
+func TestResolveEnvPathPrecedenceAndPortableMode(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "AppData Roaming", "José Müller テスト")
+	exeDir := filepath.Join(base, "Portable Folder", "CloudRig アプリ")
+	if err := os.MkdirAll(exeDir, 0o700); err != nil {
+		t.Fatalf("mkdir exeDir: %v", err)
+	}
+	exePath := filepath.Join(exeDir, "cloudrig.exe")
+
+	// 1. Default falls back to per-user OS config directory (never relative ".env"),
+	// even if a stray .env exists in CWD.
+	cwdDir := filepath.Join(base, "some working dir")
+	if err := os.MkdirAll(cwdDir, 0o700); err != nil {
+		t.Fatalf("mkdir cwdDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, ".env"), []byte("GCP_PROJECT=stray\n"), 0o600); err != nil {
+		t.Fatalf("write stray .env: %v", err)
+	}
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(cwdDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origCwd) }()
+
+	wantDefault := filepath.Join(cfgDir, "CloudRig", ".env")
+	if got := resolveEnvPath("   ", exePath, cfgDir); got != wantDefault {
+		t.Fatalf("default resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+	if !filepath.IsAbs(wantDefault) {
+		t.Fatalf("expected absolute default path, got %q", wantDefault)
+	}
+
+	// 2. Portable mode via .portable marker next to executable.
+	portableMarker := filepath.Join(exeDir, ".portable")
+	if err := os.WriteFile(portableMarker, []byte(""), 0o600); err != nil {
+		t.Fatalf("write .portable: %v", err)
+	}
+	wantPortable := filepath.Join(exeDir, ".env")
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.portable) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 3. CLOUDRIG_ENV override takes highest precedence over portable mode and trims whitespace.
+	overridePath := filepath.Join(base, "Custom Override", "Ümlaut 空間", "custom.env")
+	if got := resolveEnvPath("  "+overridePath+"  ", exePath, cfgDir); got != overridePath {
+		t.Fatalf("CLOUDRIG_ENV override = %q, want %q", got, overridePath)
+	}
+
+	// 4. Portable mode via .env next to executable (without .portable marker).
+	if err := os.Remove(portableMarker); err != nil {
+		t.Fatalf("remove .portable: %v", err)
+	}
+	if err := os.WriteFile(wantPortable, []byte("GCP_PROJECT=portable\n"), 0o600); err != nil {
+		t.Fatalf("write portable .env: %v", err)
+	}
+	if got := resolveEnvPath("", exePath, cfgDir); got != wantPortable {
+		t.Fatalf("portable (.env) resolveEnvPath = %q, want %q", got, wantPortable)
+	}
+
+	// 5. Extracted backend cache inside CloudRig/bin is excluded from portable detection.
+	extractedDir := filepath.Join(base, "LocalAppData", "CloudRig", "bin")
+	if err := os.MkdirAll(extractedDir, 0o700); err != nil {
+		t.Fatalf("mkdir extractedDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".portable"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write extracted .portable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(extractedDir, ".env"), []byte("GCP_PROJECT=bad\n"), 0o600); err != nil {
+		t.Fatalf("write extracted .env: %v", err)
+	}
+	extractedExe := filepath.Join(extractedDir, "cloudrig-v1.0.0.exe")
+	if got := resolveEnvPath("", extractedExe, cfgDir); got != wantDefault {
+		t.Fatalf("extracted cloudrig/bin resolveEnvPath = %q, want %q", got, wantDefault)
+	}
+}
+
+func TestDefaultEnvPathUsesCloudrigEnvOverride(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "folder with spaces", "日本語", ".env")
+	t.Setenv("CLOUDRIG_ENV", "  "+target+"  ")
+	if got := DefaultEnvPath(); got != target {
+		t.Fatalf("DefaultEnvPath() = %q, want %q", got, target)
+	}
+}
+
+func TestEnvSaveCreatesMissingParentDirectoriesWithSpacesAndUnicode(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "User Config", "José テスト", "CloudRig", ".env")
+	env := Load(target)
+	if err := env.Set("GCP_PROJECT", "first-run-proj"); err != nil {
+		t.Fatalf("first-run env.Set failed: %v", err)
+	}
+	reloaded := Load(target)
+	if got := reloaded.Get("GCP_PROJECT"); got != "first-run-proj" {
+		t.Fatalf("reloaded GCP_PROJECT = %q, want first-run-proj", got)
+	}
+	assertOwnerOnlyPermissions(t, target)
 }
 
 func TestValidateSafetySettings(t *testing.T) {
@@ -721,5 +827,81 @@ func TestValidateSafetySettings(t *testing.T) {
 				t.Fatalf("ValidateSafetySettings() error = %q, want prefix %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestSaveCreatesMissingNestedParentDirectories(t *testing.T) {
+	nestedPath := filepath.Join(t.TempDir(), "nested", "cloudrig", "config", ".env")
+	env := Load(nestedPath)
+	if err := env.Set("GCP_PROJECT", "nested-proj"); err != nil {
+		t.Fatalf("env.Set with missing nested parent dirs failed: %v", err)
+	}
+
+	reloaded := Load(nestedPath)
+	if got := reloaded.Get("GCP_PROJECT"); got != "nested-proj" {
+		t.Fatalf("GCP_PROJECT = %q, want nested-proj", got)
+	}
+}
+
+func TestEnvQuoteRoundTripAndLegacyQuotedLoad(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	env := Load(envPath)
+
+	cases := [][2]string{
+		{"GITHUB_TOKEN", "github_pat_plain_123"},
+		{"GCP_PROJECT", "plain-project"},
+		{"GCP_CREDENTIALS_FILE", `C:\Users\Alice Smith\keys\sa.json`},
+		{"SUNSHINE_PASS", `  "quoted"#pass\with'chars  `},
+		{"WIN_PASSWORD", `'single-quoted-value'`},
+		{"AWS_INSTANCE_NAME", `"double-quoted-value"`},
+		{"WIN_DD_IMAGE_URL", `trailing-backslash\`},
+	}
+	if err := env.SetBatch(cases); err != nil {
+		t.Fatalf("SetBatch failed: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read saved .env: %v", err)
+	}
+	raw := string(rawBytes)
+	if !strings.Contains(raw, "GITHUB_TOKEN=github_pat_plain_123\n") {
+		t.Fatalf("expected plain GITHUB_TOKEN to stay unquoted, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, "GCP_PROJECT=plain-project\n") {
+		t.Fatalf("expected plain GCP_PROJECT to stay unquoted, got:\n%s", raw)
+	}
+
+	reloaded := Load(envPath)
+	for _, tc := range cases {
+		if got := reloaded.Get(tc[0]); got != tc[1] {
+			t.Errorf("round-trip %s = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	// Verify legacy manually quoted .env files still parse cleanly.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.env")
+	legacyContent := strings.Join([]string{
+		`GITHUB_TOKEN=ghp_unquoted_token`,
+		`GCP_PROJECT="double-quoted-proj"`,
+		`AWS_REGION='ap-southeast-1'`,
+		`GCP_CREDENTIALS_FILE="C:\Program Files\CloudRig\key.json"`,
+		`SUNSHINE_PASS=legacy#unquoted`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyContent), 0o600); err != nil {
+		t.Fatalf("write legacy .env: %v", err)
+	}
+	legacy := Load(legacyPath)
+	wantLegacy := map[string]string{
+		"GITHUB_TOKEN":         "ghp_unquoted_token",
+		"GCP_PROJECT":          "double-quoted-proj",
+		"AWS_REGION":           "ap-southeast-1",
+		"GCP_CREDENTIALS_FILE": `C:\Program Files\CloudRig\key.json`,
+		"SUNSHINE_PASS":        "legacy#unquoted",
+	}
+	for k, want := range wantLegacy {
+		if got := legacy.Get(k); got != want {
+			t.Errorf("legacy Load %s = %q, want %q", k, got, want)
+		}
 	}
 }
