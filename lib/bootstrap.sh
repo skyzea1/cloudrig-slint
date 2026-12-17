@@ -12,6 +12,7 @@ fi
 exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
+FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
 if [ -f "$READY_FILE" ]; then
   echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — skipping."
   exit 0
@@ -67,6 +68,22 @@ VIRTUAL_H=2160
 
 export DEBIAN_FRONTEND=noninteractive
 
+rm -f "$FAILED_FILE"
+CURRENT_STEP="init"
+on_bootstrap_error() {
+  local rc=$?
+  trap - ERR
+  set +e
+  (( rc == 0 )) && rc=1
+  rm -f "$READY_FILE" /var/run/cloudrig-ready
+  mkdir -p "$(dirname "$FAILED_FILE")"
+  printf 'timestamp=%s\nstep=%s\nexit_code=%s\n' "$(date -u +%FT%TZ)" "${CURRENT_STEP:-unknown}" "$rc" > "$FAILED_FILE"
+  chmod 0644 "$FAILED_FILE" 2>/dev/null || true
+  echo "[cloudrig] Bootstrap failed: step=${CURRENT_STEP:-unknown} exit_code=$rc"
+  exit "$rc"
+}
+trap on_bootstrap_error ERR
+
 run_tailscale_up() {
   (
     umask 077
@@ -79,7 +96,9 @@ run_tailscale_up() {
 }
 
 # 1. Install Tailscale FIRST so private VPN & SSH come online within ~1 minute
+CURRENT_STEP="tailscale"
 echo "[cloudrig] [1/8] Installing Tailscale VPN..."
+dpkg --add-architecture i386
 apt-get update -y
 apt-get install -y --no-install-recommends curl wget ca-certificates gnupg lsb-release jq
 if ! command -v tailscale >/dev/null 2>&1; then
@@ -90,7 +109,7 @@ if ! command -v tailscale >/dev/null 2>&1; then
   if ! printf '%s  %s\n' "$TAILSCALE_KEYRING_SHA256" "$TAILSCALE_KEYRING_TMP" | sha256sum -c -; then
     echo "[cloudrig] [ERROR] Tailscale APT keyring SHA-256 verification failed" >&2
     rm -f "$TAILSCALE_KEYRING_TMP"
-    exit 1
+    false
   fi
   install -d -m 0755 /usr/share/keyrings
   install -m 0644 "$TAILSCALE_KEYRING_TMP" /usr/share/keyrings/tailscale-archive-keyring.gpg
@@ -110,8 +129,8 @@ else
 fi
 
 # 2. Desktop, audio, and system packages
+CURRENT_STEP="packages"
 echo "[cloudrig] [2/8] Installing desktop, audio, and system packages..."
-dpkg --add-architecture i386 || true
 apt-get install -y --no-install-recommends \
   xorg x11-xserver-utils xfce4 xfce4-goodies lightdm pulseaudio dbus-x11 \
   ubuntu-drivers-common pciutils xdotool libvulkan1 vulkan-tools
@@ -150,6 +169,7 @@ if [ -n "$GAMES_DEV" ]; then
 fi
 
 # 4. Install full desktop/graphics NVIDIA driver + headless Xorg virtual DFP-0 (1920x1080)
+CURRENT_STEP="nvidia"
 echo "[cloudrig] [4/8] Configuring NVIDIA desktop driver and headless virtual display..."
 NEED_REBOOT=0
 if lspci | grep -qi nvidia; then
@@ -178,7 +198,9 @@ KMS_EOF
 
   # Virtual DFP-0 with high-ceiling framebuffer and 30-240 Hz range for cvt+xrandr switching
   XORG_MODES='"1920x1080"'
-  [ "$FALLBACK_RES" != "1920x1080" ] && XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
+  if [ "$FALLBACK_RES" != "1920x1080" ]; then
+    XORG_MODES="\"${FALLBACK_RES}\" \"1920x1080\""
+  fi
   mkdir -p /etc/X11
   cat << XORG_EOF > /etc/X11/xorg.conf
 Section "ServerLayout"
@@ -236,30 +258,33 @@ fi
 unset CLOUDRIG_TS_AUTH_KEY TS_AUTH_KEY
 
 # 6. Install Sunshine (Moonlight host) + Tailscale-tuned config + systemd service
+CURRENT_STEP="sunshine-install"
 echo "[cloudrig] [6/8] Installing Sunshine streaming server..."
 if ! command -v sunshine >/dev/null 2>&1; then
   SUNSHINE_DEB="/tmp/sunshine.deb"
   SUNSHINE_DEB_URL="https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/sunshine_2026.914.233613-1+ubuntu22.04_amd64.deb"
   SUNSHINE_DEB_SHA256="c7645396027b0601a09d49de89674b80b3c9ac7a3dffe0d52703738dab072f1c"
   curl -fsSL "$SUNSHINE_DEB_URL" -o "$SUNSHINE_DEB"
+  test -s "$SUNSHINE_DEB"
   if ! printf '%s  %s\n' "$SUNSHINE_DEB_SHA256" "$SUNSHINE_DEB" | sha256sum -c -; then
     echo "[cloudrig] [ERROR] Sunshine .deb SHA-256 verification failed" >&2
     rm -f "$SUNSHINE_DEB"
-    exit 1
+    false
   fi
-  apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y
+  apt-get install -y "$SUNSHINE_DEB"
   rm -f "$SUNSHINE_DEB"
 fi
 
-if command -v sunshine >/dev/null 2>&1; then
-  cat << DISPCONF_EOF > /etc/cloudrig-display.conf
+CURRENT_STEP="sunshine-config"
+command -v sunshine >/dev/null 2>&1
+cat << DISPCONF_EOF > /etc/cloudrig-display.conf
 FALLBACK_WIDTH=${FALLBACK_W}
 FALLBACK_HEIGHT=${FALLBACK_H}
 FALLBACK_FPS=${FALLBACK_FPS}
 DISPLAY_OUTPUT=DFP-0
 DISPCONF_EOF
 
-  cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
+cat << 'DISPSWITCH_EOF' > /usr/local/bin/cloudrig-display-switch.sh
 #!/usr/bin/env bash
 set -u
 export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/home/gamer/.Xauthority}"
@@ -293,31 +318,31 @@ case "${1:-start}" in
 esac
 exit 0
 DISPSWITCH_EOF
-  chmod +x /usr/local/bin/cloudrig-display-switch.sh
+chmod +x /usr/local/bin/cloudrig-display-switch.sh
 
-  # Tune Sunshine for Tailscale MTU + dynamic display switching
-  mkdir -p /home/gamer/.config/sunshine
-  if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
-    cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
+# Tune Sunshine for Tailscale MTU + dynamic display switching
+mkdir -p /home/gamer/.config/sunshine
+if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
+  cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
 capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = lan
 global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]
 SUNCONF_EOF
-  fi
-  chown -R gamer:gamer /home/gamer/.config/sunshine
+fi
+chown -R gamer:gamer /home/gamer/.config/sunshine
 
-  # Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
-  # runuser avoids intermediate shell parsing/quoting issues.
-  if [ -n "$SUNSHINE_PASS" ]; then
-    runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
-  else
-    echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
-  fi
-  unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
-  GAMER_UID=$(id -u gamer)
-  cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
+# Sunshine CLI only supports --creds <user> <pass> (no stdin/env mode);
+# runuser avoids intermediate shell parsing/quoting issues.
+if [ -n "$SUNSHINE_PASS" ]; then
+  runuser -u gamer -- sunshine --creds "$SUNSHINE_USER" "$SUNSHINE_PASS" >/dev/null 2>&1 || true
+else
+  echo "[cloudrig] [WARN] CLOUDRIG_SUNSHINE_PASS is empty — skipping Sunshine credential setup"
+fi
+unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
+GAMER_UID=$(id -u gamer)
+cat << SUN_EOF > /etc/systemd/system/cloudrig-sunshine.service
 [Unit]
 Description=CloudRig Sunshine Game Streaming Host
 After=display-manager.service network-online.target tailscaled.service
@@ -338,20 +363,20 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 SUN_EOF
-  systemctl daemon-reload
-  systemctl enable cloudrig-sunshine.service
-fi
-unset CLOUDRIG_SUNSHINE_PASS SUNSHINE_PASS
+systemctl daemon-reload
+systemctl enable cloudrig-sunshine.service
 
 # 7. Install Steam
+CURRENT_STEP="steam"
 echo "[cloudrig] [7/8] Installing Steam..."
 if ! command -v steam >/dev/null 2>&1; then
-  echo steam steam/question select "I AGREE" | debconf-set-selections
-  echo steam steam/license note '' | debconf-set-selections
+  echo steam steam/question select "I AGREE" | debconf-set-selections || true
+  echo steam steam/license note '' | debconf-set-selections || true
   apt-get install -y steam-installer || true
 fi
 
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
+CURRENT_STEP="watchdog"
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
 cat << CONF_EOF > /etc/cloudrig-watchdog.conf
 IDLE_LIMIT='${IDLE_MIN}'
@@ -531,7 +556,12 @@ TMR_EOF
 systemctl daemon-reload
 systemctl enable --now cloudrig-watchdog.timer
 
+CURRENT_STEP="verify-sunshine"
+command -v sunshine >/dev/null 2>&1
+systemctl is-enabled cloudrig-sunshine.service >/dev/null 2>&1
+
 mkdir -p "$(dirname "$READY_FILE")"
+rm -f "$FAILED_FILE"
 touch "$READY_FILE"
 touch /var/run/cloudrig-ready
 echo "[cloudrig] Bootstrap complete at $(date -u +%FT%TZ)"

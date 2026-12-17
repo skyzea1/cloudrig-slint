@@ -354,6 +354,313 @@ func TestBootstrapGuardAndValidationBehavior(t *testing.T) {
 	})
 }
 
+func TestBootstrapI386OrderingAndSunshineFailureGating(t *testing.T) {
+	script, err := BuildStartupScript(&config.Env{})
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+
+	// 1. Verify i386 architecture is added once without || true before apt-get update -y.
+	if strings.Contains(script, "dpkg --add-architecture i386 || true") {
+		t.Fatalf("expected dpkg --add-architecture i386 not to mask errors with || true")
+	}
+	if count := strings.Count(script, "dpkg --add-architecture i386"); count != 1 {
+		t.Fatalf("expected exactly 1 dpkg --add-architecture i386 call, got %d", count)
+	}
+	archIdx := strings.Index(script, "dpkg --add-architecture i386")
+	aptUpdateIdx := strings.Index(script, "apt-get update -y")
+	if archIdx == -1 || aptUpdateIdx == -1 || archIdx >= aptUpdateIdx {
+		t.Fatalf("expected dpkg --add-architecture i386 (idx %d) before apt-get update -y (idx %d)", archIdx, aptUpdateIdx)
+	}
+
+	// 2. Verify ERR trap and failure marker are installed after DEBIAN_FRONTEND=noninteractive.
+	debFrontendIdx := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	trapIdx := strings.Index(script, "trap on_bootstrap_error ERR")
+	if debFrontendIdx == -1 || trapIdx == -1 || trapIdx <= debFrontendIdx {
+		t.Fatalf("expected trap on_bootstrap_error ERR (idx %d) after export DEBIAN_FRONTEND=noninteractive (idx %d)", trapIdx, debFrontendIdx)
+	}
+	if !strings.Contains(script, `FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"`) {
+		t.Fatalf("expected FAILED_FILE definition in bootstrap script")
+	}
+
+	// 3. Verify Sunshine download/install do not mask errors and Sunshine is verified before READY_FILE.
+	if strings.Contains(script, `sunshine-ubuntu-22.04-amd64.deb" -o "$SUNSHINE_DEB" || true`) {
+		t.Fatalf("expected Sunshine download not to mask errors with || true")
+	}
+	if strings.Contains(script, `apt-get install -y "$SUNSHINE_DEB" || apt-get -f install -y`) {
+		t.Fatalf("expected Sunshine apt-get install not to mask errors with fallback")
+	}
+	readyIdx := strings.Index(script, `touch "$READY_FILE"`)
+	verifySunshineIdx := strings.LastIndex(script, `command -v sunshine >/dev/null 2>&1`)
+	verifyServiceIdx := strings.Index(script, `systemctl is-enabled cloudrig-sunshine.service`)
+	if readyIdx == -1 || verifySunshineIdx == -1 || verifyServiceIdx == -1 {
+		t.Fatalf("missing ready or sunshine verification commands (ready=%d, sunshine=%d, service=%d)", readyIdx, verifySunshineIdx, verifyServiceIdx)
+	}
+	if verifySunshineIdx >= readyIdx || verifyServiceIdx >= readyIdx {
+		t.Fatalf("expected sunshine (%d) and service (%d) verification before touch READY_FILE (%d)", verifySunshineIdx, verifyServiceIdx, readyIdx)
+	}
+
+	// 4. Behavioral bash tests for ERR trap, Sunshine failure gating, and optional steam-installer tolerance.
+	if runtime.GOOS == "windows" {
+		t.Skip("bash behavioral test runs on Unix")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	trapStart := strings.Index(script, "export DEBIAN_FRONTEND=noninteractive")
+	trapEnd := strings.Index(script, "run_tailscale_up()")
+	if trapStart == -1 || trapEnd == -1 || trapStart >= trapEnd {
+		t.Fatalf("failed to extract ERR trap section")
+	}
+	trapSection := script[trapStart:trapEnd]
+
+	sunStart := strings.Index(script, `CURRENT_STEP="sunshine-install"`)
+	sunEnd := strings.Index(script, `CURRENT_STEP="sunshine-config"`)
+	if sunStart == -1 || sunEnd == -1 || sunStart >= sunEnd {
+		t.Fatalf("failed to extract sunshine-install section")
+	}
+	sunshineInstallSection := script[sunStart:sunEnd]
+
+	verifyStart := strings.Index(script, `CURRENT_STEP="verify-sunshine"`)
+	verifyEnd := strings.Index(script, `if [ "$NEED_REBOOT" -eq 1 ]; then`)
+	if verifyStart == -1 || verifyEnd == -1 || verifyStart >= verifyEnd {
+		t.Fatalf("failed to extract verify-sunshine section")
+	}
+	verifySection := script[verifyStart:verifyEnd]
+
+	writeStub := func(t *testing.T, dir, name, body string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+body+"\n"), 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+	}
+
+	t.Run("sunshine download failure triggers ERR trap and writes failed marker", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "curl", "exit 22")
+		writeStub(t, binDir, "apt-get", "exit 0")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		if err := os.WriteFile(readyFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyReady, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n" +
+			"echo SHOULD_NOT_REACH\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on curl failure, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+			t.Fatalf("script continued past failed Sunshine download:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=22") {
+			t.Fatalf("expected failure log with step and exit code, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected READY_FILE to be removed, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(legacyReady); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected legacy ready file to be removed, stat err = %v", statErr)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		failedText := string(failedBytes)
+		if !strings.Contains(failedText, "step=sunshine-install") || !strings.Contains(failedText, "exit_code=22") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", failedText)
+		}
+	})
+
+	t.Run("sunshine sha256 mismatch removes deb and triggers ERR trap", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		writeStub(t, binDir, "curl", "printf 'tampered-bytes' > "+shellSingleQuote(sunDeb))
+		writeStub(t, binDir, "sha256sum", "exit 1")
+		writeStub(t, binDir, "apt-get", "exit 0")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n" +
+			"echo SHOULD_NOT_REACH\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on sha256 mismatch, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "SHOULD_NOT_REACH") {
+			t.Fatalf("script continued past SHA-256 verification failure:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=1") {
+			t.Fatalf("expected failure log with step=sunshine-install exit_code=1, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(sunDeb); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected unverified sunshine.deb to be removed, stat err = %v", statErr)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		if !strings.Contains(string(failedBytes), "step=sunshine-install") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", string(failedBytes))
+		}
+	})
+
+	t.Run("sunshine apt-get install failure triggers ERR trap", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sunDeb := filepath.Join(tmpDir, "sunshine.deb")
+		writeStub(t, binDir, "curl", "printf 'deb-bytes' > "+shellSingleQuote(sunDeb))
+		writeStub(t, binDir, "sha256sum", "exit 0")
+		writeStub(t, binDir, "apt-get", "exit 100")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(sunshineInstallSection, "/tmp/sunshine.deb", sunDeb) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on apt-get failure, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=sunshine-install exit_code=100") {
+			t.Fatalf("expected failure log with exit_code=100, got:\n%s", out)
+		}
+		failedBytes, readErr := os.ReadFile(failedFile)
+		if readErr != nil {
+			t.Fatalf("expected FAILED_FILE to be written: %v", readErr)
+		}
+		if !strings.Contains(string(failedBytes), "exit_code=100") {
+			t.Errorf("unexpected FAILED_FILE content:\n%s", string(failedBytes))
+		}
+	})
+
+	t.Run("disabled sunshine service fails before writing ready marker", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "sunshine", "exit 0")
+		writeStub(t, binDir, "systemctl", "exit 1")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			strings.ReplaceAll(verifySection, "/var/run/cloudrig-ready", legacyReady) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit when cloudrig-sunshine.service is not enabled, output:\n%s", out)
+		}
+		if strings.Contains(string(out), "[cloudrig] Bootstrap complete") {
+			t.Fatalf("must not log Bootstrap complete when sunshine service is disabled:\n%s", out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap failed: step=verify-sunshine") {
+			t.Fatalf("expected verify-sunshine failure log, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected READY_FILE not to exist, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(failedFile); statErr != nil {
+			t.Errorf("expected FAILED_FILE to exist, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("optional steam-installer failure does not trip ERR trap and stale failed file is cleared", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStub(t, binDir, "sunshine", "exit 0")
+		writeStub(t, binDir, "systemctl", "exit 0")
+		writeStub(t, binDir, "debconf-set-selections", "exit 1")
+		writeStub(t, binDir, "apt-get", "exit 1")
+
+		readyFile := filepath.Join(tmpDir, "cloudrig-ready")
+		legacyReady := filepath.Join(tmpDir, "legacy-ready")
+		failedFile := filepath.Join(tmpDir, "cloudrig-failed")
+		if err := os.WriteFile(failedFile, []byte("stale failure\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		steamStart := strings.Index(script, `CURRENT_STEP="steam"`)
+		steamEnd := strings.Index(script, `CURRENT_STEP="watchdog"`)
+		if steamStart == -1 || steamEnd == -1 || steamStart >= steamEnd {
+			t.Fatalf("failed to extract steam section")
+		}
+		steamSection := script[steamStart:steamEnd]
+
+		body := "READY_FILE=" + shellSingleQuote(readyFile) + "\n" +
+			"FAILED_FILE=" + shellSingleQuote(failedFile) + "\n" +
+			strings.ReplaceAll(trapSection, "/var/run/cloudrig-ready", legacyReady) + "\n" +
+			steamSection + "\n" +
+			strings.ReplaceAll(verifySection, "/var/run/cloudrig-ready", legacyReady) + "\n"
+
+		cmd := exec.Command("bash", "-euo", "pipefail", "-c", body)
+		cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected clean exit 0 when optional steam-installer fails, got %v\noutput:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "[cloudrig] Bootstrap complete") {
+			t.Fatalf("expected Bootstrap complete log, got:\n%s", out)
+		}
+		if _, statErr := os.Stat(readyFile); statErr != nil {
+			t.Errorf("expected READY_FILE to exist, stat err = %v", statErr)
+		}
+		if _, statErr := os.Stat(failedFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected stale FAILED_FILE to be removed, stat err = %v", statErr)
+		}
+	})
+}
+
 type captureTransport struct {
 	reqs []*http.Request
 	resp func(*http.Request) *http.Response
