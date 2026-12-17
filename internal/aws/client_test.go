@@ -3939,3 +3939,30 @@ func TestTestConnection(t *testing.T) {
 		}
 	})
 }
+
+func TestLinuxUserDataWatchdogGraceWithinLimit(t *testing.T) {
+	env := baseAWSEnv(map[string]string{
+		"VM_OS_MODE":             "linux",
+		"GAME_IDLE_MIN":          "15",
+		"GAME_MAX_SESSION_HOURS": "6",
+	})
+	script, err := gcp.BuildStartupScript(env)
+	if err != nil {
+		t.Fatalf("BuildStartupScript: %v", err)
+	}
+	compressed, err := gzipUserData(script)
+	if err != nil {
+		t.Fatalf("gzipUserData: %v", err)
+	}
+	if len(compressed) > maxUserDataBytes {
+		t.Fatalf("gzipped Linux user-data is %d bytes, exceeds maxUserDataBytes (%d)", len(compressed), maxUserDataBytes)
+	}
+	for _, want := range []string{"/sbin/shutdown -h +2", "/sbin/shutdown -c", "notify-send", "DISPLAY=:0"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Linux startup script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "/sbin/shutdown -h now") {
+		t.Errorf("Linux startup script must not use immediate '/sbin/shutdown -h now'")
+	}
+}

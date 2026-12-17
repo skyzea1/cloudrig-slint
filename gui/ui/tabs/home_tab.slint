@@ -34,6 +34,17 @@ export component HomeTab inherits VerticalLayout {
         }
     }
 
+    if AppState.session-warning-level > 0 && !AppState.session-warning-dismissed && AppState.session-warning-text != "" : CalloutBanner {
+        message: AppState.session-warning-text;
+        action-label: "Dismiss";
+        action-ghost: true;
+        show-alert-icon: true;
+        accent: AppState.session-warning-level >= 2 ? Theme.accent-red : Theme.accent-amber;
+        text-color: AppState.session-warning-level >= 2 ? #FFDAD6 : Theme.accent-amber;
+        bg: AppState.session-warning-level >= 2 ? Theme.accent-red-soft : Theme.accent-amber-soft;
+        action-clicked => { AppLogic.dismiss-session-warning(); }
+    }
+
     if AppState.error-hint != "" && AppState.error-hint-is-stockout : CalloutBanner {
         message: AppState.error-hint;
         secondary-action-label: "Retry Spot";
@@ -296,7 +307,10 @@ export component HomeTab inherits VerticalLayout {
             MetricTile {
                 label: "SESSION TIMER";
                 value: AppState.boot-wait-active ? "Starting..." : AppState.vm-session-timer;
+                subtext: AppState.boot-wait-active ? "" : AppState.vm-session-timer-subtext;
                 value-color: AppState.boot-wait-active ? Theme.accent-sky
+                    : AppState.session-warning-level >= 2 ? Theme.accent-red
+                    : AppState.session-warning-level == 1 ? Theme.accent-amber
                     : AppState.vm-running ? Theme.accent-green
                     : Theme.text-muted;
             }
