@@ -140,6 +140,35 @@ export component StatusPill inherits Rectangle {
     }
 }
 
+export component TargetBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+
+    height: 24px;
+    vertical-stretch: 0;
+    background: root.selected ? Theme.accent-sky-soft : Theme.bg-input;
+    border-color: root.selected ? Theme.accent-sky : Theme.border-strong;
+    border-width: 1px;
+    border-radius: Theme.radius-sm;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.accent-sky : Theme.text-secondary;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
 component FocusRing inherits Rectangle {
     in property <bool> active: false;
     in property <length> radius: Theme.radius-sm;
@@ -197,6 +226,7 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "danger" ? Theme.accent-red-soft
+        : root.variant == "outline" ? transparent
         : root.variant == "ghost" ? transparent
         : Theme.bg-card-alt;
 
@@ -204,6 +234,7 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? #4ADE80
         : root.variant == "primary" ? #7DD3FC
         : root.variant == "danger" ? Theme.danger-hover-bg
+        : root.variant == "outline" ? Theme.accent-sky-soft
         : root.variant == "ghost" ? Theme.bg-hover
         : Theme.bg-hover;
 
@@ -211,12 +242,14 @@ export component ActionButton inherits Rectangle {
         root.variant == "success" ? Theme.accent-green
         : root.variant == "primary" ? Theme.accent-sky
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : root.variant == "ghost" ? transparent
         : Theme.border-strong;
 
     property <color> label-col:
         (root.variant == "success" || root.variant == "primary") ? Theme.text-on-accent
         : root.variant == "danger" ? Theme.accent-red
+        : root.variant == "outline" ? Theme.accent-sky
         : Theme.text-primary;
 
     background: !root.enabled ? Theme.bg-input

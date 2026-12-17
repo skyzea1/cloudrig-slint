@@ -1,10 +1,16 @@
-use crate::state::{BackendEvent, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{
+    BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, PreflightReport, Provider,
+};
+#[cfg(any(all(windows, has_bundled_backend), test))]
+use sha2::{Digest, Sha256};
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +19,10 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+#[cfg(windows)]
+const AWS_CONFIGURE_RAW_ARG: &str = r#"/K ""%CLOUDRIG_AWS_BIN%" configure""#;
 
 /// Bounded timeout for long-running backend actions (VM provisioning, snapshots, etc.).
 const ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -86,89 +96,217 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
-static BACKEND_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg_attr(not(any(all(windows, has_bundled_backend), test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendExtractStage {
+    EmptyPayload,
+    CreateDir,
+    WriteTemp,
+    Rename,
+}
+
+impl BackendExtractStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyPayload => "empty_payload",
+            Self::CreateDir => "create_dir",
+            Self::WriteTemp => "write_temp",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BackendExtractError {
+    pub stage: BackendExtractStage,
+    pub target_path: PathBuf,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for BackendExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stage={} path={} error={}",
+            self.stage.as_str(),
+            self.target_path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for BackendExtractError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+struct BackendResolution {
+    path: PathBuf,
+    source: BackendSource,
+    extract_error: Option<BackendExtractError>,
+}
+
+static BACKEND_RESOLUTION: Mutex<Option<(PathBuf, BackendSource)>> = Mutex::new(None);
 
 #[cfg(all(windows, has_bundled_backend))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!("../assets/cloudrig.exe");
 
+#[cfg(all(windows, has_bundled_backend))]
+static EMBEDDED_BACKEND_SHA256: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
 fn hidden_command(program: &Path) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    cmd.env("CLOUDRIG_ENV", crate::updater::env_file_path());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
 #[cfg(any(all(windows, has_bundled_backend), test))]
-fn extract_backend_to_dir(dir: &Path, version: &str, bytes: &[u8]) -> Option<PathBuf> {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+#[cfg(all(windows, has_bundled_backend))]
+fn embedded_backend_sha256() -> [u8; 32] {
+    *EMBEDDED_BACKEND_SHA256.get_or_init(|| sha256_bytes(EMBEDDED_BACKEND))
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn file_matches_sha256(path: &Path, expected_len: u64, expected_digest: &[u8; 32]) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() == expected_len => m,
+        _ => return false,
+    };
+    let _ = meta;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().as_slice() == expected_digest.as_slice()
+}
+
+#[cfg(any(all(windows, has_bundled_backend), test))]
+fn extract_backend_to_dir_with_digest(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+    expected_digest: [u8; 32],
+) -> Result<PathBuf, BackendExtractError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    if bytes.is_empty() {
-        return None;
-    }
-    std::fs::create_dir_all(dir).ok()?;
-
     let target_name = format!("cloudrig-{version}.exe");
     let target = dir.join(&target_name);
+
+    if bytes.is_empty() {
+        return Err(BackendExtractError {
+            stage: BackendExtractStage::EmptyPayload,
+            target_path: target,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded backend payload is empty",
+            ),
+        });
+    }
+
+    std::fs::create_dir_all(dir).map_err(|source| BackendExtractError {
+        stage: BackendExtractStage::CreateDir,
+        target_path: dir.to_path_buf(),
+        source,
+    })?;
+
     let expected_len = bytes.len() as u64;
 
-    let is_size_matched = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.len() == expected_len)
-            .unwrap_or(false)
-    };
-
-    if !is_size_matched(&target) {
+    if !file_matches_sha256(&target, expected_len, &expected_digest) {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(
             ".cloudrig-{version}.exe.tmp.{}.{seq}",
             std::process::id()
         ));
 
-        let write_ok = std::fs::File::create(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(bytes)?;
-                f.flush()
-            })
-            .is_ok();
-        if !write_ok {
+        let write_res = std::fs::File::create(&tmp_path).and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.flush()
+        });
+        if let Err(source) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            return None;
+            return Err(BackendExtractError {
+                stage: BackendExtractStage::WriteTemp,
+                target_path: tmp_path,
+                source,
+            });
         }
 
-        if std::fs::rename(&tmp_path, &target).is_err() {
+        if let Err(replace_err) = crate::updater::replace_file_atomic(&tmp_path, &target) {
             let _ = std::fs::remove_file(&tmp_path);
             // Another GUI instance may have raced and extracted the exact same version.
-            if !is_size_matched(&target) {
-                return None;
+            if !file_matches_sha256(&target, expected_len, &expected_digest) {
+                return Err(BackendExtractError {
+                    stage: BackendExtractStage::Rename,
+                    target_path: target,
+                    source: std::io::Error::other(replace_err),
+                });
             }
         }
     }
 
     // Best-effort pruning of older versioned binaries; ignore locked-file errors on Windows.
+    let target_name_lower = target_name.to_ascii_lowercase();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             if let Some(name) = file_name.to_str() {
-                if name.starts_with("cloudrig-") && name.ends_with(".exe") && name != target_name {
+                let lower = name.to_ascii_lowercase();
+                if lower.starts_with("cloudrig-")
+                    && lower.ends_with(".exe")
+                    && lower != target_name_lower
+                {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
 
-    Some(target)
+    Ok(target)
+}
+
+#[cfg(test)]
+fn extract_backend_to_dir(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, BackendExtractError> {
+    let expected_digest = sha256_bytes(bytes);
+    extract_backend_to_dir_with_digest(dir, version, bytes, expected_digest)
 }
 
 #[cfg(all(windows, has_bundled_backend))]
-fn extract_embedded_backend() -> Option<PathBuf> {
+fn extract_embedded_backend() -> Result<PathBuf, BackendExtractError> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("CloudRig").join("bin");
-    extract_backend_to_dir(&dir, crate::APP_VERSION, EMBEDDED_BACKEND)
+    extract_backend_to_dir_with_digest(
+        &dir,
+        crate::APP_VERSION,
+        EMBEDDED_BACKEND,
+        embedded_backend_sha256(),
+    )
 }
 
 #[cfg(test)]
@@ -179,28 +317,137 @@ pub fn set_test_backend_override(path: Option<PathBuf>) {
     *TEST_BACKEND_OVERRIDE.lock().unwrap() = path;
 }
 
-fn resolve_backend_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "cloudrig.exe"
+fn backend_path_from_env_value(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = val?;
+    match raw.to_str() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
             } else {
-                "cloudrig"
-            });
-            if sibling.exists() {
-                return sibling;
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => {
+            if raw.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(raw))
             }
         }
     }
-    #[cfg(all(windows, has_bundled_backend))]
-    if let Some(extracted) = extract_embedded_backend() {
-        return extracted;
+}
+
+fn resolve_backend_with<F>(
+    env_override: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    extract_bundled: Option<F>,
+    bin_name: &str,
+) -> BackendResolution
+where
+    F: FnOnce() -> Result<PathBuf, BackendExtractError>,
+{
+    if let Some(override_path) = env_override {
+        return BackendResolution {
+            path: override_path,
+            source: BackendSource::EnvOverride,
+            extract_error: None,
+        };
     }
-    PathBuf::from(if cfg!(windows) {
+
+    if let Some(extract_fn) = extract_bundled {
+        return match extract_fn() {
+            Ok(extracted) => BackendResolution {
+                path: extracted,
+                source: BackendSource::Embedded,
+                extract_error: None,
+            },
+            Err(err) => BackendResolution {
+                path: err.target_path.clone(),
+                source: BackendSource::Embedded,
+                extract_error: Some(err),
+            },
+        };
+    }
+
+    if let Some(dir) = exe_dir {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return BackendResolution {
+                path: sibling,
+                source: BackendSource::Sibling,
+                extract_error: None,
+            };
+        }
+    }
+
+    BackendResolution {
+        path: PathBuf::from(bin_name),
+        source: BackendSource::PathLookup,
+        extract_error: None,
+    }
+}
+
+fn resolve_backend_path() -> BackendResolution {
+    let env_override = backend_path_from_env_value(std::env::var_os("CLOUDRIG_BACKEND_PATH"));
+    let current_exe = std::env::current_exe().ok();
+    let exe_dir = current_exe.as_deref().and_then(Path::parent);
+    let bin_name = if cfg!(windows) {
         "cloudrig.exe"
     } else {
         "cloudrig"
-    })
+    };
+
+    #[cfg(all(windows, has_bundled_backend))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            Some(extract_embedded_backend),
+            bin_name,
+        )
+    }
+
+    #[cfg(not(all(windows, has_bundled_backend)))]
+    {
+        resolve_backend_with(
+            env_override,
+            exe_dir,
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            bin_name,
+        )
+    }
+}
+
+fn probe_backend(bin: &Path) -> bool {
+    hidden_command(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Clears any cached backend path so the next check or retry re-extracts and re-probes.
+pub fn reset_backend_cache() {
+    let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+fn cache_verified_backend(bin: PathBuf, source: BackendSource) {
+    #[cfg(test)]
+    let is_override = TEST_BACKEND_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    #[cfg(not(test))]
+    let is_override = false;
+
+    if !is_override {
+        let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((bin, source));
+    }
 }
 
 pub fn find_backend() -> PathBuf {
@@ -208,25 +455,74 @@ pub fn find_backend() -> PathBuf {
     if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
         return override_path;
     }
-    BACKEND_PATH.get_or_init(resolve_backend_path).clone()
+    if let Some((cached, _)) = BACKEND_RESOLUTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return cached;
+    }
+    resolve_backend_path().path
 }
 
 pub fn check_backend_async(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
-        let bin = find_backend();
-        let bin_path = bin.display().to_string();
-        let available = hidden_command(&bin)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        #[cfg(test)]
+        if let Some(override_path) = TEST_BACKEND_OVERRIDE.lock().unwrap().clone() {
+            let bin_path = override_path.display().to_string();
+            let available = probe_backend(&override_path);
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available,
+                bin_path,
+                source: BackendSource::EnvOverride,
+                extract_error: None,
+            });
+            return;
+        }
+
+        let (path, source, extract_error) = if let Some((cached_path, cached_source)) =
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            (cached_path, cached_source, None)
+        } else {
+            let res = resolve_backend_path();
+            (res.path, res.source, res.extract_error)
+        };
+
+        let bin_path = path.display().to_string();
+        if let Some(err) = extract_error {
+            reset_backend_cache();
+            let _ = tx.send(BackendEvent::BackendChecked {
+                available: false,
+                bin_path,
+                source,
+                extract_error: Some(err.to_string()),
+            });
+            return;
+        }
+
+        let available = probe_backend(&path);
+        if available {
+            cache_verified_backend(path, source);
+        } else {
+            reset_backend_cache();
+        }
         let _ = tx.send(BackendEvent::BackendChecked {
             available,
             bin_path,
+            source,
+            extract_error: None,
         });
     });
+}
+
+/// Resets the cached backend path, re-resolves/re-extracts, and re-probes asynchronously.
+pub fn retry_backend_async(tx: Sender<BackendEvent>) {
+    reset_backend_cache();
+    check_backend_async(tx);
 }
 pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
@@ -308,6 +604,30 @@ pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line
     });
 }
 
+pub fn copy_labeled_text_to_clipboard_async(
+    tx: Sender<BackendEvent>,
+    text: String,
+    label: impl Into<String>,
+) {
+    let label = label.into();
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: true,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: false,
+                error: Some(err),
+            });
+        }
+    });
+}
+
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -373,20 +693,339 @@ mod win_shell {
     }
 }
 
-pub fn open_url(url: &str) {
-    let Some(valid_url) = validate_https_url(url) else {
-        return;
-    };
+pub(crate) fn open_url_checked(url: &str) -> Result<(), String> {
+    let valid_url =
+        validate_https_url(url).ok_or_else(|| "refusing to open invalid HTTPS URL".to_string())?;
     #[cfg(windows)]
     {
-        let _ = win_shell::open_https_url(valid_url);
+        if win_shell::open_https_url(valid_url) {
+            Ok(())
+        } else {
+            Err("Windows ShellExecuteW failed to open the default browser".into())
+        }
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
-            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        let xdg_open = crate::sysbin::resolve_system_binary("xdg-open")
+            .map_err(|e| format!("failed to locate trusted xdg-open: {e}"))?;
+        Command::new(xdg_open)
+            .arg(valid_url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch browser via xdg-open: {e}"))
+    }
+}
+
+pub fn open_url(url: &str) {
+    let _ = open_url_checked(url);
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return false;
+    }
+    label
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    }
+    false
+}
+
+fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_tailscale_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_tailscale_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_unique_local = (seg[0] & 0xFE00) == 0xFC00; // includes Tailscale fd7a:115c:a1e0::/48
+            let is_link_local = (seg[0] & 0xFFC0) == 0xFE80;
+            v6.is_loopback() || is_unique_local || is_link_local
         }
     }
+}
+
+/// Strictly validates a remote host (IPv4, IPv6, or DNS hostname) before passing
+/// it to `mstsc.exe`, `ssh`, or `ShellExecuteW`, rejecting whitespace, control
+/// characters, shell metacharacters, and leading dashes.
+pub fn validate_remote_host(host: &str) -> Result<String, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("host address is empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("invalid host '{trimmed}': must not start with '-'"));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '&'
+                    | '|'
+                    | '^'
+                    | '%'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | ';'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '!'
+                    | '\\'
+                    | '/'
+                    | '?'
+                    | '#'
+                    | '@'
+                    | '*'
+                    | '~'
+            )
+    }) {
+        return Err(format!(
+            "invalid host '{trimmed}': contains disallowed characters"
+        ));
+    }
+
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(format!("invalid IPv6 host '{trimmed}'"));
+        };
+        let ip: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| format!("invalid IPv6 host '{trimmed}'"))?;
+        return Ok(ip.to_string());
+    }
+    if trimmed.contains(['[', ']']) {
+        return Err(format!("invalid host '{trimmed}'"));
+    }
+
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+
+    if trimmed.contains(':') || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() > 253 {
+        return Err(format!("hostname '{trimmed}' is too long"));
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.iter().any(|l| !is_valid_dns_label(l)) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    if labels.len() == 1 && is_numeric_or_hex_label(labels[0]) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    Ok(lower)
+}
+
+/// Validates that `host` is a strict Tailscale, private LAN, or loopback address
+/// (mirroring `internal/stream/pair.go:parsePrivateOrTailscaleHost`).
+pub fn validate_private_or_tailscale_host(host: &str) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if is_private_or_tailscale_ip(ip) {
+            return Ok(clean);
+        }
+        return Err(format!(
+            "refusing to connect over public IP '{clean}'; wait for Tailscale IP (100.x) or connect over private LAN"
+        ));
+    }
+    let is_private_name = clean == "localhost"
+        || clean.ends_with(".ts.net")
+        || clean.ends_with(".local")
+        || clean.ends_with(".lan")
+        || !clean.contains('.');
+    if is_private_name {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "refusing to connect to public host '{clean}'; use a Tailscale IP/MagicDNS name or private LAN host"
+        ))
+    }
+}
+
+fn format_host_for_endpoint(clean_host: &str) -> String {
+    if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_string()
+    }
+}
+
+pub(crate) fn build_rdp_args(host: &str) -> Result<Vec<String>, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    Ok(vec![format!("/v:{}", format_host_for_endpoint(&clean))])
+}
+
+pub fn launch_rdp(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let args = build_rdp_args(&clean)?;
+    #[cfg(windows)]
+    {
+        let mstsc_path = crate::sysbin::resolve_system_binary("mstsc.exe")
+            .map_err(|e| format!("failed to locate trusted mstsc.exe: {e}"))?;
+        Command::new(&mstsc_path)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("failed to launch mstsc.exe: {e}"))?;
+        Ok(clean)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("Remote Desktop (mstsc.exe) launch is only supported on Windows".into())
+    }
+}
+
+pub(crate) fn build_ssh_target(host: &str, windows_mode: bool) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    let user = if windows_mode {
+        "Administrator"
+    } else {
+        "gamer"
+    };
+    Ok(format!("{user}@{clean}"))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_ssh_terminal_specs(target: &str) -> [(&'static str, Vec<String>); 2] {
+    [
+        (
+            "wt.exe",
+            vec![
+                "new-tab".into(),
+                "--".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+        (
+            "cmd.exe",
+            vec![
+                "/K".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+    ]
+}
+
+pub fn launch_ssh_terminal(host: &str, windows_mode: bool) -> Result<String, String> {
+    let target = build_ssh_target(host, windows_mode)?;
+    #[cfg(windows)]
+    {
+        let specs = build_windows_ssh_terminal_specs(&target);
+        if Command::new(specs[0].0).args(&specs[0].1).spawn().is_ok() {
+            return Ok(target);
+        }
+        let cmd_path = crate::sysbin::resolve_system_binary(specs[1].0)
+            .map_err(|e| format!("failed to locate trusted cmd.exe: {e}"))?;
+        let mut fallback = Command::new(&cmd_path);
+        fallback.args(&specs[1].1);
+        fallback.creation_flags(CREATE_NEW_CONSOLE);
+        fallback
+            .spawn()
+            .map_err(|e| format!("failed to launch SSH terminal (wt.exe / cmd.exe): {e}"))?;
+        Ok(target)
+    }
+    #[cfg(not(windows))]
+    {
+        for (term, args) in [
+            (
+                "x-terminal-emulator",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "gnome-terminal",
+                vec![
+                    "--",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "konsole",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "xterm",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+        ] {
+            let Ok(term_path) = crate::sysbin::resolve_system_binary(term) else {
+                continue;
+            };
+            if Command::new(&term_path).args(&args).spawn().is_ok() {
+                return Ok(target.clone());
+            }
+        }
+        Err(format!(
+            "no interactive terminal emulator found to run `ssh {target}`"
+        ))
+    }
+}
+
+pub(crate) fn build_sunshine_web_ui_url(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let url = format!("https://{}:47990", format_host_for_endpoint(&clean));
+    if validate_https_url(&url).is_none() {
+        return Err(format!("invalid Sunshine web UI URL for host '{clean}'"));
+    }
+    Ok(url)
+}
+
+pub fn open_sunshine_web_ui(host: &str) -> Result<String, String> {
+    let url = build_sunshine_web_ui_url(host)?;
+    open_url_checked(&url)?;
+    Ok(url)
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -706,30 +1345,41 @@ fn run_winget_install_with_command(
     });
 }
 
+#[cfg(any(windows, test))]
+fn resolve_aws_cli_bin_from(
+    program_files: Option<OsString>,
+    program_files_x86: Option<OsString>,
+) -> PathBuf {
+    [program_files, program_files_x86]
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            PathBuf::from(p)
+                .join("Amazon")
+                .join("AWSCLIV2")
+                .join("aws.exe")
+        })
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("aws"))
+}
+
+#[cfg(windows)]
+fn build_aws_configure_command(cmd_path: &Path, aws_bin: &Path) -> Command {
+    let mut cmd = Command::new(cmd_path);
+    cmd.creation_flags(CREATE_NEW_CONSOLE)
+        .env("CLOUDRIG_AWS_BIN", aws_bin)
+        .raw_arg(AWS_CONFIGURE_RAW_ARG);
+    cmd
+}
+
 pub fn run_aws_configure(tx: Sender<BackendEvent>) {
     thread::spawn(move || {
         #[cfg(windows)]
         {
-            let aws_cmd = [
-                std::env::var("ProgramFiles").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-                std::env::var("ProgramFiles(x86)").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Amazon")
-                        .join("AWSCLIV2")
-                        .join("aws.exe")
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.exists())
-            .map(|p| format!("\"{}\" configure", p.display()))
-            .unwrap_or_else(|| "aws configure".to_string());
-
+            let aws_bin = resolve_aws_cli_bin_from(
+                std::env::var_os("ProgramFiles"),
+                std::env::var_os("ProgramFiles(x86)"),
+            );
             let cmd_path = match crate::sysbin::resolve_system_binary("cmd.exe") {
                 Ok(p) => p,
                 Err(e) => {
@@ -739,21 +1389,29 @@ pub fn run_aws_configure(tx: Sender<BackendEvent>) {
                     return;
                 }
             };
-            let cmd_str = cmd_path.to_string_lossy().into_owned();
-            if let Err(e) = Command::new(&cmd_path)
-                .args(["/C", "start", "", &cmd_str, "/K", &aws_cmd])
-                .spawn()
-            {
-                let _ = tx.send(BackendEvent::LogLine(format!(
-                    "[ERROR] Failed to launch terminal for `aws configure`: {e}"
-                )));
-                return;
+            let mut cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+            match cmd.spawn() {
+                Ok(_) => {
+                    let _ = tx.send(BackendEvent::LogLine(
+                        "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                            .to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(BackendEvent::LogLine(format!(
+                        "[ERROR] Failed to launch terminal for `aws configure` ({}): {e}",
+                        aws_bin.display()
+                    )));
+                }
             }
         }
-        let _ = tx.send(BackendEvent::LogLine(
-            "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
-                .to_string(),
-        ));
+        #[cfg(not(windows))]
+        {
+            let _ = tx.send(BackendEvent::LogLine(
+                "[INFO] Opened terminal for `aws configure`. Click Sync Cloud after finishing."
+                    .to_string(),
+            ));
+        }
     });
 }
 
@@ -794,7 +1452,9 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
 
     if is_gcp_stockout || is_aws_stockout || is_generic_stockout {
         let exhausted_zones = extract_exhausted_zones(raw);
-        let hint = if !exhausted_zones.is_empty() {
+        let hint = if lower.contains("existing games disk") {
+            raw.trim().to_string()
+        } else if !exhausted_zones.is_empty() {
             format!(
                 "Spot capacity exhausted across {}. Retry Spot or launch On-Demand.",
                 exhausted_zones.join(", ")
@@ -840,6 +1500,64 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     }
     if lower.contains("timed out after") || lower.contains("last completed stage") {
         return (Some(raw.trim().to_string()), None);
+    }
+    if lower.contains("sunshine")
+        && (lower.contains("authentication failed")
+            || lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("unauthorized")
+            || lower.contains("sunshine_user")
+            || lower.contains("sunshine_pass"))
+    {
+        return (
+            Some(
+                "Sunshine rejected the pairing credentials. Verify SUNSHINE_USER and SUNSHINE_PASS in Config match the VM's Sunshine Web UI login."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("status=false")
+        || (lower.contains("sunshine")
+            && (lower.contains("pin rejected")
+                || lower.contains("expired pin")
+                || lower.contains("rejected pin")))
+    {
+        return (
+            Some(
+                "Sunshine rejected the PIN (it may have expired). Re-open the Moonlight PIN dialog and submit the new 4-digit PIN immediately."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if (lower.contains("sunshine") || lower.contains("47990") || lower.contains("/api/pin"))
+        && (lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("deadline exceeded")
+            || lower.contains("i/o timeout"))
+    {
+        return (
+            Some(
+                "Timed out connecting to Sunshine's pairing API (port 47990). Check that Tailscale is connected and Sunshine is running, then try pairing again."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("47990")
+        && (lower.contains("not listening")
+            || lower.contains("connection refused")
+            || lower.contains("unreachable")
+            || lower.contains("closed"))
+    {
+        return (
+            Some(
+                "Sunshine's pairing port (47990) is not reachable yet. Wait for VM bootstrap to finish or click 'Check Bootstrap', and ensure Tailscale is connected."
+                    .to_string(),
+            ),
+            None,
+        );
     }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
         return (
@@ -1085,8 +1803,8 @@ pub fn run_action(
     let timeout = configured_action_timeout();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
@@ -1189,6 +1907,11 @@ fn run_action_command_blocking(
                         let clean = clean_log_message(&ev.text);
                         if ev.t == "error" {
                             last_error_text = clean.clone();
+                        } else if ev.t == "warn" {
+                            let _ = stderr_tx.send(BackendEvent::WarnEvent {
+                                action_id,
+                                message: clean.clone(),
+                            });
                         }
                         let prefix = if ev.t == "error" {
                             "[ERROR]"
@@ -1356,11 +2079,6 @@ fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    run_json_cmd_with_bin(&bin, args)
-}
-
 enum JsonFetchErrorPolicy {
     Error {
         parse_prefix: &'static str,
@@ -1369,7 +2087,9 @@ enum JsonFetchErrorPolicy {
     Status {
         provider: Provider,
         generation: u64,
+        target_generation: u64,
     },
+    OwnStatus,
     GcpDiscover {
         generation: u64,
     },
@@ -1382,6 +2102,9 @@ enum JsonFetchErrorPolicy {
     },
     AwsSpend,
     Bootstrap,
+    PairingStatus {
+        generation: u64,
+    },
     Latency,
     Silent,
 }
@@ -1416,11 +2139,16 @@ impl JsonFetchErrorPolicy {
             Self::Status {
                 provider,
                 generation,
+                target_generation,
             } => Some(BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error: failure.format_typed("Could not parse status JSON"),
             }),
+            Self::OwnStatus => Some(BackendEvent::OwnStatusError(
+                failure.format_typed("Could not parse Own PC status JSON"),
+            )),
             Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
                 generation,
                 error: failure.format_typed("Could not parse GCP discovery JSON"),
@@ -1443,6 +2171,14 @@ impl JsonFetchErrorPolicy {
             Self::Bootstrap => Some(BackendEvent::BootstrapError(
                 failure.format_typed("Could not parse bootstrap status"),
             )),
+            Self::PairingStatus { generation } => Some(BackendEvent::PairingStatusLoaded {
+                generation,
+                status: crate::state::PairingStatus {
+                    status: "unknown".to_string(),
+                    error: failure.format_typed("Could not parse pairing status"),
+                    ..Default::default()
+                },
+            }),
             Self::Latency => Some(BackendEvent::LatencyError(
                 failure.format_typed("Could not parse latency JSON"),
             )),
@@ -1496,20 +2232,48 @@ fn spawn_json_fetch<T, F, A>(
     });
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+pub fn fetch_status(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_generation: u64,
+    target_args: Vec<String>,
+) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        owned_args.extend(target_args);
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            move |status| BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                target_generation,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider,
+                generation,
+                target_generation,
+            },
+        );
+    });
+}
+
+pub fn fetch_own_status(tx: Sender<BackendEvent>) {
     spawn_json_fetch(
         tx,
         None,
-        [provider.as_str(), "status", "--json"],
-        move |status| BackendEvent::StatusLoaded {
-            provider,
-            generation,
-            status,
-        },
-        JsonFetchErrorPolicy::Status {
-            provider,
-            generation,
-        },
+        ["own", "status", "--json"],
+        BackendEvent::OwnStatusLoaded,
+        JsonFetchErrorPolicy::OwnStatus,
     );
 }
 
@@ -1569,12 +2333,33 @@ pub fn fetch_aws_spend(tx: Sender<BackendEvent>) {
     );
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
+pub fn fetch_pairing_status(tx: Sender<BackendEvent>, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["pair", "status", "--json"],
+        move |status| BackendEvent::PairingStatusLoaded { generation, status },
+        JsonFetchErrorPolicy::PairingStatus { generation },
+    );
+}
+
+fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String> {
+    let mut owned_args: Vec<String> = vec![
+        "bootstrap-log".into(),
+        "--provider".into(),
+        provider.as_str().into(),
+        "--json".into(),
+    ];
+    owned_args.extend(target_args.iter().cloned());
+    owned_args
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, provider: Provider, target_args: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let mut owned_args: Vec<String> = vec!["bootstrap-log".into(), "--json".into()];
-        owned_args.extend(target_args);
+        let owned_args = bootstrap_cmd_args(provider, &target_args);
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -1585,6 +2370,7 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
 }
 
 pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Measuring TCP latency across {} regions...",
@@ -1603,7 +2389,7 @@ pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<
         }
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
 
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -1623,19 +2409,125 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+const CRED_TEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn extract_ndjson_status_message(stderr: &str, ok: bool) -> String {
+    let mut last_ok = String::new();
+    let mut last_err = String::new();
+    for line in stderr.lines() {
+        if let Some(ev) = parse_ndjson_line(line) {
+            match ev.t.as_str() {
+                "step" if ev.state == "ok" && !ev.text.trim().is_empty() => {
+                    last_ok = ev.text.trim().to_string();
+                }
+                "error" if !ev.text.trim().is_empty() => {
+                    last_err = ev.text.trim().to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    if ok {
+        if !last_ok.is_empty() {
+            return clean_log_message(&last_ok);
+        }
+    } else if !last_err.is_empty() {
+        return clean_log_message(&last_err);
+    }
+    let fallback = extract_clean_stderr(stderr);
+    if !fallback.is_empty() {
+        return clean_log_message(&fallback);
+    }
+    String::new()
+}
+
+pub fn test_credentials(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args([provider.as_str(), "test", "--json"]);
+        match run_command_with_timeout(cmd, CRED_TEST_TIMEOUT) {
+            Ok(out) => {
+                let ok = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut msg = extract_ndjson_status_message(&stderr, ok);
+                if msg.is_empty() {
+                    let trimmed_out = stdout.trim();
+                    if !trimmed_out.is_empty() {
+                        msg = clean_log_message(trimmed_out);
+                    }
+                }
+                if msg.is_empty() {
+                    msg = if ok {
+                        format!("{} credentials verified.", provider.short_label())
+                    } else {
+                        format!(
+                            "{} credential test failed (exit {}).",
+                            provider.short_label(),
+                            out.status
+                        )
+                    };
+                }
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok,
+                    message: msg,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok: false,
+                    message: clean_log_message(&e),
+                });
+            }
+        }
+    });
+}
+
+pub fn run_preflight(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args(["preflight", "--provider", provider.as_str(), "--json"]);
+        let result = match run_command_with_timeout(cmd, PREFLIGHT_TIMEOUT) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !stdout.is_empty() {
+                    serde_json::from_str::<PreflightReport>(&stdout)
+                        .map_err(|e| format!("Could not parse preflight JSON: {e}"))
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let clean = extract_clean_stderr(&stderr);
+                    Err(if clean.is_empty() {
+                        format!("preflight exited with {}", out.status)
+                    } else {
+                        clean_log_message(&clean)
+                    })
+                }
+            }
+            Err(e) => Err(clean_log_message(&e)),
+        };
+        let _ = tx.send(BackendEvent::PreflightCompleted { provider, result });
+    });
+}
+
 fn config_list_args() -> &'static [&'static str] {
     &["config", "list", "--json", "--reveal-secrets"]
 }
 
 pub fn fetch_config(tx: Sender<BackendEvent>) {
+    let bin = find_backend();
     thread::spawn(move || {
-        if let Ok(path) = run_json_cmd(&["config", "path"]) {
+        if let Ok(path) = run_json_cmd_with_bin(&bin, &["config", "path"]) {
             let trimmed = path.trim().to_string();
             if !trimmed.is_empty() {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(config_list_args());
+        let result = run_json_cmd_with_bin(&bin, config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -1704,8 +2596,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -1767,6 +2659,82 @@ pub fn save_config_batch(
                     message: format!("Failed to run backend for {section_label}: {e}"),
                     detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
                     refresh_cloud: false,
+                });
+            }
+        }
+    });
+}
+
+pub fn sync_watchdog_limits(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_args: Vec<String>,
+    vm_name: String,
+    vm_running: bool,
+) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "watchdog".to_string(),
+            "--sync-limits".to_string(),
+        ];
+        owned_args.extend(target_args);
+
+        let output = hidden_command(&bin)
+            .args(&owned_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        match output {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let clean_err = extract_clean_stderr(&stderr);
+                if out.status.success() {
+                    let msg = if !stdout.is_empty() {
+                        stdout
+                    } else if !clean_err.is_empty() {
+                        clean_err
+                    } else {
+                        "Watchdog limits synced to cloud metadata.".to_string()
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: true,
+                        vm_name,
+                        vm_running,
+                        message: msg,
+                    });
+                } else {
+                    let reason = if !clean_err.is_empty() {
+                        clean_err
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("exit status {}", out.status)
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: false,
+                        vm_name,
+                        vm_running,
+                        message: reason,
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                    provider,
+                    generation,
+                    ok: false,
+                    vm_name,
+                    vm_running,
+                    message: format!("Could not run backend: {e}"),
                 });
             }
         }
@@ -1931,11 +2899,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
             },
         );
         assert!(matches!(
@@ -1943,6 +2913,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 ..
             }
         ));
@@ -1953,11 +2924,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
             },
         );
         assert!(matches!(
@@ -1965,6 +2938,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 ..
             }
         ));
@@ -2214,11 +3188,13 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
             },
         );
 
@@ -2226,10 +3202,12 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                target_generation,
                 status: st,
             } => {
                 assert_eq!(provider, Provider::Gcp);
                 assert_eq!(generation, 1);
+                assert_eq!(target_generation, 2);
                 assert!(st.exists);
                 assert_eq!(st.state, "RUNNING");
                 assert_eq!(st.zone, "us-central1-a");
@@ -2248,21 +3226,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected parse StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert!(error.starts_with("Could not parse status JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
@@ -2274,21 +3256,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected cmd StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert_eq!(error, "auth expired");
             }
             other => panic!("unexpected event: {other:?}"),
@@ -2554,6 +3540,23 @@ for ($i = 0; $i -lt 2048; $i++) {
     }
 
     #[test]
+    fn classifies_gcp_existing_games_disk_stockout_guard_and_preserves_recovery_details() {
+        let raw = r#"Spot capacity exhausted across asia-southeast1-c for n1-standard-4 + nvidia-tesla-t4 (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk "cloudrig-box-games" in asia-southeast1-c. Recovery options: (1) retry with --on-demand in asia-southeast1-c, (2) migrate via snapshot (see docs/VM_TRANSITIONS_AND_STORAGE.md), or (3) rerun with --allow-new-games-disk to create a new empty games disk in another zone"#;
+        let (hint, recovery) = classify_error_hint(raw);
+        let hint_str = hint.expect("expected actionable hint for disk-zone stockout guard");
+        assert!(hint_str.contains("cloudrig-box-games"));
+        assert!(hint_str.contains("asia-southeast1-c"));
+        assert!(hint_str.contains("--on-demand"));
+        assert!(hint_str.contains("--allow-new-games-disk"));
+        assert_eq!(
+            recovery,
+            Some(ErrorRecovery::SpotStockout {
+                exhausted_zones: vec!["asia-southeast1-c".to_string()],
+            })
+        );
+    }
+
+    #[test]
     fn classifies_aws_insufficient_instance_capacity() {
         let raw = "Spot capacity exhausted across ap-southeast-1a and ap-southeast-1b for g4dn.xlarge (InsufficientInstanceCapacity): capacity unavailable";
         let (hint, recovery) = classify_error_hint(raw);
@@ -2702,8 +3705,220 @@ for ($i = 0; $i -lt 2048; $i++) {
             .expect("re-extraction should replace size-mismatched file");
         assert_eq!(std::fs::read(&re_extracted).unwrap(), payload);
 
-        // Empty payload returns None
-        assert!(extract_backend_to_dir(&dir, "v0.5.1", b"").is_none());
+        // Empty payload returns structured empty_payload error
+        let empty_err = extract_backend_to_dir(&dir, "v0.5.1", b"")
+            .expect_err("empty payload should fail with structured error");
+        assert_eq!(empty_err.stage, BackendExtractStage::EmptyPayload);
+        assert_eq!(empty_err.target_path, dir.join("cloudrig-v0.5.1.exe"));
+        assert!(empty_err.to_string().contains("stage=empty_payload"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_length_corrupted_cache_triggers_reextraction() {
+        let dir = make_temp_dir("sha256-cache");
+        let payload = b"valid-cloudrig-embedded-binary-payload-v0.9.0";
+        let extracted =
+            extract_backend_to_dir(&dir, "v0.9.0", payload).expect("initial extract should pass");
+        assert_eq!(std::fs::read(&extracted).unwrap(), payload);
+
+        // Overwrite cached file with different bytes of the exact same length
+        let mut corrupted = payload.to_vec();
+        let last = corrupted.len() - 1;
+        corrupted[0] ^= 0xFF;
+        corrupted[last] ^= 0x55;
+        assert_eq!(corrupted.len(), payload.len());
+        assert_ne!(corrupted.as_slice(), payload);
+        std::fs::write(&extracted, &corrupted).unwrap();
+
+        let restored = extract_backend_to_dir(&dir, "v0.9.0", payload)
+            .expect("SHA-256 mismatch should trigger re-extraction");
+        assert_eq!(restored, extracted);
+        assert_eq!(std::fs::read(&restored).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_reports_structured_errors_for_invalid_dir_and_rename_failure() {
+        let dir = make_temp_dir("extract-errors");
+
+        // 1. create_dir failure: cache dir path points to an existing regular file
+        let file_as_dir = dir.join("not-a-directory");
+        std::fs::write(&file_as_dir, b"blocker").unwrap();
+        let create_err = extract_backend_to_dir(&file_as_dir, "v0.9.0", b"payload")
+            .expect_err("file blocking cache directory should fail at create_dir");
+        assert_eq!(create_err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(create_err.target_path, file_as_dir);
+        let msg = create_err.to_string();
+        assert!(msg.contains("stage=create_dir"), "got: {msg}");
+        assert!(msg.contains("not-a-directory"), "got: {msg}");
+
+        // 2. rename failure: target binary path is a non-empty directory
+        let rename_dir = dir.join("rename-case");
+        let blocking_target = rename_dir.join("cloudrig-v0.9.0.exe");
+        std::fs::create_dir_all(&blocking_target).unwrap();
+        std::fs::write(blocking_target.join("nested"), b"occupied").unwrap();
+        let rename_err = extract_backend_to_dir(&rename_dir, "v0.9.0", b"payload")
+            .expect_err("non-empty directory at target path should fail at rename");
+        assert_eq!(rename_err.stage, BackendExtractStage::Rename);
+        assert_eq!(rename_err.target_path, blocking_target);
+        assert!(rename_err.to_string().contains("stage=rename"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_prefers_embedded_over_sibling_and_preserves_sibling() {
+        let dir = make_temp_dir("resolve-embedded-first");
+        let exe_dir = dir.join("portable");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let sibling = exe_dir.join("cloudrig.exe");
+        let stale_sibling_bytes = b"stale-sibling-v0.1.0";
+        std::fs::write(&sibling, stale_sibling_bytes).unwrap();
+
+        let embedded_payload = b"embedded-backend-v0.9.0";
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&cache_dir, "v0.9.0", embedded_payload)),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, cache_dir.join("cloudrig-v0.9.0.exe"));
+        assert_eq!(std::fs::read(&res.path).unwrap(), embedded_payload);
+        // Existing user sibling binary on disk must remain untouched
+        assert_eq!(std::fs::read(&sibling).unwrap(), stale_sibling_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_bundled_extraction_error_does_not_fall_back_to_sibling() {
+        let dir = make_temp_dir("resolve-bundled-err");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"stale-sibling").unwrap();
+
+        let invalid_cache_dir = dir.join("blocked-cache");
+        std::fs::write(&invalid_cache_dir, b"file-not-dir").unwrap();
+
+        let res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            Some(|| extract_backend_to_dir(&invalid_cache_dir, "v0.9.0", b"embedded-payload")),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::Embedded);
+        let err = res
+            .extract_error
+            .expect("bundled extraction failure must be surfaced");
+        assert_eq!(err.stage, BackendExtractStage::CreateDir);
+        assert_eq!(res.path, invalid_cache_dir);
+        assert_ne!(res.path, sibling);
+        assert_ne!(res.path, PathBuf::from("cloudrig.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_env_override_takes_precedence_over_embedded_and_sibling() {
+        let dir = make_temp_dir("resolve-env-override");
+        let exe_dir = dir.join("portable");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("cloudrig.exe"), b"sibling").unwrap();
+
+        let custom = dir.join("custom-cloudrig.exe");
+        let env_val = backend_path_from_env_value(Some(std::ffi::OsString::from(format!(
+            "  {}  ",
+            custom.display()
+        ))));
+        assert_eq!(env_val.as_ref(), Some(&custom));
+        assert_eq!(
+            backend_path_from_env_value(Some(std::ffi::OsString::from("   "))),
+            None
+        );
+
+        let res = resolve_backend_with(
+            env_val,
+            Some(&exe_dir),
+            Some(|| -> Result<PathBuf, BackendExtractError> {
+                panic!("embedded extraction should not run when CLOUDRIG_BACKEND_PATH is set");
+            }),
+            "cloudrig.exe",
+        );
+
+        assert_eq!(res.source, BackendSource::EnvOverride);
+        assert!(res.extract_error.is_none());
+        assert_eq!(res.path, custom);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_backend_unbundled_uses_sibling_then_path_fallback() {
+        let dir = make_temp_dir("resolve-unbundled");
+        let exe_dir = dir.join("dev");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        // Without sibling -> PATH lookup
+        let path_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(path_res.source, BackendSource::PathLookup);
+        assert!(path_res.extract_error.is_none());
+        assert_eq!(path_res.path, PathBuf::from("cloudrig.exe"));
+
+        // With sibling -> Sibling
+        let sibling = exe_dir.join("cloudrig.exe");
+        std::fs::write(&sibling, b"dev-build").unwrap();
+        let sibling_res = resolve_backend_with(
+            None,
+            Some(&exe_dir),
+            None::<fn() -> Result<PathBuf, BackendExtractError>>,
+            "cloudrig.exe",
+        );
+        assert_eq!(sibling_res.source, BackendSource::Sibling);
+        assert!(sibling_res.extract_error.is_none());
+        assert_eq!(sibling_res.path, sibling);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_skips_unremovable_stale_entries_and_keeps_cleaning() {
+        let dir = make_temp_dir("extract-locked");
+        // A directory named like a stale binary cannot be removed by fs::remove_file on any OS,
+        // simulating a locked/in-use older binary during pruning.
+        let locked_stale = dir.join("cloudrig-v0.3.0.exe");
+        std::fs::create_dir_all(&locked_stale).unwrap();
+        let removable_stale = dir.join("cloudrig-v0.4.0.exe");
+        std::fs::write(&removable_stale, b"old-binary").unwrap();
+
+        let payload = b"fake-cloudrig-binary-v0.5.0-payload";
+        let extracted = extract_backend_to_dir(&dir, "v0.5.0", payload)
+            .expect("extraction should succeed even when one stale entry cannot be removed");
+
+        assert_eq!(extracted, dir.join("cloudrig-v0.5.0.exe"));
+        assert!(extracted.exists(), "active binary should exist");
+        assert!(
+            !removable_stale.exists(),
+            "other removable stale binaries should still be pruned"
+        );
+        assert!(
+            locked_stale.exists(),
+            "unremovable entry should be skipped without failing extraction"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2763,6 +3978,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         let mut stdout_count = 0usize;
         let mut saw_ok_ndjson = false;
         let mut saw_warn_ndjson = false;
+        let mut saw_warn_event = false;
         let mut finished = None;
 
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2776,6 +3992,11 @@ for ($i = 0; $i -lt 2048; $i++) {
                             saw_ok_ndjson = true;
                         } else if line == "[WARN] almost done" {
                             saw_warn_ndjson = true;
+                        }
+                    }
+                    BackendEvent::WarnEvent { action_id, message } => {
+                        if action_id == 101 && message == "almost done" {
+                            saw_warn_event = true;
                         }
                     }
                     BackendEvent::ActionFinished {
@@ -2799,6 +4020,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         assert_eq!(stdout_count, 6000);
         assert!(saw_ok_ndjson, "expected formatted NDJSON [OK] log line");
         assert!(saw_warn_ndjson, "expected formatted NDJSON [WARN] log line");
+        assert!(saw_warn_event, "expected WarnEvent for NDJSON warn line");
         let (ok, message, error_hint) = finished.expect("ActionFinished must be emitted");
         assert!(ok, "action should succeed: {message}");
         assert_eq!(message, "Large output test completed.");
@@ -2868,6 +4090,51 @@ for ($i = 0; $i -lt 2048; $i++) {
             err.contains("timed out"),
             "expected timeout error, got: {err}"
         );
+    }
+
+    #[test]
+    fn bootstrap_cmd_args_passes_provider_and_target_flags() {
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Aws, &[]),
+            vec!["bootstrap-log", "--provider", "aws", "--json"]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(
+                Provider::Aws,
+                &["--instance-id".into(), "i-0123456789abcdef0".into()]
+            ),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "aws",
+                "--json",
+                "--instance-id",
+                "i-0123456789abcdef0"
+            ]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Gcp, &["--name".into(), "rig-1".into()]),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "gcp",
+                "--json",
+                "--name",
+                "rig-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_command_forwards_resolved_cloudrig_env() {
+        let cmd = hidden_command(Path::new("cloudrig"));
+        let expected = crate::updater::env_file_path();
+        assert!(expected.is_absolute());
+        let forwarded = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("CLOUDRIG_ENV"))
+            .and_then(|(_, v)| v.map(PathBuf::from));
+        assert_eq!(forwarded, Some(expected));
     }
 
     #[test]
@@ -2981,6 +4248,34 @@ for ($i = 0; $i -lt 2048; $i++) {
             parse_winget_progress("No available upgrade found.", 10, "Moonlight"),
             None
         );
+    }
+
+    #[test]
+    fn backend_cache_only_stores_verified_paths_and_resets_on_retry() {
+        // Seed a fake cached path, verify reset clears it.
+        {
+            let mut guard = BACKEND_RESOLUTION.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((
+                PathBuf::from("/nonexistent/cached-cloudrig"),
+                BackendSource::PathLookup,
+            ));
+        }
+        reset_backend_cache();
+        assert!(
+            BACKEND_RESOLUTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "reset_backend_cache must clear cached path"
+        );
+
+        // Failed probe must not poison BACKEND_RESOLUTION.
+        let missing = PathBuf::from("/definitely/missing/cloudrig-binary");
+        assert!(!probe_backend(&missing));
+        assert!(BACKEND_RESOLUTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none());
     }
 
     #[test]
@@ -3305,10 +4600,240 @@ for ($i = 0; $i -lt 2048; $i++) {
     }
 
     #[test]
+    fn resolve_aws_cli_bin_prefers_program_files_with_spaces_and_falls_back() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cloudrig-aws-bin-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let pf = root.join("Program Files");
+        let pf86 = root.join("Program Files (x86)");
+        let aws64 = pf.join("Amazon").join("AWSCLIV2").join("aws.exe");
+        let aws32 = pf86.join("Amazon").join("AWSCLIV2").join("aws.exe");
+
+        // Fallback when neither exists.
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            PathBuf::from("aws")
+        );
+
+        // Falls back to Program Files (x86) when only x86 exists.
+        std::fs::create_dir_all(aws32.parent().unwrap()).unwrap();
+        std::fs::write(&aws32, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws32
+        );
+
+        // Prefers Program Files over Program Files (x86).
+        std::fs::create_dir_all(aws64.parent().unwrap()).unwrap();
+        std::fs::write(&aws64, b"stub").unwrap();
+        assert_eq!(
+            resolve_aws_cli_bin_from(
+                Some(pf.as_os_str().to_os_string()),
+                Some(pf86.as_os_str().to_os_string()),
+            ),
+            aws64
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_aws_configure_command_sets_cmd_env_and_raw_arg() {
+        use std::ffi::OsStr;
+
+        let cmd_path = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let aws_bin = PathBuf::from(r"C:\Program Files\Amazon\AWSCLIV2\aws.exe");
+        let cmd = build_aws_configure_command(&cmd_path, &aws_bin);
+
+        assert_eq!(cmd.get_program(), cmd_path.as_os_str());
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![OsStr::new(AWS_CONFIGURE_RAW_ARG)]);
+        let env_val = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("CLOUDRIG_AWS_BIN"))
+            .and_then(|(_, v)| v);
+        assert_eq!(env_val, Some(aws_bin.as_os_str()));
+    }
+
+    #[test]
     fn config_list_args_requests_revealed_secrets() {
         assert_eq!(
             config_list_args(),
             &["config", "list", "--json", "--reveal-secrets"]
         );
+    }
+
+    #[test]
+    fn validate_remote_host_accepts_safe_hosts_and_rejects_injection() {
+        assert_eq!(validate_remote_host("100.64.0.10").unwrap(), "100.64.0.10");
+        assert_eq!(validate_remote_host(" 34.126.1.5 ").unwrap(), "34.126.1.5");
+        assert_eq!(
+            validate_remote_host("cloudrig-box.tail1234.ts.net").unwrap(),
+            "cloudrig-box.tail1234.ts.net"
+        );
+        assert_eq!(
+            validate_remote_host("[fd7a:115c:a1e0::1]").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "-oProxyCommand=calc",
+            "100.64.0.10; calc.exe",
+            "100.64.0.10 && calc.exe",
+            "100.64.0.10 | whoami",
+            "100.64.0.10\ncalc",
+            "100.64.0.10 /admin",
+            "user@100.64.0.10",
+            "100.64.0.10:3389",
+            "bad..host",
+            "12345",
+        ] {
+            assert!(
+                validate_remote_host(bad).is_err(),
+                "expected validate_remote_host to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_private_or_tailscale_host_enforces_private_boundary() {
+        for ok in [
+            "100.64.0.10",
+            "100.127.255.254",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.1.50",
+            "127.0.0.1",
+            "fd7a:115c:a1e0::1",
+            "[fd7a:115c:a1e0::1]",
+            "cloudrig-box.tail1234.ts.net",
+            "my-pc.local",
+            "localhost",
+        ] {
+            assert!(
+                validate_private_or_tailscale_host(ok).is_ok(),
+                "expected private/Tailscale host {ok:?} to be accepted"
+            );
+        }
+
+        for public_host in ["34.126.1.5", "8.8.8.8", "100.128.0.1", "example.com"] {
+            let err = validate_private_or_tailscale_host(public_host).expect_err(&format!(
+                "expected public host {public_host:?} to be blocked"
+            ));
+            assert!(
+                err.contains("Tailscale") || err.contains("private"),
+                "expected actionable Tailscale/private error for {public_host}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_launcher_builders_produce_safe_targets_and_urls() {
+        assert_eq!(
+            build_rdp_args("100.64.0.10").unwrap(),
+            vec!["/v:100.64.0.10"]
+        );
+        assert_eq!(
+            build_rdp_args("fd7a:115c:a1e0::1").unwrap(),
+            vec!["/v:[fd7a:115c:a1e0::1]"]
+        );
+        assert!(build_rdp_args("34.126.1.5").is_err());
+
+        assert_eq!(
+            build_ssh_target("100.64.0.10", true).unwrap(),
+            "Administrator@100.64.0.10"
+        );
+        assert_eq!(
+            build_ssh_target("100.64.0.10", false).unwrap(),
+            "gamer@100.64.0.10"
+        );
+        assert!(build_ssh_target("100.64.0.10;whoami", true).is_err());
+
+        let specs = build_windows_ssh_terminal_specs("Administrator@100.64.0.10");
+        assert_eq!(specs[0].0, "wt.exe");
+        assert!(specs[0]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+        assert_eq!(specs[1].0, "cmd.exe");
+        assert_eq!(specs[1].1[0], "/K");
+        assert!(specs[1]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+
+        assert_eq!(
+            build_sunshine_web_ui_url("100.64.0.10").unwrap(),
+            "https://100.64.0.10:47990"
+        );
+        assert_eq!(
+            build_sunshine_web_ui_url("fd7a:115c:a1e0::1").unwrap(),
+            "https://[fd7a:115c:a1e0::1]:47990"
+        );
+        assert!(build_sunshine_web_ui_url("34.126.1.5").is_err());
+    }
+
+    #[test]
+    fn translate_error_hint_classifies_sunshine_pairing_errors_and_preserves_cloud_iam() {
+        // Sunshine 401 -> Sunshine credentials hint (not cloud IAM)
+        let hint_401 = translate_error_hint(
+            "sunshine authentication failed (HTTP 401): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 401 should produce hint");
+        assert!(hint_401.contains("SUNSHINE_USER"));
+        assert!(hint_401.contains("SUNSHINE_PASS"));
+        assert!(!hint_401.contains("IAM"));
+
+        // Sunshine 403 -> Sunshine credentials hint (not cloud IAM)
+        let hint_403 = translate_error_hint(
+            "sunshine authentication failed (HTTP 403): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 403 should produce hint");
+        assert!(hint_403.contains("SUNSHINE_USER"));
+        assert!(!hint_403.contains("Compute Admin"));
+
+        // Sunshine status=false -> rejected/expired PIN hint
+        let hint_false = translate_error_hint(
+            "sunshine pairing returned status=false (PIN rejected or expired; ensure Moonlight is waiting on the PIN screen)",
+        )
+        .expect("status=false should produce hint");
+        assert!(hint_false.contains("PIN"));
+        assert!(hint_false.contains("Moonlight"));
+
+        // Port 47990 unreachable -> bootstrap / Tailscale hint
+        let hint_port = translate_error_hint(
+            "Sunshine is not listening on port 47990 at 100.64.0.10 yet. First-boot VM setup may still be finishing.",
+        )
+        .expect("port 47990 error should produce hint");
+        assert!(hint_port.contains("47990"));
+        assert!(hint_port.contains("Check Bootstrap"));
+
+        // Pairing timeout -> Sunshine pairing timeout hint
+        let hint_timeout = translate_error_hint(
+            "connect to Sunshine at https://100.64.0.10:47990/api/pin: net/http: TLS handshake timeout",
+        )
+        .expect("pairing timeout should produce hint");
+        assert!(hint_timeout.contains("47990"));
+        assert!(hint_timeout.contains("Tailscale"));
+
+        // Cloud IAM 403 still maps to GCP/AWS permissions hint
+        let hint_iam = translate_error_hint(
+            "googleapi: Error 403: Required 'compute.instances.create' permission",
+        )
+        .expect("cloud 403 should produce IAM hint");
+        assert!(hint_iam.contains("Compute Admin"));
+        assert!(hint_iam.contains("AWS IAM"));
     }
 }
