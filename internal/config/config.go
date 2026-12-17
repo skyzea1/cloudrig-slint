@@ -682,11 +682,16 @@ func Validate(key, value string) string {
 			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
 		}
 		return ""
-	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
+	case "GCP_DAILY_STOP_CRON":
 		if strings.TrimSpace(value) == "" {
 			return ""
 		}
 		return ValidateCron(value)
+	case "AWS_DAILY_STOP_CRON":
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
+		return ValidateAWSCron(value)
 	case "GCP_TIMEZONE", "AWS_TIMEZONE":
 		if strings.TrimSpace(value) == "" {
 			return ""
@@ -812,6 +817,19 @@ func ValidateCron(expr string) string {
 		if msg := validateCronField(field, specs[i].min, specs[i].max); msg != "" {
 			return fmt.Sprintf("invalid %s field %q: %s", specs[i].name, field, msg)
 		}
+	}
+	return ""
+}
+
+// ValidateAWSCron validates a 5-field cron expression for AWS EventBridge Scheduler,
+// which requires either day-of-month or day-of-week to be '*'.
+func ValidateAWSCron(expr string) string {
+	if msg := ValidateCron(expr); msg != "" {
+		return msg
+	}
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if fields[2] != "*" && fields[4] != "*" {
+		return "AWS EventBridge Scheduler requires either day-of-month or day-of-week to be '*'"
 	}
 	return ""
 }
