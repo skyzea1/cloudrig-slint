@@ -13,6 +13,7 @@ exec > >(tee -a "$LOG") 2>&1
 
 READY_FILE="/var/lib/cloudrig/cloudrig-ready"
 FAILED_FILE="/var/lib/cloudrig/cloudrig-failed"
+WATCHDOG_CONF="${CLOUDRIG_WATCHDOG_CONF:-/etc/cloudrig-watchdog.conf}"
 mount_games_disk() {
   local dev="" fs_type="" pt_type="" uuid=""
   local root_src root_disk resolved pkname model_file nvme_dev model
@@ -79,21 +80,8 @@ mount_games_disk() {
   echo "[cloudrig] Persistent games disk mounted at /home/gamer/Games (UUID=$uuid)"
 }
 
-if [ -f "$READY_FILE" ]; then
-  mount_games_disk
-  echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — skipping."
-  exit 0
-fi
-
-echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"
-
-TS_AUTH_KEY="${CLOUDRIG_TS_AUTH_KEY:-}"
-TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
 IDLE_MIN="${CLOUDRIG_IDLE_MIN:-15}"
 MAX_SESSION_HOURS="${CLOUDRIG_MAX_SESSION_HOURS:-6}"
-SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
-SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-}"
-GAME_RES="${CLOUDRIG_GAME_RES:-1920x1080}"
 
 if [[ ! "$IDLE_MIN" =~ ^[0-9]+$ ]]; then
   echo "[cloudrig] [WARN] Invalid CLOUDRIG_IDLE_MIN='$IDLE_MIN' — falling back to 15"
@@ -108,6 +96,29 @@ if [[ ! "$MAX_SESSION_HOURS" =~ ^[0-9]+$ ]]; then
 else
   MAX_SESSION_HOURS=$((10#$MAX_SESSION_HOURS))
 fi
+
+# Always refresh Layer 2 watchdog limits on boot, even when bootstrap already completed.
+if [ -w "$(dirname "$WATCHDOG_CONF")" ] || [ -w "$WATCHDOG_CONF" ]; then
+  cat << CONF_EOF > "$WATCHDOG_CONF"
+IDLE_LIMIT='${IDLE_MIN}'
+MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'
+BOOT_GRACE='20'
+CONF_EOF
+fi
+
+if [ -f "$READY_FILE" ]; then
+  mount_games_disk
+  echo "[cloudrig] Bootstrap already completed ($READY_FILE exists) — watchdog config refreshed, skipping full bootstrap."
+  exit 0
+fi
+
+echo "[cloudrig] Bootstrap started at $(date -u +%FT%TZ)"
+
+TS_AUTH_KEY="${CLOUDRIG_TS_AUTH_KEY:-}"
+TS_HOSTNAME="${CLOUDRIG_TS_HOSTNAME:-cloudrig-box}"
+SUNSHINE_USER="${CLOUDRIG_SUNSHINE_USER:-cloudrig}"
+SUNSHINE_PASS="${CLOUDRIG_SUNSHINE_PASS:-}"
+GAME_RES="${CLOUDRIG_GAME_RES:-1920x1080}"
 
 if [[ "$GAME_RES" =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]]; then
   GAME_RES_W="${BASH_REMATCH[1]}"
@@ -534,12 +545,6 @@ fi
 # 8. Install 3-signal idle + max-session auto-stop watchdog (streaming, downloads, Steam unpacking)
 CURRENT_STEP="watchdog"
 echo "[cloudrig] [8/8] Installing 3-signal idle & session cost watchdog..."
-cat << CONF_EOF > /etc/cloudrig-watchdog.conf
-IDLE_LIMIT='${IDLE_MIN}'
-MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'
-BOOT_GRACE='20'
-CONF_EOF
-
 cat << 'WATCHDOG_EOF' > /usr/local/bin/cloudrig-idle-watchdog.sh
 #!/usr/bin/env bash
 # CloudRig Layer-2 on-host dead-man's switch.
@@ -594,6 +599,57 @@ RX_THRESHOLD="${RX_THRESHOLD:-10485760}" # 10 MB/min inbound game download
 BOOT_GRACE="${BOOT_GRACE:-20}"           # minutes after boot before idle counter arms
 STEAM_QUIET="${STEAM_QUIET:-10}"         # minutes since last file write for active Steam install
 STATE="/var/lib/cloudrig-watchdog"
+
+# Live-poll cloud instance metadata (GCP attribute or AWS IMDSv2 tags) with <=2s timeout.
+# Any parsed value must be a non-negative integer; on timeout/error, local config remains active.
+if command -v curl >/dev/null 2>&1; then
+  meta_synced=0
+  gcp_meta=$(curl -fsS --connect-timeout 1 --max-time 2 \
+    -H "Metadata-Flavor: Google" \
+    "http://169.254.169.254/computeMetadata/v1/instance/attributes/cloudrig-watchdog-config" 2>/dev/null || true)
+  if [[ -n "$gcp_meta" ]]; then
+    if [[ "$gcp_meta" =~ \"IDLE_LIMIT\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      IDLE_LIMIT=$((10#${BASH_REMATCH[1]}))
+      meta_synced=1
+    fi
+    if [[ "$gcp_meta" =~ \"MAX_SESSION_HOURS\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      MAX_SESSION_HOURS=$((10#${BASH_REMATCH[1]}))
+      meta_synced=1
+    fi
+    if [[ "$gcp_meta" =~ \"BOOT_GRACE\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      BOOT_GRACE=$((10#${BASH_REMATCH[1]}))
+    fi
+  else
+    imds_tok=$(curl -fsS --connect-timeout 1 --max-time 2 \
+      -X PUT "http://169.254.169.254/latest/api/token" \
+      -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || true)
+    if [[ -n "$imds_tok" ]]; then
+      aws_idle=$(curl -fsS --connect-timeout 1 --max-time 2 \
+        -H "X-aws-ec2-metadata-token: $imds_tok" \
+        "http://169.254.169.254/latest/meta-data/tags/instance/CloudRigIdleMin" 2>/dev/null || true)
+      aws_idle="${aws_idle%$'\r'}"
+      if [[ "$aws_idle" =~ ^[0-9]+$ ]]; then
+        IDLE_LIMIT=$((10#$aws_idle))
+        meta_synced=1
+      fi
+      aws_max=$(curl -fsS --connect-timeout 1 --max-time 2 \
+        -H "X-aws-ec2-metadata-token: $imds_tok" \
+        "http://169.254.169.254/latest/meta-data/tags/instance/CloudRigMaxSessionHours" 2>/dev/null || true)
+      aws_max="${aws_max%$'\r'}"
+      if [[ "$aws_max" =~ ^[0-9]+$ ]]; then
+        MAX_SESSION_HOURS=$((10#$aws_max))
+        meta_synced=1
+      fi
+    fi
+  fi
+  if (( meta_synced == 1 )); then
+    cat << CONF_REFRESH_EOF > /etc/cloudrig-watchdog.conf 2>/dev/null || true
+IDLE_LIMIT='${IDLE_LIMIT}'
+MAX_SESSION_HOURS='${MAX_SESSION_HOURS}'
+BOOT_GRACE='${BOOT_GRACE}'
+CONF_REFRESH_EOF
+  fi
+fi
 
 mkdir -p "$STATE"
 

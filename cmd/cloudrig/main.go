@@ -694,6 +694,7 @@ type targetFlags struct {
 	IncludeAll       bool
 	Force            bool
 	IncludeSnapshots bool
+	SyncLimits       bool
 }
 
 func normalizeZoneFlag(raw string) string {
@@ -786,6 +787,11 @@ func parseTargetFlags(args []string) (targetFlags, error) {
 				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
 			}
 			f.IncludeAll = true
+		case "--sync-limits":
+			if hasEq {
+				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
+			}
+			f.SyncLimits = true
 		case "--force":
 			if hasEq {
 				return targetFlags{}, fmt.Errorf("unknown flag %q", arg)
@@ -1625,18 +1631,41 @@ func handleGCPWithDeps(ctx context.Context, env *config.Env, args []string, out 
 			return 1
 		}
 	case "watchdog":
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		targetName := name
+		if flags.Name != "" {
+			targetName = flags.Name
+		}
+		if flags.Zone != "" {
+			c.Zone = flags.Zone
+		}
+		if flags.SyncLimits {
+			out.Step("gcp-watchdog-sync", fmt.Sprintf("Syncing Layer 2 watchdog limits to GCP VM %s metadata...", targetName))
+			if err := c.SyncWatchdogMetadata(ctx, targetName, env); err != nil {
+				out.Fail(err)
+				return 1
+			}
+			idleMin := env.GetInt("GAME_IDLE_MIN", 15)
+			maxHours := env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+			out.OK("gcp-watchdog-sync", fmt.Sprintf("Synced Layer 2 watchdog limits to GCP VM %s in %s (idle=%dm, max=%dh)", targetName, c.Zone, idleMin, maxHours))
+			return 0
+		}
 		if c.Zone == "" {
-			if _, err := c.ResolveInstanceZone(ctx, name); err != nil {
+			if _, err := c.ResolveInstanceZone(ctx, targetName); err != nil {
 				out.Fail(err)
 				return 1
 			}
 		}
 		out.Step("gcp-watchdog", fmt.Sprintf("Attaching GCP cloud-side daily stop schedule in %s...", c.Zone))
-		if err := c.AttachDailyStopSchedule(ctx, name, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
+		if err := c.AttachDailyStopSchedule(ctx, targetName, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")); err != nil {
 			out.Fail(err)
 			return 1
 		}
-		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed for %s in %s (%s %s)", name, c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
+		out.OK("gcp-watchdog", fmt.Sprintf("Cloud-side daily stop armed for %s in %s (%s %s)", targetName, c.Zone, env.Get("GCP_DAILY_STOP_CRON"), env.Get("GCP_TIMEZONE")))
 		return 0
 	default:
 		out.Die("usage: cloudrig gcp [discover|init|status|start|open|stop|destroy|test|disk|snapshot|watchdog|machines|regions|quota]")
@@ -1872,6 +1901,9 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			},
 			StartVM: func(startCtx context.Context) error {
 				if flags.InstanceID != "" {
+					if err := aws.SyncWatchdogMetadataByID(startCtx, env, flags.InstanceID); err != nil {
+						return err
+					}
 					return aws.StartInstanceByID(startCtx, region, flags.InstanceID)
 				}
 				return aws.StartInstance(startCtx, env)
@@ -2048,6 +2080,28 @@ func handleAWS(ctx context.Context, env *config.Env, args []string, out *output.
 			return 1
 		}
 	case "watchdog":
+		flags, err := parseTargetFlags(args[1:])
+		if err != nil {
+			out.Fail(err)
+			return 1
+		}
+		if flags.SyncLimits {
+			out.Step("aws-watchdog-sync", "Syncing Layer 2 watchdog limits to AWS EC2 instance metadata tags...")
+			var syncErr error
+			if flags.InstanceID != "" {
+				syncErr = aws.SyncWatchdogMetadataByID(ctx, env, flags.InstanceID)
+			} else {
+				syncErr = aws.SyncWatchdogMetadata(ctx, env)
+			}
+			if syncErr != nil {
+				out.Fail(syncErr)
+				return 1
+			}
+			idleMin := env.GetInt("GAME_IDLE_MIN", 15)
+			maxHours := env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+			out.OK("aws-watchdog-sync", fmt.Sprintf("Synced Layer 2 watchdog limits to AWS EC2 metadata tags (idle=%dm, max=%dh)", idleMin, maxHours))
+			return 0
+		}
 		out.Step("aws-watchdog", "Arming AWS EventBridge Scheduler daily stop...")
 		if err := aws.AttachDailyStopSchedule(ctx, env); err != nil {
 			out.Fail(err)

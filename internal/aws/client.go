@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -979,6 +980,7 @@ func CreateInstanceWithOptions(ctx context.Context, env *config.Env, opts Create
 		"--block-device-mappings", string(blockDevJSON),
 		"--user-data", userDataScheme + tmpPath,
 		"--tag-specifications", string(tagsJSON),
+		"--metadata-options", `{"InstanceMetadataTags":"enabled"}`,
 	}
 	if keyName != "" {
 		baseArgs = append(baseArgs, "--key-name", keyName)
@@ -1355,7 +1357,155 @@ func WaitUntilRunningByID(ctx context.Context, region, instanceID string) (*Inst
 	})
 }
 
+func watchdogLimitsFromEnv(env *config.Env) (idleMin, maxHours int) {
+	idleMin = 15
+	maxHours = 6
+	if env == nil {
+		return idleMin, maxHours
+	}
+	idleMin = env.GetInt("GAME_IDLE_MIN", 15)
+	if idleMin < 0 {
+		idleMin = 15
+	}
+	maxHours = env.GetInt("GAME_MAX_SESSION_HOURS", 6)
+	if maxHours < 0 {
+		maxHours = 6
+	}
+	return idleMin, maxHours
+}
+
+func buildStoppedInstanceUserData(env *config.Env) ([]byte, bool, error) {
+	if env == nil {
+		return nil, false, nil
+	}
+	isWindows := strings.EqualFold(strings.TrimSpace(env.Get("VM_OS_MODE")), "windows")
+	var userDataBytes []byte
+	if isWindows {
+		// Always use the non-destructive boot script for existing stopped Windows VMs.
+		userData, err := wrapEC2PowerShellUserData(gcp.BuildWindowsBootScript(env))
+		if err != nil {
+			return nil, false, err
+		}
+		userDataBytes = []byte(userData)
+	} else {
+		if err := env.EnsureProvisioningCredentials(false); err != nil {
+			// Provisioning credentials are not required to update watchdog tags/IMDSv2;
+			// skip user-data rewrite if they are absent in .env.
+			return nil, false, nil
+		}
+		script, err := gcp.BuildStartupScript(env)
+		if err != nil {
+			return nil, false, err
+		}
+		compressed, err := gzipUserData(script)
+		if err != nil {
+			return nil, false, err
+		}
+		userDataBytes = compressed
+	}
+	if len(userDataBytes) > maxUserDataBytes {
+		return nil, false, fmt.Errorf("user-data script is %d bytes, exceeding EC2 limit of %d bytes", len(userDataBytes), maxUserDataBytes)
+	}
+	return userDataBytes, true, nil
+}
+
+func syncWatchdogMetadataForStatus(ctx context.Context, env *config.Env, st *InstanceStatus) error {
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	if err := ValidateRegion(region); err != nil {
+		return err
+	}
+	if err := ValidateInstanceID(st.InstanceID); err != nil {
+		return err
+	}
+
+	idleMin, maxHours := watchdogLimitsFromEnv(env)
+	tagsJSON, err := json.Marshal([]ec2Tag{
+		{Key: "CloudRigIdleMin", Value: strconv.Itoa(idleMin)},
+		{Key: "CloudRigMaxSessionHours", Value: strconv.Itoa(maxHours)},
+	})
+	if err != nil {
+		return fmt.Errorf("encode EC2 watchdog tags: %w", err)
+	}
+
+	if _, err := runAWS(ctx, region, "ec2", "create-tags",
+		"--resources", st.InstanceID,
+		"--tags", string(tagsJSON),
+	); err != nil {
+		return fmt.Errorf("update EC2 watchdog tags on %s: %w", st.InstanceID, err)
+	}
+
+	if _, err := runAWS(ctx, region, "ec2", "modify-instance-metadata-options",
+		"--instance-id", st.InstanceID,
+		"--instance-metadata-tags", "enabled",
+	); err != nil {
+		return fmt.Errorf("enable IMDSv2 instance metadata tags on %s: %w", st.InstanceID, err)
+	}
+
+	if strings.EqualFold(st.Status, "STOPPED") {
+		userDataBytes, ok, err := buildStoppedInstanceUserData(env)
+		if err != nil {
+			return fmt.Errorf("build refreshed EC2 user-data for %s: %w", st.InstanceID, err)
+		}
+		if ok {
+			tmpFile, err := os.CreateTemp("", "cloudrig-userdata-sync-*")
+			if err != nil {
+				return fmt.Errorf("create user-data temp file: %w", err)
+			}
+			tmpPath := tmpFile.Name()
+			defer os.Remove(tmpPath)
+
+			if runtime.GOOS != "windows" {
+				if err := tmpFile.Chmod(0o600); err != nil {
+					_ = tmpFile.Close()
+					return fmt.Errorf("chmod user-data temp file: %w", err)
+				}
+			}
+			if _, err := tmpFile.Write(userDataBytes); err != nil {
+				_ = tmpFile.Close()
+				return fmt.Errorf("write user-data temp file: %w", err)
+			}
+			if err := tmpFile.Close(); err != nil {
+				return fmt.Errorf("close user-data temp file: %w", err)
+			}
+			if _, err := runAWS(ctx, region, "ec2", "modify-instance-attribute",
+				"--instance-id", st.InstanceID,
+				"--user-data", "fileb://"+tmpPath,
+			); err != nil {
+				return fmt.Errorf("refresh EC2 user-data on stopped instance %s: %w", st.InstanceID, err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// SyncWatchdogMetadata tags the configured EC2 instance with CloudRigIdleMin and
+// CloudRigMaxSessionHours, enables IMDSv2 instance metadata tags, and refreshes
+// user-data when the instance is stopped.
+func SyncWatchdogMetadata(ctx context.Context, env *config.Env) error {
+	st, err := requireExistingInstance(ctx, env)
+	if err != nil {
+		return err
+	}
+	return syncWatchdogMetadataForStatus(ctx, env, st)
+}
+
+// SyncWatchdogMetadataByID syncs Layer 2 watchdog metadata for a specific EC2 instance ID.
+func SyncWatchdogMetadataByID(ctx context.Context, env *config.Env, instanceID string) error {
+	region := strings.TrimSpace(env.Get("AWS_REGION"))
+	st, err := GetStatusByID(ctx, region, instanceID)
+	if err != nil {
+		return err
+	}
+	if !st.Exists {
+		return fmt.Errorf("AWS EC2 instance %q not found in %s", instanceID, region)
+	}
+	return syncWatchdogMetadataForStatus(ctx, env, st)
+}
+
 // StartInstance starts a stopped EC2 instance and waits until it reaches RUNNING.
+// Before starting a stopped instance, it refreshes watchdog tags, IMDSv2 metadata
+// tags, and EC2 user-data so drifted VMs always boot with current limits.
 func StartInstance(ctx context.Context, env *config.Env) error {
 	st, err := requireExistingInstance(ctx, env)
 	if err != nil {
@@ -1365,6 +1515,9 @@ func StartInstance(ctx context.Context, env *config.Env) error {
 		return err
 	}
 	if st.Status != "RUNNING" {
+		if err := syncWatchdogMetadataForStatus(ctx, env, st); err != nil {
+			return err
+		}
 		if _, err = runAWS(ctx, strings.TrimSpace(env.Get("AWS_REGION")), "ec2", "start-instances", "--instance-ids", st.InstanceID); err != nil {
 			return err
 		}

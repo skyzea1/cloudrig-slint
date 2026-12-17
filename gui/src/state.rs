@@ -608,6 +608,14 @@ pub enum BackendEvent {
         stage: String,
     },
     LogLine(String),
+    WatchdogLimitsSynced {
+        provider: Provider,
+        generation: u64,
+        ok: bool,
+        vm_name: String,
+        vm_running: bool,
+        message: String,
+    },
     WarnEvent {
         action_id: u64,
         message: String,

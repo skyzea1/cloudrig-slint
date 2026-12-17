@@ -85,6 +85,9 @@ func TestStartInstanceWaitsForRunning(t *testing.T) {
 			describeCalls++
 			return mockDescribePayload("i-0123456789abcdef0", states[idx].state, states[idx].ip), nil
 		}
+		if len(args) >= 2 && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[1] == "describe-spot-price-history" {
 			return []byte(`{"SpotPriceHistory":[]}`), nil
 		}
@@ -598,6 +601,9 @@ func TestStartInstanceWaitsUntilRunning(t *testing.T) {
 	states := []string{"stopped", "pending", "pending", "running"}
 
 	stubExecAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			startCalls++
 			return []byte(`{}`), nil
@@ -644,6 +650,9 @@ func TestStartInstanceRespectsContextCancel(t *testing.T) {
 
 	describeCalls := 0
 	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
 		}
@@ -675,6 +684,9 @@ func TestStartInstanceTimesOutIfNeverRunning(t *testing.T) {
 	startWaitTimeout = 30 * time.Millisecond
 
 	stubExecAWS(t, func(callCtx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && (args[1] == "create-tags" || args[1] == "modify-instance-metadata-options" || args[1] == "modify-instance-attribute") {
+			return []byte(`{}`), nil
+		}
 		if len(args) >= 2 && args[0] == "ec2" && args[1] == "start-instances" {
 			return []byte(`{}`), nil
 		}
@@ -2448,6 +2460,135 @@ func TestRedactAWSArgs(t *testing.T) {
 	}
 }
 
+func TestSyncWatchdogMetadataRunningInstance(t *testing.T) {
+	var calls []awsCall
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, awsCall{region: region, args: slices.Clone(args)})
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "running", "54.169.10.20"), nil
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "10",
+		"GAME_MAX_SESSION_HOURS": "4",
+	})
+	if err := SyncWatchdogMetadata(context.Background(), env); err != nil {
+		t.Fatalf("SyncWatchdogMetadata() error = %v", err)
+	}
+
+	var sawCreateTags, sawMetaOpts, sawModifyAttr bool
+	for _, c := range calls {
+		if len(c.args) < 2 || c.args[0] != "ec2" {
+			continue
+		}
+		switch c.args[1] {
+		case "create-tags":
+			sawCreateTags = true
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, `"Key":"CloudRigIdleMin","Value":"10"`) ||
+				!strings.Contains(joined, `"Key":"CloudRigMaxSessionHours","Value":"4"`) {
+				t.Fatalf("create-tags missing expected watchdog tags: %s", joined)
+			}
+		case "modify-instance-metadata-options":
+			sawMetaOpts = true
+			joined := strings.Join(c.args, " ")
+			if !strings.Contains(joined, "--instance-metadata-tags enabled") {
+				t.Fatalf("modify-instance-metadata-options missing enabled flag: %s", joined)
+			}
+		case "modify-instance-attribute":
+			sawModifyAttr = true
+		}
+	}
+	if !sawCreateTags || !sawMetaOpts {
+		t.Fatalf("expected create-tags (%v) and modify-instance-metadata-options (%v)", sawCreateTags, sawMetaOpts)
+	}
+	if sawModifyAttr {
+		t.Fatalf("running instance must not call modify-instance-attribute for user-data")
+	}
+}
+
+func TestSyncWatchdogMetadataStoppedInstanceRefreshesUserData(t *testing.T) {
+	var sawModifyAttr bool
+	var userDataLen int
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "describe-instances" {
+			return makeDescribeResponse("i-0123456789abcdef0", "stopped", ""), nil
+		}
+		if len(args) >= 2 && args[0] == "ec2" && args[1] == "modify-instance-attribute" {
+			sawModifyAttr = true
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--user-data" {
+					path := strings.TrimPrefix(args[i+1], "fileb://")
+					b, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("read refreshed user-data temp file: %v", err)
+					}
+					userDataLen = len(b)
+				}
+			}
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "12",
+		"GAME_MAX_SESSION_HOURS": "5",
+		"TAILSCALE_AUTH_KEY":     "tskey-auth-test",
+		"SUNSHINE_PASS":          "StrongPass123!",
+	})
+	if err := SyncWatchdogMetadata(context.Background(), env); err != nil {
+		t.Fatalf("SyncWatchdogMetadata(stopped) error = %v", err)
+	}
+	if !sawModifyAttr {
+		t.Fatalf("expected stopped instance to refresh user-data via modify-instance-attribute")
+	}
+	if userDataLen == 0 || userDataLen > maxUserDataBytes {
+		t.Fatalf("unexpected refreshed user-data size: %d bytes", userDataLen)
+	}
+}
+
+func TestStartInstanceSyncsWatchdogMetadataBeforeStart(t *testing.T) {
+	origInterval := startWaitInterval
+	t.Cleanup(func() { startWaitInterval = origInterval })
+	startWaitInterval = 5 * time.Millisecond
+
+	var order []string
+	describeCalls := 0
+	withMockAWS(t, func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "ec2" {
+			order = append(order, args[1])
+			if args[1] == "describe-instances" {
+				describeCalls++
+				if describeCalls == 1 {
+					return makeDescribeResponse("i-0123456789abcdef0", "stopped", ""), nil
+				}
+				return makeDescribeResponse("i-0123456789abcdef0", "running", "54.169.10.20"), nil
+			}
+		}
+		return []byte(`{}`), nil
+	})
+
+	env := testAWSEnv(map[string]string{
+		"GAME_IDLE_MIN":          "9",
+		"GAME_MAX_SESSION_HOURS": "3",
+	})
+	if err := StartInstance(context.Background(), env); err != nil {
+		t.Fatalf("StartInstance() error = %v", err)
+	}
+
+	idxTags := slices.Index(order, "create-tags")
+	idxMeta := slices.Index(order, "modify-instance-metadata-options")
+	idxStart := slices.Index(order, "start-instances")
+	if idxTags < 0 || idxMeta < 0 || idxStart < 0 {
+		t.Fatalf("missing expected EC2 calls in order: %v", order)
+	}
+	if !(idxTags < idxStart && idxMeta < idxStart) {
+		t.Fatalf("expected create-tags and modify-instance-metadata-options before start-instances, got order %v", order)
+	}
+}
+
 func TestCreateInstanceRollbackOnPostLaunchErrorDeletesNewVolume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -3261,7 +3402,8 @@ func TestLifecycleOperationsSkipPricingSubprocesses(t *testing.T) {
 					return []byte(`{"InstanceTypeOfferings":[{"Location":"ap-southeast-1a"}]}`), nil
 				case "ec2 run-instances":
 					return []byte(`{"Instances":[{"InstanceId":"i-0123456789abcdef0","Placement":{"AvailabilityZone":"ap-southeast-1a"}}]}`), nil
-				case "ec2 start-instances", "ec2 stop-instances", "ec2 terminate-instances", "ec2 cancel-spot-instance-requests":
+				case "ec2 start-instances", "ec2 stop-instances", "ec2 terminate-instances", "ec2 cancel-spot-instance-requests",
+					"ec2 create-tags", "ec2 modify-instance-metadata-options", "ec2 modify-instance-attribute":
 					return []byte(`{}`), nil
 				case "scheduler delete-schedule":
 					return []byte(`{}`), nil
