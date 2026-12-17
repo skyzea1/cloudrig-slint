@@ -143,6 +143,8 @@ pub struct DepStatus {
 pub struct BootstrapStatus {
     #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
+    pub failed: bool,
     #[serde(
         default,
         alias = "lines",
@@ -1334,5 +1336,31 @@ mod tests {
             ..Default::default()
         };
         assert!(preset_by_flag.effective_built_in());
+    }
+
+    fn bootstrap_status_deserializes_failed_flag_and_defaults_false() {
+        let failed_raw = r#"{
+            "ready": false,
+            "failed": true,
+            "last_lines": ["Installing NVIDIA driver...", "ERROR: driver install failed"]
+        }"#;
+        let failed_status: BootstrapStatus =
+            serde_json::from_str(failed_raw).expect("failed BootstrapStatus should deserialize");
+        assert!(!failed_status.ready);
+        assert!(failed_status.failed);
+        assert_eq!(
+            failed_status.last_lines,
+            vec![
+                "Installing NVIDIA driver...",
+                "ERROR: driver install failed"
+            ]
+        );
+
+        let omitted_raw = r#"{"ready": true, "last_lines": ["__READY__"]}"#;
+        let ready_status: BootstrapStatus =
+            serde_json::from_str(omitted_raw).expect("ready BootstrapStatus should deserialize");
+        assert!(ready_status.ready);
+        assert!(!ready_status.failed);
+        assert_eq!(ready_status.last_lines, vec!["__READY__"]);
     }
 }

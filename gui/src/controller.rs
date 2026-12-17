@@ -31,6 +31,41 @@ const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_TOAST_TIMEOUT_SECS: u64 = 4;
 const SESSION_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const BOOTSTRAP_POLL_MAX_DURATION: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) fn is_create_vm_action_message(message: &str) -> bool {
+    if message.contains("Snapshot") {
+        return false;
+    }
+    message.contains("Create Cloud VM")
+        || message.contains("Create Box")
+        || message.contains("Retry Spot Create")
+        || message.contains("Launch On-Demand")
+}
+
+pub(crate) fn is_start_and_play_readiness_timeout(was_boot_wait: bool, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (was_boot_wait || lower.contains("start & play"))
+        && (lower.contains("timed out")
+            || lower.contains("last completed stage")
+            || lower.contains("not listening on port 47989")
+            || lower.contains("not online yet"))
+}
+
+pub(crate) fn is_vm_stopped_or_deleted_state(state: &str) -> bool {
+    let upper = state.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "" | "STOPPED"
+            | "TERMINATED"
+            | "STOPPING"
+            | "SHUTTING-DOWN"
+            | "SUSPENDED"
+            | "NOT_FOUND"
+            | "NOT_CREATED"
+    )
+}
 
 pub(crate) fn is_valid_pair_pin(pin: &str) -> bool {
     let trimmed = pin.trim();
@@ -611,6 +646,10 @@ pub struct AppController {
     status_in_flight_gen: [Option<u64>; 2],
     status_poll_timer: Timer,
     boot_elapsed_timer: Timer,
+    checking_bootstrap: bool,
+    bootstrap_polling: bool,
+    bootstrap_poll_started_at: Option<Instant>,
+    bootstrap_poll_timer: Timer,
     ui_weak: Option<Weak<AppWindow>>,
     last_rendered_session_sec: Option<u64>,
     session_timer: Timer,
@@ -692,6 +731,10 @@ impl AppController {
             status_in_flight_gen: [None, None],
             status_poll_timer: Timer::default(),
             boot_elapsed_timer: Timer::default(),
+            checking_bootstrap: false,
+            bootstrap_polling: false,
+            bootstrap_poll_started_at: None,
+            bootstrap_poll_timer: Timer::default(),
             ui_weak: None,
             last_rendered_session_sec: None,
             session_timer: Timer::default(),
@@ -1086,6 +1129,7 @@ impl AppController {
             logic.on_stop_box(move || {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    c.stop_bootstrap_polling(&ui);
                     let p = c.provider.as_str().to_string();
                     let target = c.active_vm_target();
                     let mut args = vec![p, "stop".into()];
@@ -1112,6 +1156,7 @@ impl AppController {
             logic.on_confirm_destroy_box(move |include_resources| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    c.stop_bootstrap_polling(&ui);
                     let p = c.provider.as_str().to_string();
                     let target = c.active_vm_target();
                     let mut args = vec![p, "destroy".into()];
@@ -1133,6 +1178,9 @@ impl AppController {
             logic.on_stop_specific_vm(move |name, location, instance_id| {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
+                    if name.as_str() == c.active_vm_target().name {
+                        c.stop_bootstrap_polling(&ui);
+                    }
                     let args = match c.provider {
                         Provider::Gcp => {
                             let mut a = vec![
@@ -1173,6 +1221,7 @@ impl AppController {
                     } else {
                         Some(name_str)
                     };
+                    c.reset_bootstrap_state(&ui);
                     c.update_running_since_for_active_target(&ui);
                     c.sync_multi_vm_and_inventory(&ui);
                     c.sync_hero_metrics(&ui);
@@ -1303,22 +1352,7 @@ impl AppController {
             let ctrl = Rc::clone(ctrl_rc);
             logic.on_check_bootstrap(move || {
                 if let Some(ui) = weak.upgrade() {
-                    let mut c = ctrl.borrow_mut();
-                    let target = c.active_vm_target();
-                    let mut target_args = Vec::new();
-                    c.append_target_flags(&mut target_args, &target);
-                    let state = ui.global::<AppState>();
-                    state.set_checking_bootstrap(true);
-                    state.set_banner_ok(true);
-                    state.set_banner_text(
-                        format!("Checking live VM bootstrap logs for {}...", target.name).into(),
-                    );
-                    c.push_ui_log(
-                        &ui,
-                        "ui",
-                        format!("Checking live VM bootstrap status for {}...", target.name),
-                    );
-                    backend::fetch_bootstrap(c.tx.clone(), c.provider, target_args);
+                    ctrl.borrow_mut().request_bootstrap_check(&ui, false);
                 }
             });
         }
@@ -2545,6 +2579,12 @@ impl AppController {
                 self.update_running_since_for_active_target(ui);
                 self.maybe_finish_cloud_sync(ui);
                 self.sync_hero_metrics(ui);
+                if self.bootstrap_polling
+                    && (self.active_vm_is_missing()
+                        || is_vm_stopped_or_deleted_state(&self.status.state))
+                {
+                    self.stop_bootstrap_polling(ui);
+                }
                 self.schedule_status_poll_timer();
             }
             BackendEvent::StatusError {
@@ -2646,10 +2686,12 @@ impl AppController {
                 self.sync_deps_model(ui);
             }
             BackendEvent::BootstrapLoaded(bs) => {
+                self.checking_bootstrap = false;
                 self.bootstrap = bs;
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
                 state.set_bootstrap_ready(self.bootstrap.ready);
+                state.set_bootstrap_failed(self.bootstrap.failed);
                 let tail: Vec<SharedString> = self
                     .bootstrap
                     .last_lines
@@ -2660,25 +2702,51 @@ impl AppController {
                     .map(|s| SharedString::from(s.as_str()))
                     .collect();
                 let count = tail.len();
+                let last_non_empty = tail
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.to_string());
                 state.set_bootstrap_lines(ModelRc::new(VecModel::from(tail)));
-                let status_msg = if self.bootstrap.ready {
-                    "VM bootstrap complete — ready for Start & Play!".to_string()
+                if self.bootstrap.failed {
+                    self.stop_bootstrap_polling(ui);
+                    let status_msg = match last_non_empty {
+                        Some(line) => format!("VM bootstrap failed: {line}"),
+                        None => "VM bootstrap failed — review bootstrap logs and stop the VM to halt GPU charges.".to_string(),
+                    };
+                    state.set_banner_ok(false);
+                    state.set_banner_text(status_msg.clone().into());
+                    self.show_toast(ui, false, status_msg.clone());
+                    logs_dirty |= self.append_ui_log("error", status_msg);
+                } else if self.bootstrap.ready {
+                    self.stop_bootstrap_polling(ui);
+                    let status_msg = "VM bootstrap complete — ready for Start & Play!".to_string();
+                    state.set_banner_ok(true);
+                    state.set_banner_text(status_msg.clone().into());
+                    logs_dirty |= self.append_ui_log("ok", status_msg);
                 } else {
-                    format!("VM bootstrap still running — loaded {count} recent console line(s).")
-                };
-                state.set_banner_ok(true);
-                state.set_banner_text(status_msg.clone().into());
-                logs_dirty |=
-                    self.append_ui_log(if self.bootstrap.ready { "ok" } else { "ui" }, status_msg);
+                    let status_msg = format!(
+                        "VM bootstrap still running — loaded {count} recent console line(s)."
+                    );
+                    state.set_banner_ok(true);
+                    state.set_banner_text(status_msg.clone().into());
+                    logs_dirty |= self.append_ui_log("ui", status_msg);
+                }
             }
             BackendEvent::BootstrapError(err) => {
+                self.checking_bootstrap = false;
                 let state = ui.global::<AppState>();
                 state.set_checking_bootstrap(false);
-                let msg = format!("Bootstrap check failed: {err}");
-                state.set_banner_ok(false);
-                state.set_banner_text(msg.clone().into());
-                self.show_toast(ui, false, msg.clone());
-                logs_dirty |= self.append_ui_log("warn", msg);
+                if self.bootstrap_polling {
+                    let msg = format!("Transient bootstrap poll error (will retry): {err}");
+                    logs_dirty |= self.append_ui_log("warn", msg);
+                } else {
+                    let msg = format!("Bootstrap check failed: {err}");
+                    state.set_banner_ok(false);
+                    state.set_banner_text(msg.clone().into());
+                    self.show_toast(ui, false, msg.clone());
+                    logs_dirty |= self.append_ui_log("warn", msg);
+                }
             }
             BackendEvent::GcpDiscovered {
                 generation,
@@ -3014,6 +3082,7 @@ impl AppController {
                 }
                 let was_dep_install = self.dep_installing;
                 self.own_waking = false;
+                let was_boot_wait = self.boot_wait_active;
                 self.finish_action();
                 if self.boot_wait_active {
                     self.reset_boot_stepper(ui, false);
@@ -3075,6 +3144,19 @@ impl AppController {
                         || message.contains("On-Demand"))
                 {
                     backend::fetch_config(self.tx.clone());
+                }
+                if (ok && is_create_vm_action_message(&message))
+                    || (!ok
+                        && !cancelled
+                        && is_start_and_play_readiness_timeout(was_boot_wait, &message))
+                {
+                    self.start_bootstrap_polling(ui);
+                } else if message.contains("Stop VM") || message.contains("Delete VM") {
+                    self.stop_bootstrap_polling(ui);
+                    if ok {
+                        self.bootstrap.failed = false;
+                        state.set_bootstrap_failed(false);
+                    }
                 }
             }
         }
@@ -3296,6 +3378,7 @@ impl AppController {
         state.set_provider_short(provider.short_label().into());
         state.set_has_quota_report(false);
         state.set_checking_quota(false);
+        self.reset_bootstrap_state(ui);
         self.clear_error_hint(ui);
         self.update_setup_incomplete(ui);
         self.sync_region_model(ui);
@@ -3463,6 +3546,105 @@ impl AppController {
                     ctrl.schedule_status_poll_timer();
                 }
             });
+    }
+
+    fn request_bootstrap_check(&mut self, ui: &AppWindow, silent: bool) -> bool {
+        if !self.backend_ok {
+            return false;
+        }
+        let state = ui.global::<AppState>();
+        if self.checking_bootstrap || state.get_checking_bootstrap() {
+            return false;
+        }
+        let target = self.active_vm_target();
+        let mut target_args = Vec::new();
+        self.append_target_flags(&mut target_args, &target);
+        self.checking_bootstrap = true;
+        state.set_checking_bootstrap(true);
+        if !silent {
+            state.set_banner_ok(true);
+            state.set_banner_text(
+                format!("Checking live VM bootstrap logs for {}...", target.name).into(),
+            );
+            self.push_ui_log(
+                ui,
+                "ui",
+                format!("Checking live VM bootstrap status for {}...", target.name),
+            );
+        }
+        backend::fetch_bootstrap(self.tx.clone(), self.provider, target_args);
+        true
+    }
+
+    fn start_bootstrap_polling(&mut self, ui: &AppWindow) {
+        if !self.backend_ok {
+            return;
+        }
+        self.bootstrap.ready = false;
+        self.bootstrap.failed = false;
+        self.bootstrap_polling = true;
+        self.bootstrap_poll_started_at = Some(Instant::now());
+        let state = ui.global::<AppState>();
+        state.set_bootstrap_ready(false);
+        state.set_bootstrap_failed(false);
+        state.set_bootstrap_polling(true);
+        self.push_ui_log(
+            ui,
+            "ui",
+            "Started automatic VM bootstrap polling (every 15s, up to 10 min).",
+        );
+        self.request_bootstrap_check(ui, true);
+        if let (Some(ctrl_weak), Some(ui_weak)) = (self.self_weak.clone(), self.ui_weak.clone()) {
+            self.bootstrap_poll_timer.start(
+                TimerMode::Repeated,
+                BOOTSTRAP_POLL_INTERVAL,
+                move || {
+                    if let (Some(ctrl_rc), Some(window)) = (ctrl_weak.upgrade(), ui_weak.upgrade())
+                    {
+                        ctrl_rc
+                            .borrow_mut()
+                            .poll_bootstrap_tick(&window, Instant::now());
+                    }
+                },
+            );
+        }
+    }
+
+    fn stop_bootstrap_polling(&mut self, ui: &AppWindow) {
+        self.bootstrap_poll_timer.stop();
+        self.bootstrap_polling = false;
+        self.bootstrap_poll_started_at = None;
+        ui.global::<AppState>().set_bootstrap_polling(false);
+    }
+
+    fn reset_bootstrap_state(&mut self, ui: &AppWindow) {
+        self.stop_bootstrap_polling(ui);
+        self.checking_bootstrap = false;
+        self.bootstrap = BootstrapStatus::default();
+        let state = ui.global::<AppState>();
+        state.set_checking_bootstrap(false);
+        state.set_bootstrap_ready(false);
+        state.set_bootstrap_failed(false);
+        state.set_bootstrap_lines(ModelRc::new(VecModel::default()));
+    }
+
+    fn poll_bootstrap_tick(&mut self, ui: &AppWindow, now: Instant) -> bool {
+        if !self.bootstrap_polling || !self.backend_ok {
+            self.stop_bootstrap_polling(ui);
+            return false;
+        }
+        if let Some(started_at) = self.bootstrap_poll_started_at {
+            if now.saturating_duration_since(started_at) >= BOOTSTRAP_POLL_MAX_DURATION {
+                self.stop_bootstrap_polling(ui);
+                self.push_ui_log(
+                    ui,
+                    "warn",
+                    "Automatic VM bootstrap polling stopped after 10 minutes. Click Check Bootstrap to refresh manually.",
+                );
+                return false;
+            }
+        }
+        self.request_bootstrap_check(ui, true)
     }
 
     fn sync_boot_elapsed_timer(&self, active: bool) {
@@ -10527,6 +10709,248 @@ exit /b 0\r\n",
                 state.get_banner_text().as_str(),
                 "Running Arm GCP Daily Stop..."
             );
+        });
+    }
+
+    #[test]
+    fn bootstrap_polling_starts_after_create_box_without_setting_busy() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Create GCP Snapshot must NOT start bootstrap polling.
+            let snap_id = ctrl.begin_action();
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::ActionFinished {
+                    action_id: snap_id,
+                    ok: true,
+                    cancelled: false,
+                    message: "Create GCP Snapshot completed.".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                },
+            );
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+
+            // Successful Create Box starts bounded bootstrap polling without setting global busy.
+            let create_id = ctrl.begin_action();
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::ActionFinished {
+                    action_id: create_id,
+                    ok: true,
+                    cancelled: false,
+                    message: "Create Box completed.".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                },
+            );
+            assert!(ctrl.bootstrap_polling);
+            assert!(state.get_bootstrap_polling());
+            assert!(state.get_checking_bootstrap());
+            assert!(!state.get_busy());
+            assert!(!state.get_bootstrap_failed());
+            assert!(!state.get_bootstrap_ready());
+        });
+    }
+
+    #[test]
+    fn bootstrap_polling_starts_after_start_and_play_readiness_timeout() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.reset_boot_stepper(&ui, true);
+            let action_id = ctrl.begin_action();
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::ActionFinished {
+                    action_id,
+                    ok: false,
+                    cancelled: false,
+                    message: "Start & Play (cloudrig-box) failed: Timed out after 180s: Tailscale peer \"cloudrig-box\" is not online yet (last completed stage: VM Started).".into(),
+                    error_hint: Some("First-boot VM setup takes ~4-6 min.".into()),
+                    error_recovery: None,
+                },
+            );
+
+            assert!(ctrl.bootstrap_polling);
+            assert!(state.get_bootstrap_polling());
+            assert!(state.get_checking_bootstrap());
+            assert!(!state.get_busy());
+        });
+    }
+
+    #[test]
+    fn bootstrap_polling_skips_overlapping_ticks_handles_transient_errors_and_enforces_ceiling() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.start_bootstrap_polling(&ui);
+            let started_at = ctrl
+                .bootstrap_poll_started_at
+                .expect("start_bootstrap_polling should record start time");
+            assert!(ctrl.bootstrap_polling);
+            assert!(state.get_checking_bootstrap());
+
+            // Overlapping tick while checking-bootstrap is true must be skipped.
+            assert!(
+                !ctrl.poll_bootstrap_tick(&ui, started_at + BOOTSTRAP_POLL_INTERVAL),
+                "tick should be skipped while a bootstrap check is in flight"
+            );
+
+            // In-progress BootstrapLoaded clears checking-bootstrap and keeps polling active.
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: false,
+                    failed: false,
+                    last_lines: vec!["Installing NVIDIA driver...".into()],
+                }),
+            );
+            assert!(!state.get_checking_bootstrap());
+            assert!(ctrl.bootstrap_polling);
+            assert!(state.get_bootstrap_polling());
+            assert!(!state.get_bootstrap_failed());
+            assert!(!state.get_bootstrap_ready());
+            assert!(state.get_banner_ok());
+
+            // Next tick dispatches a fresh bootstrap check.
+            assert!(
+                ctrl.poll_bootstrap_tick(&ui, started_at + BOOTSTRAP_POLL_INTERVAL * 2),
+                "tick should dispatch when no check is in flight"
+            );
+            assert!(state.get_checking_bootstrap());
+
+            // Transient SSH/serial error during polling must NOT mark Bootstrap Failed or stop polling.
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapError("ssh connection refused".into()),
+            );
+            assert!(!state.get_checking_bootstrap());
+            assert!(ctrl.bootstrap_polling);
+            assert!(state.get_bootstrap_polling());
+            assert!(!state.get_bootstrap_failed());
+
+            // Reaching the 10-minute ceiling stops polling cleanly.
+            assert!(
+                !ctrl.poll_bootstrap_tick(&ui, started_at + BOOTSTRAP_POLL_MAX_DURATION),
+                "tick at 10-minute ceiling should stop polling"
+            );
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+        });
+    }
+
+    #[test]
+    fn bootstrap_loaded_failed_surfaces_error_and_stops_polling() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            ctrl.start_bootstrap_polling(&ui);
+            assert!(ctrl.bootstrap_polling);
+
+            let logs_dirty = ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: false,
+                    failed: true,
+                    last_lines: vec![
+                        "Installing Tailscale...".into(),
+                        "ERROR: Tailscale auth key rejected".into(),
+                    ],
+                }),
+            );
+            if logs_dirty {
+                ctrl.sync_log_models(&ui);
+            }
+
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+            assert!(!state.get_checking_bootstrap());
+            assert!(state.get_bootstrap_failed());
+            assert!(!state.get_bootstrap_ready());
+            assert!(!state.get_banner_ok());
+            assert!(state
+                .get_banner_text()
+                .as_str()
+                .contains("VM bootstrap failed"));
+
+            let latest_log = ctrl
+                .logs
+                .entries
+                .back()
+                .expect("failure should append an error log entry");
+            assert_eq!(latest_log.level.as_str(), "error");
+            assert!(latest_log.text.as_str().contains("VM bootstrap failed"));
+        });
+    }
+
+    #[test]
+    fn bootstrap_polling_stops_on_ready_and_vm_stop() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Stops on ready=true.
+            ctrl.start_bootstrap_polling(&ui);
+            assert!(ctrl.bootstrap_polling);
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::BootstrapLoaded(BootstrapStatus {
+                    ready: true,
+                    failed: false,
+                    last_lines: vec!["__READY__".into()],
+                }),
+            );
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+            assert!(state.get_bootstrap_ready());
+            assert!(!state.get_bootstrap_failed());
+            assert!(state.get_banner_ok());
+
+            // Stops when StatusLoaded reports VM is STOPPED.
+            ctrl.start_bootstrap_polling(&ui);
+            assert!(ctrl.bootstrap_polling);
+            let gen = ctrl.provider_generation;
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::StatusLoaded {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    status: BoxStatus {
+                        exists: true,
+                        name: "cloudrig-box".into(),
+                        state: "STOPPED".into(),
+                        ..BoxStatus::default()
+                    },
+                },
+            );
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+
+            // Stops when Stop VM action finishes and clears bootstrap_failed.
+            ctrl.start_bootstrap_polling(&ui);
+            state.set_bootstrap_failed(true);
+            let stop_id = ctrl.begin_action();
+            ctrl.handle_backend_event(
+                &ui,
+                BackendEvent::ActionFinished {
+                    action_id: stop_id,
+                    ok: true,
+                    cancelled: false,
+                    message: "Stop VM (cloudrig-box) completed.".into(),
+                    error_hint: None,
+                    error_recovery: None,
+                },
+            );
+            assert!(!ctrl.bootstrap_polling);
+            assert!(!state.get_bootstrap_polling());
+            assert!(!state.get_bootstrap_failed());
         });
     }
 
