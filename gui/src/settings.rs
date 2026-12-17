@@ -270,6 +270,8 @@ pub struct OwnPcSettings {
 pub struct StreamingSettings {
     pub tailscale_auth_key: String,
     pub tailscale_hostname: String,
+    pub sunshine_user: String,
+    pub sunshine_pass: String,
     pub game_res: String,
     pub game_fps: String,
     pub game_bitrate_kbps: String,
@@ -368,6 +370,8 @@ pub fn serialize_streaming_settings(s: &StreamingSettings) -> Vec<(String, Strin
             "TAILSCALE_HOSTNAME".into(),
             s.tailscale_hostname.trim().into(),
         ),
+        ("SUNSHINE_USER".into(), s.sunshine_user.trim().into()),
+        ("SUNSHINE_PASS".into(), s.sunshine_pass.trim().into()),
         ("GAME_RES".into(), s.game_res.trim().into()),
         ("GAME_FPS".into(), s.game_fps.trim().into()),
         (
@@ -432,7 +436,8 @@ pub fn serialize_safety_settings(
 }
 
 pub fn serialize_all_settings(s: &AllSettings) -> Vec<(String, String)> {
-    let mut entries = Vec::with_capacity(37);
+    let mut entries = Vec::with_capacity(40);
+    entries.push(("CLOUD_PROVIDER".into(), s.provider.as_str().into()));
     entries.extend(serialize_gcp_settings(&s.gcp));
     if s.provider == Provider::Gcp {
         entries.push(("GCP_GPU_COUNT".into(), s.gcp_gpu_count.trim().into()));
@@ -657,6 +662,8 @@ mod tests {
         let streaming = serialize_streaming_settings(&StreamingSettings {
             tailscale_auth_key: " tskey-1 ".into(),
             tailscale_hostname: " rig-ts ".into(),
+            sunshine_user: " cloudrig ".into(),
+            sunshine_pass: " SunPass!23 ".into(),
             game_res: " 2560x1440 ".into(),
             game_fps: " 120 ".into(),
             game_bitrate_kbps: " 40000 ".into(),
@@ -669,6 +676,8 @@ mod tests {
             vec![
                 ("TAILSCALE_AUTH_KEY".into(), "tskey-1".into()),
                 ("TAILSCALE_HOSTNAME".into(), "rig-ts".into()),
+                ("SUNSHINE_USER".into(), "cloudrig".into()),
+                ("SUNSHINE_PASS".into(), "SunPass!23".into()),
                 ("GAME_RES".into(), "2560x1440".into()),
                 ("GAME_FPS".into(), "120".into()),
                 ("GAME_BITRATE_KBPS".into(), "40000".into()),
@@ -765,6 +774,8 @@ mod tests {
             streaming: StreamingSettings {
                 tailscale_auth_key: " ts ".into(),
                 tailscale_hostname: " host ".into(),
+                sunshine_user: " cloudrig ".into(),
+                sunshine_pass: " spw ".into(),
                 game_res: " 1920x1080 ".into(),
                 game_fps: " 60 ".into(),
                 game_bitrate_kbps: " 20000 ".into(),
@@ -792,6 +803,7 @@ mod tests {
         assert_eq!(
             entries,
             vec![
+                ("CLOUD_PROVIDER".into(), "aws".into()),
                 ("GCP_CREDENTIALS_FILE".into(), "key.json".into()),
                 ("GCP_PROJECT".into(), "proj".into()),
                 ("GCP_INSTANCE_NAME".into(), "gcp-box".into()),
@@ -814,6 +826,8 @@ mod tests {
                 ("OWN_MAC".into(), "00:11:22:33:44:55".into()),
                 ("TAILSCALE_AUTH_KEY".into(), "ts".into()),
                 ("TAILSCALE_HOSTNAME".into(), "host".into()),
+                ("SUNSHINE_USER".into(), "cloudrig".into()),
+                ("SUNSHINE_PASS".into(), "spw".into()),
                 ("GAME_RES".into(), "1920x1080".into()),
                 ("GAME_FPS".into(), "60".into()),
                 ("GAME_BITRATE_KBPS".into(), "20000".into()),
@@ -838,6 +852,7 @@ mod tests {
         all.provider = Provider::Gcp;
         all.gcp_gpu_count = " 2 ".into();
         let gcp_entries = serialize_all_settings(&all);
+        assert!(gcp_entries.contains(&("CLOUD_PROVIDER".into(), "gcp".into())));
         assert!(gcp_entries.contains(&("GCP_GPU_COUNT".into(), "2".into())));
         assert!(gcp_entries.contains(&("GCP_SPOT".into(), "1".into())));
     }

@@ -27,11 +27,24 @@ export struct DepRow {
 }
 
 export struct DiskRow {
-    summary: string,
+    name: string,
+    location: string,
+    size-gb: int,
+    disk-type: string,
+    status: string,
+    in-use: bool,
+    can-delete: bool,
+    monthly-cost-text: string,
 }
 
 export struct SnapshotRow {
-    summary: string,
+    name: string,
+    status: string,
+    disk-size-gb: int,
+    storage-size-text: string,
+    created-at: string,
+    source-disk: string,
+    monthly-cost-text: string,
 }
 
 export struct LogRow {
@@ -52,11 +65,22 @@ export struct ActiveVmRow {
 }
 
 export struct ResourceRow {
-    kind: string,   // "Disk" | "Snapshot" | "Firewall" | "Schedule"
+    kind: string,   // "Disk" | "EBS" | "Snapshot" | "Firewall" | "Schedule"
     name: string,
+    location: string,
     detail: string,
     status: string,
     warn: bool,
+    can-delete: bool,
+}
+
+export struct BootstrapStageRow {
+    index: int,
+    total: int,
+    name: string,
+    state: string,       // "ok" | "running" | "warn" | "failed" | "pending" | "skipped"
+    state-label: string, // "Done" | "Running" | "Warn" | "Failed" | "Pending" | "Skipped"
+    message: string,
 }
 
 export global AppState {
@@ -107,6 +131,13 @@ export global AppState {
     in-out property <string> saved-tailscale-auth-key: "";
     in-out property <bool> deps-all-ready: false;
     in-out property <string> deps-status-text: "Checking...";
+    in-out property <bool> testing-credentials: false;
+    in-out property <string> cred-test-status: ""; // "" | "ok" | "error"
+    in-out property <string> cred-test-message: "";
+
+    // Home preflight gate state
+    in-out property <bool> preflight-running: false;
+    in-out property <string> preflight-error: "";
 
     // Confirm destroy modal
     in-out property <bool> confirm-destroy-open: false;
@@ -115,6 +146,16 @@ export global AppState {
     // Budget cap override confirmation modal
     in-out property <bool> budget-override-modal-open: false;
     in-out property <string> budget-override-message: "";
+
+    // Storage action confirmation & resize modal
+    in-out property <bool> storage-modal-open: false;
+    in-out property <string> storage-modal-mode: ""; // "resize" | "delete-disk" | "delete-snapshot" | "restore-snapshot"
+    in-out property <string> storage-modal-name: "";
+    in-out property <string> storage-modal-location: "";
+    in-out property <int> storage-modal-current-size-gb: 0;
+    in-out property <string> storage-modal-new-size-gb: "";
+    in-out property <string> storage-modal-error: "";
+    in-out property <string> storage-modal-detail: "";
 
     // Top-bar update badge & Tools & Updates state
     in-out property <bool> update-available: false;
@@ -148,6 +189,10 @@ export global AppState {
     in-out property <string> vm-shape: "—";
     in-out property <string> vm-spot-rate: "—";
     in-out property <string> vm-session-timer: "Idle ($0.00)";
+    in-out property <string> vm-session-timer-subtext: "";
+    in-out property <int> session-warning-level: 0; // 0=none, 1=amber (<=10m), 2=red (<=2m)
+    in-out property <string> session-warning-text: "";
+    in-out property <bool> session-warning-dismissed: false;
     in-out property <string> vm-public-ip: "";
     in-out property <string> vm-tailscale-ip: "";
     in-out property <bool> sunshine-ready: false;
@@ -183,9 +228,30 @@ export global AppState {
     // Home — Own PC & Pairing / Bootstrap
     in-out property <string> own-host: "";
     in-out property <string> own-mac: "";
+    in-out property <string> own-mac-error: "";
+    in-out property <string> own-status: ""; // "" | "ONLINE" | "OFFLINE" | "WAKING" | "CHECKING"
+    in-out property <string> own-resolved-ip: "";
+    in-out property <string> own-transport: ""; // "LAN" | "Tailscale" | ""
+    in-out property <bool> own-reachable: false;
+    in-out property <bool> own-checking: false;
+    in-out property <string> own-pair-pin: "";
     in-out property <string> pair-pin: "";
+    in-out property <string> pairing-status: "unknown"; // "paired" | "unpaired" | "unknown"
+    in-out property <int> pairing-client-count: 0;
+    in-out property <string> pairing-recovery-text: "";
     in-out property <bool> checking-bootstrap: false;
     in-out property <bool> bootstrap-ready: false;
+    in-out property <bool> bootstrap-failed: false;
+    in-out property <bool> bootstrap-polling: false;
+    in-out property <string> bootstrap-overall-state: ""; // "" | "ready" | "installing" | "degraded" | "failed"
+    in-out property <string> bootstrap-source: "";        // "" | "SSH" | "GCP Serial" | "AWS Console"
+    in-out property <[BootstrapStageRow]> bootstrap-stages: [];
+    in-out property <[BootstrapStageRow]> bootstrap-stages-left: [];
+    in-out property <[BootstrapStageRow]> bootstrap-stages-right: [];
+    in-out property <string> bootstrap-failed-stage: "";
+    in-out property <string> bootstrap-failure-reason: "";
+    in-out property <string> bootstrap-recovery-hint: "";
+    in-out property <bool> bootstrap-console-expanded: false;
     in-out property <[string]> bootstrap-lines: [];
     in-out property <[LogRow]> all-logs: [];
     in-out property <int> log-filter-index: 0; // 0=All, 1=Warn/Error, 2=UI, 3=Backend
@@ -259,6 +325,9 @@ export global AppState {
     in-out property <string> safety-cron-error: "";
     in-out property <string> safety-timezone-error: "";
     in-out property <bool> safety-has-errors: false;
+    in-out property <string> watchdog-sync-state: ""; // "" | "syncing" | "synced" | "pending-start" | "failed"
+    in-out property <string> watchdog-sync-message: "";
+    in-out property <bool> watchdog-syncing: false;
     in-out property <bool> has-quota-report: false;
     in-out property <bool> quota-all-ok: true;
     in-out property <string> quota-console-url: "";
@@ -322,10 +391,15 @@ export global AppState {
     in-out property <string> tailscale-auth-key: "";
     in-out property <bool> show-tailscale-key: false;
     in-out property <string> tailscale-hostname: "cloudrig-box";
+    in-out property <string> sunshine-user: "cloudrig";
+    in-out property <string> sunshine-pass: "";
+    in-out property <bool> show-sunshine-pass: false;
     in-out property <string> game-res: "1920x1080";
     in-out property <int> game-res-index: 2; // 0=Auto, 1=720p, 2=1080p, 3=1440p, 4=4K, 5=2560x1080, 6=3440x1440, 7=Custom
     in-out property <string> game-fps: "60";
-    in-out property <int> game-fps-index: 1; // 0=30, 1=60, 2=90, 3=120, 4=144, 5=Custom
+    in-out property <int> game-fps-index: 2; // 0=Auto, 1=30, 2=60, 3=90, 4=120, 5=144, 6=Custom
+    in-out property <string> detected-display-text: "Not detected (fallback 1920x1080 @ 60 Hz)";
+    in-out property <string> effective-launch-target-text: "1920x1080 @ 60 FPS";
     in-out property <string> game-bitrate-kbps: "20000";
     in-out property <int> game-bitrate-index: 3; // 0=5M..8=150M, 9=Custom
     in-out property <string> game-bitrate-mbps-label: "20.0 Mbps";
@@ -360,6 +434,8 @@ export global AppLogic {
     callback check-updates();
     callback open-releases();
     callback dismiss-error-hint();
+    callback dismiss-preflight-error();
+    callback dismiss-session-warning();
     callback retry-spot-create();
     callback launch-on-demand();
     callback dismiss-toast();
@@ -377,9 +453,23 @@ export global AppLogic {
     callback stop-specific-vm(string, string, string);
     callback select-active-vm(string);
     callback play-own-pc();
+    callback wake-own-pc();
+    callback check-own-status();
+    callback pair-own-pc(string);
+    callback validate-own-mac();
+    callback copy-tailscale-ip();
+    callback open-moonlight();
+    callback dismiss-pairing-recovery();
     callback pair-sunshine(string);
     callback check-bootstrap();
     callback bake-gcp-image();
+    callback copy-vm-public-ip();
+    callback copy-vm-tailscale-ip();
+    callback copy-sunshine-password();
+    callback copy-win-password();
+    callback open-vm-rdp();
+    callback open-vm-ssh();
+    callback open-sunshine-ui();
 
     // Machine actions
     callback test-latency();
@@ -404,6 +494,7 @@ export global AppLogic {
     callback update-schedule-preview();
     callback validate-safety-fields();
     callback save-safety-settings();
+    callback sync-watchdog-limits();
     callback arm-daily-stop();
     callback check-quotas();
     callback open-quotas-console();
@@ -416,10 +507,20 @@ export global AppLogic {
     callback refresh-gcp-spend();
     callback open-gcp-billing();
     callback create-gcp-snapshot();
+    callback snapshot-disk(string, string);
+    callback open-resize-disk-modal(string, string, int, string);
+    callback open-delete-disk-modal(string, string, string);
+    callback open-delete-snapshot-modal(string, string);
+    callback open-restore-snapshot-modal(string, int);
+    callback validate-storage-resize(string);
+    callback confirm-storage-modal();
+    callback cancel-storage-modal();
 
     // Config & Wizard actions
     callback browse-gcp-credentials();
+    callback test-gcp-connection();
     callback run-aws-configure();
+    callback test-aws-credentials();
     callback open-tailscale-keys();
     callback save-and-check-updates();
     callback save-and-sync-cloud();
@@ -428,6 +529,8 @@ export global AppLogic {
     callback select-game-res(int);
     callback select-game-fps(int);
     callback select-game-bitrate(int);
+    callback redetect-display();
+    callback update-display-preview();
 
     // Logs actions
     callback select-log-filter(int);

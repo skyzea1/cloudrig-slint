@@ -1,4 +1,6 @@
-use crate::state::{BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, Provider};
+use crate::state::{
+    BackendEvent, BackendSource, ErrorRecovery, NdjsonEvent, PreflightReport, Provider,
+};
 #[cfg(any(all(windows, has_bundled_backend), test))]
 use sha2::{Digest, Sha256};
 #[cfg(any(windows, test))]
@@ -602,6 +604,30 @@ pub fn copy_text_to_clipboard_async(tx: Sender<BackendEvent>, text: String, line
     });
 }
 
+pub fn copy_labeled_text_to_clipboard_async(
+    tx: Sender<BackendEvent>,
+    text: String,
+    label: impl Into<String>,
+) {
+    let label = label.into();
+    thread::spawn(move || match copy_text_to_clipboard(&text) {
+        Ok(()) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: true,
+                error: None,
+            });
+        }
+        Err(err) => {
+            let _ = tx.send(BackendEvent::TextCopied {
+                label,
+                ok: false,
+                error: Some(err),
+            });
+        }
+    });
+}
+
 pub(crate) fn validate_https_url(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -667,20 +693,339 @@ mod win_shell {
     }
 }
 
-pub fn open_url(url: &str) {
-    let Some(valid_url) = validate_https_url(url) else {
-        return;
-    };
+pub(crate) fn open_url_checked(url: &str) -> Result<(), String> {
+    let valid_url =
+        validate_https_url(url).ok_or_else(|| "refusing to open invalid HTTPS URL".to_string())?;
     #[cfg(windows)]
     {
-        let _ = win_shell::open_https_url(valid_url);
+        if win_shell::open_https_url(valid_url) {
+            Ok(())
+        } else {
+            Err("Windows ShellExecuteW failed to open the default browser".into())
+        }
     }
     #[cfg(not(windows))]
     {
-        if let Ok(xdg_open) = crate::sysbin::resolve_system_binary("xdg-open") {
-            let _ = Command::new(xdg_open).arg(valid_url).spawn();
+        let xdg_open = crate::sysbin::resolve_system_binary("xdg-open")
+            .map_err(|e| format!("failed to locate trusted xdg-open: {e}"))?;
+        Command::new(xdg_open)
+            .arg(valid_url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch browser via xdg-open: {e}"))
+    }
+}
+
+pub fn open_url(url: &str) {
+    let _ = open_url_checked(url);
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return false;
+    }
+    label
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    }
+    false
+}
+
+fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_tailscale_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_tailscale_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_unique_local = (seg[0] & 0xFE00) == 0xFC00; // includes Tailscale fd7a:115c:a1e0::/48
+            let is_link_local = (seg[0] & 0xFFC0) == 0xFE80;
+            v6.is_loopback() || is_unique_local || is_link_local
         }
     }
+}
+
+/// Strictly validates a remote host (IPv4, IPv6, or DNS hostname) before passing
+/// it to `mstsc.exe`, `ssh`, or `ShellExecuteW`, rejecting whitespace, control
+/// characters, shell metacharacters, and leading dashes.
+pub fn validate_remote_host(host: &str) -> Result<String, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err("host address is empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("invalid host '{trimmed}': must not start with '-'"));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '&'
+                    | '|'
+                    | '^'
+                    | '%'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | ';'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '!'
+                    | '\\'
+                    | '/'
+                    | '?'
+                    | '#'
+                    | '@'
+                    | '*'
+                    | '~'
+            )
+    }) {
+        return Err(format!(
+            "invalid host '{trimmed}': contains disallowed characters"
+        ));
+    }
+
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(format!("invalid IPv6 host '{trimmed}'"));
+        };
+        let ip: std::net::Ipv6Addr = inner
+            .parse()
+            .map_err(|_| format!("invalid IPv6 host '{trimmed}'"))?;
+        return Ok(ip.to_string());
+    }
+    if trimmed.contains(['[', ']']) {
+        return Err(format!("invalid host '{trimmed}'"));
+    }
+
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+
+    if trimmed.contains(':') || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() > 253 {
+        return Err(format!("hostname '{trimmed}' is too long"));
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.iter().any(|l| !is_valid_dns_label(l)) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    if labels.len() == 1 && is_numeric_or_hex_label(labels[0]) {
+        return Err(format!("invalid hostname '{trimmed}'"));
+    }
+    Ok(lower)
+}
+
+/// Validates that `host` is a strict Tailscale, private LAN, or loopback address
+/// (mirroring `internal/stream/pair.go:parsePrivateOrTailscaleHost`).
+pub fn validate_private_or_tailscale_host(host: &str) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if is_private_or_tailscale_ip(ip) {
+            return Ok(clean);
+        }
+        return Err(format!(
+            "refusing to connect over public IP '{clean}'; wait for Tailscale IP (100.x) or connect over private LAN"
+        ));
+    }
+    let is_private_name = clean == "localhost"
+        || clean.ends_with(".ts.net")
+        || clean.ends_with(".local")
+        || clean.ends_with(".lan")
+        || !clean.contains('.');
+    if is_private_name {
+        Ok(clean)
+    } else {
+        Err(format!(
+            "refusing to connect to public host '{clean}'; use a Tailscale IP/MagicDNS name or private LAN host"
+        ))
+    }
+}
+
+fn format_host_for_endpoint(clean_host: &str) -> String {
+    if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host.to_string()
+    }
+}
+
+pub(crate) fn build_rdp_args(host: &str) -> Result<Vec<String>, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    Ok(vec![format!("/v:{}", format_host_for_endpoint(&clean))])
+}
+
+pub fn launch_rdp(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let args = build_rdp_args(&clean)?;
+    #[cfg(windows)]
+    {
+        let mstsc_path = crate::sysbin::resolve_system_binary("mstsc.exe")
+            .map_err(|e| format!("failed to locate trusted mstsc.exe: {e}"))?;
+        Command::new(&mstsc_path)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("failed to launch mstsc.exe: {e}"))?;
+        Ok(clean)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("Remote Desktop (mstsc.exe) launch is only supported on Windows".into())
+    }
+}
+
+pub(crate) fn build_ssh_target(host: &str, windows_mode: bool) -> Result<String, String> {
+    let clean = validate_remote_host(host)?;
+    let user = if windows_mode {
+        "Administrator"
+    } else {
+        "gamer"
+    };
+    Ok(format!("{user}@{clean}"))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_ssh_terminal_specs(target: &str) -> [(&'static str, Vec<String>); 2] {
+    [
+        (
+            "wt.exe",
+            vec![
+                "new-tab".into(),
+                "--".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+        (
+            "cmd.exe",
+            vec![
+                "/K".into(),
+                "ssh".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                target.into(),
+            ],
+        ),
+    ]
+}
+
+pub fn launch_ssh_terminal(host: &str, windows_mode: bool) -> Result<String, String> {
+    let target = build_ssh_target(host, windows_mode)?;
+    #[cfg(windows)]
+    {
+        let specs = build_windows_ssh_terminal_specs(&target);
+        if Command::new(specs[0].0).args(&specs[0].1).spawn().is_ok() {
+            return Ok(target);
+        }
+        let cmd_path = crate::sysbin::resolve_system_binary(specs[1].0)
+            .map_err(|e| format!("failed to locate trusted cmd.exe: {e}"))?;
+        let mut fallback = Command::new(&cmd_path);
+        fallback.args(&specs[1].1);
+        fallback.creation_flags(CREATE_NEW_CONSOLE);
+        fallback
+            .spawn()
+            .map_err(|e| format!("failed to launch SSH terminal (wt.exe / cmd.exe): {e}"))?;
+        Ok(target)
+    }
+    #[cfg(not(windows))]
+    {
+        for (term, args) in [
+            (
+                "x-terminal-emulator",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "gnome-terminal",
+                vec![
+                    "--",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "konsole",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+            (
+                "xterm",
+                vec![
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    &target,
+                ],
+            ),
+        ] {
+            let Ok(term_path) = crate::sysbin::resolve_system_binary(term) else {
+                continue;
+            };
+            if Command::new(&term_path).args(&args).spawn().is_ok() {
+                return Ok(target.clone());
+            }
+        }
+        Err(format!(
+            "no interactive terminal emulator found to run `ssh {target}`"
+        ))
+    }
+}
+
+pub(crate) fn build_sunshine_web_ui_url(host: &str) -> Result<String, String> {
+    let clean = validate_private_or_tailscale_host(host)?;
+    let url = format!("https://{}:47990", format_host_for_endpoint(&clean));
+    if validate_https_url(&url).is_none() {
+        return Err(format!("invalid Sunshine web UI URL for host '{clean}'"));
+    }
+    Ok(url)
+}
+
+pub fn open_sunshine_web_ui(host: &str) -> Result<String, String> {
+    let url = build_sunshine_web_ui_url(host)?;
+    open_url_checked(&url)?;
+    Ok(url)
 }
 
 fn strip_ansi_codes(input: &str) -> String {
@@ -1156,6 +1501,64 @@ pub fn classify_error_hint(raw: &str) -> (Option<String>, Option<ErrorRecovery>)
     if lower.contains("timed out after") || lower.contains("last completed stage") {
         return (Some(raw.trim().to_string()), None);
     }
+    if lower.contains("sunshine")
+        && (lower.contains("authentication failed")
+            || lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("unauthorized")
+            || lower.contains("sunshine_user")
+            || lower.contains("sunshine_pass"))
+    {
+        return (
+            Some(
+                "Sunshine rejected the pairing credentials. Verify SUNSHINE_USER and SUNSHINE_PASS in Config match the VM's Sunshine Web UI login."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("status=false")
+        || (lower.contains("sunshine")
+            && (lower.contains("pin rejected")
+                || lower.contains("expired pin")
+                || lower.contains("rejected pin")))
+    {
+        return (
+            Some(
+                "Sunshine rejected the PIN (it may have expired). Re-open the Moonlight PIN dialog and submit the new 4-digit PIN immediately."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if (lower.contains("sunshine") || lower.contains("47990") || lower.contains("/api/pin"))
+        && (lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("deadline exceeded")
+            || lower.contains("i/o timeout"))
+    {
+        return (
+            Some(
+                "Timed out connecting to Sunshine's pairing API (port 47990). Check that Tailscale is connected and Sunshine is running, then try pairing again."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("47990")
+        && (lower.contains("not listening")
+            || lower.contains("connection refused")
+            || lower.contains("unreachable")
+            || lower.contains("closed"))
+    {
+        return (
+            Some(
+                "Sunshine's pairing port (47990) is not reachable yet. Wait for VM bootstrap to finish or click 'Check Bootstrap', and ensure Tailscale is connected."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("not listening on port 47989") || lower.contains("not online yet") {
         return (
             Some(
@@ -1400,8 +1803,8 @@ pub fn run_action(
     let timeout = configured_action_timeout();
     let proc_handle = ActiveProcess::new();
     let worker_handle = Arc::clone(&proc_handle);
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let mut cmd = hidden_command(&bin);
         cmd.arg("--json").args(&args);
         run_action_command_blocking(tx, action_id, cmd, label, timeout, worker_handle);
@@ -1676,11 +2079,6 @@ fn run_json_cmd_with_bin(bin: &Path, args: &[&str]) -> Result<String, String> {
     Ok(stdout)
 }
 
-fn run_json_cmd(args: &[&str]) -> Result<String, String> {
-    let bin = find_backend();
-    run_json_cmd_with_bin(&bin, args)
-}
-
 enum JsonFetchErrorPolicy {
     Error {
         parse_prefix: &'static str,
@@ -1689,7 +2087,9 @@ enum JsonFetchErrorPolicy {
     Status {
         provider: Provider,
         generation: u64,
+        target_generation: u64,
     },
+    OwnStatus,
     GcpDiscover {
         generation: u64,
     },
@@ -1703,6 +2103,9 @@ enum JsonFetchErrorPolicy {
     AwsSpend,
     GcpSpend,
     Bootstrap,
+    PairingStatus {
+        generation: u64,
+    },
     Latency,
     Silent,
 }
@@ -1737,11 +2140,16 @@ impl JsonFetchErrorPolicy {
             Self::Status {
                 provider,
                 generation,
+                target_generation,
             } => Some(BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error: failure.format_typed("Could not parse status JSON"),
             }),
+            Self::OwnStatus => Some(BackendEvent::OwnStatusError(
+                failure.format_typed("Could not parse Own PC status JSON"),
+            )),
             Self::GcpDiscover { generation } => Some(BackendEvent::GcpDiscoverError {
                 generation,
                 error: failure.format_typed("Could not parse GCP discovery JSON"),
@@ -1767,6 +2175,14 @@ impl JsonFetchErrorPolicy {
             Self::Bootstrap => Some(BackendEvent::BootstrapError(
                 failure.format_typed("Could not parse bootstrap status"),
             )),
+            Self::PairingStatus { generation } => Some(BackendEvent::PairingStatusLoaded {
+                generation,
+                status: crate::state::PairingStatus {
+                    status: "unknown".to_string(),
+                    error: failure.format_typed("Could not parse pairing status"),
+                    ..Default::default()
+                },
+            }),
             Self::Latency => Some(BackendEvent::LatencyError(
                 failure.format_typed("Could not parse latency JSON"),
             )),
@@ -1820,20 +2236,48 @@ fn spawn_json_fetch<T, F, A>(
     });
 }
 
-pub fn fetch_status(tx: Sender<BackendEvent>, provider: Provider, generation: u64) {
+pub fn fetch_status(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_generation: u64,
+    target_args: Vec<String>,
+) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ];
+        owned_args.extend(target_args);
+        let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
+        dispatch_json_result(
+            &tx,
+            result,
+            move |status| BackendEvent::StatusLoaded {
+                provider,
+                generation,
+                target_generation,
+                status,
+            },
+            JsonFetchErrorPolicy::Status {
+                provider,
+                generation,
+                target_generation,
+            },
+        );
+    });
+}
+
+pub fn fetch_own_status(tx: Sender<BackendEvent>) {
     spawn_json_fetch(
         tx,
         None,
-        [provider.as_str(), "status", "--json"],
-        move |status| BackendEvent::StatusLoaded {
-            provider,
-            generation,
-            status,
-        },
-        JsonFetchErrorPolicy::Status {
-            provider,
-            generation,
-        },
+        ["own", "status", "--json"],
+        BackendEvent::OwnStatusLoaded,
+        JsonFetchErrorPolicy::OwnStatus,
     );
 }
 
@@ -1903,12 +2347,33 @@ pub fn fetch_gcp_spend(tx: Sender<BackendEvent>) {
     );
 }
 
-pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
+pub fn fetch_pairing_status(tx: Sender<BackendEvent>, generation: u64) {
+    spawn_json_fetch(
+        tx,
+        None,
+        ["pair", "status", "--json"],
+        move |status| BackendEvent::PairingStatusLoaded { generation, status },
+        JsonFetchErrorPolicy::PairingStatus { generation },
+    );
+}
+
+fn bootstrap_cmd_args(provider: Provider, target_args: &[String]) -> Vec<String> {
+    let mut owned_args: Vec<String> = vec![
+        "bootstrap-log".into(),
+        "--provider".into(),
+        provider.as_str().into(),
+        "--json".into(),
+    ];
+    owned_args.extend(target_args.iter().cloned());
+    owned_args
+}
+
+pub fn fetch_bootstrap(tx: Sender<BackendEvent>, provider: Provider, target_args: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let mut owned_args: Vec<String> = vec!["bootstrap-log".into(), "--json".into()];
-        owned_args.extend(target_args);
+        let owned_args = bootstrap_cmd_args(provider, &target_args);
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -1919,6 +2384,7 @@ pub fn fetch_bootstrap(tx: Sender<BackendEvent>, target_args: Vec<String>) {
 }
 
 pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<String>) {
+    let bin = find_backend();
     thread::spawn(move || {
         let _ = tx.send(BackendEvent::LogLine(format!(
             "[INFO] Measuring TCP latency across {} regions...",
@@ -1937,7 +2403,7 @@ pub fn fetch_latency(tx: Sender<BackendEvent>, provider: Provider, regions: Vec<
         }
         let arg_refs: Vec<&str> = owned_args.iter().map(|s| s.as_str()).collect();
 
-        let result = run_json_cmd(&arg_refs);
+        let result = run_json_cmd_with_bin(&bin, &arg_refs);
         dispatch_json_result(
             &tx,
             result,
@@ -1957,19 +2423,125 @@ pub fn fetch_deps(tx: Sender<BackendEvent>) {
     );
 }
 
+const CRED_TEST_TIMEOUT: Duration = Duration::from_secs(15);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn extract_ndjson_status_message(stderr: &str, ok: bool) -> String {
+    let mut last_ok = String::new();
+    let mut last_err = String::new();
+    for line in stderr.lines() {
+        if let Some(ev) = parse_ndjson_line(line) {
+            match ev.t.as_str() {
+                "step" if ev.state == "ok" && !ev.text.trim().is_empty() => {
+                    last_ok = ev.text.trim().to_string();
+                }
+                "error" if !ev.text.trim().is_empty() => {
+                    last_err = ev.text.trim().to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+    if ok {
+        if !last_ok.is_empty() {
+            return clean_log_message(&last_ok);
+        }
+    } else if !last_err.is_empty() {
+        return clean_log_message(&last_err);
+    }
+    let fallback = extract_clean_stderr(stderr);
+    if !fallback.is_empty() {
+        return clean_log_message(&fallback);
+    }
+    String::new()
+}
+
+pub fn test_credentials(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args([provider.as_str(), "test", "--json"]);
+        match run_command_with_timeout(cmd, CRED_TEST_TIMEOUT) {
+            Ok(out) => {
+                let ok = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut msg = extract_ndjson_status_message(&stderr, ok);
+                if msg.is_empty() {
+                    let trimmed_out = stdout.trim();
+                    if !trimmed_out.is_empty() {
+                        msg = clean_log_message(trimmed_out);
+                    }
+                }
+                if msg.is_empty() {
+                    msg = if ok {
+                        format!("{} credentials verified.", provider.short_label())
+                    } else {
+                        format!(
+                            "{} credential test failed (exit {}).",
+                            provider.short_label(),
+                            out.status
+                        )
+                    };
+                }
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok,
+                    message: msg,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::CredentialsTested {
+                    provider,
+                    ok: false,
+                    message: clean_log_message(&e),
+                });
+            }
+        }
+    });
+}
+
+pub fn run_preflight(tx: Sender<BackendEvent>, provider: Provider) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut cmd = hidden_command(&bin);
+        cmd.args(["preflight", "--provider", provider.as_str(), "--json"]);
+        let result = match run_command_with_timeout(cmd, PREFLIGHT_TIMEOUT) {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !stdout.is_empty() {
+                    serde_json::from_str::<PreflightReport>(&stdout)
+                        .map_err(|e| format!("Could not parse preflight JSON: {e}"))
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let clean = extract_clean_stderr(&stderr);
+                    Err(if clean.is_empty() {
+                        format!("preflight exited with {}", out.status)
+                    } else {
+                        clean_log_message(&clean)
+                    })
+                }
+            }
+            Err(e) => Err(clean_log_message(&e)),
+        };
+        let _ = tx.send(BackendEvent::PreflightCompleted { provider, result });
+    });
+}
+
 fn config_list_args() -> &'static [&'static str] {
     &["config", "list", "--json", "--reveal-secrets"]
 }
 
 pub fn fetch_config(tx: Sender<BackendEvent>) {
+    let bin = find_backend();
     thread::spawn(move || {
-        if let Ok(path) = run_json_cmd(&["config", "path"]) {
+        if let Ok(path) = run_json_cmd_with_bin(&bin, &["config", "path"]) {
             let trimmed = path.trim().to_string();
             if !trimmed.is_empty() {
                 let _ = tx.send(BackendEvent::ConfigPathLoaded(trimmed));
             }
         }
-        let result = run_json_cmd(config_list_args());
+        let result = run_json_cmd_with_bin(&bin, config_list_args());
         dispatch_json_result(
             &tx,
             result,
@@ -2038,8 +2610,8 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
+    let bin = find_backend();
     thread::spawn(move || {
-        let bin = find_backend();
         let key_summary: Vec<String> = entries
             .iter()
             .map(|(k, v)| {
@@ -2101,6 +2673,82 @@ pub fn save_config_batch(
                     message: format!("Failed to run backend for {section_label}: {e}"),
                     detail: format!("Could not spawn {} to save settings: {e}", bin.display()),
                     refresh_cloud: false,
+                });
+            }
+        }
+    });
+}
+
+pub fn sync_watchdog_limits(
+    tx: Sender<BackendEvent>,
+    provider: Provider,
+    generation: u64,
+    target_args: Vec<String>,
+    vm_name: String,
+    vm_running: bool,
+) {
+    let bin = find_backend();
+    thread::spawn(move || {
+        let mut owned_args: Vec<String> = vec![
+            provider.as_str().to_string(),
+            "watchdog".to_string(),
+            "--sync-limits".to_string(),
+        ];
+        owned_args.extend(target_args);
+
+        let output = hidden_command(&bin)
+            .args(&owned_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        match output {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let clean_err = extract_clean_stderr(&stderr);
+                if out.status.success() {
+                    let msg = if !stdout.is_empty() {
+                        stdout
+                    } else if !clean_err.is_empty() {
+                        clean_err
+                    } else {
+                        "Watchdog limits synced to cloud metadata.".to_string()
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: true,
+                        vm_name,
+                        vm_running,
+                        message: msg,
+                    });
+                } else {
+                    let reason = if !clean_err.is_empty() {
+                        clean_err
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("exit status {}", out.status)
+                    };
+                    let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                        provider,
+                        generation,
+                        ok: false,
+                        vm_name,
+                        vm_running,
+                        message: reason,
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BackendEvent::WatchdogLimitsSynced {
+                    provider,
+                    generation,
+                    ok: false,
+                    vm_name,
+                    vm_running,
+                    message: format!("Could not run backend: {e}"),
                 });
             }
         }
@@ -2265,11 +2913,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
             },
         );
         assert!(matches!(
@@ -2277,6 +2927,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Gcp,
                 generation: 3,
+                target_generation: 7,
                 ..
             }
         ));
@@ -2287,11 +2938,13 @@ mod tests {
             |status: BoxStatus| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
             },
         );
         assert!(matches!(
@@ -2299,6 +2952,7 @@ mod tests {
             BackendEvent::StatusError {
                 provider: Provider::Aws,
                 generation: 4,
+                target_generation: 8,
                 ..
             }
         ));
@@ -2548,11 +3202,13 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Gcp,
                 generation: 1,
+                target_generation: 2,
             },
         );
 
@@ -2560,10 +3216,12 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             BackendEvent::StatusLoaded {
                 provider,
                 generation,
+                target_generation,
                 status: st,
             } => {
                 assert_eq!(provider, Provider::Gcp);
                 assert_eq!(generation, 1);
+                assert_eq!(target_generation, 2);
                 assert!(st.exists);
                 assert_eq!(st.state, "RUNNING");
                 assert_eq!(st.zone, "us-central1-a");
@@ -2582,21 +3240,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected parse StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert!(error.starts_with("Could not parse status JSON: "));
             }
             other => panic!("unexpected event: {other:?}"),
@@ -2608,21 +3270,25 @@ $chunk = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
             |status| BackendEvent::StatusLoaded {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
                 status,
             },
             JsonFetchErrorPolicy::Status {
                 provider: Provider::Aws,
                 generation: 3,
+                target_generation: 5,
             },
         );
         match rx.try_recv().expect("expected cmd StatusError event") {
             BackendEvent::StatusError {
                 provider,
                 generation,
+                target_generation,
                 error,
             } => {
                 assert_eq!(provider, Provider::Aws);
                 assert_eq!(generation, 3);
+                assert_eq!(target_generation, 5);
                 assert_eq!(error, "auth expired");
             }
             other => panic!("unexpected event: {other:?}"),
@@ -3441,6 +4107,39 @@ for ($i = 0; $i -lt 2048; $i++) {
     }
 
     #[test]
+    fn bootstrap_cmd_args_passes_provider_and_target_flags() {
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Aws, &[]),
+            vec!["bootstrap-log", "--provider", "aws", "--json"]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(
+                Provider::Aws,
+                &["--instance-id".into(), "i-0123456789abcdef0".into()]
+            ),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "aws",
+                "--json",
+                "--instance-id",
+                "i-0123456789abcdef0"
+            ]
+        );
+        assert_eq!(
+            bootstrap_cmd_args(Provider::Gcp, &["--name".into(), "rig-1".into()]),
+            vec![
+                "bootstrap-log",
+                "--provider",
+                "gcp",
+                "--json",
+                "--name",
+                "rig-1"
+            ]
+        );
+    }
+
+    #[test]
     fn hidden_command_forwards_resolved_cloudrig_env() {
         let cmd = hidden_command(Path::new("cloudrig"));
         let expected = crate::updater::env_file_path();
@@ -3988,5 +4687,167 @@ for ($i = 0; $i -lt 2048; $i++) {
             config_list_args(),
             &["config", "list", "--json", "--reveal-secrets"]
         );
+    }
+
+    #[test]
+    fn validate_remote_host_accepts_safe_hosts_and_rejects_injection() {
+        assert_eq!(validate_remote_host("100.64.0.10").unwrap(), "100.64.0.10");
+        assert_eq!(validate_remote_host(" 34.126.1.5 ").unwrap(), "34.126.1.5");
+        assert_eq!(
+            validate_remote_host("cloudrig-box.tail1234.ts.net").unwrap(),
+            "cloudrig-box.tail1234.ts.net"
+        );
+        assert_eq!(
+            validate_remote_host("[fd7a:115c:a1e0::1]").unwrap(),
+            "fd7a:115c:a1e0::1"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "-oProxyCommand=calc",
+            "100.64.0.10; calc.exe",
+            "100.64.0.10 && calc.exe",
+            "100.64.0.10 | whoami",
+            "100.64.0.10\ncalc",
+            "100.64.0.10 /admin",
+            "user@100.64.0.10",
+            "100.64.0.10:3389",
+            "bad..host",
+            "12345",
+        ] {
+            assert!(
+                validate_remote_host(bad).is_err(),
+                "expected validate_remote_host to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_private_or_tailscale_host_enforces_private_boundary() {
+        for ok in [
+            "100.64.0.10",
+            "100.127.255.254",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.1.50",
+            "127.0.0.1",
+            "fd7a:115c:a1e0::1",
+            "[fd7a:115c:a1e0::1]",
+            "cloudrig-box.tail1234.ts.net",
+            "my-pc.local",
+            "localhost",
+        ] {
+            assert!(
+                validate_private_or_tailscale_host(ok).is_ok(),
+                "expected private/Tailscale host {ok:?} to be accepted"
+            );
+        }
+
+        for public_host in ["34.126.1.5", "8.8.8.8", "100.128.0.1", "example.com"] {
+            let err = validate_private_or_tailscale_host(public_host).expect_err(&format!(
+                "expected public host {public_host:?} to be blocked"
+            ));
+            assert!(
+                err.contains("Tailscale") || err.contains("private"),
+                "expected actionable Tailscale/private error for {public_host}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_launcher_builders_produce_safe_targets_and_urls() {
+        assert_eq!(
+            build_rdp_args("100.64.0.10").unwrap(),
+            vec!["/v:100.64.0.10"]
+        );
+        assert_eq!(
+            build_rdp_args("fd7a:115c:a1e0::1").unwrap(),
+            vec!["/v:[fd7a:115c:a1e0::1]"]
+        );
+        assert!(build_rdp_args("34.126.1.5").is_err());
+
+        assert_eq!(
+            build_ssh_target("100.64.0.10", true).unwrap(),
+            "Administrator@100.64.0.10"
+        );
+        assert_eq!(
+            build_ssh_target("100.64.0.10", false).unwrap(),
+            "gamer@100.64.0.10"
+        );
+        assert!(build_ssh_target("100.64.0.10;whoami", true).is_err());
+
+        let specs = build_windows_ssh_terminal_specs("Administrator@100.64.0.10");
+        assert_eq!(specs[0].0, "wt.exe");
+        assert!(specs[0]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+        assert_eq!(specs[1].0, "cmd.exe");
+        assert_eq!(specs[1].1[0], "/K");
+        assert!(specs[1]
+            .1
+            .contains(&"Administrator@100.64.0.10".to_string()));
+
+        assert_eq!(
+            build_sunshine_web_ui_url("100.64.0.10").unwrap(),
+            "https://100.64.0.10:47990"
+        );
+        assert_eq!(
+            build_sunshine_web_ui_url("fd7a:115c:a1e0::1").unwrap(),
+            "https://[fd7a:115c:a1e0::1]:47990"
+        );
+        assert!(build_sunshine_web_ui_url("34.126.1.5").is_err());
+    }
+
+    #[test]
+    fn translate_error_hint_classifies_sunshine_pairing_errors_and_preserves_cloud_iam() {
+        // Sunshine 401 -> Sunshine credentials hint (not cloud IAM)
+        let hint_401 = translate_error_hint(
+            "sunshine authentication failed (HTTP 401): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 401 should produce hint");
+        assert!(hint_401.contains("SUNSHINE_USER"));
+        assert!(hint_401.contains("SUNSHINE_PASS"));
+        assert!(!hint_401.contains("IAM"));
+
+        // Sunshine 403 -> Sunshine credentials hint (not cloud IAM)
+        let hint_403 = translate_error_hint(
+            "sunshine authentication failed (HTTP 403): check SUNSHINE_USER and SUNSHINE_PASS in Config",
+        )
+        .expect("Sunshine 403 should produce hint");
+        assert!(hint_403.contains("SUNSHINE_USER"));
+        assert!(!hint_403.contains("Compute Admin"));
+
+        // Sunshine status=false -> rejected/expired PIN hint
+        let hint_false = translate_error_hint(
+            "sunshine pairing returned status=false (PIN rejected or expired; ensure Moonlight is waiting on the PIN screen)",
+        )
+        .expect("status=false should produce hint");
+        assert!(hint_false.contains("PIN"));
+        assert!(hint_false.contains("Moonlight"));
+
+        // Port 47990 unreachable -> bootstrap / Tailscale hint
+        let hint_port = translate_error_hint(
+            "Sunshine is not listening on port 47990 at 100.64.0.10 yet. First-boot VM setup may still be finishing.",
+        )
+        .expect("port 47990 error should produce hint");
+        assert!(hint_port.contains("47990"));
+        assert!(hint_port.contains("Check Bootstrap"));
+
+        // Pairing timeout -> Sunshine pairing timeout hint
+        let hint_timeout = translate_error_hint(
+            "connect to Sunshine at https://100.64.0.10:47990/api/pin: net/http: TLS handshake timeout",
+        )
+        .expect("pairing timeout should produce hint");
+        assert!(hint_timeout.contains("47990"));
+        assert!(hint_timeout.contains("Tailscale"));
+
+        // Cloud IAM 403 still maps to GCP/AWS permissions hint
+        let hint_iam = translate_error_hint(
+            "googleapi: Error 403: Required 'compute.instances.create' permission",
+        )
+        .expect("cloud 403 should produce IAM hint");
+        assert!(hint_iam.contains("Compute Admin"));
+        assert!(hint_iam.contains("AWS IAM"));
     }
 }

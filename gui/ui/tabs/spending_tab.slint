@@ -1,6 +1,6 @@
 import { Theme } from "../theme.slint";
 import { AppState, AppLogic } from "../types.slint";
-import { Card, SectionHeading, StatusPill, ActionButton, MetricTile, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
+import { Card, SectionHeading, StatusPill, TargetBadge, ActionButton, MetricTile, LabeledComboBox, LabeledSlider, ProgressBar } from "../components.slint";
 
 export component SpendingTab inherits VerticalLayout {
     spacing: Theme.space-md;
@@ -427,24 +427,34 @@ export component SpendingTab inherits VerticalLayout {
         }
     }
 
-    // Persistent Disks & GCP Snapshots Card
+    // Persistent Disks & Snapshots Card
     Card {
-        accessible-title: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+        accessible-title: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes & Snapshots";
 
         HorizontalLayout {
             alignment: space-between;
             spacing: Theme.space-sm;
 
             SectionHeading {
-                text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes";
+                text: AppState.provider-index == 0 ? "Persistent Disks & GCP Snapshots" : "AWS EBS Volumes & Snapshots";
                 level: 3;
             }
 
-            if AppState.provider-index == 0 : ActionButton {
-                text: "Create Snapshot Now";
-                compact: true;
-                enabled: !AppState.busy && AppState.backend-ok;
-                clicked => { AppLogic.create-gcp-snapshot(); }
+            if AppState.provider-index == 0 : HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                if AppState.active-target-name != "" : TargetBadge {
+                    text: "Target: \{AppState.active-target-name}";
+                    selected: AppState.active-target-is-selected;
+                }
+
+                ActionButton {
+                    text: "Create Snapshot Now";
+                    compact: true;
+                    enabled: !AppState.busy && AppState.backend-ok;
+                    clicked => { AppLogic.create-gcp-snapshot(); }
+                }
             }
         }
 
@@ -484,24 +494,176 @@ export component SpendingTab inherits VerticalLayout {
             font-size: Theme.font-sm;
         }
 
-        for d in AppState.disk-rows : Text {
-            text: d.summary;
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
+        for d in AppState.disk-rows : Rectangle {
+            background: Theme.bg-input;
+            border-color: d.in-use ? Theme.border-subtle : Theme.accent-amber;
+            border-width: 1px;
+            border-radius: Theme.radius-sm;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    horizontal-stretch: 1;
+
+                    StatusPill {
+                        text: d.in-use ? "Attached" : "Unattached";
+                        accent: d.in-use ? Theme.accent-green : Theme.accent-amber;
+                        bg: d.in-use ? Theme.accent-green-soft : Theme.accent-amber-soft;
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: "\{d.name}  (\{d.size-gb} GB)";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: d.location != ""
+                                ? (d.monthly-cost-text != ""
+                                    ? "\{d.disk-type}  ·  \{d.location}  ·  \{d.status}  ·  \{d.monthly-cost-text}"
+                                    : "\{d.disk-type}  ·  \{d.location}  ·  \{d.status}")
+                                : (d.monthly-cost-text != ""
+                                    ? "\{d.disk-type}  ·  \{d.status}  ·  \{d.monthly-cost-text}"
+                                    : "\{d.disk-type}  ·  \{d.status}");
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-xs;
+                    alignment: end;
+
+                    ActionButton {
+                        text: "Resize";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => {
+                            AppLogic.open-resize-disk-modal(d.name, d.location, d.size-gb, d.disk-type);
+                        }
+                    }
+                    ActionButton {
+                        text: "Snapshot";
+                        compact: true;
+                        enabled: !AppState.busy && AppState.backend-ok;
+                        clicked => {
+                            AppLogic.snapshot-disk(d.name, d.location);
+                        }
+                    }
+                    ActionButton {
+                        text: "Delete";
+                        variant: "danger";
+                        compact: true;
+                        enabled: d.can-delete && !d.in-use && !AppState.busy && AppState.backend-ok;
+                        clicked => {
+                            AppLogic.open-delete-disk-modal(
+                                d.name,
+                                d.location,
+                                "\{d.size-gb} GB · \{d.disk-type}"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
-        if AppState.provider-index == 0 && AppState.snapshot-rows.length > 0 : VerticalLayout {
-            spacing: 4px;
+        if AppState.snapshot-rows.length > 0 : VerticalLayout {
+            spacing: 6px;
             Text {
-                text: "Snapshots:";
+                text: AppState.provider-index == 0 ? "GCP Snapshots" : "AWS EBS Snapshots";
                 color: Theme.text-primary;
                 font-size: Theme.font-sm;
                 font-weight: 700;
             }
-            for s in AppState.snapshot-rows : Text {
-                text: s.summary;
-                color: Theme.text-muted;
-                font-size: Theme.font-xs;
+            for s in AppState.snapshot-rows : Rectangle {
+                background: Theme.bg-input;
+                border-color: Theme.border-subtle;
+                border-width: 1px;
+                border-radius: Theme.radius-sm;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: Theme.space-sm;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        horizontal-stretch: 1;
+
+                        StatusPill {
+                            text: s.status != "" ? s.status : "READY";
+                            accent: Theme.accent-sky;
+                            bg: Theme.accent-sky-soft;
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: s.name;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-sm;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: s.storage-size-text != ""
+                                    ? (s.monthly-cost-text != ""
+                                        ? "\{s.disk-size-gb} GB (\{s.storage-size-text} stored)  ·  \{s.monthly-cost-text}  ·  \{s.created-at}"
+                                        : "\{s.disk-size-gb} GB (\{s.storage-size-text} stored)  ·  \{s.created-at}")
+                                    : (s.monthly-cost-text != ""
+                                        ? "\{s.disk-size-gb} GB  ·  \{s.monthly-cost-text}  ·  \{s.created-at}"
+                                        : "\{s.disk-size-gb} GB  ·  \{s.created-at}");
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-xs;
+                        alignment: end;
+
+                        if AppState.provider-index == 0 : ActionButton {
+                            text: "Restore";
+                            variant: "primary";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => {
+                                AppLogic.open-restore-snapshot-modal(s.name, s.disk-size-gb);
+                            }
+                        }
+                        ActionButton {
+                            text: "Delete";
+                            variant: "danger";
+                            compact: true;
+                            enabled: !AppState.busy && AppState.backend-ok;
+                            clicked => {
+                                AppLogic.open-delete-snapshot-modal(
+                                    s.name,
+                                    s.storage-size-text != ""
+                                        ? "\{s.disk-size-gb} GB (\{s.storage-size-text} stored)"
+                                        : "\{s.disk-size-gb} GB"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
