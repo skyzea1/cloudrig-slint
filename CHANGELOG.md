@@ -2,12 +2,29 @@
 
 All notable changes to **CloudRig (Slint Edition) for Windows** are documented in this file.
 
-## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
+## [v1.0.2](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.2) — 2026-12-16
 - **Local Spend Ledger, Client Budget Caps, Storage Burn & FX Fallback Visibility:**
   - **Budget Guard Configuration & Enforcement (`internal/config/config.go`, `cmd/cloudrig/open.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/safety_tab.slint`, `gui/ui/app.slint`, `gui/src/controller.rs`, `gui/src/settings.rs`, `gui/src/validation.rs`):** Added `MONTHLY_BUDGET_USD`, `SESSION_BUDGET_USD` (default `0` to disable), and `BUDGET_ALERT_PCT` (default `80`, `0–100`) with strict validation in both Go and Rust, an editable **Budget Guard** card in the **Safety** tab, pre-launch monthly cap checks with an explicit override modal (GUI) / `--override-budget` flag (CLI), alert threshold notifications, and automated session VM stop with logged reason when session spend reaches `SESSION_BUDGET_USD`.
   - **Atomic Local Spend Ledger & Unified GCP/AWS Spend Card (`internal/ledger/ledger.go`, `cmd/cloudrig/main.go`, `gui/ui/tabs/spending_tab.slint`, `gui/src/backend.rs`, `gui/src/state.rs`):** Added an atomic temp-file JSON spend ledger (`spend-ledger.json` under the CloudRig app data directory) recording VM start/stop sessions, hourly rates, and discovered storage burn, plus `cloudrig gcp spend [--json]`. Removed the AWS-only gate in **Spending** so GCP displays local ledger spend (explicitly labeled **Estimated**) alongside an **Open GCP Billing** button, AWS displays live Cost Explorer spend, and both providers render a monthly budget `ProgressBar`.
   - **Per-Resource Storage Cost & Ongoing Monthly Storage Burn (`gui/src/state.rs`, `gui/src/settings.rs`, `gui/src/controller.rs`, `gui/ui/tabs/spending_tab.slint`):** Deserialized `SnapshotInfo.storage_mb`, computed per-disk and per-snapshot monthly costs (`$0.026/GB/mo` for GCP snapshots and configured disk rates from `gui/src/settings.rs`), and added an ongoing monthly storage burn total banner in **Spending**.
   - **FX Fallback Status Propagation (`internal/fx/fx.go`, `internal/gcp/discover.go`, `internal/aws/discover.go`, `internal/aws/spend.go`, `gui/src/controller.rs`):** Returned an explicit `fallback` boolean from `fx.FetchUSDToMYRWithStatus`, propagated `fx_fallback` across discovery and spend payloads, and surfaced a visible fallback-rate indicator in `AppState.fx-rate-sub` when offline/fallback FX rates are active while preserving clean single `$X.XX` USD formatting.
+
+## [v1.0.1](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.1) — 2026-12-16
+
+### Wave 2B: Packaging, Path Canonicalization, Updater State Machine & Wave Automation (#174, #192, #193, #210, #217, #222, #226, #203)
+
+- **Windows PE Metadata, Manifest & Inno Setup Hardening (#174, #226):**
+  - Embedded dynamic Windows PE `VS_FIXEDFILEINFO` / string version metadata from `CLOUDRIG_VERSION` and an `asInvoker` Windows 10/11 DPI-aware manifest in `gui/build.rs` (`gui/build_version.rs`), failing release builds fast on invalid metadata and verifying PE fields in CI (#174).
+  - Enforced native 64-bit Inno Setup directives (`ArchitecturesAllowed=x64compatible`, `ArchitecturesInstallIn64BitMode=x64compatible`), `WorkingDir: "{app}"`, per-user `CloudRigAppMutex` coordination, `[UninstallDelete]` cleanup for transient updater/backend cache artifacts, and HKCU Uninstall `DisplayVersion` synchronization after in-app self-updates (#174, #226).
+- **Canonical User-Data `.env` & Embedded Backend Reliability (#210, #222, #217, #193):**
+  - Unified `.env` resolution across Go CLI and Rust GUI (`CLOUDRIG_ENV` → portable `<exe_dir>/.env` / `.portable` marker → per-user `%APPDATA%\CloudRig\.env`), eliminating fragile working-directory drift while preserving `%APPDATA%\CloudRig\.env` across uninstalls and upgrades (#210, #217).
+  - Hardened `.env` parent directory creation (`0700` on Unix) and lossless `formatEnvValue`/`parseEnvValue` round-tripping for quotes, backslashes, `#`, and boundary spaces; hardened Windows `aws configure` launching via native `OsString`/`PathBuf` and `CREATE_NEW_CONSOLE` (#193).
+  - Preferred the embedded CLI backend on bundled Windows builds with streaming SHA-256 cache verification, atomic `MoveFileExW` extraction (`updater::replace_file_atomic`), a resettable `Mutex` backend cache, structured extraction diagnostics, portable zip parity (removing duplicate sibling `cloudrig.exe`), and an inline **Retry Backend** recovery action in the status banner (#222, #217).
+- **Pure Updater Helpers & Typed Capability/Error State Machine (#192, #203):**
+  - Extracted pure unit-testable updater helpers (`is_valid_pe_file`, `swap_binary_with_rollback`, `parse_release_check_response`), fixed SemVer 2.0.0 `+build` metadata/pre-release precedence, case-insensitive `Bearer`/`Token` sanitization, and aligned Windows `TokenUser` FFI reads (#192).
+  - Added typed `UpdateCapability` (`UpToDate`, `VerifiedOneClickReady`, `ManualDownloadOnly`) and `UpdateErrorKind` (`AuthInvalid`, `AuthForbidden`, `RateLimited`, `Network`, `ReleaseInvalid`, `VerifyFailed`) state machines across backend and Slint UI—decoupling the `GitHub Token` status pill from update apply failures, distinguishing HTTP 403/429 rate limits from auth errors, and adding a crimson failure-recovery banner with `Retry Update` and `Open Releases` actions (#203).
+- **Autonomous Wave Execution & CI Automation:**
+  - Appended the Autonomous Execution & CI Loop Protocol to `AGENTS.md`, added `.github/workflows/wave-automation.yml` (`wave-automerge` via `WAVE_AUTOMERGE_TOKEN` + automatic `--log-failed` PR comments), `scripts/wave-watcher.sh`, and `PROGRESS.md`.
 
 ## [v1.0.0](https://github.com/skyzea1/cloudrig-slint/releases/tag/v1.0.0) — 2026-12-16
 

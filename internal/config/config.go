@@ -115,25 +115,64 @@ type Env struct {
 
 var executablePathFunc = os.Executable
 
-// DefaultEnvPath returns the .env path (CLOUDRIG_ENV, or cwd .env, or alongside binary).
+// DefaultEnvPath returns the absolute .env path using the shared CloudRig precedence:
+//  1. CLOUDRIG_ENV when set and non-empty after trimming whitespace.
+//  2. <exe_dir>/.env when <exe_dir>/.env or <exe_dir>/.portable exists and
+//     <exe_dir> is not inside cloudrig/bin (extracted backend cache).
+//  3. Per-user OS config directory (e.g. %APPDATA%\CloudRig\.env on Windows).
 func DefaultEnvPath() string {
-	if p := os.Getenv("CLOUDRIG_ENV"); p != "" {
-		return p
+	exePath, _ := executablePathFunc()
+	cfgDir, _ := os.UserConfigDir()
+	return resolveEnvPath(os.Getenv("CLOUDRIG_ENV"), exePath, cfgDir)
+}
+
+func resolveEnvPath(overrideEnv, exePath, userConfigDir string) string {
+	if p := strings.TrimSpace(overrideEnv); p != "" {
+		return toAbsolutePath(p)
 	}
-	if _, err := os.Stat(".env"); err == nil {
-		return ".env"
-	}
-	if exe, err := executablePathFunc(); err == nil {
-		dir := filepath.Dir(exe)
-		// Avoid storing .env inside the auto-extracted %LocalAppData%\CloudRig\bin cache
-		if !strings.Contains(strings.ToLower(dir), filepath.Join("cloudrig", "bin")) {
+	if strings.TrimSpace(exePath) != "" {
+		dir := filepath.Dir(exePath)
+		if !isExtractedBackendDir(dir) {
 			candidate := filepath.Join(dir, ".env")
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
+			portableMarker := filepath.Join(dir, ".portable")
+			if isRegularFile(candidate) || isRegularFile(portableMarker) {
+				return toAbsolutePath(candidate)
 			}
 		}
 	}
-	return ".env"
+	if cfgDir := strings.TrimSpace(userConfigDir); cfgDir != "" {
+		return toAbsolutePath(filepath.Join(cfgDir, "CloudRig", ".env"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return toAbsolutePath(filepath.Join(home, ".cloudrig", ".env"))
+	}
+	return toAbsolutePath(filepath.Join("CloudRig", ".env"))
+}
+
+func isExtractedBackendDir(dir string) bool {
+	normalized := strings.ReplaceAll(strings.ToLower(dir), "\\", "/")
+	parts := strings.Split(normalized, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "cloudrig" && parts[i+1] == "bin" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func toAbsolutePath(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
 }
 
 // Load reads defaults, then .env, then process environment overrides.
@@ -157,7 +196,7 @@ func Load(path string) *Env {
 				continue
 			}
 			k = strings.TrimSpace(k)
-			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			v = parseEnvValue(v)
 			vals[k] = v
 		}
 		_ = sc.Err()
@@ -263,10 +302,15 @@ func (e *Env) Save() error {
 		if hasControlChar(v) {
 			return fmt.Errorf("invalid config value for %s: must not contain control characters or newlines", k)
 		}
-		fmt.Fprintf(&b, "%s=%s\n", k, v)
+		fmt.Fprintf(&b, "%s=%s\n", k, formatEnvValue(v))
 	}
 
 	dir := filepath.Dir(e.Path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create config directory %q: %w", dir, err)
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp config file: %w", err)
@@ -309,6 +353,70 @@ func (e *Env) Save() error {
 	}
 	cleanup = false
 	return nil
+}
+
+func needsEnvQuoting(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.TrimSpace(v) != v {
+		return true
+	}
+	return strings.ContainsAny(v, `"'\#`)
+}
+
+func formatEnvValue(v string) string {
+	if !needsEnvQuoting(v) {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(v[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func parseEnvValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 {
+		return trimmed
+	}
+	quote := trimmed[0]
+	if quote == '\'' && trimmed[len(trimmed)-1] == '\'' {
+		return trimmed[1 : len(trimmed)-1]
+	}
+	if quote == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+					i++
+					continue
+				case '"':
+					b.WriteByte('"')
+					i++
+					continue
+				}
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return trimmed
 }
 
 // ParseResolution parses and validates a strict <width>x<height> string
