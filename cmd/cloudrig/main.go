@@ -857,6 +857,18 @@ func buildFallbackGCPQuotaReport(env *config.Env, fallbackWarning string) gcp.Qu
 	return rep
 }
 
+func parseGCPCreateFlags(args []string) (onDemand, allowNewGamesDisk bool) {
+	for _, arg := range args {
+		switch arg {
+		case "--on-demand":
+			onDemand = true
+		case "--allow-new-games-disk":
+			allowNewGamesDisk = true
+		}
+	}
+	return onDemand, allowNewGamesDisk
+}
+
 func handleGCPDiskResize(
 	ctx context.Context,
 	zone *string,
@@ -1020,12 +1032,7 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 			st.Name, cmp.Or(st.Zone, c.Region, "any zone"), st.Status, st.MachineType, st.GPUType, st.ExternalIP, st.EstHourlyUSD)
 		return 0
 	case "init", "create":
-		onDemand := false
-		for i := 1; i < len(args); i++ {
-			if args[i] == "--on-demand" {
-				onDemand = true
-			}
-		}
+		onDemand, allowNewGamesDisk := parseGCPCreateFlags(args[1:])
 		targetLoc := c.Zone
 		if targetLoc == "" {
 			if r := c.EffectiveRegion(); r != "" {
@@ -1040,7 +1047,8 @@ func handleGCP(ctx context.Context, env *config.Env, args []string, out *output.
 		}
 		out.Step("gcp-create", fmt.Sprintf("Creating GCP %s GPU VM %s (%s) in %s...", modeLabel, name, env.Get("GCP_MACHINE_TYPE"), targetLoc))
 		err := c.CreateInstanceWithOptions(ctx, env, gcp.CreateOptions{
-			ForceOnDemand: onDemand,
+			ForceOnDemand:     onDemand,
+			AllowNewGamesDisk: allowNewGamesDisk,
 			OnProgress: func(msg string) {
 				out.Step("gcp-create", msg)
 			},

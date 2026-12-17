@@ -121,6 +121,50 @@ func TestParseTargetFlags(t *testing.T) {
 	}
 }
 
+func TestParseGCPCreateFlags(t *testing.T) {
+	tests := []struct {
+		name             string
+		args             []string
+		wantOnDemand     bool
+		wantAllowNewDisk bool
+	}{
+		{
+			name:             "defaults false",
+			args:             nil,
+			wantOnDemand:     false,
+			wantAllowNewDisk: false,
+		},
+		{
+			name:             "on-demand only",
+			args:             []string{"--on-demand"},
+			wantOnDemand:     true,
+			wantAllowNewDisk: false,
+		},
+		{
+			name:             "allow-new-games-disk only",
+			args:             []string{"--allow-new-games-disk"},
+			wantOnDemand:     false,
+			wantAllowNewDisk: true,
+		},
+		{
+			name:             "both flags",
+			args:             []string{"--allow-new-games-disk", "--on-demand"},
+			wantOnDemand:     true,
+			wantAllowNewDisk: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOnDemand, gotAllowNewDisk := parseGCPCreateFlags(tc.args)
+			if gotOnDemand != tc.wantOnDemand || gotAllowNewDisk != tc.wantAllowNewDisk {
+				t.Fatalf("parseGCPCreateFlags(%v) = (%v, %v), want (%v, %v)",
+					tc.args, gotOnDemand, gotAllowNewDisk, tc.wantOnDemand, tc.wantAllowNewDisk)
+			}
+		})
+	}
+}
+
 func TestRenderBootstrapStatus(t *testing.T) {
 	tests := []struct {
 		name        string

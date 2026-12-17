@@ -114,9 +114,10 @@ type Client struct {
 
 // CreateOptions customizes GCP VM creation (e.g. one-shot On-Demand override and progress logging).
 type CreateOptions struct {
-	ForceOnDemand bool
-	OnProgress    func(string)
-	OnWarn        func(string)
+	ForceOnDemand     bool
+	AllowNewGamesDisk bool
+	OnProgress        func(string)
+	OnWarn            func(string)
 }
 
 // CreateImageOptions customizes GCP custom image creation from a VM boot disk.
@@ -2188,6 +2189,11 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		candidatesResolved = true
 	}
 
+	pinnedToExistingDiskZone := gamesDiskGB > 0 && existingDiskZone != "" && !opts.AllowNewGamesDisk
+	if pinnedToExistingDiskZone {
+		candidates = []string{existingDiskZone}
+	}
+
 	sourceImage := "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts"
 	var metadataItems []map[string]string
 	isWindowsConversion := false
@@ -2262,7 +2268,7 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 		if existingDiskZone != "" && zone != existingDiskZone && gamesDiskGB > 0 && opts.OnWarn != nil {
 			if attachGamesDisk {
 				opts.OnWarn(fmt.Sprintf(
-					"Existing persistent games disk %s is in %s; falling back to %s will create a new empty games disk there.",
+					"Existing persistent games disk %s remains in %s; falling back to %s creates a new empty games disk there (--allow-new-games-disk).",
 					cloudutil.GamesStorageName(name), existingDiskZone, zone,
 				))
 			} else {
@@ -2477,8 +2483,16 @@ func (c *Client) CreateInstanceWithOptions(ctx context.Context, env *config.Env,
 	if !useSpot {
 		mode = "On-Demand"
 	}
-	exhaustedErr := fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
-		mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
+	var exhaustedErr error
+	if pinnedToExistingDiskZone {
+		exhaustedErr = fmt.Errorf(
+			"%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): fallback to other zones was blocked to protect existing games disk %q in %s. Recovery options: (1) retry with --on-demand in %s, (2) migrate via snapshot (see docs/VM_TRANSITIONS_AND_STORAGE.md), or (3) rerun with --allow-new-games-disk to create a new empty games disk in another zone: %w",
+			mode, cloudutil.FormatList(exhaustedZones), shape, cloudutil.GamesStorageName(name), existingDiskZone, existingDiskZone, lastStockoutErr,
+		)
+	} else {
+		exhaustedErr = fmt.Errorf("%s capacity exhausted across %s for %s (ZONE_RESOURCE_POOL_EXHAUSTED): %w",
+			mode, cloudutil.FormatList(exhaustedZones), shape, lastStockoutErr)
+	}
 	if len(rollbackErrs) > 0 {
 		return errors.Join(append([]error{exhaustedErr}, rollbackErrs...)...)
 	}

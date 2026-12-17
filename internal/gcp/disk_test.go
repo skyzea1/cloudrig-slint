@@ -55,8 +55,6 @@ func TestEnsureGamesDiskOSLabelGuard(t *testing.T) {
 			switch {
 			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/disks/rig-games"):
 				return jsonResponse(http.StatusOK, `{"status":"READY","sizeGb":"100","labels":{"os-mode":"windows","managed-by":"cloudrig-slint"}}`), nil
-
-				return jsonResponse(http.StatusOK, `{"sizeGb":"100","status":"READY","labels":{"os-mode":"windows","managed-by":"cloudrig-slint"}}`), nil
 			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/disks/rig-games/resize"):
 				if err := json.NewDecoder(req.Body).Decode(&resizePayload); err != nil {
 					t.Fatalf("decode resize payload: %v", err)
