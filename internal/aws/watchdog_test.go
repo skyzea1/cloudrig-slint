@@ -173,6 +173,101 @@ func TestCreateAndDeleteInstanceWireScheduler(t *testing.T) {
 	}
 }
 
+func TestScheduleNameForInstanceUniquePerInstanceID(t *testing.T) {
+	s1 := ScheduleNameForInstance("cloudrig-box", "i-01111111111111111")
+	s2 := ScheduleNameForInstance("cloudrig-box", "i-02222222222222222")
+	if s1 == s2 {
+		t.Fatalf("expected distinct schedule names for different instance IDs, both got %q", s1)
+	}
+	if s1 == ScheduleName("cloudrig-box") {
+		t.Fatalf("expected per-instance schedule name %q not to collide with default %q", s1, ScheduleName("cloudrig-box"))
+	}
+	if len(s1) > 64 || len(s2) > 64 {
+		t.Fatalf("expected schedule names <= 64 chars, got %d and %d", len(s1), len(s2))
+	}
+	longName := strings.Repeat("a", 80)
+	sLong := ScheduleNameForInstance(longName, "i-0abcdef1234567890")
+	if len(sLong) > 64 || !strings.Contains(sLong, "i-0abcdef1234567890") {
+		t.Fatalf("expected truncated schedule name <= 64 chars preserving instance ID, got %q (len=%d)", sLong, len(sLong))
+	}
+}
+
+func TestAttachDailyStopScheduleByIDTargetsExplicitInstanceWithoutOverwritingDefault(t *testing.T) {
+	origRun := runAWSFunc
+	origDelay := schedulerRetryDelay
+	schedulerRetryDelay = time.Millisecond
+	t.Cleanup(func() {
+		runAWSFunc = origRun
+		schedulerRetryDelay = origDelay
+	})
+
+	var capturedScheduleName string
+	var capturedPolicyName string
+	var capturedPolicyDoc string
+	var capturedTarget string
+
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(joined, "ec2 describe-instances --instance-ids i-0abc1234567890def"):
+			return []byte(`{"Reservations":[{"Instances":[{"InstanceId":"i-0abc1234567890def","InstanceType":"g4dn.xlarge","State":{"Name":"running"},"Tags":[{"Key":"Name","Value":"vm-2"}]}]}]}`), nil
+		case strings.HasPrefix(joined, "sts get-caller-identity"):
+			return []byte(`{"Account":"123456789012"}`), nil
+		case strings.HasPrefix(joined, "iam get-role"):
+			return []byte(`{"Role":{"Arn":"arn:aws:iam::123456789012:role/CloudRigEventBridgeStopRole"}}`), nil
+		case strings.HasPrefix(joined, "iam put-role-policy"):
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--policy-name" {
+					capturedPolicyName = args[i+1]
+				}
+				if args[i] == "--policy-document" {
+					capturedPolicyDoc = args[i+1]
+				}
+			}
+			return []byte(`{}`), nil
+		case strings.HasPrefix(joined, "scheduler get-schedule"):
+			return nil, fmt.Errorf("ResourceNotFoundException: Schedule does not exist")
+		case strings.HasPrefix(joined, "scheduler create-schedule"):
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--name" {
+					capturedScheduleName = args[i+1]
+				}
+				if args[i] == "--target" {
+					capturedTarget = args[i+1]
+				}
+			}
+			return []byte(`{}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected aws call: %s", joined)
+		}
+	}
+
+	env := &config.Env{
+		Values: map[string]string{
+			"AWS_REGION":          "ap-southeast-1",
+			"AWS_INSTANCE_NAME":   "cloudrig-box",
+			"AWS_DAILY_STOP_CRON": "0 4 * * *",
+			"AWS_TIMEZONE":        "Asia/Kuala_Lumpur",
+		},
+	}
+
+	if err := AttachDailyStopScheduleByID(context.Background(), env, "i-0abc1234567890def"); err != nil {
+		t.Fatalf("AttachDailyStopScheduleByID failed: %v", err)
+	}
+	if capturedScheduleName != "cloudrig-vm-2-i-0abc1234567890def-daily-stop" {
+		t.Fatalf("expected unique per-instance schedule name, got %q", capturedScheduleName)
+	}
+	if !strings.Contains(capturedPolicyName, "i-0abc1234567890def") {
+		t.Fatalf("expected per-instance IAM policy name containing instance ID, got %q", capturedPolicyName)
+	}
+	if !strings.Contains(capturedPolicyDoc, "instance/i-0abc1234567890def") {
+		t.Fatalf("expected IAM policy scoped to secondary instance ID, got %s", capturedPolicyDoc)
+	}
+	if !strings.Contains(capturedTarget, "i-0abc1234567890def") {
+		t.Fatalf("expected scheduler target to stop secondary instance ID, got %s", capturedTarget)
+	}
+}
+
 func TestEnsureDailyStopScheduleRunsLookupsConcurrentlyAndRetriesPropagation(t *testing.T) {
 	origRun := runAWSFunc
 	origDelay := schedulerRetryDelay
@@ -306,5 +401,40 @@ func TestEnsureDailyStopScheduleCancelsSiblingsOnError(t *testing.T) {
 	}
 	if canceledCalls < 2 {
 		t.Fatalf("expected both iam get-role and scheduler get-schedule to observe cancellation, got %d", canceledCalls)
+	}
+}
+
+func TestDeleteDailyStopScheduleByName(t *testing.T) {
+	origRun := runAWSFunc
+	t.Cleanup(func() { runAWSFunc = origRun })
+
+	var calls []string
+	runAWSFunc = func(ctx context.Context, region string, args ...string) ([]byte, error) {
+		calls = append(calls, region+":"+strings.Join(args, " "))
+		if strings.Contains(strings.Join(args, " "), "missing-vm-daily-stop") {
+			return nil, fmt.Errorf("ResourceNotFoundException: Schedule does not exist")
+		}
+		return []byte(`{}`), nil
+	}
+
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "secondary-rig"); err != nil {
+		t.Fatalf("DeleteDailyStopScheduleByName() error: %v", err)
+	}
+	if len(calls) != 1 || calls[0] != "ap-southeast-1:scheduler delete-schedule --name cloudrig-secondary-rig-daily-stop" {
+		t.Fatalf("unexpected calls: %v", calls)
+	}
+
+	// Missing schedule is ignored.
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "missing-vm"); err != nil {
+		t.Fatalf("expected missing schedule to be ignored, got: %v", err)
+	}
+
+	// Empty instance name is a no-op without calling AWS CLI.
+	callsBefore := len(calls)
+	if err := DeleteDailyStopScheduleByName(context.Background(), "ap-southeast-1", "   "); err != nil {
+		t.Fatalf("expected empty instance name to be no-op, got: %v", err)
+	}
+	if len(calls) != callsBefore {
+		t.Fatalf("expected no AWS CLI call for empty instance name, got %v", calls[callsBefore:])
 	}
 }

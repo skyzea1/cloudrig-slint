@@ -3,6 +3,8 @@
 package stream
 
 import (
+	"errors"
+	"fmt"
 	"syscall"
 	"unsafe"
 
@@ -50,21 +52,27 @@ var (
 	procEnumDisplaySetW = user32DLL.NewProc("EnumDisplaySettingsW")
 )
 
-func detectPrimaryDisplayOS() (DisplayMode, bool) {
+func detectPrimaryDisplayOS() (DisplayMode, error) {
 	var dm devModeW
 	dm.dmSize = uint16(unsafe.Sizeof(dm))
-	ret, _, _ := procEnumDisplaySetW.Call(
+	ret, _, callErr := procEnumDisplaySetW.Call(
 		0, // NULL = primary display device
 		uintptr(enumCurrentSettings),
 		uintptr(unsafe.Pointer(&dm)),
 	)
 	if ret == 0 {
-		return DisplayMode{}, false
+		if errno, ok := callErr.(syscall.Errno); ok && errno != 0 {
+			return DisplayMode{}, fmt.Errorf("EnumDisplaySettingsW failed: %w", errno)
+		}
+		return DisplayMode{}, errors.New("EnumDisplaySettingsW failed to query primary display settings")
 	}
 	w := int(dm.dmPelsWidth)
 	h := int(dm.dmPelsHeight)
 	if w < config.MinResWidth || w > config.MaxResWidth || h < config.MinResHeight || h > config.MaxResHeight {
-		return DisplayMode{}, false
+		return DisplayMode{}, fmt.Errorf(
+			"detected primary display resolution %dx%d is outside supported bounds (%dx%d to %dx%d)",
+			w, h, config.MinResWidth, config.MinResHeight, config.MaxResWidth, config.MaxResHeight,
+		)
 	}
 	hz := int(dm.dmDisplayFrequency)
 	if hz < config.MinGameFPS || hz > config.MaxGameFPS {
@@ -74,5 +82,5 @@ func detectPrimaryDisplayOS() (DisplayMode, bool) {
 		Width:     w,
 		Height:    h,
 		RefreshHz: hz,
-	}, true
+	}, nil
 }

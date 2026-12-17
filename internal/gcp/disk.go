@@ -446,7 +446,12 @@ func (c *Client) DeleteDisk(ctx context.Context, diskName string) error {
 // CreateGamesSnapshot creates a compressed GCP snapshot of the persistent games
 // disk so you can delete the disk when taking a long break (~$0.026/GB/mo).
 func (c *Client) CreateGamesSnapshot(ctx context.Context, instanceName string) (string, error) {
-	diskName := cloudutil.GamesStorageName(instanceName)
+	return c.CreateDiskSnapshot(ctx, cloudutil.GamesStorageName(instanceName))
+}
+
+// CreateDiskSnapshot creates a compressed GCP snapshot of any persistent disk.
+func (c *Client) CreateDiskSnapshot(ctx context.Context, diskName string) (string, error) {
+	diskName = strings.TrimSpace(diskName)
 	if err := validateGCPName("disk", diskName); err != nil {
 		return "", err
 	}
