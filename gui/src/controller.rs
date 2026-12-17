@@ -721,6 +721,7 @@ pub struct AppController {
     last_action_is_pair: bool,
     pending_pairing_recovery: Option<String>,
     action_in_flight: bool,
+    active_action_ui_kind: String,
     cloud_synced: bool,
     cloud_syncing: bool,
     status_synced: bool,
@@ -824,6 +825,7 @@ impl AppController {
             last_action_is_pair: false,
             pending_pairing_recovery: None,
             action_in_flight: false,
+            active_action_ui_kind: String::new(),
             cloud_synced: false,
             cloud_syncing: true,
             status_synced: false,
@@ -940,6 +942,7 @@ impl AppController {
             state.set_backend_check_done(false);
             state.set_cloud_synced(ctrl.cloud_synced);
             state.set_cloud_syncing(ctrl.cloud_syncing);
+            ctrl.sync_busy_state(ui);
             state.set_provider_index(ctrl.provider.to_index());
             state.set_currency_index(0);
             state.set_hours_per_week(ctrl.hours_per_week);
@@ -2717,6 +2720,7 @@ impl AppController {
                 if !available {
                     self.cloud_syncing = false;
                     state.set_cloud_syncing(false);
+                    self.sync_busy_state(ui);
                     state.set_banner_ok(false);
                     if let Some(ref err) = extract_error {
                         state.set_banner_text(
@@ -2736,6 +2740,7 @@ impl AppController {
                 } else {
                     self.cloud_syncing = true;
                     state.set_cloud_syncing(true);
+                    self.sync_busy_state(ui);
                     state.set_banner_ok(true);
                     state.set_banner_text("Syncing cloud status & configuration...".into());
                     backend::fetch_config(self.tx.clone());
@@ -2984,6 +2989,9 @@ impl AppController {
                 if self.pending_action.is_some() && (!ok || self.saving_config_count == 0) {
                     if let Some(pending) = self.pending_action.take() {
                         let boot_wait = std::mem::take(&mut self.pending_action_boot_wait);
+                        if !ok {
+                            self.active_action_ui_kind.clear();
+                        }
                         self.sync_busy_state(ui);
                         if ok {
                             if boot_wait {
@@ -4026,9 +4034,31 @@ impl AppController {
         self.is_action_busy() || self.saving_config_count > 0
     }
 
+    fn action_kind_for_args(args: &[String]) -> &'static str {
+        let first = args.first().map(|s| s.as_str()).unwrap_or("");
+        let second = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        match (first, second) {
+            ("gcp" | "aws", "open") => "start-play",
+            ("gcp" | "aws", "create") => "create-vm",
+            ("gcp" | "aws", "start") => "start-vm",
+            ("gcp" | "aws", "stop") => "stop-vm",
+            ("gcp" | "aws", "destroy") => "delete-vm",
+            ("gcp", "snapshot") => "create-snapshot",
+            ("gcp", "image") => "bake-image",
+            ("gcp" | "aws", "watchdog") => "arm-daily-stop",
+            ("own", "open") => "play-own-pc",
+            ("pair", _) => "pair-sunshine",
+            _ => "action",
+        }
+    }
+
     fn sync_busy_state(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
-        state.set_busy(self.is_action_busy() || self.pending_action.is_some());
+        let vm_busy = self.action_in_flight || self.pending_action.is_some();
+        state.set_busy(vm_busy || self.dep_installing);
+        state.set_vm_action_busy(vm_busy);
+        state.set_cloud_sync_busy(self.cloud_syncing);
+        state.set_active_action_kind(self.active_action_ui_kind.as_str().into());
         state.set_saving_config(self.saving_config_count > 0);
         state.set_dep_installing(self.dep_installing);
     }
@@ -4090,6 +4120,7 @@ impl AppController {
         self.active_action_id = None;
         self.active_action_kind = None;
         self.action_in_flight = false;
+        self.active_action_ui_kind.clear();
         self.dep_installing = false;
         self.active_process = None;
     }
@@ -4131,6 +4162,8 @@ impl AppController {
             let state = ui.global::<AppState>();
             state.set_cloud_synced(true);
             state.set_cloud_syncing(false);
+            self.sync_busy_state(ui);
+            self.sync_cost_estimator(ui);
         }
     }
     fn select_provider(&mut self, ui: &AppWindow, provider: Provider) {
@@ -4170,6 +4203,7 @@ impl AppController {
         let state = ui.global::<AppState>();
         state.set_cloud_synced(false);
         state.set_cloud_syncing(self.backend_ok);
+        self.sync_busy_state(ui);
         state.set_provider_index(provider.to_index());
         state.set_use_spot(self.is_spot_enabled());
         state.set_provider_short(provider.short_label().into());
@@ -4231,6 +4265,7 @@ impl AppController {
         );
         let state = ui.global::<AppState>();
         state.set_cloud_syncing(true);
+        self.sync_busy_state(ui);
         state.set_banner_ok(true);
         state.set_banner_text(
             format!(
@@ -4806,6 +4841,7 @@ impl AppController {
         }
         self.reset_boot_stepper(ui, false);
         self.action_in_flight = false;
+        self.active_action_ui_kind.clear();
         self.sync_busy_state(ui);
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
@@ -4937,6 +4973,7 @@ impl AppController {
             return;
         }
         if ui.global::<AppState>().get_has_unsaved_changes() {
+            self.active_action_ui_kind = Self::action_kind_for_args(&args).to_string();
             self.pending_action = Some(PendingAction {
                 args,
                 label: label.to_string(),
@@ -4949,6 +4986,7 @@ impl AppController {
             self.save_all_settings_with_action(ui, PostSaveAction::None);
             if self.saving_config_count == 0 {
                 self.pending_action = None;
+                self.active_action_ui_kind.clear();
                 self.sync_busy_state(ui);
             }
             return;
@@ -4956,6 +4994,7 @@ impl AppController {
         let action_kind = self.classify_action_args(&args);
         let action_id = self.begin_action();
         self.active_action_kind = Some(action_kind);
+        self.active_action_ui_kind = Self::action_kind_for_args(&args).to_string();
         self.push_ui_log(
             ui,
             "ui",
@@ -7842,6 +7881,20 @@ impl AppController {
     fn sync_cost_estimator(&self, ui: &AppWindow) {
         let state = ui.global::<AppState>();
         let monthly_hours = (self.hours_per_week as f64) * 4.33;
+        state.set_monthly_hours_label(format!("({:.0} hrs/month)", monthly_hours).into());
+
+        if !self.cloud_synced {
+            state.set_monthly_compute_text("--".into());
+            state.set_monthly_compute_sub("Sync cloud to estimate".into());
+            state.set_monthly_disk_text("--".into());
+            state.set_monthly_disk_sub("Sync cloud to estimate".into());
+            state.set_monthly_egress_text("--".into());
+            state.set_monthly_egress_free(true);
+            state.set_monthly_egress_sub("Sync cloud to estimate".into());
+            state.set_monthly_total_text("--".into());
+            state.set_fx_rate_sub("Sync cloud to estimate".into());
+            return;
+        }
 
         // Check if a specific VM from the Multi-VM tracker is selected
         let selected_vm =
@@ -10638,7 +10691,12 @@ exit /b 0\r\n",
             {
                 let mut c = ctrl.borrow_mut();
                 c.backend_ok = true;
+                c.cloud_synced = true;
+                c.cloud_syncing = false;
                 state.set_backend_ok(true);
+                state.set_cloud_synced(true);
+                state.set_cloud_syncing(false);
+                c.sync_busy_state(&ui);
                 c.status = BoxStatus {
                     exists: true,
                     state: "RUNNING".into(),
@@ -14807,6 +14865,82 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn scoped_busy_lanes_isolate_dep_save_sync_and_vm_actions() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Baseline: all scoped lanes are idle
+            ctrl.cloud_syncing = false;
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_vm_action_busy());
+            assert!(!state.get_cloud_sync_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_dep_installing());
+            assert_eq!(state.get_active_action_kind().as_str(), "");
+
+            // 1. Dependency install sets only dep-installing (not vm-action-busy, cloud-sync-busy, or saving-config)
+            ctrl.dep_installing = true;
+            ctrl.sync_busy_state(&ui);
+            assert!(state.get_dep_installing());
+            assert!(!state.get_vm_action_busy());
+            assert!(!state.get_cloud_sync_busy());
+            assert!(!state.get_saving_config());
+            ctrl.dep_installing = false;
+
+            // 2. Config save sets only saving-config
+            ctrl.begin_save_settings();
+            ctrl.sync_busy_state(&ui);
+            assert!(state.get_saving_config());
+            assert!(!state.get_vm_action_busy());
+            assert!(!state.get_cloud_sync_busy());
+            assert!(!state.get_dep_installing());
+            ctrl.finish_save_settings();
+
+            // 3. Cloud sync sets only cloud-sync-busy
+            ctrl.cloud_syncing = true;
+            ctrl.sync_busy_state(&ui);
+            assert!(state.get_cloud_sync_busy());
+            assert!(!state.get_vm_action_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_dep_installing());
+            ctrl.cloud_syncing = false;
+
+            // 4. VM lifecycle action sets vm-action-busy and matching active-action-kind
+            let (_tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            ctrl.start_action(&ui, vec!["gcp".into(), "stop".into()], "Stop VM");
+            assert!(state.get_vm_action_busy());
+            assert_eq!(state.get_active_action_kind().as_str(), "stop-vm");
+            assert!(!state.get_cloud_sync_busy());
+            assert!(!state.get_saving_config());
+            assert!(!state.get_dep_installing());
+
+            // Snapshot action kind mapping
+            ctrl.finish_action();
+            ctrl.sync_busy_state(&ui);
+            assert!(!state.get_vm_action_busy());
+            assert_eq!(state.get_active_action_kind().as_str(), "");
+            assert_eq!(
+                AppController::action_kind_for_args(&[
+                    "gcp".into(),
+                    "snapshot".into(),
+                    "create".into()
+                ]),
+                "create-snapshot"
+            );
+            assert_eq!(
+                AppController::action_kind_for_args(&["gcp".into(), "open".into()]),
+                "start-play"
+            );
+            assert_eq!(
+                AppController::action_kind_for_args(&["aws".into(), "create".into()]),
+                "create-vm"
+            );
+        });
+    }
+
+    #[test]
     fn bootstrap_polling_starts_after_create_box_without_setting_busy() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -15130,6 +15264,53 @@ exit /b 0\r\n",
                 "Copied system & backend logs to clipboard."
             );
             assert_eq!(ctrl.logs.len(), initial_logs + 1);
+        });
+    }
+
+    #[test]
+    fn hoisted_error_hint_banner_renders_on_non_home_tabs() {
+        use slint::PhysicalSize;
+
+        run_on_slint_thread(|ui| {
+            ui.window().set_size(PhysicalSize::new(1140, 760));
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // Switch to SafetyTab (3) and trigger a QuotaError with an actionable hint
+            state.set_active_tab(3);
+            state.set_vm_running(true);
+            let gen = ctrl.provider_generation;
+            ctrl.tx
+                .send(BackendEvent::QuotaError {
+                    provider: Provider::Gcp,
+                    generation: gen,
+                    error: "quota exceeded in asia-southeast1".into(),
+                })
+                .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(
+                state.get_active_tab(),
+                3,
+                "Quota failure must not force a tab switch to Home"
+            );
+            assert!(
+                !state.get_error_hint().is_empty(),
+                "QuotaError should populate AppState.error-hint"
+            );
+
+            // Render SafetyTab and MachineTab with the hoisted banner visible and verify non-empty frame
+            let snapshot_safety = ui.window().take_snapshot().unwrap();
+            assert!(snapshot_safety.width() > 0 && snapshot_safety.height() > 0);
+
+            state.set_active_tab(2);
+            let snapshot_machine = ui.window().take_snapshot().unwrap();
+            assert!(snapshot_machine.width() > 0 && snapshot_machine.height() > 0);
+
+            // Dismiss clears error-hint without changing active tab
+            ctrl.clear_error_hint(&ui);
+            assert!(state.get_error_hint().is_empty());
+            assert_eq!(state.get_active_tab(), 2);
         });
     }
 
@@ -15718,6 +15899,57 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn machine_tab_unsaved_flags_and_pre_sync_placeholders() {
+        use slint::PhysicalSize;
+
+        run_on_slint_thread(|ui| {
+            ui.window().set_size(PhysicalSize::new(1140, 760));
+            let mut ctrl = new_test_controller();
+            let state = ui.global::<AppState>();
+
+            // 1. Pre-sync cost estimator shows honest placeholders instead of RM 87.76
+            ctrl.cloud_synced = false;
+            ctrl.sync_cost_estimator(&ui);
+            assert_eq!(state.get_monthly_compute_text().as_str(), "--");
+            assert_eq!(
+                state.get_monthly_compute_sub().as_str(),
+                "Sync cloud to estimate"
+            );
+            assert_eq!(state.get_monthly_disk_text().as_str(), "--");
+            assert_eq!(state.get_monthly_egress_text().as_str(), "--");
+            assert_eq!(state.get_monthly_total_text().as_str(), "--");
+            assert_eq!(state.get_fx_rate_sub().as_str(), "Sync cloud to estimate");
+            assert!(
+                !state.get_monthly_total_text().contains("87.76"),
+                "Pre-sync total must never show hardcoded RM 87.76"
+            );
+
+            // 2. Empty region/zone options on MachineTab before sync
+            assert_eq!(state.get_region_options().row_count(), 0);
+            assert_eq!(state.get_zone_options().row_count(), 0);
+
+            // 3. MachineTab unsaved edits set dirty flags and has-unsaved-changes
+            state.set_active_tab(2);
+            state.set_gcp_disk_gb("100".into());
+            state.set_gcp_dirty(true);
+            assert!(state.get_has_unsaved_changes());
+
+            // Render MachineTab with unsaved badge + sticky ConfigSaveBar
+            let snap = ui.window().take_snapshot().unwrap();
+            assert!(snap.width() > 0 && snap.height() > 0);
+
+            // 4. Completing cloud sync populates real cost estimates
+            ctrl.status_synced = true;
+            ctrl.discovery_synced = true;
+            ctrl.maybe_finish_cloud_sync(&ui);
+            assert!(state.get_cloud_synced());
+            assert!(!state.get_cloud_sync_busy());
+            assert_ne!(state.get_monthly_total_text().as_str(), "--");
+            assert_ne!(state.get_fx_rate_sub().as_str(), "Sync cloud to estimate");
+        });
+    }
+
+    #[test]
     fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -15869,6 +16101,7 @@ exit /b 0\r\n",
             assert!(!state.get_checking_backend());
             assert!(state.get_banner_ok());
             assert!(state.get_cloud_syncing());
+            assert!(state.get_cloud_sync_busy());
             assert_eq!(
                 state.get_banner_text().as_str(),
                 "Syncing cloud status & configuration..."

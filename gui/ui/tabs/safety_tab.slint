@@ -63,7 +63,7 @@ export component SafetyTab inherits VerticalLayout {
             CheckBox {
                 height: 28px;
                 text: "Layer 1 — Auto-stop cloud VM immediately when Moonlight closes";
-                enabled: !AppState.busy && AppState.backend-ok;
+                enabled: !AppState.saving-config && AppState.backend-ok;
                 checked <=> AppState.auto-stop-on-exit;
                 toggled => { AppLogic.toggle-auto-stop(self.checked); }
             }
@@ -200,7 +200,7 @@ export component SafetyTab inherits VerticalLayout {
                                 : (AppState.watchdog-sync-state == "failed" ? "Retry Sync" : "Sync Now");
                             compact: true;
                             height: 28px;
-                            enabled: !AppState.watchdog-syncing && !AppState.busy && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.watchdog-syncing && !AppState.vm-action-busy && AppState.backend-ok && !AppState.safety-has-errors;
                             clicked => { AppLogic.sync-watchdog-limits(); }
                         }
                     }
@@ -301,7 +301,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy-or-saving && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -417,7 +419,9 @@ export component SafetyTab inherits VerticalLayout {
                             text: "Arm Daily Stop";
                             height: 34px;
                             compact: true;
-                            enabled: !AppState.busy-or-saving && AppState.backend-ok && !AppState.safety-has-errors;
+                            enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok && !AppState.safety-has-errors;
+                            loading: AppState.vm-action-busy && AppState.active-action-kind == "arm-daily-stop";
+                            loading-text: "Arming...";
                             clicked => { AppLogic.arm-daily-stop(); }
                         }
                     }
@@ -481,7 +485,9 @@ export component SafetyTab inherits VerticalLayout {
             ActionButton {
                 text: "Save Safety Settings";
                 variant: "primary";
-                enabled: !AppState.busy-or-saving && !AppState.safety-has-errors;
+                enabled: !AppState.saving-config && !AppState.safety-has-errors;
+                loading: AppState.saving-config;
+                loading-text: "Saving...";
                 clicked => { AppLogic.save-safety-settings(); }
             }
         }
@@ -515,6 +521,8 @@ export component SafetyTab inherits VerticalLayout {
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-quota && AppState.backend-ok;
+                    loading: AppState.checking-quota;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.check-quotas(); }
                 }
                 if AppState.quota-console-url != "" : ActionButton {
@@ -690,7 +698,7 @@ export component SafetyTab inherits VerticalLayout {
                         text: "Delete";
                         variant: "danger";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             if (item.kind == "Snapshot") {
                                 AppLogic.open-delete-snapshot-modal(item.name, item.detail);

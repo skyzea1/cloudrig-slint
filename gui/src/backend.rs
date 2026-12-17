@@ -3093,6 +3093,7 @@ fn run_config_set_stdin(
 }
 
 struct ConfigSaveJob {
+    bin: PathBuf,
     tx: Sender<BackendEvent>,
     section: String,
     section_label: String,
@@ -3147,7 +3148,7 @@ fn execute_config_save_job<F>(job: ConfigSaveJob, runner: &F)
 where
     F: Fn(&Path, &[(String, String)]) -> Result<Output, String>,
 {
-    let bin = find_backend();
+    let bin = job.bin;
     let key_summary: Vec<String> = job
         .entries
         .iter()
@@ -3222,7 +3223,9 @@ pub fn save_config_batch(
     entries: Vec<(String, String)>,
     refresh_cloud: bool,
 ) {
+    let bin = find_backend();
     config_save_worker().enqueue(ConfigSaveJob {
+        bin,
         tx,
         section,
         section_label,
@@ -4988,6 +4991,7 @@ for ($i = 0; $i -lt 2048; $i++) {
         let (tx, rx) = mpsc::channel();
         for idx in 1..=4 {
             worker.enqueue(ConfigSaveJob {
+                bin: PathBuf::from("cloudrig"),
                 tx: tx.clone(),
                 section: format!("sec-{idx}"),
                 section_label: format!("Section {idx}"),
@@ -5053,6 +5057,7 @@ for ($i = 0; $i -lt 2048; $i++) {
 
         let (tx, rx) = mpsc::channel();
         worker.enqueue(ConfigSaveJob {
+            bin: PathBuf::from("cloudrig"),
             tx: tx.clone(),
             section: "first".into(),
             section_label: "First".into(),
@@ -5060,6 +5065,7 @@ for ($i = 0; $i -lt 2048; $i++) {
             refresh_cloud: true,
         });
         worker.enqueue(ConfigSaveJob {
+            bin: PathBuf::from("cloudrig"),
             tx: tx.clone(),
             section: "second".into(),
             section_label: "Second".into(),
@@ -5067,6 +5073,7 @@ for ($i = 0; $i -lt 2048; $i++) {
             refresh_cloud: true,
         });
         worker.enqueue(ConfigSaveJob {
+            bin: PathBuf::from("cloudrig"),
             tx: tx.clone(),
             section: "third".into(),
             section_label: "Third".into(),

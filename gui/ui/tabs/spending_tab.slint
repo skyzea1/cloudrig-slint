@@ -201,9 +201,11 @@ export component SpendingTab inherits VerticalLayout {
 
                     if vm.running : ActionButton {
                         text: "Stop";
-                        variant: "danger";
+                        variant: "warning";
                         compact: true;
-                        enabled: !AppState.busy-or-saving && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                        loading: AppState.vm-action-busy && AppState.active-action-kind == "stop-vm";
+                        loading-text: "Stopping...";
                         clicked => { AppLogic.stop-specific-vm(vm.name, vm.location, vm.instance-id); }
                     }
                 }
@@ -281,6 +283,8 @@ export component SpendingTab inherits VerticalLayout {
                     variant: "primary";
                     compact: true;
                     enabled: !AppState.checking-spend && AppState.backend-ok;
+                    loading: AppState.checking-spend;
+                    loading-text: "Checking...";
                     clicked => { AppLogic.refresh-aws-spend(); }
                 }
                 if AppState.aws-billing-url != "" : ActionButton {
@@ -350,7 +354,9 @@ export component SpendingTab inherits VerticalLayout {
                 ActionButton {
                     text: "Create Snapshot Now";
                     compact: true;
-                    enabled: !AppState.busy-or-saving && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && AppState.backend-ok;
+                    loading: AppState.vm-action-busy && AppState.active-action-kind == "create-snapshot";
+                    loading-text: "Creating...";
                     clicked => { AppLogic.create-gcp-snapshot(); }
                 }
             }
@@ -413,7 +419,7 @@ export component SpendingTab inherits VerticalLayout {
                     ActionButton {
                         text: "Resize";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.open-resize-disk-modal(d.name, d.location, d.size-gb, d.disk-type);
                         }
@@ -421,7 +427,7 @@ export component SpendingTab inherits VerticalLayout {
                     ActionButton {
                         text: "Snapshot";
                         compact: true;
-                        enabled: !AppState.busy && AppState.backend-ok;
+                        enabled: !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.snapshot-disk(d.name, d.location);
                         }
@@ -430,7 +436,7 @@ export component SpendingTab inherits VerticalLayout {
                         text: "Delete";
                         variant: "danger";
                         compact: true;
-                        enabled: d.can-delete && !d.in-use && !AppState.busy && AppState.backend-ok;
+                        enabled: d.can-delete && !d.in-use && !AppState.vm-action-busy && AppState.backend-ok;
                         clicked => {
                             AppLogic.open-delete-disk-modal(
                                 d.name,
@@ -503,7 +509,7 @@ export component SpendingTab inherits VerticalLayout {
                             text: "Restore";
                             variant: "primary";
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: !AppState.vm-action-busy && AppState.backend-ok;
                             clicked => {
                                 AppLogic.open-restore-snapshot-modal(s.name, s.disk-size-gb);
                             }
@@ -512,7 +518,7 @@ export component SpendingTab inherits VerticalLayout {
                             text: "Delete";
                             variant: "danger";
                             compact: true;
-                            enabled: !AppState.busy && AppState.backend-ok;
+                            enabled: !AppState.vm-action-busy && AppState.backend-ok;
                             clicked => {
                                 AppLogic.open-delete-snapshot-modal(
                                     s.name,
