@@ -1945,9 +1945,11 @@ func TestBuildStartupScriptDisplayMatching(t *testing.T) {
 		`export CLOUDRIG_GAME_FPS='120'`,
 		`options nvidia-drm modeset=0`,
 		`VertRefresh     30.0 - 240.0`,
-		`VIRTUAL_W=5120`,
-		`VIRTUAL_H=2160`,
-		`global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]`,
+		`VIRTUAL_W=7680`,
+		`VIRTUAL_H=4320`,
+		`CLOUDRIG_PREP_ENTRY='{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}'`,
+		`global_prep_cmd = [${CLOUDRIG_PREP_ENTRY}]`,
+		`elif ! grep -q '/usr/local/bin/cloudrig-display-switch.sh' "$SUNSHINE_CONF"; then`,
 		`SUNSHINE_CLIENT_WIDTH`,
 		`SUNSHINE_CLIENT_HEIGHT`,
 		`SUNSHINE_CLIENT_FPS`,
@@ -1996,9 +1998,19 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 		`<width>1920</width><height>1200</height>`,
 		`<width>3440</width><height>1440</height>`,
 		`<width>2880</width><height>1800</height>`,
+		`C:\ProgramData\CloudRig\vdd-sync.ps1`,
+		`Global\CloudRigVddSync`,
+		`P $env:SUNSHINE_CLIENT_WIDTH 640 7680`,
+		`P $env:SUNSHINE_CLIENT_HEIGHT 480 4320`,
+		`P $env:SUNSHINE_CLIENT_FPS 24 240`,
+		`if($hasRes -and $hasFps){exit 0}`,
+		`[IO.File]::Replace($tp,$xp,$null)`,
+		`Disable-PnpDevice -InstanceId`,
+		`Enable-PnpDevice -InstanceId`,
 		`dd_configuration_option = ensure_only_display`,
 		`dd_resolution_option = auto`,
 		`dd_refresh_rate_option = auto`,
+		`global_prep_cmd = [{"do":"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\vdd-sync.ps1","undo":"","elevated":"true"}]`,
 	}
 	for _, s := range wantSubstrings {
 		if !strings.Contains(script, s) {
@@ -2010,6 +2022,13 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 	}
 	if strings.Contains(script, "24.12.24/Virtual.Display.Driver-v24.12.24-setup-x64.exe") {
 		t.Errorf("BuildWindowsBootstrapScript still uses removed 24.12.24 .exe installer URL")
+	}
+
+	// Verify VDD PnP reload appears after initial vdd_settings.xml creation.
+	xmlIdx := strings.Index(script, `Set-Content -Path 'C:\VirtualDisplayDriver\vdd_settings.xml'`)
+	reloadIdx := strings.Index(script, `Get-PnpDevice -Class Display`)
+	if xmlIdx == -1 || reloadIdx == -1 || reloadIdx <= xmlIdx {
+		t.Errorf("expected VDD PnP reload after vdd_settings.xml creation (xmlIdx=%d, reloadIdx=%d)", xmlIdx, reloadIdx)
 	}
 }
 

@@ -320,24 +320,26 @@ func printJSONOrFail(out *output.Out, v any) int {
 
 func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bool)) (res string, fps int) {
 	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
-	fps = config.SanitizeFPS(env.Get("GAME_FPS"), 60)
-	if strings.EqualFold(rawRes, "auto") {
-		if detect != nil {
-			if mode, ok := detect(); ok {
+	rawFPS := strings.TrimSpace(env.Get("GAME_FPS"))
+	autoRes := strings.EqualFold(rawRes, "auto")
+	autoFPS := strings.EqualFold(rawFPS, "auto")
+
+	res = config.SanitizeResolution(rawRes, "1920x1080")
+	fps = config.SanitizeFPS(rawFPS, 60)
+
+	if (autoRes || autoFPS) && detect != nil {
+		if mode, ok := detect(); ok {
+			if autoRes {
 				if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
 					res = fmt.Sprintf("%dx%d", w, h)
 				}
-				if mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
-					fps = mode.RefreshHz
-				}
+			}
+			if autoFPS && mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
+				fps = mode.RefreshHz
 			}
 		}
-		if res == "" {
-			res = "1920x1080"
-		}
-		return res, fps
 	}
-	return config.SanitizeResolution(rawRes, "1920x1080"), fps
+	return res, fps
 }
 
 func handleSSH(ctx context.Context, env *config.Env, out *output.Out, deps cliDeps) int {

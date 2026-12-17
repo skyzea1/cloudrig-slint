@@ -128,8 +128,8 @@ FALLBACK_RES="${FALLBACK_W}x${FALLBACK_H}"
 if [[ "${CLOUDRIG_GAME_FPS:-}" =~ ^[1-9][0-9]*$ ]] && (( CLOUDRIG_GAME_FPS >= 24 && CLOUDRIG_GAME_FPS <= 240 )); then
   FALLBACK_FPS="$CLOUDRIG_GAME_FPS"
 fi
-VIRTUAL_W=5120
-VIRTUAL_H=2160
+VIRTUAL_W=7680
+VIRTUAL_H=4320
 (( FALLBACK_W > VIRTUAL_W )) && VIRTUAL_W="$FALLBACK_W"
 (( FALLBACK_H > VIRTUAL_H )) && VIRTUAL_H="$FALLBACK_H"
 
@@ -465,14 +465,27 @@ chmod +x /usr/local/bin/cloudrig-display-switch.sh
 
 # Tune Sunshine for Tailscale MTU + dynamic display switching
 mkdir -p /home/gamer/.config/sunshine
+SUNSHINE_CONF="/home/gamer/.config/sunshine/sunshine.conf"
+CLOUDRIG_PREP_ENTRY='{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}'
 if [ ! -f /home/gamer/.config/sunshine/sunshine.conf ]; then
-  cat << 'SUNCONF_EOF' > /home/gamer/.config/sunshine/sunshine.conf
+  cat << SUNCONF_EOF > "$SUNSHINE_CONF"
 capture = x11
 encoder = nvenc
 packet_size = 1024
 origin_web_ui_allowed = lan
-global_prep_cmd = [{"do":"/usr/local/bin/cloudrig-display-switch.sh start","undo":"/usr/local/bin/cloudrig-display-switch.sh stop","elevated":"false"}]
+global_prep_cmd = [${CLOUDRIG_PREP_ENTRY}]
 SUNCONF_EOF
+elif ! grep -q '/usr/local/bin/cloudrig-display-switch.sh' "$SUNSHINE_CONF"; then
+  if grep -Eq '^[[:space:]]*global_prep_cmd[[:space:]]*=' "$SUNSHINE_CONF"; then
+    EXISTING_PREP=$(grep -E '^[[:space:]]*global_prep_cmd[[:space:]]*=' "$SUNSHINE_CONF" | tail -n1 | sed -E 's/^[[:space:]]*global_prep_cmd[[:space:]]*=[[:space:]]*//')
+    MERGED_PREP=$(printf '%s' "$EXISTING_PREP" | jq -c --argjson entry "$CLOUDRIG_PREP_ENTRY" 'if type == "array" then . + [$entry] else [$entry] end' 2>/dev/null || printf '[%s]' "$CLOUDRIG_PREP_ENTRY")
+    TMP_CONF=$(mktemp "${SUNSHINE_CONF}.XXXXXX")
+    grep -Ev '^[[:space:]]*global_prep_cmd[[:space:]]*=' "$SUNSHINE_CONF" > "$TMP_CONF" || true
+    printf 'global_prep_cmd = %s\n' "$MERGED_PREP" >> "$TMP_CONF"
+    mv "$TMP_CONF" "$SUNSHINE_CONF"
+  else
+    printf '\nglobal_prep_cmd = [%s]\n' "$CLOUDRIG_PREP_ENTRY" >> "$SUNSHINE_CONF"
+  fi
 fi
 chown -R gamer:gamer /home/gamer/.config/sunshine
 

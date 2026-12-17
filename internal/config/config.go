@@ -95,7 +95,7 @@ var Registry = []Setting{
 	{Key: "SUNSHINE_USER", Kind: "text", Default: "cloudrig", Label: "Sunshine Username", Group: "Streaming", Note: "Username for Sunshine web UI."},
 	{Key: "SUNSHINE_PASS", Kind: "secret", Default: "", Label: "Sunshine Password", Group: "Streaming", Note: "Password for Sunshine web UI (auto-generated on first VM creation if empty)."},
 	{Key: "GAME_RES", Kind: "text", Default: "1920x1080", Label: "Moonlight Resolution", Group: "Streaming", Note: "Stream resolution passed to Moonlight (auto to match client monitor, or <width>x<height> e.g. 1920x1080, 3440x1440)."},
-	{Key: "GAME_FPS", Kind: "number", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (24-240 FPS)."},
+	{Key: "GAME_FPS", Kind: "text", Default: "60", Rule: "24-240", Label: "Moonlight FPS", Group: "Streaming", Note: "Stream frame rate (auto to match client monitor refresh rate, or 24-240 FPS)."},
 	{Key: "GAME_BITRATE_KBPS", Kind: "number", Default: "20000", Rule: "500-150000", Label: "Moonlight Bitrate (kbps)", Group: "Streaming", Note: "Lower bitrate reduces cloud egress cost."},
 	{Key: "GAME_DISPLAY_MODE", Kind: "choice", Default: "fullscreen", Rule: "fullscreen,borderless,windowed", Label: "Moonlight Display Mode", Group: "Streaming", Note: "Window mode passed to Moonlight (fullscreen, borderless, or windowed)."},
 	{Key: "GAME_VIDEO_CODEC", Kind: "choice", Default: "auto", Rule: "auto,H.264,HEVC,AV1", Label: "Moonlight Video Codec", Group: "Streaming", Note: "Preferred video codec (auto, H.264, HEVC, or AV1 on L4/Ada GPUs)."},
@@ -596,6 +596,18 @@ func Validate(key, value string) string {
 		}
 		if _, _, ok := ParseResolution(value); !ok {
 			return fmt.Sprintf("must be 'auto' or <width>x<height> between %dx%d and %dx%d", MinResWidth, MinResHeight, MaxResWidth, MaxResHeight)
+		}
+		return ""
+	case "GAME_FPS":
+		if strings.EqualFold(value, "auto") {
+			return ""
+		}
+		if !isASCIIUnsignedInt(value) {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
+		}
+		n, err := strconv.Atoi(value)
+		if err != nil || n < MinGameFPS || n > MaxGameFPS {
+			return fmt.Sprintf("must be 'auto' or a whole number between %d and %d", MinGameFPS, MaxGameFPS)
 		}
 		return ""
 	case "GCP_DAILY_STOP_CRON", "AWS_DAILY_STOP_CRON":
