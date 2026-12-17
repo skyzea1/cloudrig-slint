@@ -251,19 +251,27 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 LabeledLineEdit {
                     label: "Windows Admin Password";
-                    hint: "Windows Administrator login password (defaults to your Sunshine password).";
+                    hint: "Windows Administrator login password (CloudRig auto-generates an independent password when empty).";
                     show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    placeholder-text: "Defaults to your Sunshine password if empty";
+                    placeholder-text: "Auto-generated independently if empty";
                     input-type: AppState.show-win-password ? InputType.text : InputType.password;
                     text <=> AppState.win-password;
                     edited => { AppState.windows-dirty = true; }
 
                     ActionButton {
                         text: AppState.show-win-password ? "Hide" : "Show";
+                        accessible-name: AppState.show-win-password ? "Hide Windows Admin Password" : "Show Windows Admin Password";
                         compact: true;
                         clicked => { AppState.show-win-password = !AppState.show-win-password; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Windows Admin Password";
+                        compact: true;
+                        enabled: AppState.win-password != "";
+                        clicked => { AppLogic.copy-win-password(); }
                     }
                 }
             }
@@ -306,15 +314,30 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.own-host;
                     edited => { AppState.own-dirty = true; }
                 }
-                LabeledLineEdit {
-                    label: "Wake-on-LAN MAC";
-                    hint: "Optional Ethernet MAC address to wake a sleeping PC on LAN.";
-                    show-hint: false;
-                    label-width: 220px;
-                    label-color: Theme.text-primary;
-                    placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
-                    text <=> AppState.own-mac;
-                    edited => { AppState.own-dirty = true; }
+                VerticalLayout {
+                    spacing: 4px;
+
+                    LabeledLineEdit {
+                        label: "Wake-on-LAN MAC";
+                        hint: "Optional Ethernet MAC address to wake a sleeping PC on the same local network (e.g. AA:BB:CC:DD:EE:FF).";
+                        show-hint: false;
+                        label-width: 220px;
+                        label-color: Theme.text-primary;
+                        placeholder-text: "AA:BB:CC:DD:EE:FF (optional)";
+                        text <=> AppState.own-mac;
+                        edited => {
+                            AppState.own-dirty = true;
+                            AppLogic.validate-own-mac();
+                        }
+                    }
+
+                    if AppState.own-mac-error != "" : Text {
+                        text: AppState.own-mac-error;
+                        color: Theme.accent-red;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
@@ -372,9 +395,44 @@ export component ConfigTab inherits VerticalLayout {
                     text <=> AppState.tailscale-hostname;
                     edited => { AppState.streaming-dirty = true; }
                 }
+                LabeledLineEdit {
+                    label: "Sunshine Username";
+                    hint: "Username for the Sunshine web UI (port 47990) and Moonlight pairing (default: cloudrig).";
+                    show-hint: false;
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "cloudrig";
+                    text <=> AppState.sunshine-user;
+                    edited => { AppState.streaming-dirty = true; }
+                }
+                LabeledLineEdit {
+                    label: "Sunshine Password";
+                    hint: "Password for the Sunshine web UI and Moonlight pairing (CloudRig auto-generates one when empty).";
+                    show-hint: false;
+                    label-width: 220px;
+                    label-color: Theme.text-primary;
+                    placeholder-text: "Auto-generated on VM creation if empty";
+                    input-type: AppState.show-sunshine-pass ? InputType.text : InputType.password;
+                    text <=> AppState.sunshine-pass;
+                    edited => { AppState.streaming-dirty = true; }
+
+                    ActionButton {
+                        text: AppState.show-sunshine-pass ? "Hide" : "Show";
+                        accessible-name: AppState.show-sunshine-pass ? "Hide Sunshine Password" : "Show Sunshine Password";
+                        compact: true;
+                        clicked => { AppState.show-sunshine-pass = !AppState.show-sunshine-pass; }
+                    }
+                    ActionButton {
+                        text: "Copy";
+                        accessible-name: "Copy Sunshine Password";
+                        compact: true;
+                        enabled: AppState.sunshine-pass != "";
+                        clicked => { AppLogic.copy-sunshine-password(); }
+                    }
+                }
                 LabeledComboBox {
                     label: "Resolution";
-                    hint: "Output stream resolution passed to Moonlight (Auto matches your local monitor, or choose a preset/Custom).";
+                    hint: "Matches your local monitor resolution without overriding Frame Rate.";
                     show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
@@ -399,20 +457,28 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 150px;
                         placeholder-text: "e.g. 1920x1200";
                         text <=> AppState.game-res;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
                     }
                 }
                 LabeledComboBox {
                     label: "Frame Rate (FPS)";
-                    hint: "Target stream frame rate; match your monitor refresh rate.";
+                    hint: "Choose Auto (Match Client) to match monitor refresh rate, or lock an explicit FPS cap.";
                     show-hint: false;
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
+                    model: [
+                        "Auto (Match Client)",
+                        "30 FPS",
+                        "60 FPS",
+                        "90 FPS",
+                        "120 FPS",
+                        "144 FPS",
+                        "Custom"
+                    ];
                     current-index <=> AppState.game-fps-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
 
-                    if AppState.game-fps-index == 5 : LabeledLineEdit {
+                    if AppState.game-fps-index == 6 : LabeledLineEdit {
                         label: "Custom Frame Rate (FPS)";
                         hide-visual-label: true;
                         hint: "Custom target stream frame rate in frames per second, e.g. 75.";
@@ -420,7 +486,64 @@ export component ConfigTab inherits VerticalLayout {
                         input-width: 110px;
                         placeholder-text: "e.g. 75";
                         text <=> AppState.game-fps;
-                        edited => { AppState.streaming-dirty = true; }
+                        edited => { AppState.streaming-dirty = true; AppLogic.update-display-preview(); }
+                    }
+                }
+                // Inline display detection & launch target summary strip
+                HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 220px;
+                        horizontal-stretch: 0;
+                    }
+
+                    InsetPanel {
+                        horizontal-stretch: 1;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space-md;
+                            padding-right: Theme.space-sm;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: Theme.space-sm;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        accessible-role: none;
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: Theme.accent-sky;
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Local Monitor: " + AppState.detected-display-text + " - Launch Target: " + AppState.effective-launch-target-text;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            ActionButton {
+                                text: "Re-detect";
+                                accessible-name: "Re-detect local monitor display";
+                                variant: "ghost";
+                                compact: true;
+                                clicked => { AppLogic.redetect-display(); }
+                            }
+                        }
                     }
                 }
                 LabeledComboBox {
