@@ -162,14 +162,14 @@ func TestValidateGameResAndFPS(t *testing.T) {
 		}
 	}
 
-	validFPS := []string{"24", "30", "60", "90", "120", "144", "165", "240"}
+	validFPS := []string{"auto", "AUTO", "24", "30", "60", "90", "120", "144", "165", "240"}
 	for _, f := range validFPS {
 		if msg := Validate("GAME_FPS", f); msg != "" {
 			t.Errorf("expected GAME_FPS=%q valid, got %q", f, msg)
 		}
 	}
 
-	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "60.5", "60; id"}
+	invalidFPS := []string{"", "0", "23", "241", "1000", "-60", "+60", "060", "60.5", "60; id", "auto; id"}
 	for _, f := range invalidFPS {
 		if msg := Validate("GAME_FPS", f); msg == "" {
 			t.Errorf("expected GAME_FPS=%q rejected, got empty message", f)
@@ -184,6 +184,9 @@ func TestValidateGameResAndFPS(t *testing.T) {
 	}
 	if got := SanitizeResolution("1920x1080; rm -rf /", "1920x1080"); got != "1920x1080" {
 		t.Errorf("SanitizeResolution(injection) = %q, want 1920x1080", got)
+	}
+	if got := SanitizeFPS("auto", 60); got != 60 {
+		t.Errorf("SanitizeFPS(auto) = %d, want 60", got)
 	}
 	if got := SanitizeFPS("120", 60); got != 120 {
 		t.Errorf("SanitizeFPS(120) = %d, want 120", got)

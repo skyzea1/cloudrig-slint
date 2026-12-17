@@ -284,7 +284,7 @@ func TestRenderBootstrapStatus(t *testing.T) {
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {
-	t.Run("auto uses detected monitor resolution and refresh rate", func(t *testing.T) {
+	t.Run("auto resolution preserves explicit numeric FPS", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "60",
@@ -292,8 +292,39 @@ func TestResolveLaunchDisplay(t *testing.T) {
 		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
 			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
 		})
+		if res != "3440x1440" || fps != 60 {
+			t.Fatalf("got %s@%d, want 3440x1440@60", res, fps)
+		}
+	})
+
+	t.Run("auto resolution and auto FPS match both monitor width/height and refresh rate", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		calls := 0
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			calls++
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		})
+		if calls != 1 {
+			t.Fatalf("expected detect to be called once, got %d", calls)
+		}
 		if res != "3440x1440" || fps != 144 {
 			t.Fatalf("got %s@%d, want 3440x1440@144", res, fps)
+		}
+	})
+
+	t.Run("explicit resolution with auto FPS matches only refresh rate", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "auto",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		})
+		if res != "2560x1440" || fps != 144 {
+			t.Fatalf("got %s@%d, want 2560x1440@144", res, fps)
 		}
 	})
 
@@ -310,7 +341,26 @@ func TestResolveLaunchDisplay(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit custom resolution keeps configured FPS", func(t *testing.T) {
+	t.Run("auto FPS falls back to 60 when detection fails or refresh rate is zero", func(t *testing.T) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "auto",
+			"GAME_FPS": "auto",
+		}}
+		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{}, false
+		})
+		if res != "1920x1080" || fps != 60 {
+			t.Fatalf("got %s@%d, want 1920x1080@60", res, fps)
+		}
+		res, fps = resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+			return stream.DisplayMode{Width: 3024, Height: 1964, RefreshHz: 0}, true
+		})
+		if res != "3024x1964" || fps != 60 {
+			t.Fatalf("got %s@%d, want 3024x1964@60", res, fps)
+		}
+	})
+
+	t.Run("explicit custom resolution keeps configured FPS without invoking detect", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "1920x1200",
 			"GAME_FPS": "90",
@@ -321,7 +371,7 @@ func TestResolveLaunchDisplay(t *testing.T) {
 			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 60}, true
 		})
 		if called {
-			t.Fatalf("expected detect not to be called for explicit GAME_RES")
+			t.Fatalf("expected detect not to be called for explicit GAME_RES and GAME_FPS")
 		}
 		if res != "1920x1200" || fps != 90 {
 			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
@@ -2077,9 +2127,35 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", true, deps); err != nil {
 			t.Fatalf("launchMoonlightForEnv() error: %v", err)
 		}
-		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 ||
+		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 60 ||
 			gotOpts.BitrateKbps != 45000 || gotOpts.DisplayMode != "borderless" ||
 			gotOpts.VideoCodec != "AV1" || !gotOpts.PerfOverlay || !gotOpts.WaitForExit {
+			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
+		}
+	})
+
+	t.Run("resolves auto FPS from detected display refresh rate", func(t *testing.T) {
+		t.Parallel()
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES":          "auto",
+			"GAME_FPS":          "auto",
+			"GAME_BITRATE_KBPS": "45000",
+		}}
+		var gotOpts stream.LaunchOptions
+		deps := cliDeps{
+			DetectPrimaryDisplay: func() (stream.DisplayMode, bool) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, true
+			},
+			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		}
+
+		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", false, deps); err != nil {
+			t.Fatalf("launchMoonlightForEnv() error: %v", err)
+		}
+		if gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 {
 			t.Fatalf("unexpected LaunchOptions: %+v", gotOpts)
 		}
 	})

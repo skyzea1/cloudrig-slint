@@ -484,14 +484,14 @@ export component ConfigTab inherits VerticalLayout {
                 }
                 LabeledComboBox {
                     label: "Frame Rate (FPS)";
-                    hint: "Target stream frame rate; match your monitor refresh rate.";
+                    hint: "Target stream frame rate (Auto matches your monitor refresh rate, or pick a fixed FPS cap).";
                     label-width: 220px;
                     label-color: Theme.text-primary;
-                    model: ["30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
+                    model: ["Auto (Match Client)", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "Custom"];
                     current-index <=> AppState.game-fps-index;
                     selected => { AppState.streaming-dirty = true; AppLogic.select-game-fps(self.current-index); }
 
-                    if AppState.game-fps-index == 5 : LabeledLineEdit {
+                    if AppState.game-fps-index == 6 : LabeledLineEdit {
                         label: "Custom Frame Rate (FPS)";
                         hide-visual-label: true;
                         hint: "Custom target stream frame rate in frames per second, e.g. 75.";
