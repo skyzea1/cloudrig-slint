@@ -378,7 +378,7 @@ export component AppWindow inherits Window {
                         spacing: Theme.space-sm;
                         alignment: end;
 
-                        if AppState.update-available : ActionButton {
+                        if AppState.update-action-mode == "one-click" : ActionButton {
                             text: AppState.updating
                                 ? (AppState.update-progress-percent > 0
                                     ? "Updating \{AppState.update-progress-percent}%"
@@ -389,6 +389,16 @@ export component AppWindow inherits Window {
                             compact: true;
                             enabled: !AppState.updating;
                             clicked => { AppLogic.start-update(); }
+                        }
+
+                        if AppState.update-action-mode == "manual" : ActionButton {
+                            text: AppState.latest-version != ""
+                                ? "Download \{AppState.latest-version} Manually"
+                                : "Download Manually";
+                            variant: "secondary";
+                            height: 36px;
+                            compact: true;
+                            clicked => { AppLogic.open-releases(); }
                         }
 
                         Rectangle {
@@ -430,7 +440,7 @@ export component AppWindow inherits Window {
 
             // Live Status Banner Strip
             Rectangle {
-                height: 34px;
+                height: 38px;
                 vertical-stretch: 0;
                 background: Theme.bg-card;
                 accessible-role: region;
@@ -441,15 +451,14 @@ export component AppWindow inherits Window {
                     padding-left: Theme.space-lg;
                     padding-right: Theme.space-lg;
                     spacing: Theme.space-sm;
-                    alignment: start;
 
                     Rectangle {
                         accessible-role: none;
                         width: 8px;
                         height: 8px;
-                        y: 13px;
+                        y: 15px;
                         border-radius: 4px;
-                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend)
+                        background: (AppState.busy || AppState.saving-config || AppState.updating || AppState.dep-installing || AppState.checking-quota || AppState.checking-spend || AppState.checking-backend)
                             ? Theme.accent-sky
                             : (AppState.banner-ok ? Theme.accent-green : Theme.accent-red);
                     }
@@ -462,6 +471,19 @@ export component AppWindow inherits Window {
                         overflow: elide;
                         horizontal-stretch: 1;
                         accessible-live-region: AppState.banner-ok ? AccessibleLiveness.polite : AccessibleLiveness.assertive;
+                    }
+
+                    if !AppState.backend-ok && AppState.backend-check-done : VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            text: AppState.checking-backend ? "Retrying..." : "Retry Backend";
+                            accessible-name: "Retry Backend";
+                            variant: "outline";
+                            height: 26px;
+                            compact: true;
+                            enabled: !AppState.checking-backend;
+                            clicked => { AppLogic.retry-backend(); }
+                        }
                     }
 
                     if AppState.updating || AppState.dep-installing : HorizontalLayout {
@@ -491,7 +513,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if !AppState.updating && !AppState.dep-installing && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend) : Text {
+                    if !AppState.updating && !AppState.dep-installing && !(!AppState.backend-ok && AppState.backend-check-done) && (AppState.busy || AppState.saving-config || AppState.checking-quota || AppState.checking-spend || AppState.checking-backend) : Text {
                         text: "Working...";
                         color: Theme.accent-sky;
                         font-size: Theme.font-xs;
@@ -711,8 +733,10 @@ export component AppWindow inherits Window {
 
                             Text {
                                 text: AppState.destroy-include-resources
-                                    ? "This permanently deletes your \{AppState.provider-short} cloud VM AND all related CloudRig resources (persistent games disk, CloudRig snapshots, and daily stop schedule). This cannot be undone."
-                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below.";
+                                    ? (AppState.provider-index == 0
+                                        ? "This permanently deletes your \{AppState.provider-short} cloud VM AND related CloudRig resources (persistent games disk and daily stop schedule). Global snapshots are kept. This cannot be undone."
+                                        : "This permanently deletes your \{AppState.provider-short} cloud VM AND detached CloudRig EBS volumes and related resources. This cannot be undone.")
+                                    : "This permanently deletes your \{AppState.provider-short} cloud VM (boot disk auto-deletes). Persistent games disks, snapshots, and schedules are preserved unless you check the option below (global snapshots are always kept).";
                                 color: Theme.text-secondary;
                                 font-size: Theme.font-body;
                                 wrap: word-wrap;
@@ -729,7 +753,7 @@ export component AppWindow inherits Window {
                                     padding: 10px;
                                     confirm-destroy-checkbox := CheckBox {
                                         text: AppState.provider-index == 0
-                                            ? "Include disks and related resources (games disk, snapshots, daily schedule)"
+                                            ? "Include disks and related resources (games disk, daily schedule; keeps snapshots)"
                                             : "Include detached CloudRig EBS volumes and related resources";
                                         checked <=> AppState.destroy-include-resources;
                                     }
