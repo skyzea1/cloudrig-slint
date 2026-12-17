@@ -177,3 +177,36 @@ Follow `docs/UI_STYLE_GUIDE.md` for all edits under `gui/ui/` and `gui/ui/tabs/`
 - **No redundant `StatusPill` clusters:** Show one concise primary status indicator per section header instead of stacking multiple competing `StatusPill` badges.
 - **No gratuitous gradients or drop shadows:** Do not add `linear-gradient`, `radial-gradient`, or `drop-shadow-*` declarations outside approved floating overlay rules (such as `AccessibleToast`).
 - **No hardcoded style literals outside `gui/ui/theme.slint`:** Use `Theme.*` tokens for colors, `padding*`, `spacing`, `border-radius`, and `font-size` instead of raw hex literals or pixel literals (beyond `0px` zero resets and documented primitive exceptions in `docs/UI_STYLE_GUIDE.md`).
+
+## Autonomous Execution & CI Loop Protocol
+
+AI coding agents working in `cloudrig-slint` operate in **full-autonomy mode** across multi-step waves and PR queues without pausing for routine confirmations ("continue", "check the build", "fix this error", "rebase").
+
+### Session Startup & Dynamic Scope Discovery
+
+1. Inspect `PROGRESS.md` (if present), `git status`, open PRs, and active CI runs at session start, and resume immediately from the latest incomplete wave or PR.
+2. Discover the active queue in priority order: explicit user prompt scope → `PROGRESS.md` → open PR queue / repository roadmap.
+3. Verify changes locally using the canonical Go, Rust, Slint, and ShellCheck commands above before pushing.
+
+### Autonomous Polling & Self-Healing Loop
+
+Whenever changes are pushed, a PR is opened/updated, or `Build Windows Release` is triggered:
+
+1. **Wait / Poll Interval:** Poll every **2 to 4 minutes** (preferring `gh pr checks <pr> --watch --interval 120` or `gh run watch <run-id>` when supported).
+2. **Queued / In Progress:** Keep polling until completion; do not stop solely because CI is running.
+3. **Failed (Build, Test, Lint, Format, ShellCheck):** Pull exact logs (`gh run view <run-id> --log-failed`), diagnose root cause, apply a minimal targeted fix, verify locally, commit, push, and restart polling.
+4. **Behind / Merge Conflict:** Fetch base (`git fetch origin <base>`), rebase cleanly, resolve conflicts without dropping sibling changes, re-run local checks, push with `--force-with-lease`, and restart polling.
+5. **All Checks Passed:** Confirm `CHANGELOG.md` and `docs/*.md` are updated, merge using the repository strategy (squash into wave staging branches; regular merge into `main`), clean up merged branches and temporary Codespaces, update `PROGRESS.md`, and advance immediately to the next wave.
+
+### Retry Loop Breaker & Hard-Stop Criteria
+
+- **Retry Loop Breaker:** If the exact same CI error fails **3 consecutive attempts**, stop repeating the same approach and switch strategy. If still blocked after **5 total attempts** on the exact same error, record full diagnostics and attempted fixes in `PROGRESS.md` and pause for human input.
+- **Resource & Cleanup Hygiene:** Always delete temporary Codespaces and merged branches when finished; if interrupted before cleanup, log the active resource ID and teardown command in `PROGRESS.md`.
+- **True Hard Stops Only:** Pause for user input only for missing secrets/permissions you cannot provision, ambiguous destructive/irreversible changes outside the wave plan, or runtime turn/timeout/tool-call limits (executing the Fallback Protocol below).
+
+### Fallback Protocol (Turn, Timeout, or Runtime Limits)
+
+When running in an environment that cannot sleep across multi-minute CI runs or is approaching turn/tool-call caps:
+
+1. Rely on `.github/workflows/wave-automation.yml` (Option 1: auto-merge `wave-*` PRs labeled `wave-automerge` via `WAVE_AUTOMERGE_TOKEN` and capture `--log-failed` comments on failure) and/or `scripts/wave-watcher.sh` for unattended 2–4 minute polling and clean rebasing.
+2. Update `PROGRESS.md` at the repository root with current `main` SHA, active wave/PR, CI run ID, active temporary resources + teardown command, and exact next resume commands before ending the turn.

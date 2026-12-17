@@ -9,6 +9,7 @@ gui/ui/components.slint|gradient_or_shadow|2
 gui/ui/components.slint|letter_spacing|1
 gui/ui/components.slint|emoji_or_unicode_icon|1
 gui/ui/components.slint|hardcoded_px_literal|52
+gui/ui/tabs/config_tab.slint|hardcoded_hex_color|1
 gui/ui/tabs/config_tab.slint|emoji_or_unicode_icon|12
 gui/ui/tabs/config_tab.slint|hardcoded_px_literal|25
 gui/ui/tabs/home_tab.slint|hardcoded_hex_color|1
