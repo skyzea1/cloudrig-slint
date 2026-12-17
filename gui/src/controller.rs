@@ -8,8 +8,8 @@ use crate::settings;
 use crate::state::{
     self, AwsDiscovery, AwsSpendReport, BackendEvent, BootstrapStatus, BoxStatus,
     ClipboardCopyKind, CloudVmInfo, Currency, DepStatus, ErrorRecovery, GcpDiscovery, GcpPreset,
-    LatencyReport, OwnStatus, Provider, QuotaItem, QuotaReport, SnapshotInfo, UpdateCapability,
-    UpdateError, UpdateErrorKind, UpdateInfo,
+    LatencyReport, OwnStatus, Provider, QuotaItem, QuotaReport, SessionPhase, SnapshotInfo,
+    UpdateCapability, UpdateError, UpdateErrorKind, UpdateInfo,
 };
 use crate::updater;
 use crate::validation;
@@ -808,6 +808,11 @@ pub struct AppController {
     next_action_id: u64,
     active_action_id: Option<u64>,
     active_action_kind: Option<ActiveActionKind>,
+    session_id: Option<u64>,
+    session_process: Option<Arc<backend::ActiveProcess>>,
+    session_phase: SessionPhase,
+    session_target: String,
+    force_close_confirmed: bool,
     status_in_flight_gen: [Option<(u64, u64)>; 2],
     consecutive_status_errors: u32,
     status_poll_timer: Timer,
@@ -912,6 +917,11 @@ impl AppController {
             next_action_id: 0,
             active_action_id: None,
             active_action_kind: None,
+            session_id: None,
+            session_process: None,
+            session_phase: SessionPhase::Idle,
+            session_target: String::new(),
+            force_close_confirmed: false,
             status_in_flight_gen: [None, None],
             consecutive_status_errors: 0,
             status_poll_timer: Timer::default(),
@@ -1157,6 +1167,46 @@ impl AppController {
         {
             let weak = ui.as_weak();
             let ctrl = Rc::clone(ctrl_rc);
+            logic.on_refresh_status(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ctrl.borrow_mut().refresh_status_now(&ui);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_cancel_close_with_session(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.force_close_confirmed = false;
+                    ui.global::<AppState>().set_close_session_modal_open(false);
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
+            logic.on_confirm_close_with_session(move || {
+                if let Some(ui) = weak.upgrade() {
+                    let mut c = ctrl.borrow_mut();
+                    c.force_close_confirmed = true;
+                    ui.global::<AppState>().set_close_session_modal_open(false);
+                    c.push_ui_log(
+                        &ui,
+                        "warn",
+                        "Closing CloudRig during active Moonlight session (auto-stop monitoring stopped).",
+                    );
+                    let _ = ui.hide();
+                }
+            });
+        }
+
+        {
+            let weak = ui.as_weak();
+            let ctrl = Rc::clone(ctrl_rc);
             logic.on_retry_backend(move || {
                 if let Some(ui) = weak.upgrade() {
                     ctrl.borrow_mut().retry_backend(&ui);
@@ -1368,6 +1418,14 @@ impl AppController {
                 if let Some(ui) = weak.upgrade() {
                     let mut c = ctrl.borrow_mut();
                     c.stop_bootstrap_polling(&ui);
+                    if c.has_live_session() {
+                        c.push_ui_log(
+                            &ui,
+                            "warn",
+                            "Ignored Delete VM: an active Moonlight session is still running.",
+                        );
+                        return;
+                    }
                     let p = c.provider.as_str().to_string();
                     let target = c.active_vm_target();
                     let mut args = vec![p, "destroy".into()];
@@ -3053,7 +3111,7 @@ impl AppController {
                         self.sync_busy_state(ui);
                         if ok {
                             if boot_wait {
-                                self.start_boot_wait_action(ui, pending.args, &pending.label);
+                                self.start_session_action(ui, pending.args, &pending.label);
                             } else {
                                 self.start_action(ui, pending.args, &pending.label);
                             }
@@ -3219,6 +3277,130 @@ impl AppController {
             } => {
                 if self.is_active_action(action_id) {
                     self.apply_stage_event(ui, &id, &state, &text);
+                }
+            }
+            BackendEvent::SessionStageEvent {
+                session_id,
+                id,
+                state,
+                text,
+            } => {
+                if self.session_id == Some(session_id) {
+                    self.apply_stage_event(ui, &id, &state, &text);
+                }
+            }
+            BackendEvent::SessionPhaseChanged {
+                session_id,
+                phase,
+                target,
+                text,
+            } => {
+                if self.session_id != Some(session_id) {
+                    return;
+                }
+                self.session_phase = phase;
+                if let Some(t) = target.filter(|s| !s.trim().is_empty()) {
+                    self.session_target = t;
+                } else if self.session_target.is_empty() {
+                    if !self.status.tailscale_ip.is_empty() {
+                        self.session_target = self.status.tailscale_ip.clone();
+                    } else if !self.status.external_ip.is_empty() {
+                        self.session_target = self.status.external_ip.clone();
+                    }
+                }
+                match phase {
+                    SessionPhase::Streaming => {
+                        if self.boot_wait_active {
+                            self.reset_boot_stepper(ui, false);
+                        }
+                        self.status.sunshine_ready = true;
+                        self.sync_session_state(ui);
+                        self.sync_busy_state(ui);
+                        let state = ui.global::<AppState>();
+                        state.set_sunshine_ready(true);
+                        let banner = if state.get_auto_stop_on_exit() {
+                            "Moonlight session active — Auto-Stop armed (no 20m timeout)"
+                        } else {
+                            "Moonlight session active"
+                        };
+                        state.set_banner_ok(true);
+                        state.set_banner_text(banner.into());
+                        self.push_ui_log_deferred(
+                            ui,
+                            "ok",
+                            if text.is_empty() {
+                                banner.to_string()
+                            } else {
+                                text
+                            },
+                        );
+                        self.force_status_poll();
+                    }
+                    SessionPhase::Stopping => {
+                        self.sync_session_state(ui);
+                        let state = ui.global::<AppState>();
+                        state.set_banner_ok(true);
+                        let banner = if text.is_empty() {
+                            "Moonlight closed — auto-stopping VM to halt GPU billing...".to_string()
+                        } else {
+                            text
+                        };
+                        state.set_banner_text(banner.into());
+                    }
+                    SessionPhase::Booting | SessionPhase::Idle => {
+                        self.sync_session_state(ui);
+                    }
+                }
+            }
+            BackendEvent::SessionFinished {
+                session_id,
+                ok,
+                cancelled,
+                message,
+                error_hint,
+                error_recovery,
+            } => {
+                if self.session_id != Some(session_id) {
+                    return;
+                }
+                self.finish_session();
+                if self.boot_wait_active {
+                    self.reset_boot_stepper(ui, false);
+                }
+                self.sync_session_state(ui);
+                self.sync_busy_state(ui);
+                let state = ui.global::<AppState>();
+                state.set_banner_ok(ok || cancelled);
+                state.set_banner_text(message.clone().into());
+                if ok || cancelled {
+                    self.clear_error_hint(ui);
+                } else {
+                    let err = crate::state::StructuredError {
+                        message: message.clone(),
+                        code: None,
+                        category: None,
+                        hint: error_hint,
+                        recovery: error_recovery,
+                    };
+                    self.apply_structured_error_hint(ui, &err);
+                }
+                let log_prefix = if cancelled {
+                    "[WARN]"
+                } else if ok {
+                    "[OK]"
+                } else {
+                    "[ERROR]"
+                };
+                self.push_log_deferred(ui, format!("{log_prefix} {message}"));
+                let gen = self.provider_generation;
+                self.force_status_poll();
+                match self.provider {
+                    Provider::Gcp => {
+                        backend::fetch_gcp_discover(self.tx.clone(), gen);
+                    }
+                    Provider::Aws => {
+                        backend::fetch_aws_discover(self.tx.clone(), gen);
+                    }
                 }
             }
             BackendEvent::DepsLoaded(deps) => {
@@ -4135,8 +4317,54 @@ impl AppController {
         }
     }
 
+    pub fn handle_window_close_requested(&mut self, ui: &AppWindow) -> slint::CloseRequestResponse {
+        if self.force_close_confirmed || !self.has_live_session() {
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        ui.global::<AppState>().set_close_session_modal_open(true);
+        self.push_ui_log(
+            ui,
+            "warn",
+            "Window close paused: active Moonlight session is still being monitored for Auto-Stop.",
+        );
+        slint::CloseRequestResponse::KeepWindowShown
+    }
+
+    fn is_session_booting(&self) -> bool {
+        self.session_phase == SessionPhase::Booting
+    }
+
+    pub(crate) fn is_session_active(&self) -> bool {
+        matches!(
+            self.session_phase,
+            SessionPhase::Streaming | SessionPhase::Stopping
+        )
+    }
+
+    pub(crate) fn has_live_session(&self) -> bool {
+        self.session_phase != SessionPhase::Idle
+    }
+
+    fn sync_session_state(&self, ui: &AppWindow) {
+        let state = ui.global::<AppState>();
+        state.set_session_active(self.is_session_active());
+        state.set_session_phase(self.session_phase.as_str().into());
+        state.set_session_target(self.session_target.clone().into());
+        if !self.has_live_session() {
+            state.set_close_session_modal_open(false);
+        }
+    }
+
+    fn finish_session(&mut self) {
+        self.session_id = None;
+        self.session_process = None;
+        self.session_phase = SessionPhase::Idle;
+        self.session_target.clear();
+        self.force_close_confirmed = false;
+    }
+
     fn is_action_busy(&self) -> bool {
-        self.action_in_flight || self.dep_installing
+        self.action_in_flight || self.dep_installing || self.is_session_booting()
     }
 
     fn effective_busy(&self) -> bool {
@@ -4399,6 +4627,14 @@ impl AppController {
     }
 
     fn create_box(&mut self, ui: &AppWindow) {
+        if self.has_live_session() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                "Ignored VM create/start: an active Moonlight session is still running.",
+            );
+            return;
+        }
         let p = self.provider.as_str().to_string();
         self.start_action(ui, vec![p, "create".into()], "Create Cloud VM");
     }
@@ -4418,6 +4654,14 @@ impl AppController {
                 ui,
                 "warn",
                 "Ignored Create Cloud VM: backend binary is not available.",
+            );
+            return;
+        }
+        if self.has_live_session() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                "Ignored Create Cloud VM: an active Moonlight session is still running.",
             );
             return;
         }
@@ -4452,6 +4696,27 @@ impl AppController {
         }
         ui.global::<AppState>().set_active_tab(0);
         self.save_all_settings_with_action(ui, PostSaveAction::StartBox);
+    }
+
+    fn force_status_poll(&mut self) {
+        let slot = self.provider.to_index() as usize;
+        self.status_in_flight_gen[slot] = None;
+        self.request_status_poll();
+    }
+
+    fn refresh_status_now(&mut self, ui: &AppWindow) {
+        if !self.backend_ok {
+            return;
+        }
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!(
+                "Refreshing live {} VM status...",
+                self.provider.short_label()
+            ),
+        );
+        self.force_status_poll();
     }
 
     fn request_status_poll(&mut self) {
@@ -4940,11 +5205,23 @@ impl AppController {
     }
 
     fn start_boot_wait_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
+        self.start_session_action(ui, args, label);
+    }
+
+    fn start_session_action(&mut self, ui: &AppWindow, args: Vec<String>, label: &str) {
         if !self.backend_ok {
             self.push_ui_log(
                 ui,
                 "warn",
-                format!("Ignored action '{label}': backend binary is not available."),
+                format!("Ignored session '{label}': backend binary is not available."),
+            );
+            return;
+        }
+        if self.has_live_session() {
+            self.push_ui_log(
+                ui,
+                "warn",
+                format!("Ignored session '{label}': a Moonlight session is already active."),
             );
             return;
         }
@@ -4954,19 +5231,58 @@ impl AppController {
         }
         if DirtySections::from_state(&ui.global::<AppState>()).any() {
             self.pending_action_boot_wait = true;
-            self.start_action(ui, args, label);
-            if self.pending_action.is_none() {
+            self.pending_action = Some(PendingAction {
+                args,
+                label: label.to_string(),
+            });
+            self.push_ui_log(
+                ui,
+                "ui",
+                format!("Saving unsaved settings before running {label}..."),
+            );
+            self.save_all_settings_with_action(ui, PostSaveAction::None);
+            if self.saving_config_count == 0 {
+                self.pending_action = None;
                 self.pending_action_boot_wait = false;
+                self.sync_busy_state(ui);
             }
             return;
         }
+        let session_id = self.allocate_action_id();
+        self.session_id = Some(session_id);
+        self.session_phase = SessionPhase::Booting;
+        self.session_target.clear();
+        self.force_close_confirmed = false;
         self.reset_boot_stepper(ui, true);
-        self.start_action(ui, args, label);
+        self.sync_session_state(ui);
+        self.sync_busy_state(ui);
+        self.push_ui_log(
+            ui,
+            "ui",
+            format!("Session started: {label} (cloudrig {})", args.join(" ")),
+        );
+        let state = ui.global::<AppState>();
+        state.set_banner_ok(true);
+        state.set_banner_text(format!("Running {label}...").into());
+        self.clear_error_hint(ui);
+        self.session_process = Some(backend::run_session(
+            self.tx.clone(),
+            session_id,
+            args,
+            label,
+        ));
     }
 
     fn cancel_wait(&mut self, ui: &AppWindow) {
-        // Disassociate the cancelled action immediately so its late ActionFinished
-        // cannot clear `action_in_flight` if the user starts a new action right away.
+        // Disassociate the cancelled session/action immediately so its late finished event
+        // cannot clobber state if the user starts a new action right away.
+        self.session_id = None;
+        if let Some(proc_handle) = self.session_process.take() {
+            proc_handle.cancel();
+        }
+        self.session_phase = SessionPhase::Idle;
+        self.session_target.clear();
+        self.force_close_confirmed = false;
         self.active_action_id = None;
         self.active_action_kind = None;
         if let Some(proc_handle) = self.active_process.take() {
@@ -4975,12 +5291,13 @@ impl AppController {
         self.reset_boot_stepper(ui, false);
         self.action_in_flight = false;
         self.active_action_ui_kind.clear();
+        self.sync_session_state(ui);
         self.sync_busy_state(ui);
         let state = ui.global::<AppState>();
         state.set_banner_ok(true);
         state.set_banner_text("Boot wait cancelled — refreshing VM status...".into());
         self.push_ui_log(ui, "warn", "User cancelled Start & Play boot wait.");
-        self.request_status_poll();
+        self.force_status_poll();
     }
 
     fn cancel_dep_install(&mut self, ui: &AppWindow) {
@@ -17426,6 +17743,170 @@ exit /b 0\r\n",
     }
 
     #[test]
+    fn open_session_streaming_phase_unlocks_controls_starts_timer_and_guards_window_close() {
+        run_on_slint_thread(|ui| {
+            let mut ctrl = new_test_controller();
+            ctrl.cloud_synced = true;
+            ctrl.cloud_syncing = false;
+            let state = ui.global::<AppState>();
+            state.set_cloud_synced(true);
+            state.set_cloud_syncing(false);
+            state.set_auto_stop_on_exit(true);
+
+            // Simulate Start & Play entering Booting phase
+            let session_id = ctrl.allocate_action_id();
+            ctrl.session_id = Some(session_id);
+            ctrl.session_phase = SessionPhase::Booting;
+            ctrl.reset_boot_stepper(&ui, true);
+            ctrl.sync_session_state(&ui);
+            ctrl.sync_busy_state(&ui);
+
+            assert!(state.get_busy(), "busy must be true while booting");
+            assert!(state.get_boot_wait_active());
+            assert!(!state.get_session_active());
+            assert_eq!(state.get_session_phase().as_str(), "booting");
+
+            // Streaming phase arrives from NDJSON stream
+            let (tx, rx) = mpsc::channel();
+            ctrl.rx = Some(rx);
+            tx.send(BackendEvent::SessionPhaseChanged {
+                session_id,
+                phase: SessionPhase::Streaming,
+                target: Some("100.84.12.9".into()),
+                text:
+                    "Moonlight streaming to 100.84.12.9 — VM will auto-stop when Moonlight closes"
+                        .into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(
+                !state.get_busy(),
+                "busy must clear as soon as Moonlight streaming begins"
+            );
+            assert!(
+                !state.get_boot_wait_active(),
+                "boot stepper must close once streaming starts"
+            );
+            assert!(state.get_session_active());
+            assert_eq!(state.get_session_phase().as_str(), "streaming");
+            assert_eq!(state.get_session_target().as_str(), "100.84.12.9");
+            assert!(
+                ctrl.status_in_flight_gen[ctrl.provider.to_index() as usize].is_some(),
+                "streaming transition must immediately trigger backend::fetch_status"
+            );
+
+            // StatusLoaded updates VM state to RUNNING and starts session timer
+            let gen = ctrl.provider_generation;
+            tx.send(BackendEvent::StatusLoaded {
+                provider: ctrl.provider,
+                generation: gen,
+                target_generation: ctrl.target_generation,
+                status: BoxStatus {
+                    exists: true,
+                    name: "cloudrig-box".into(),
+                    state: "RUNNING".into(),
+                    zone: "asia-southeast1-b".into(),
+                    machine_type: "g2-standard-4".into(),
+                    tailscale_ip: "100.84.12.9".into(),
+                    sunshine_ready: true,
+                    est_hourly_usd: 0.41,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert_eq!(state.get_vm_state().as_str(), "RUNNING");
+            assert!(state.get_vm_running());
+            assert!(
+                ctrl.running_since.is_some(),
+                "session timer anchor must be set on RUNNING status"
+            );
+            assert!(
+                !state.get_vm_session_timer().as_str().starts_with("Idle"),
+                "session timer should be active, got: {}",
+                state.get_vm_session_timer()
+            );
+
+            // Window close during active session must be blocked and open CloseSessionModal
+            assert_eq!(
+                ctrl.handle_window_close_requested(&ui),
+                slint::CloseRequestResponse::KeepWindowShown
+            );
+            assert!(state.get_close_session_modal_open());
+
+            // Concurrent Pair Moonlight action is allowed while session-active is true
+            ctrl.start_action(
+                &ui,
+                vec!["pair".into(), "4821".into()],
+                "Moonlight PIN Pairing",
+            );
+            assert!(
+                ctrl.action_in_flight,
+                "concurrent Pair action must launch while session-active is true"
+            );
+            assert!(
+                ctrl.is_session_active(),
+                "starting a concurrent action must not disturb the active session"
+            );
+            let pair_action_id = ctrl.active_action_id.unwrap();
+            tx.send(BackendEvent::ActionFinished {
+                action_id: pair_action_id,
+                ok: true,
+                cancelled: false,
+                message: "Moonlight PIN Pairing completed.".into(),
+                error: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert!(!ctrl.action_in_flight);
+            assert!(ctrl.is_session_active());
+            assert!(!state.get_busy());
+
+            // Create/Start VM must be blocked while session-active is true
+            ctrl.create_box(&ui);
+            assert!(
+                !ctrl.action_in_flight,
+                "Create/Start VM must be rejected while session is active"
+            );
+
+            // Auto-stop phase transition
+            tx.send(BackendEvent::SessionPhaseChanged {
+                session_id,
+                phase: SessionPhase::Stopping,
+                target: None,
+                text: "Moonlight closed — auto-stopping GCP VM...".into(),
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+            assert_eq!(state.get_session_phase().as_str(), "stopping");
+            assert!(state.get_session_active());
+
+            // SessionFinished clears session-active and allows window close
+            tx.send(BackendEvent::SessionFinished {
+                session_id,
+                ok: true,
+                cancelled: false,
+                message: "Start & Play (cloudrig-box) session ended.".into(),
+                error_hint: None,
+                error_recovery: None,
+            })
+            .unwrap();
+            ctrl.poll_events(&ui);
+
+            assert!(!state.get_session_active());
+            assert_eq!(state.get_session_phase().as_str(), "");
+            assert_eq!(state.get_session_target().as_str(), "");
+            assert!(!state.get_close_session_modal_open());
+            assert_eq!(
+                ctrl.handle_window_close_requested(&ui),
+                slint::CloseRequestResponse::HideWindow
+            );
+        });
+    }
+
+    #[test]
     fn warn_event_surfaces_visible_toast_and_ignores_stale_action_id() {
         run_on_slint_thread(|ui| {
             let mut ctrl = new_test_controller();
@@ -18416,6 +18897,7 @@ exit /b 0\r\n",
                             r#type: "pd-balanced".into(),
                             status: "READY".into(),
                             in_use: true,
+                            attached_to: String::new(),
                         }],
                         warnings: vec!["live pricing: Cloud Billing API 403".into()],
                         ..Default::default()
@@ -18451,6 +18933,7 @@ exit /b 0\r\n",
                             size_gb: "100".into(),
                             r#type: "gp3".into(),
                             status: "in-use".into(),
+                            attached_to: String::new(),
                         }],
                         warnings: vec!["instances: AccessDenied".into()],
                         ..Default::default()
@@ -18560,6 +19043,7 @@ exit /b 0\r\n",
                     r#type: "gp3".into(), // $0.08/GB -> $20.00
                     status: "in-use".into(),
                     attached_to: "i-0abc123".into(),
+                    zone: String::new(),
                 }],
                 ..Default::default()
             });
@@ -20295,6 +20779,7 @@ exit /b 0\r\n",
                         r#type: "pd-balanced".into(),
                         status: "READY".into(),
                         in_use: true,
+                        attached_to: String::new(),
                     },
                     crate::state::GcpDiskInfo {
                         name: "old-games".into(),
@@ -20303,6 +20788,7 @@ exit /b 0\r\n",
                         r#type: "pd-ssd".into(),
                         status: "READY".into(),
                         in_use: false,
+                        attached_to: String::new(),
                     },
                 ],
                 snapshots: vec![SnapshotInfo {
@@ -20362,6 +20848,7 @@ exit /b 0\r\n",
                         size_gb: "100".into(),
                         r#type: "gp3".into(),
                         status: "in-use".into(),
+                        attached_to: String::new(),
                     },
                     crate::state::AwsDiskInfo {
                         name: "vol-02222222222222222".into(),
@@ -20369,6 +20856,7 @@ exit /b 0\r\n",
                         size_gb: "150".into(),
                         r#type: "gp3".into(),
                         status: "available".into(),
+                        attached_to: String::new(),
                     },
                 ],
                 snapshots: vec![SnapshotInfo {

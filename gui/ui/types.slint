@@ -97,6 +97,10 @@ export global AppState {
     in-out property <bool> vm-action-busy: false;
     in-out property <bool> cloud-sync-busy: false;
     in-out property <string> active-action-kind: "";
+    in-out property <bool> session-active: false;
+    in-out property <string> session-phase: "";   // "" | "booting" | "streaming" | "stopping"
+    in-out property <string> session-target: "";
+    in-out property <bool> close-session-modal-open: false;
     in-out property <bool> saving-config: false;
     out property <bool> busy-or-saving: root.busy || root.saving-config;
     in-out property <bool> updating: false;
@@ -418,6 +422,9 @@ export global AppLogic {
     callback unsaved-modal-discard();
     callback unsaved-modal-cancel();
     callback sync-cloud();
+    callback refresh-status();
+    callback confirm-close-with-session();
+    callback cancel-close-with-session();
     callback retry-backend();
     callback start-update();
     callback check-updates();

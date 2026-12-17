@@ -1021,7 +1021,7 @@ export component MachineTab inherits VerticalLayout {
                 if AppState.vm-missing : ActionButton {
                     text: "Create Cloud VM";
                     variant: "success";
-                    enabled: !AppState.vm-action-busy && !AppState.saving-config && AppState.backend-ok;
+                    enabled: !AppState.vm-action-busy && !AppState.session-active && !AppState.saving-config && AppState.backend-ok;
                     loading: AppState.vm-action-busy && (AppState.active-action-kind == "create-vm" || AppState.active-action-kind == "start-vm");
                     loading-text: "Creating...";
                     clicked => {
