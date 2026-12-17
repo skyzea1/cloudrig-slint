@@ -1850,7 +1850,6 @@ fn redact_curl_stderr(stderr: &str, active_token: &str) -> String {
     s
 }
 
-
 /// Calls a validated `api.github.com` asset URL without following redirects so `GITHUB_TOKEN`
 /// is strictly scoped to `api.github.com`. Returns `Ok(None)` if the response was HTTP 200
 /// (body written to `dest_path`), or `Ok(Some(redirect_url))` if a validated HTTPS redirect

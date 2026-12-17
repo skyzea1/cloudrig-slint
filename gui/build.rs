@@ -290,7 +290,10 @@ fn main() {
             if let Some(p) = ico_path.to_str() {
                 res.set_icon(p);
             }
-            res.set_version_info(winresource::VersionInfo::FILEVERSION, resolved.version.numeric);
+            res.set_version_info(
+                winresource::VersionInfo::FILEVERSION,
+                resolved.version.numeric,
+            );
             res.set_version_info(
                 winresource::VersionInfo::PRODUCTVERSION,
                 resolved.version.numeric,
