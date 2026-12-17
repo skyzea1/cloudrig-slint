@@ -1,0 +1,80 @@
+name: Wave PR Auto-Merge & Failure Capture
+
+on:
+  workflow_run:
+    workflows: ["Build Windows Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Consolidated wave PR number to inspect/merge"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  process-wave-pr:
+    name: Process Wave PR CI Result
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       startsWith(github.event.workflow_run.head_branch, 'wave-'))
+    steps:
+      - name: Locate wave PR and act on CI result
+        env:
+          # Option 1: Configure fine-grained PAT secret WAVE_AUTOMERGE_TOKEN (Contents + Pull Requests R/W)
+          # so auto-merging into main triggers Build Windows Release automatically.
+          # Falls back to GITHUB_TOKEN for failure-log capture if WAVE_AUTOMERGE_TOKEN is unset.
+          GH_TOKEN: ${{ secrets.WAVE_AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.WAVE_AUTOMERGE_TOKEN != '' }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DISPATCH_PR: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${DISPATCH_PR}" ]; then
+            PR_NUM="${DISPATCH_PR}"
+          else
+            PR_NUM="$(gh pr list -R "$REPO" --head "$HEAD_BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          fi
+
+          if [ -z "$PR_NUM" ]; then
+            echo "No open wave PR found for branch ${HEAD_BRANCH}."
+            exit 0
+          fi
+
+          HAS_LABEL="$(gh pr view "$PR_NUM" -R "$REPO" --json labels --jq '[.labels[].name] | index("wave-automerge") != null')"
+          if [ "$HAS_LABEL" != "true" ] && [ -z "${DISPATCH_PR}" ]; then
+            echo "PR #${PR_NUM} lacks 'wave-automerge' label; skipping automatic merge."
+            exit 0
+          fi
+
+          if [ "${CONCLUSION}" = "success" ] || [ -n "${DISPATCH_PR}" ]; then
+            if [ "${HAS_CUSTOM_TOKEN}" != "true" ]; then
+              gh pr comment "$PR_NUM" -R "$REPO" --body "CI passed on PR #${PR_NUM}, but \`WAVE_AUTOMERGE_TOKEN\` secret is not configured. Skipping auto-merge because \`GITHUB_TOKEN\` merges will not trigger \`Build Windows Release\` on \`main\`."
+              exit 0
+            fi
+            gh pr checks "$PR_NUM" -R "$REPO" --watch --interval 30 --fail-fast
+            gh pr merge "$PR_NUM" -R "$REPO" --merge --delete-branch
+            gh pr comment "$PR_NUM" -R "$REPO" --body "Auto-merged via \`WAVE_AUTOMERGE_TOKEN\` after green \`Verify Go & Rust\`. Release pipeline triggered on \`main\`."
+          else
+            LOGS="$(gh run view "$RUN_ID" -R "$REPO" --log-failed 2>&1 | tail -n 120 || true)"
+            {
+              echo "### CI Failed on Run \`${RUN_ID}\`"
+              echo ""
+              echo '```text'
+              echo "${LOGS}"
+              echo '```'
+            } > /tmp/ci-failure.md
+            gh pr comment "$PR_NUM" -R "$REPO" --body-file /tmp/ci-failure.md
+            exit 1
+          fi
