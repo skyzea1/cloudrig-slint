@@ -2014,6 +2014,8 @@ func TestBuildWindowsBootstrapScriptDisplayMatching(t *testing.T) {
 		`dd_resolution_option = auto`,
 		`dd_refresh_rate_option = auto`,
 		`global_prep_cmd = [{"do":"powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\CloudRig\\vdd-sync.ps1","undo":"","elevated":"true"}]`,
+		`<logging>true</logging>`,
+		`<debuglogging>false</debuglogging>`,
 	}
 	for _, s := range wantSubstrings {
 		if !strings.Contains(script, s) {

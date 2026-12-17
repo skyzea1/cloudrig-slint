@@ -272,7 +272,7 @@ func openWithMoonlight(
 			return deps.CheckSunshinePairing(checkCtx, target, env.Get("SUNSHINE_USER"), env.Get("SUNSHINE_PASS"))
 		},
 		LaunchMoonlight: func(launchCtx context.Context, targetHost string, waitForExit bool) error {
-			return launchMoonlightForEnv(launchCtx, env, targetHost, waitForExit, deps)
+			return launchMoonlightForEnv(launchCtx, env, out, targetHost, waitForExit, deps)
 		},
 		StopVM: stopFn,
 	})

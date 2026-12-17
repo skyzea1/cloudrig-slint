@@ -1569,7 +1569,7 @@ func buildVDDSettingsPayload(env *config.Env) (xmlContent, optionTxt string) {
 	for _, r := range resolutions {
 		fmt.Fprintf(&xb, "<resolution><width>%d</width><height>%d</height><refresh_rate>60</refresh_rate></resolution>", r.Width, r.Height)
 	}
-	xb.WriteString("</resolutions><options><CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride><HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>false</logging><debuglogging>false</debuglogging></options></vdd_settings>\n")
+	xb.WriteString("</resolutions><options><CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride><HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>true</logging><debuglogging>false</debuglogging></options></vdd_settings>\n")
 
 	var ob strings.Builder
 	ob.WriteString("1\n")

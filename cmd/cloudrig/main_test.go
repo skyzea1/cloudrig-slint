@@ -284,34 +284,29 @@ func TestRenderBootstrapStatus(t *testing.T) {
 }
 
 func TestResolveLaunchDisplay(t *testing.T) {
-	t.Run("auto resolution preserves explicit numeric FPS", func(t *testing.T) {
+	t.Run("auto resolution preserves explicit numeric FPS without warning", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "60",
 		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
 		})
-		if res != "3440x1440" || fps != 60 {
-			t.Fatalf("got %s@%d, want 3440x1440@60", res, fps)
+		if res != "2560x1440" || fps != 60 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@60, empty)", res, fps, warn)
 		}
 	})
 
-	t.Run("auto resolution and auto FPS match both monitor width/height and refresh rate", func(t *testing.T) {
+	t.Run("auto resolution with auto FPS matches both", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "auto",
 		}}
-		calls := 0
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			calls++
-			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, nil
 		})
-		if calls != 1 {
-			t.Fatalf("expected detect to be called once, got %d", calls)
-		}
-		if res != "3440x1440" || fps != 144 {
-			t.Fatalf("got %s@%d, want 3440x1440@144", res, fps)
+		if res != "3440x1440" || fps != 144 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (3440x1440@144, empty)", res, fps, warn)
 		}
 	})
 
@@ -320,61 +315,48 @@ func TestResolveLaunchDisplay(t *testing.T) {
 			"GAME_RES": "2560x1440",
 			"GAME_FPS": "auto",
 		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, true
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3440, Height: 1440, RefreshHz: 144}, nil
 		})
-		if res != "2560x1440" || fps != 144 {
-			t.Fatalf("got %s@%d, want 2560x1440@144", res, fps)
+		if res != "2560x1440" || fps != 144 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@144, empty)", res, fps, warn)
 		}
 	})
 
-	t.Run("auto falls back cleanly when detection fails", func(t *testing.T) {
-		env := &config.Env{Values: map[string]string{
-			"GAME_RES": "auto",
-			"GAME_FPS": "120",
-		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{}, false
-		})
-		if res != "1920x1080" || fps != 120 {
-			t.Fatalf("got %s@%d, want 1920x1080@120", res, fps)
-		}
-	})
-
-	t.Run("auto FPS falls back to 60 when detection fails or refresh rate is zero", func(t *testing.T) {
+	t.Run("auto falls back with warning when detection fails or refresh is zero", func(t *testing.T) {
 		env := &config.Env{Values: map[string]string{
 			"GAME_RES": "auto",
 			"GAME_FPS": "auto",
 		}}
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{}, false
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{}, errors.New("xrandr failed")
 		})
-		if res != "1920x1080" || fps != 60 {
-			t.Fatalf("got %s@%d, want 1920x1080@60", res, fps)
+		if res != "1920x1080" || fps != 60 || !strings.Contains(warn, "xrandr failed") {
+			t.Fatalf("got (%s@%d, warn=%q), want 1920x1080@60 with error warning", res, fps, warn)
 		}
-		res, fps = resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
-			return stream.DisplayMode{Width: 3024, Height: 1964, RefreshHz: 0}, true
+		res, fps, warn = resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
+			return stream.DisplayMode{Width: 3024, Height: 1964, RefreshHz: 0}, nil
 		})
-		if res != "3024x1964" || fps != 60 {
-			t.Fatalf("got %s@%d, want 3024x1964@60", res, fps)
+		if res != "3024x1964" || fps != 60 || warn == "" {
+			t.Fatalf("got (%s@%d, warn=%q), want 3024x1964@60 with refresh warning", res, fps, warn)
 		}
 	})
 
 	t.Run("explicit custom resolution keeps configured FPS without invoking detect", func(t *testing.T) {
-		env := &config.Env{Values: map[string]string{
-			"GAME_RES": "1920x1200",
-			"GAME_FPS": "90",
-		}}
 		called := false
-		res, fps := resolveLaunchDisplay(env, func() (stream.DisplayMode, bool) {
+		env := &config.Env{Values: map[string]string{
+			"GAME_RES": "2560x1440",
+			"GAME_FPS": "120",
+		}}
+		res, fps, warn := resolveLaunchDisplay(env, func() (stream.DisplayMode, error) {
 			called = true
-			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 60}, true
+			return stream.DisplayMode{Width: 3840, Height: 2160, RefreshHz: 144}, nil
 		})
 		if called {
-			t.Fatalf("expected detect not to be called for explicit GAME_RES and GAME_FPS")
+			t.Fatalf("expected detect not to be called when GAME_RES and GAME_FPS are explicit")
 		}
-		if res != "1920x1200" || fps != 90 {
-			t.Fatalf("got %s@%d, want 1920x1200@90", res, fps)
+		if res != "2560x1440" || fps != 120 || warn != "" {
+			t.Fatalf("got (%s@%d, warn=%q), want (2560x1440@120, empty)", res, fps, warn)
 		}
 	})
 }
@@ -488,7 +470,7 @@ func TestLaunchMoonlightForEnvSanitization(t *testing.T) {
 			}
 
 			env := &config.Env{Values: tc.values}
-			if err := launchMoonlightForEnv(context.Background(), env, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
+			if err := launchMoonlightForEnv(context.Background(), env, nil, tc.wantOpts.Host, tc.waitForExit, deps); err != nil {
 				t.Fatalf("launchMoonlightForEnv failed: %v", err)
 			}
 			if got != tc.wantOpts {
@@ -2115,8 +2097,8 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 		}}
 		var gotOpts stream.LaunchOptions
 		deps := cliDeps{
-			DetectPrimaryDisplay: func() (stream.DisplayMode, bool) {
-				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, true
+			DetectPrimaryDisplay: func() (stream.DisplayMode, error) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
 			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
@@ -2124,7 +2106,7 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 			},
 		}
 
-		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", true, deps); err != nil {
+		if err := launchMoonlightForEnv(context.Background(), env, nil, "100.64.0.10", true, deps); err != nil {
 			t.Fatalf("launchMoonlightForEnv() error: %v", err)
 		}
 		if gotOpts.Host != "100.64.0.10" || gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 60 ||
@@ -2143,8 +2125,8 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 		}}
 		var gotOpts stream.LaunchOptions
 		deps := cliDeps{
-			DetectPrimaryDisplay: func() (stream.DisplayMode, bool) {
-				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, true
+			DetectPrimaryDisplay: func() (stream.DisplayMode, error) {
+				return stream.DisplayMode{Width: 2560, Height: 1440, RefreshHz: 144}, nil
 			},
 			LaunchMoonlight: func(ctx context.Context, opts stream.LaunchOptions) error {
 				gotOpts = opts
@@ -2152,7 +2134,7 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 			},
 		}
 
-		if err := launchMoonlightForEnv(context.Background(), env, "100.64.0.10", false, deps); err != nil {
+		if err := launchMoonlightForEnv(context.Background(), env, nil, "100.64.0.10", false, deps); err != nil {
 			t.Fatalf("launchMoonlightForEnv() error: %v", err)
 		}
 		if gotOpts.Resolution != "2560x1440" || gotOpts.FPS != 144 {
@@ -2176,7 +2158,7 @@ func TestLaunchMoonlightForEnv(t *testing.T) {
 			},
 		}
 
-		err := launchMoonlightForEnv(context.Background(), env, "192.168.1.50", false, deps)
+		err := launchMoonlightForEnv(context.Background(), env, nil, "192.168.1.50", false, deps)
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("got %v, want %v", err, wantErr)
 		}

@@ -2,6 +2,7 @@ package stream
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -19,8 +20,8 @@ type DisplayMode struct {
 }
 
 // DetectPrimaryDisplay queries the active resolution and refresh rate of the
-// primary local monitor. Returns ok=false if detection is unavailable.
-func DetectPrimaryDisplay() (DisplayMode, bool) {
+// primary local monitor. Returns an error if detection is unavailable or fails.
+func DetectPrimaryDisplay() (DisplayMode, error) {
 	return detectPrimaryDisplayOS()
 }
 
@@ -352,12 +353,17 @@ func parseWlrRandrText(out string) (DisplayMode, bool) {
 
 // parseXrandrOutput extracts the active mode (marked with '*') from xrandr --current output,
 // preferring the output marked "primary" when multiple displays are connected.
-func parseXrandrOutput(out string) (DisplayMode, bool) {
+func parseXrandrOutput(out string) (DisplayMode, error) {
+	if strings.TrimSpace(out) == "" {
+		return DisplayMode{}, errors.New("xrandr returned empty output")
+	}
+
 	var primaryMode DisplayMode
 	var fallbackMode DisplayMode
 	hasPrimary := false
 	hasFallback := false
 
+	sawConnected := false
 	inConnected := false
 	isPrimaryOutput := false
 
@@ -369,6 +375,7 @@ func parseXrandrOutput(out string) (DisplayMode, bool) {
 		if rawLine[0] != ' ' && rawLine[0] != '\t' {
 			fields := strings.Fields(rawLine)
 			if len(fields) >= 2 && fields[1] == "connected" {
+				sawConnected = true
 				inConnected = true
 				isPrimaryOutput = len(fields) >= 3 && fields[2] == "primary"
 			} else {
@@ -415,10 +422,13 @@ func parseXrandrOutput(out string) (DisplayMode, bool) {
 	}
 
 	if hasPrimary {
-		return primaryMode, true
+		return primaryMode, nil
 	}
 	if hasFallback {
-		return fallbackMode, true
+		return fallbackMode, nil
 	}
-	return DisplayMode{}, false
+	if !sawConnected {
+		return DisplayMode{}, errors.New("xrandr found no connected displays")
+	}
+	return DisplayMode{}, errors.New("xrandr found no active display mode")
 }

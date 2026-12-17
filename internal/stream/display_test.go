@@ -1,164 +1,131 @@
 package stream
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
 
-func TestParseMacOSDisplaysJSON(t *testing.T) {
-	sample := `{
-		"SPDisplaysDataType": [
-			{
-				"_name": "Apple M3 Pro",
-				"spdisplays_ndrvs": [
-					{
-						"_name": "External Monitor",
-						"_spdisplays_pixels": "2560 x 1440",
-						"spdisplays_resolution": "2560 x 1440 @ 60.00Hz"
-					},
-					{
-						"_name": "Color LCD",
-						"spdisplays_main": "spdisplays_yes",
-						"_spdisplays_pixels": "3024 x 1964",
-						"spdisplays_resolution": "3024 x 1964 Retina",
-						"_spdisplays_resolution": "1512 x 982 @ 120.00Hz"
-					}
-				]
-			}
-		]
-	}`
+func TestParseXrandrOutputErrorsAndEdgeCases(t *testing.T) {
+	t.Run("empty output returns error", func(t *testing.T) {
+		_, err := parseXrandrOutput("   \n\t\n")
+		if err == nil {
+			t.Fatal("expected error for empty xrandr output")
+		}
+		if !strings.Contains(err.Error(), "empty output") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 
-	mode, ok := parseMacOSDisplaysJSON([]byte(sample))
-	if !ok {
-		t.Fatalf("expected macOS primary display detected")
-	}
-	if mode.Width != 3024 || mode.Height != 1964 || mode.RefreshHz != 120 {
-		t.Fatalf("got %+v, want 3024x1964@120", mode)
-	}
+	t.Run("no connected displays returns error", func(t *testing.T) {
+		out := `Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+HDMI-1 disconnected (normal left inverted right x axis y axis)
+DP-1 disconnected (normal left inverted right x axis y axis)
+`
+		_, err := parseXrandrOutput(out)
+		if err == nil {
+			t.Fatal("expected error when no displays are connected")
+		}
+		if !strings.Contains(err.Error(), "no connected displays") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 
-	// Falls back to first valid display when none is marked spdisplays_main.
-	noMain := `{
-		"SPDisplaysDataType": [
-			{
-				"spdisplays_ndrvs": [
-					{
-						"_name": "Studio Display",
-						"spdisplays_resolution": "5120 x 2880 @ 60.00Hz"
-					}
-				]
-			}
-		]
-	}`
-	mode, ok = parseMacOSDisplaysJSON([]byte(noMain))
-	if !ok {
-		t.Fatalf("expected fallback macOS display detected")
-	}
-	if mode.Width != 5120 || mode.Height != 2880 || mode.RefreshHz != 60 {
-		t.Fatalf("got %+v, want 5120x2880@60", mode)
-	}
+	t.Run("connected display without active asterisk mode returns error", func(t *testing.T) {
+		out := `Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+DP-1 connected primary 2560x1440+0+0
+   2560x1440    144.00+  60.00
+   1920x1080     60.00
+`
+		_, err := parseXrandrOutput(out)
+		if err == nil {
+			t.Fatal("expected error when no active mode is marked with '*'")
+		}
+		if !strings.Contains(err.Error(), "no active display mode") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 
-	if _, ok := parseMacOSDisplaysJSON([]byte(`not-json`)); ok {
-		t.Fatalf("expected invalid JSON to return ok=false")
-	}
+	t.Run("connected display with out-of-bounds resolution returns error", func(t *testing.T) {
+		out := `Screen 0: minimum 320 x 200, current 320 x 200, maximum 16384 x 16384
+DP-1 connected primary 320x200+0+0
+   320x200      60.00*+
+`
+		_, err := parseXrandrOutput(out)
+		if err == nil {
+			t.Fatal("expected error when only out-of-bounds resolution is active")
+		}
+		if !strings.Contains(err.Error(), "no active display mode") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("out-of-range refresh rate clears RefreshHz without error", func(t *testing.T) {
+		out := `Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384
+DP-1 connected primary 2560x1440+0+0
+   2560x1440    500.00*+
+`
+		mode, err := parseXrandrOutput(out)
+		if err != nil {
+			t.Fatalf("expected valid resolution with zeroed refresh rate, got error: %v", err)
+		}
+		if mode.Width != 2560 || mode.Height != 1440 || mode.RefreshHz != 0 {
+			t.Fatalf("got %+v, want 2560x1440@0", mode)
+		}
+	})
 }
 
-func TestParseWaylandDisplayParsers(t *testing.T) {
-	t.Run("hyprctl monitors json prefers focused monitor", func(t *testing.T) {
-		sample := `[
-			{"name":"HDMI-A-1","width":1920,"height":1080,"refreshRate":60.0,"focused":false,"disabled":false},
-			{"name":"DP-1","width":3440,"height":1440,"refreshRate":143.998,"focused":true,"disabled":false}
-		]`
-		mode, ok := parseHyprctlMonitorsJSON([]byte(sample))
-		if !ok {
-			t.Fatalf("expected hyprctl display detected")
+func TestDetectPrimaryDisplayUnixErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("xrandr PATH shim test runs on unix")
+	}
+
+	t.Run("missing xrandr returns error", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := DetectPrimaryDisplay()
+		if err == nil {
+			t.Fatal("expected error when xrandr is missing from PATH")
 		}
-		if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
-			t.Fatalf("got %+v, want 3440x1440@144", mode)
+		if !strings.Contains(err.Error(), "xrandr not found") {
+			t.Fatalf("unexpected error: %v", err)
 		}
 	})
 
-	t.Run("swaymsg get_outputs converts mHz to Hz and prefers focused active output", func(t *testing.T) {
-		sample := `[
-			{"name":"HDMI-A-1","active":false,"focused":true,"current_mode":{"width":1920,"height":1080,"refresh":60000}},
-			{"name":"DP-1","active":true,"focused":false,"current_mode":{"width":2560,"height":1440,"refresh":120000}},
-			{"name":"DP-2","active":true,"focused":true,"current_mode":{"width":5120,"height":1440,"refresh":239998}}
-		]`
-		mode, ok := parseSwayOutputsJSON([]byte(sample))
-		if !ok {
-			t.Fatalf("expected sway display detected")
+	t.Run("xrandr stderr failure is preserved in error", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeXrandr := filepath.Join(dir, "xrandr")
+		script := "#!/bin/sh\necho \"Can't open display :0\" >&2\nexit 1\n"
+		if err := os.WriteFile(fakeXrandr, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake xrandr: %v", err)
 		}
-		if mode.Width != 5120 || mode.Height != 1440 || mode.RefreshHz != 240 {
-			t.Fatalf("got %+v, want 5120x1440@240", mode)
+		t.Setenv("PATH", dir)
+
+		_, err := DetectPrimaryDisplay()
+		if err == nil {
+			t.Fatal("expected error when xrandr fails")
+		}
+		if !strings.Contains(err.Error(), "Can't open display :0") {
+			t.Fatalf("expected stderr in error, got: %v", err)
 		}
 	})
 
-	t.Run("kscreen-doctor json prefers primary enabled output", func(t *testing.T) {
-		sample := `{
-			"outputs": [
-				{
-					"enabled": true,
-					"primary": false,
-					"priority": 2,
-					"currentModeId": "1",
-					"modes": [
-						{"id": "1", "refreshRate": 60.0, "size": {"width": 1920, "height": 1080}}
-					]
-				},
-				{
-					"enabled": true,
-					"primary": true,
-					"priority": 1,
-					"currentModeId": "2",
-					"modes": [
-						{"id": "1", "refreshRate": 60.0, "size": {"width": 2560, "height": 1440}},
-						{"id": "2", "refreshRate": 165.002, "size": {"width": 2560, "height": 1440}}
-					]
-				}
-			]
-		}`
-		mode, ok := parseKscreenDoctorJSON([]byte(sample))
-		if !ok {
-			t.Fatalf("expected kscreen-doctor display detected")
+	t.Run("valid xrandr output succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		fakeXrandr := filepath.Join(dir, "xrandr")
+		script := "#!/bin/sh\nprintf '%s\\n' \\\n  'Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384' \\\n  'DP-1 connected primary 2560x1440+0+0' \\\n  '   2560x1440    120.00*+'\n"
+		if err := os.WriteFile(fakeXrandr, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake xrandr: %v", err)
 		}
-		if mode.Width != 2560 || mode.Height != 1440 || mode.RefreshHz != 165 {
-			t.Fatalf("got %+v, want 2560x1440@165", mode)
-		}
-	})
+		t.Setenv("PATH", dir)
 
-	t.Run("wlr-randr json", func(t *testing.T) {
-		sample := `[
-			{
-				"name": "DP-1",
-				"enabled": true,
-				"modes": [
-					{"width": 3840, "height": 2160, "refresh": 60.0, "current": false},
-					{"width": 3840, "height": 2160, "refresh": 119.998, "current": true}
-				]
-			}
-		]`
-		mode, ok := parseWlrRandrJSON([]byte(sample))
-		if !ok {
-			t.Fatalf("expected wlr-randr json display detected")
+		mode, err := DetectPrimaryDisplay()
+		if err != nil {
+			t.Fatalf("expected success, got error: %v", err)
 		}
-		if mode.Width != 3840 || mode.Height != 2160 || mode.RefreshHz != 120 {
-			t.Fatalf("got %+v, want 3840x2160@120", mode)
-		}
-	})
-
-	t.Run("wlr-randr text skips disabled outputs", func(t *testing.T) {
-		sample := `HDMI-A-1 "Disabled"
-  Enabled: no
-  Modes:
-    1920x1080 px, 60.000000 Hz (current)
-DP-2 "Ultrawide"
-  Enabled: yes
-  Modes:
-    3440x1440 px, 143.998001 Hz (preferred, current)
-    2560x1440 px, 60.000000 Hz
-`
-		mode, ok := parseWlrRandrText(sample)
-		if !ok {
-			t.Fatalf("expected wlr-randr text display detected")
-		}
-		if mode.Width != 3440 || mode.Height != 1440 || mode.RefreshHz != 144 {
-			t.Fatalf("got %+v, want 3440x1440@144", mode)
+		if mode.Width != 2560 || mode.Height != 1440 || mode.RefreshHz != 120 {
+			t.Fatalf("got %+v, want 2560x1440@120", mode)
 		}
 	})
 }

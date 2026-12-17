@@ -322,7 +322,7 @@ func printJSONOrFail(out *output.Out, v any) int {
 	return 0
 }
 
-func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bool)) (res string, fps int) {
+func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, error)) (res string, fps int, warn string) {
 	rawRes := strings.TrimSpace(env.Get("GAME_RES"))
 	rawFPS := strings.TrimSpace(env.Get("GAME_FPS"))
 	autoRes := strings.EqualFold(rawRes, "auto")
@@ -331,19 +331,35 @@ func resolveLaunchDisplay(env *config.Env, detect func() (stream.DisplayMode, bo
 	res = config.SanitizeResolution(rawRes, "1920x1080")
 	fps = config.SanitizeFPS(rawFPS, 60)
 
-	if (autoRes || autoFPS) && detect != nil {
-		if mode, ok := detect(); ok {
-			if autoRes {
-				if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
-					res = fmt.Sprintf("%dx%d", w, h)
-				}
-			}
-			if autoFPS && mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
-				fps = mode.RefreshHz
-			}
+	if !autoRes && !autoFPS {
+		return res, fps, ""
+	}
+	if detect == nil {
+		return res, fps, fmt.Sprintf("display auto-match: primary display detector unavailable; falling back to %s@%dHz", res, fps)
+	}
+	mode, err := detect()
+	if err != nil {
+		return res, fps, fmt.Sprintf("display auto-match: primary display detection failed (%v); falling back to %s@%dHz", err, res, fps)
+	}
+	var warns []string
+	if autoRes {
+		if w, h, valid := config.ParseResolution(fmt.Sprintf("%dx%d", mode.Width, mode.Height)); valid {
+			res = fmt.Sprintf("%dx%d", w, h)
+		} else {
+			warns = append(warns, fmt.Sprintf("detected resolution %dx%d is unsupported; falling back to %s", mode.Width, mode.Height, res))
 		}
 	}
-	return res, fps
+	if autoFPS {
+		if mode.RefreshHz >= config.MinGameFPS && mode.RefreshHz <= config.MaxGameFPS {
+			fps = mode.RefreshHz
+		} else {
+			warns = append(warns, fmt.Sprintf("detected refresh rate %dHz is unsupported; falling back to %dHz", mode.RefreshHz, fps))
+		}
+	}
+	if len(warns) > 0 {
+		warn = "display auto-match: " + strings.Join(warns, "; ")
+	}
+	return res, fps, warn
 }
 
 func handleSSH(ctx context.Context, env *config.Env, out *output.Out, deps cliDeps) int {
@@ -379,10 +395,13 @@ func handleDeps(ctx context.Context, out *output.Out, deps cliDeps) int {
 	return 0
 }
 
-func launchMoonlightForEnv(ctx context.Context, env *config.Env, target string, waitForExit bool, deps cliDeps) error {
+func launchMoonlightForEnv(ctx context.Context, env *config.Env, out *output.Out, target string, waitForExit bool, deps cliDeps) error {
 	deps = deps.withDefaults()
 	perfRaw := strings.ToLower(strings.TrimSpace(env.Get("GAME_PERF_OVERLAY")))
-	res, fps := resolveLaunchDisplay(env, deps.DetectPrimaryDisplay)
+	res, fps, warn := resolveLaunchDisplay(env, deps.DetectPrimaryDisplay)
+	if warn != "" && out != nil {
+		out.Warn(warn)
+	}
 	return deps.LaunchMoonlight(ctx, stream.LaunchOptions{
 		Host:        target,
 		Resolution:  res,
@@ -460,7 +479,7 @@ func handleOwn(ctx context.Context, env *config.Env, args []string, out *output.
 	own.PairSunshine = deps.PairSunshine
 	own.Now = deps.Now
 	own.LaunchMoonlight = func(ctx context.Context, env *config.Env, target string, waitForExit bool) error {
-		return launchMoonlightForEnv(ctx, env, target, waitForExit, deps)
+		return launchMoonlightForEnv(ctx, env, out, target, waitForExit, deps)
 	}
 	return handleOwnWithDeps(ctx, env, args, out, own)
 }
