@@ -1490,10 +1490,9 @@ fn run_winget_install_command_blocking(
                                     clean.clone(),
                                     WINGET_LOG_RING_CAP,
                                 )
+                                && !stdout_cancel.is_cancelled()
                             {
-                                if !stdout_cancel.is_cancelled() {
-                                    let _ = stdout_tx.send(BackendEvent::LogLine(clean));
-                                }
+                                let _ = stdout_tx.send(BackendEvent::LogLine(clean));
                             }
                         }
                     }
@@ -1684,9 +1683,9 @@ fn run_winget_install_command_blocking(
                         Some(d) => {
                             format!("winget install for {tool_name} failed ({code_str}): {d}")
                         }
-                        None => format!(
-                            "winget install for {tool_name} failed (exit code {code_str})"
-                        ),
+                        None => {
+                            format!("winget install for {tool_name} failed (exit code {code_str})")
+                        }
                     };
                     let _ = tx.send(BackendEvent::ActionFinished {
                         action_id,
@@ -1699,7 +1698,6 @@ fn run_winget_install_command_blocking(
                         error_recovery: None,
                     });
                 }
-            }
             }
         }
     }
