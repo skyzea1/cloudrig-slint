@@ -1544,7 +1544,7 @@ fn run_action_with_command(
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn run_action_with_command_and_context(
     tx: Sender<BackendEvent>,
     action_id: u64,
